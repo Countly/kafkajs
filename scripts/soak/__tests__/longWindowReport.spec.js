@@ -23,6 +23,13 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
   mid: { data: { slopeBytesPerMinute: slopeKiB * KIB, endpointBytes: 0 } },
   masked: slopeKiB < -32,
   firstUse: { tripped, dataBytes: tripped ? 1572864 : 0 },
+  code: {
+    sourceGrowthBytes: 0,
+    sourceBoundBytes: KIB,
+    engineGrowthBytes: 300 * KIB,
+    engineBoundBytes: 2048 * KIB,
+    tripped: false,
+  },
   wouldBe: {
     s1: arm === 'seeded' ? { pass: slopeKiB >= 96 } : null,
     s2: arm === 'unseeded' ? { pass: slopeKiB <= 64 } : null,
@@ -30,7 +37,7 @@ const workerOf = (kind, arm, slopeKiB, { tripped = false, complete = true } = {}
 })
 
 const recordOf = ({ node, kafka = '4.3.1', arm, replicate = 1, workers }) => ({
-  candidate: { version: 2, v8Flags: ['--no-flush-bytecode'] },
+  candidate: { version: 4, v8Flags: ['--no-flush-bytecode', '--single-threaded'] },
   diagnostic: true,
   acceptanceEligible: false,
   arm,
@@ -298,12 +305,12 @@ describe('long-window acceptance', () => {
           diagnostic: false,
           acceptance: true,
           scope: 'acceptance',
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       }))
     )
 
-  test('passes exactly 39 eligible v2 artifacts from the expected run and tree', () => {
+  test('passes exactly 39 eligible current-candidate artifacts from the expected run and tree', () => {
     const records = collection()
     expect(records).toHaveLength(39)
     expect(verifyAcceptance(records, expected).nodes['26'].s3.status).toBe('pass')
@@ -388,6 +395,12 @@ describe('long-window acceptance', () => {
       },
     ],
     [
+      'default-threaded worker',
+      (records) => {
+        records[0].workers[0].execArgv = ['--expose-gc', '--no-flush-bytecode']
+      },
+    ],
+    [
       'masked slope despite a stale pass flag',
       (records) => {
         records[0].workers[0].mid.data.slopeBytesPerMinute = -33 * KIB
@@ -425,6 +438,18 @@ describe('long-window acceptance', () => {
       },
     ],
     [
+      'tripped code guard',
+      (records) => {
+        Object.assign(records[0].workers[0].code, { sourceGrowthBytes: 1025, tripped: true })
+      },
+    ],
+    [
+      'worker report without a code guard',
+      (records) => {
+        delete records[0].workers[0].code
+      },
+    ],
+    [
       'first-use failure',
       (records) => {
         Object.assign(records.find((record) => record.arm === 'warmup-seed').workers[0].firstUse, {
@@ -438,6 +463,28 @@ describe('long-window acceptance', () => {
     change(records)
     expect(typeof verifyAcceptance).toBe('function')
     expect(() => verifyAcceptance(records, expected)).toThrow()
+  })
+
+  test.each([
+    ['bytecode', { sourceGrowthBytes: 1025 }],
+    ['compiled code', { engineGrowthBytes: 2048 * KIB + 1 }],
+    ['a loosened source bound', { sourceBoundBytes: 2 * KIB }],
+    ['a loosened engine bound', { engineBoundBytes: 4096 * KIB }],
+    ['a missing growth figure', { engineGrowthBytes: undefined }],
+  ])('rejects a code guard claiming not tripped with %s', (_name, change) => {
+    const records = collection()
+    Object.assign(records[0].workers[0].code, change)
+    expect(() => verifyAcceptance(records, expected)).toThrow(
+      'Invalid long-window code measurement'
+    )
+  })
+
+  test('accepts code growth exactly at both bounds', () => {
+    const records = collection()
+    for (const record of records)
+      for (const worker of record.workers)
+        Object.assign(worker.code, { sourceGrowthBytes: KIB, engineGrowthBytes: 2048 * KIB })
+    expect(verifyAcceptance(records, expected).nodes['22'].s3.status).toBe('pass')
   })
 
   test('requires explicit replay to judge historical diagnostic records without promoting them', () => {

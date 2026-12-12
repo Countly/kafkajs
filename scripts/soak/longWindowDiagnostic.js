@@ -199,7 +199,9 @@ class LongWindowDiagnostic {
       !Array.isArray(execArgv) ||
       !this.modules.LONG_WINDOW.v8Flags.every((flag) => execArgv.includes(flag))
     )
-      violations.push('missing long-window worker flag --no-flush-bytecode')
+      violations.push(
+        `missing long-window worker flags ${this.modules.LONG_WINDOW.v8Flags.join(' ')}`
+      )
     if (oracle?.ok !== true || oracle.violations?.length !== 0)
       violations.push(`durability oracle: ${oracle?.violations?.join(', ') || 'missing or failed'}`)
     if (facts.requirements?.ok !== true || facts.requirements.violations?.length !== 0)

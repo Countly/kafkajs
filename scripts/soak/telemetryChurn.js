@@ -113,6 +113,8 @@ const ROOT = path.resolve(__dirname, '../..')
 const NATIVE_ROWS = 1024
 /** Engine code readings one worker journals: every settled reading of a run, with room. */
 const ENGINE_ROWS = 64
+/** Reserved bytes per engine code row: a phase name and four sizes, with room. */
+const ENGINE_ROW_BYTES = 80
 /** Five-minute telemetry worker flags, also reused by live-flags journal controls. */
 const WORKER_FLAGS = Object.freeze([
   '--expose-gc',
@@ -174,7 +176,7 @@ const journalLimits = (
  * The exact bytes a worker of `kind` allocates and fills before its disabled control, derived only
  * from the journal limits: ordinary work (two 16-byte id ledgers, 32-byte handler rows with their
  * completeness bitmap, 256-byte receipts, 16-byte producer slots), the native journal (2,048-byte
- * rows) with its pending windows (256 bytes), the memory samples, the engine code journal (64-byte
+ * rows) with its pending windows (256 bytes), the memory samples, the engine code journal (80-byte
  * rows), the long-window heap space journal when the limits name one and, for the share consumer,
  * both share archives with their label slots. `nativeRows`, `engineRows` and `heapSpaceRows` of the
  * limits replace the defaults of the existing lane. The sizes mirror
@@ -191,7 +193,7 @@ const declaredJournalBytes = (kind, limits) => {
     2 * storage.receipts * 256 +
     storage.batches * 16
   const native = (limits?.nativeRows ?? NATIVE_ROWS) * (2048 + 256)
-  const engine = (limits?.engineRows ?? ENGINE_ROWS) * 64
+  const engine = (limits?.engineRows ?? ENGINE_ROWS) * ENGINE_ROW_BYTES
   const heapSpaces = (limits?.heapSpaceRows ?? 0) * LONG_WINDOW.heapSpaceRowBytes
   const share =
     kind === 'shareConsumer'
@@ -401,15 +403,20 @@ const settledReading = async (phase, { gc, pause, now, collections = () => 0, en
 }
 
 /**
- * The V8 code and bytecode bytes beside every reading of one worker, kept as fixed scalar rows. It
- * is shadow evidence of the code-accounting question and never enters a verdict. Its storage is
- * reserved before the first control reading and held to the end; an overflow throws and nothing is
+ * The V8 code, bytecode and external script source bytes beside every reading of one worker, kept
+ * as fixed scalar rows. It is shadow evidence and never enters the resource verdict; the long
+ * window reads its bytecode and script source for its source guard. Its storage is reserved
+ * before the first control reading and held to the end; an overflow throws and nothing is
  * truncated or overwritten.
  */
 class EngineCodeJournal {
   /** @param {{capacity?:number}} [options] the most readings one worker takes */
   constructor({ capacity = ENGINE_ROWS } = {}) {
-    this.rows = new FixedJournal({ name: 'engine code', capacity, bytes: capacity * 64 })
+    this.rows = new FixedJournal({
+      name: 'engine code',
+      capacity,
+      bytes: capacity * ENGINE_ROW_BYTES,
+    })
   }
 
   /**
@@ -420,7 +427,13 @@ class EngineCodeJournal {
    */
   record({ phase, at }) {
     const code = v8.getHeapCodeStatistics()
-    this.rows.push([phase, at, code.code_and_metadata_size, code.bytecode_and_metadata_size])
+    this.rows.push([
+      phase,
+      at,
+      code.code_and_metadata_size,
+      code.bytecode_and_metadata_size,
+      code.external_script_source_size,
+    ])
   }
 
   /** @returns {object} fixed storage and append cursor, never the rows */
@@ -428,24 +441,27 @@ class EngineCodeJournal {
     return this.rows.journalState()
   }
 
-  /** @returns {Array<{phase:string, at:number, code:number, bytecode:number}>} rows, after the run */
+  /**
+   * @returns {Array<{phase:string, at:number, code:number, bytecode:number, scripts:number}>} rows,
+   *   after the run
+   */
   values() {
-    return this.rows.values().map(([phase, at, code, bytecode]) => ({ phase, at, code, bytecode }))
+    return this.rows
+      .values()
+      .map(([phase, at, code, bytecode, scripts]) => ({ phase, at, code, bytecode, scripts }))
   }
 
   /**
-   * Reports the raw, code and data series of a run beside its acceptance verdict, never into it.
-   * Code is `code_and_metadata_size + bytecode_and_metadata_size`; data is raw minus code, in bytes.
+   * Reports the raw and code series of a run beside its acceptance verdict, never into it. Code is
+   * `code_and_metadata_size + bytecode_and_metadata_size`. Data is not derived here: it needs the
+   * heap spaces, which only the long window records (`ShadowReport`).
    * @param {Array<{minutes:number, raw:number, code:number}>} points the settled readings in order
    * @returns {object} per series the least-squares slope per minute and the first-to-last change,
    *   or `complete: false` when fewer than two readings or two distinct times exist; it never throws
    */
   static shadow(points) {
     const report = { scope: 'shadow', acceptance: false, readings: points.length }
-    if (
-      points.length < 2 ||
-      points.some((p) => ![p.minutes, p.raw, p.code, p.raw - p.code].every(Number.isFinite))
-    )
+    if (points.length < 2 || points.some((p) => ![p.minutes, p.raw, p.code].every(Number.isFinite)))
       return { ...report, complete: false }
     const series = (pick) => {
       const values = points.map((p) => [p.minutes, pick(p)])
@@ -460,7 +476,6 @@ class EngineCodeJournal {
         complete: true,
         raw: series((p) => p.raw),
         code: series((p) => p.code),
-        data: series((p) => p.raw - p.code),
       }
     } catch (error) {
       return { ...report, complete: false, error: error.message }
@@ -472,27 +487,28 @@ class EngineCodeJournal {
    * Reading indices name the full journal; sample indices name the original verdict input array.
    * Both clocks must match exactly: absolute memory `at` and phase-relative `completedAtMs`.
    * @param {object[]} samples original `{completedAtMs, snapshot.memory}` samples in order
-   * @param {object} engine version 1 archive with `readingCount`, `readings` and `samples` references
-   * @returns {object[]} joined sample identity, both clocks, raw retained bytes, code and bytecode
+   * @param {object} engine version 2 archive with `readingCount`, `readings` and `samples` references
+   * @returns {object[]} joined sample identity, both clocks, raw retained bytes, code, bytecode and
+   *   external script source
    * @throws {Error} for missing, duplicate, reordered, mismatched or non-finite facts
    */
   static join(samples, engine) {
     if (
-      engine?.version !== 1 ||
+      engine?.version !== 2 ||
       !Array.isArray(samples) ||
       !Array.isArray(engine.readings) ||
       !Array.isArray(engine.samples) ||
       engine.readings.length !== engine.readingCount ||
       engine.samples.length !== samples.length
     )
-      throw new Error('Engine journal join needs complete version 1 arrays')
+      throw new Error('Engine journal join needs complete version 2 arrays')
     let previousAt = -Infinity
     for (const [index, row] of engine.readings.entries()) {
       if (
         row?.readingIndex !== index ||
         typeof row.phase !== 'string' ||
         row.phase.length === 0 ||
-        ![row.at, row.code, row.bytecode].every(Number.isFinite) ||
+        ![row.at, row.code, row.bytecode, row.scripts].every(Number.isFinite) ||
         row.at <= previousAt
       )
         throw new Error(`Engine journal has an invalid or reordered reading ${index}`)
@@ -528,6 +544,7 @@ class EngineCodeJournal {
         raw: memory.retainedBytes,
         code: reading.code,
         bytecode: reading.bytecode,
+        scripts: reading.scripts,
       }
     })
   }
@@ -544,7 +561,7 @@ class EngineCodeJournal {
     const readings = this.values().map((row, readingIndex) => ({ readingIndex, ...row }))
     const byTime = new Map(readings.map((row) => [row.at, row.readingIndex]))
     const engine = {
-      version: 1,
+      version: 2,
       readingCount: this.journalState().length,
       readings,
       samples: samples.map((sample, sampleIndex) => ({
@@ -2740,7 +2757,7 @@ class TelemetryProcesses {
       (!Array.isArray(message.execArgv) ||
         !LONG_WINDOW.v8Flags.every((flag) => message.execArgv.includes(flag)))
     )
-      return bad('missing long-window worker flag --no-flush-bytecode')
+      return bad(`missing long-window worker flags ${LONG_WINDOW.v8Flags.join(' ')}`)
     if (message.type === 'receipt') worker.receiptAt = this.now()
     if (message.type === 'decode') {
       if (!worker.error) this.onDecode(kind, message)
@@ -5032,8 +5049,8 @@ class TelemetryWorkerProcess {
           await new Promise((resolve) => setImmediate(resolve))
           await new Promise((resolve) => setImmediate(resolve))
           const reading = readMemory('settled', () => this.clock.now())
+          await heapSpaces?.record(reading, memory.collections)
           engine.record(reading)
-          heapSpaces?.record(reading, memory.collections)
           return {
             ...snapshot,
             memory: snapshot.memory && {

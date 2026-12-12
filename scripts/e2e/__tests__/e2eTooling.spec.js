@@ -1539,7 +1539,7 @@ describe('broker telemetry fixture', () => {
     expect(controlsRun.run).toContain('testHelpers/__tests__/telemetryFixtures.spec.js')
     expect(controlsRun['continue-on-error']).toBeUndefined()
     const resources = workflow.jobs.resources
-    expect(resources['timeout-minutes']).toBe(105)
+    expect(resources['timeout-minutes']).toBe(120)
     expect(resources.strategy).toEqual({ 'fail-fast': false, matrix: { node: [22, 24, 26] } })
     expect(resources.env.TELEMETRY_RESOURCES_ARTIFACT_DIR).toContain('telemetry-resources')
     expect(resources.steps.map((step) => step.name ?? step.uses)).toEqual([
@@ -1554,7 +1554,7 @@ describe('broker telemetry fixture', () => {
     ])
     const memory = resources.steps.find((step) => step.name?.startsWith('Measure'))
     expect(memory.env.TELEMETRY_RESOURCES_QUIET).toBe('1')
-    expect(memory.run).toContain('timeout -k 10s 540s node --expose-gc')
+    expect(memory.run).toContain('timeout -k 10s 1500s node --expose-gc')
     expect(memory.run).toContain("--testNamePattern 'resource memory for'")
     expect(memory.run).toContain('--runInBand --ci --detectOpenHandles')
     const validate = resources.steps.find((step) => step.run?.includes('resourceArtifact.js'))

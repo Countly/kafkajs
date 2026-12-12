@@ -254,7 +254,7 @@ const publicRun = async () => {
   for (let index = 0; index < 6; index++) {
     memory.reserve()
     const firstNative = journal.rows.length
-    const firstOp = index === 0 ? 0 : enabled.ops.length
+    const firstOps = index === 0 ? { lifecycles: 0, count: 0, bytes: 0 } : enabled.opsSoFar()
     if (index > 0) {
       enabled.codecs = [0]
       await enabled.open()
@@ -266,8 +266,14 @@ const publicRun = async () => {
     memory.mark(`closed:${index}`)
     if (index === 0 || index === 5) await memory.checkpoint(`closed-${index}`, closed)
     const registry = enabled.fingerprint(uuid)
-    const ops = enabled.ops.slice(firstOp)
-    if (enabled.ops.length > CAPACITY.operations) throw new Error('diagnostic operation overflow')
+    const total = enabled.opsSoFar()
+    const ops = {
+      op: total.op,
+      lifecycles: total.lifecycles - firstOps.lifecycles,
+      count: total.count - firstOps.count,
+      bytes: total.bytes - firstOps.bytes,
+    }
+    if (total.count > CAPACITY.operations) throw new Error('diagnostic operation overflow')
     log.write('weak', { index, observations: weak.read() })
     log.write('block', {
       index,

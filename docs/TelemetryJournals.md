@@ -99,7 +99,8 @@ All declared journal bytes count toward the baseline, the setup peak and the 160
 peak. The share consumer's setup allowance is **96 MiB plus its declared journal bytes**,
 100,663,296 + 23,192,560 = 123,855,856 bytes (118.12 MiB); every other kind keeps 96 MiB. The
 64 MiB increase over the control and the 160 MiB absolute peak are unchanged for every kind.
-The broker-free resource lane keeps its own unchanged 96 MiB allowance.
+The broker-free resource lane has its own per-Node setup allowance, measured on its own children
+(see `docs/Testing.md`).
 
 The extra allowance is an exact constant, never a measurement: `declaredJournalBytes(kind)` sums
 the allocations that the journal limits imply. The worker records it as
@@ -169,7 +170,7 @@ twelve six-minute calibration arms. The separate `journal-controls` job runs, pe
 admin workload under both protocols and the live-flags arms of the other three, six six-minute arms
 each, so neither job's timeout grows. The `resource` protocol uses the resource workers'
 executable, `MEMORY_FLAGS` and unchanged `ProcessMemory.settled()` protocol (two collections 100
-ms apart, two event-loop turns, up to six pairs). The `live` protocol runs the fixed journal under
+ms apart, two event-loop turns, a third collection in the same tick as the read, up to six pairs). The `live` protocol runs the fixed journal under
 the telemetry worker's exact flags (`WORKER_FLAGS`, `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`) and its settled reading
 (two collections 100 ms apart, two event-loop turns, one pass), with the same warm-up, window, grid
 and evaluator; its results also carry the shadow raw, code and data series of its samples. It waits for the original eleven sample admissions over the real 60-second warm-up and
@@ -214,24 +215,29 @@ These diagnostics are not live-worker attribution or acceptance evidence.
 
 ## Broker-free data gates
 
-The separate broker-free resource artifacts use schema 6. Their control stability and 256 KiB
-closed ceiling judge Δdata = Δ(heapUsed + external) − Δ(V8 code_and_metadata_size + bytecode_and_metadata_size)
-at the final checkpoint of the unchanged settle protocol. Raw retained bytes and both V8 code
-readings remain recorded, and the validator recomputes the data quantity. No other bytes are
-subtracted, and RSS, external, peak and active-retention gates keep their original quantities.
-Unseeded closed data below −256 KiB is recorded as facts without blocking acceptance. Every active
+The separate broker-free resource artifacts use schema 10. Data is the used size of V8's object
+spaces plus external memory. Retention after the measured pass is the Theil–Sen slope of 40
+lifecycle points, each the median of three stable reads, and must be at most 7,168 bytes per
+lifecycle; bytecode and script source may rise at
+most 1 KiB above the first point. The two-point control and closed data figures are reported and
+never judged. Raw retained bytes and the engine readings remain recorded, and the validator
+recomputes the data quantity; RSS, external, peak and active-retention gates keep their original
+quantities. Every active
 reading and collection checkpoint still faces the 8 MiB ceiling; unsettled active readings are recorded
 as facts. Control, matched, warm-up and closed readings still require settlement. Memory children use
-`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags. Five-minute live workers and live-flags controls
-use the same young-space pin without eager compilation; long-window workers keep
-`--expose-gc --no-flush-bytecode`.
+`--min-semi-space-size=1 --max-semi-space-size=1` with the eager-compilation flags and
+`--single-threaded`. Five-minute
+live workers and live-flags controls use the same young-space pin without eager compilation;
+long-window workers use
+`--expose-gc --no-flush-bytecode --single-threaded`.
 
 One measured warm-up lifecycle of the same kind and arm completes the same catalogue, closes and
 releases before M; M0 records the old matched position. The first-use data step M − M0 must be at
-most 1 MiB. CI on Node 22/24/26 checks product-root seeds of 131,072 bytes per close (at least
-512 KiB total), with and without seeding during warm-up, and a warm-up-only seed of 1 MiB + 1.
-The controls must fail the closed or first-use bound, while all 24 unseeded arms must keep closed growth at most
-256 KiB. Compiled-code and retained-array controls check code accounting. These data
+most 1 MiB. CI on Node 22/24/26 checks product-root seeds that leak at every close (a 131,072-byte
+Buffer, with and without seeding during warm-up, an object graph, a 300 KB array, fresh source, and
+young objects kept just before each trend read) and a warm-up-only seed of 1 MiB + 1. The seeds must
+fail the trend, the bytecode guard or the first-use bound, pure tier-up must pass, and every unseeded
+arm must pass. Compiled-code and retained-array controls check code accounting. These data
 gates do not change live slope or endpoint acceptance; the live code series below remains shadow.
 
 ## Engine code shadow

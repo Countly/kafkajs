@@ -495,37 +495,79 @@ and settlement included) and of the sampled peak; the external peak is taken the
 
 | Gate | Limit |
 |---|---|
-| Control stability: C1 against C0 | RSS within 2 MiB, data within 256 KiB |
-| Setup and control absolute peak (through the control's release) | at most 96 MiB |
+| Control stability: C1 against C0 | RSS within 2 MiB |
+| Setup and control peak (through the control's release) above the job's runtime floor | at most the Node's allowance: 41 MiB on Node 22, 48 MiB on Node 24, 50 MiB on Node 26 |
 | Telemetry RSS peak above the control, P minus B | at most 64 MiB |
 | Whole-arm absolute peak P | at most 160 MiB |
 | External memory peak above the control | at most 64 MiB (`arrayBuffers` is inside external and is never added again) |
 | Heap plus external above the matched disconnected baseline | at most 8 MiB while active |
-| Data above the matched disconnected baseline once closed | at most 256 KiB |
 | First use | first use M − M0 ≤ 1 MiB in data |
-| Unseeded closed data | closed data below −256 KiB is recorded as facts, not inconclusive (a decrease is not a leak) |
+| Data trend over 40 lifecycles after the measured pass | Theil–Sen slope at most `LIMITS.trendSlope` bytes per lifecycle |
+
+Each resource job runs one runtime floor child (`runtimeFloorChild.js`): the same flags, the same
+memory probe and the control's settled readings, but no package. Every arm's record carries it. The
+setup gate judges the increment: the arm's setup peak minus the floor's own peak through the same
+phase. The floor moves with the runtime (Node patch, snapshot, allocator, runner image) and the arm
+moves with it, so the increment is what the package and the control add. A missing or unusable floor
+(another Node or flags, no peak source, a missing mark, an unclean exit) makes the arm inconclusive.
+
+The allowance (`SETUP_INCREMENT` in `resourceArtifact.js`) comes from data: per Node, the largest
+increment of every judged arm (unseeded and seeded) over 30 GitHub resource jobs, plus 5 MiB, rounded up
+to a whole MiB. 5 MiB is twice the widest increment range of one kind on any Node, rounded up. The
+largest increment differs by about 9 MB between Node 22 and Node 24/26, so the allowance is per Node.
+The entries were measured on Node 22.23.5, 24.22.3 and 26.13.1. A Node without an entry has no
+allowance, so its arms are inconclusive until it is measured the same way. Measure again (at least 30
+jobs) after a Node minor or V8 change, or when a job lands within 1 MiB of its entry.
 
 The matched baseline is a separate reading: the enabled client disconnected with its registered descriptors,
-its UUID and its counters retained. It is not the control. In schema 6, control stability and the closed
-ceiling judge Δdata = Δ(heapUsed + external) − Δ(V8 code_and_metadata_size + bytecode_and_metadata_size)
-at the same final settle checkpoint. Raw retained bytes and the engine readings remain recorded, and
-the validator recomputes data from them. Only V8 code and bytecode are excluded; RSS, external, peak
-and active-retention gates keep their original quantities, limits and settle protocol.
+its UUID and its counters retained. It is not the control. Data is the used size of V8's object spaces
+plus external memory (`testHelpers/heapSpaces.js` classifies every space; an unknown space or a space sum
+off `heapUsed` makes a reading invalid). Raw retained bytes and the engine readings remain recorded, and
+the validator recomputes data from them; RSS, external, peak and active-retention gates keep their
+original quantities, limits and settle protocol.
+
+Retention after M is judged as a trend, not by two settled readings. After the measured pass the same
+client (the collector arm: the same collector catalogue) runs 40 more lifecycles, and after each one
+the child takes a trend point: a collection, 100 ms, a collection, two turns, then three stable reads,
+each in the same tick as its own full collection. A point is the median data of its three reads; the
+gate is the Theil–Sen slope of the 40 points, the median of every pairwise slope, so neither one torn
+read nor a few outlying points move it. Bytecode and external script source may not rise more than
+1 KiB above the first point, and engine spaces (compiled code) not more than 2 MiB. The two-point
+figures (C1 − C0 data, closed − M data) stay in the summary, reported and never judged: one full
+collection can keep or free 16–45 KB of old space that the next one frees or keeps, so a single pair of
+readings cannot tell that from a leak.
+
+The trend has a resolution, not zero tolerance. The ceiling, `LIMITS.trendSlope`, is 7,168 bytes per
+lifecycle, so a leak of under about 7 KB per lifecycle (about 280 KB over the 40 lifecycles) passes: a
+listener or small closure kept per reconnect, or a map entry per broker connection, can stay under it.
+Unseeded slopes reach about 1.8 KB, so nothing much below 2–3 KB per lifecycle can be told from noise
+anyway. A PASS means "under about 7 KB per lifecycle", not "no leak": at 1 KB per reconnect and one
+reconnect every 10 s, a client would grow about 8.6 MB a day. Rate-based leaks of that size are for the
+long-window and soak lanes, which judge memory over time with real brokers. One retained step in the
+middle of the trend also moves the slope, by about the step divided by 36, so a single step of about
+258 KB fails it.
 
 Before the matched baseline M, one measured warm-up lifecycle runs the same kind, arm and catalogue,
 then closes and releases it. M0 records the old matched position before that lifecycle; the first-use
-bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds of 131,072 bytes per close
-(at least 512 KiB total), both after warm-up and also during warm-up, and a warm-up-only seed of
-1 MiB + 1. Each must fail its closed or first-use bound. Code-accounting controls distinguish
-compilation from retained arrays, and none of the 24 unseeded arms across those Node lines may exceed
-+256 KiB of closed data (a larger decrease is recorded as facts). A static sweep checks production source for dynamic code generation.
+bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds that leak at every close
+after warm-up (and also during warm-up for one of them): a 131,072-byte Buffer, an object graph with a
+64 KiB Buffer, a 300 KB array, fresh source compiled per close, and young objects kept just before each
+trend point's reads; each must fail the trend or, for fresh source, the bytecode guard. A warm-up-only
+seed of 1 MiB + 1 must fail the first-use bound, and pure tier-up must pass; it builds two sets of
+functions after the control's release and before the warm-up, so their compilation stays out of the
+setup peak and their bytecode exists before any gated reading. One set turns hot in the measured pass,
+the other at the close after trend point 20, so the trend's data and code gates judge more than
+256 KiB of real tier-up growth between two of their points. Code-accounting controls
+distinguish compilation from retained arrays, and every unseeded arm across those Node lines must pass.
+A static sweep checks production source for dynamic code generation.
 
 Native work is journaled from the production codec calls (weak-issued job, input and result identities, byte lengths,
 distinct backing stores counted once, a reading at each submission and settlement, readings every 20 ms
 while work is pending, and per pending window its first and last reading time, reading count and peaks) and
 at most one job may be occupied at a time. Each window must span its job from submission to settlement, the
 next phase mark must cover each native reading, and the sampled peak must cover each window. An unstable or inflated control, a
-setup above 96 MiB, a missing exposed collection function, a missing or incoherent peak source, collections
+setup above the runtime floor by more than the Node's allowance (or a Node without one, or no usable
+floor), a missing exposed collection function, a missing or incoherent peak source, collections
 that were not observed or a noisy host make the result inconclusive and are never rescued by subtraction. A
 broken fact (a control that performed telemetry, a wrong phase, a replaced collection function, a decreasing
 peak, a missing codec, a failed exit) or an observed violation fails, and a failure outranks an
@@ -645,8 +687,11 @@ handled prefix is accepted and the rest released.
 
 Five-minute workers use exactly
 `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`; the live-flags journal controls
-use the same flags for comparability. Resource children keep their eager-compilation flags, and
-long-window workers keep `--expose-gc --no-flush-bytecode`.
+use the same flags for comparability. Resource children keep their eager-compilation flags and run
+`--single-threaded` on every Node, which keeps resident size in step with the heap; their data trend
+does not need it. Long-window workers use
+`--expose-gc --no-flush-bytecode --single-threaded`. Each such process checks its own flags and
+takes no reading without them.
 
 Memory is judged per worker against its own telemetry-disabled control of the same kind in the same
 process. In this five-minute lane the control first runs its catalogue and idle window once before C0:
@@ -673,7 +718,7 @@ baseline and at least ten post-collection readings spanning at least 270 s insid
 least 300 s, each recorded with its real admission and completion time. The slope (at most 64 KiB per
 minute) and last minus first (at most 1 MiB) are judged by the long-window lane, and memory after close
 by the broker-free resource arms; the five-minute lane no longer judges a closed ceiling. These live retained gates still
-judge heap plus external; the schema 6 data gates and measured warm-up above apply to the broker-free
+judge heap plus external; the schema 10 data trend and measured warm-up above apply to the broker-free
 resource arms. Every live reading records V8 code bytes in shadow only, with raw, code and data slopes;
 the live acceptance quantities remain unchanged pending the controls and an explicit decision.
 

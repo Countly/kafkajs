@@ -7,6 +7,9 @@
  */
 const v8 = require('node:v8')
 const { FixedJournal } = require('../../testHelpers/fixedJournal')
+const { readHeap, splitHeap } = require('../../testHelpers/heapSpaces')
+const { SINGLE_THREADED, flagsProblem } = require('../../testHelpers/processMemory')
+const { theilSen } = require('../../testHelpers/robustTrend')
 const { slope } = require('./bounds')
 const { LIVE_SEED, WARMUP_SEED } = require('./liveSeed')
 
@@ -17,10 +20,12 @@ const MINUTE_MS = 60000
 /**
  * The frozen method. `thresholds` are the S1/S2 limits and the S3 sigma count; the sizes
  * are what the longer run needs to keep the existing journals, segments and IPC bounds from overflowing.
+ * Workers run single-threaded because their two-point data series is judged; version 4 refuses the
+ * default-threaded records of version 3.
  */
 const LONG_WINDOW = Object.freeze({
-  version: 2,
-  v8Flags: Object.freeze(['--no-flush-bytecode']),
+  version: 4,
+  v8Flags: Object.freeze(['--no-flush-bytecode', SINGLE_THREADED]),
   env: 'TELEMETRY_LONG_WINDOW',
   arms: Object.freeze(['unseeded', 'seeded', 'warmup-seed']),
   warmupMs: 420000,
@@ -43,6 +48,9 @@ const LONG_WINDOW = Object.freeze({
     maskingSlopeBytesPerMinute: -32 * KIB,
     endpointBytes: MIB,
     firstUseBytes: MIB,
+    sourceGrowthBytes: KIB,
+    /** The resource arms' compiled-code cap, about 2.2 times the largest window they measured. */
+    engineWindowBytes: 2 * MIB,
     sigmas: 3,
   }),
 })
@@ -180,8 +188,10 @@ const identityOf = ({ arm, replicate, tree, env = process.env }) => {
 
 /**
  * The engine's heap-space sizes and the collection count beside every measured reading of one worker,
- * in fixed storage reserved before the baseline, so a down-step in the series can be attributed to a
- * space. Like the engine code journal it is shadow evidence and never enters a verdict.
+ * in fixed storage reserved before the baseline. The long window's data series is the used size of
+ * the object spaces in these rows plus external, so every measured reading needs one; it is read
+ * right after the memory reading, with the heap's used size read on both sides of the spaces. A
+ * worker that does not run with exactly the long-window flags records no row.
  */
 class HeapSpaceJournal {
   /**
@@ -189,28 +199,45 @@ class HeapSpaceJournal {
    * @param {number} [options.capacity] the most readings one worker takes
    * @param {number} [options.bytes] arena bytes, `capacity` rows of `heapSpaceRowBytes` by default
    * @param {function():object[]} [options.statistics] the engine's heap space statistics
+   * @param {function():number} [options.heapUsed] the heap's used size
+   * @param {readonly string[]} [options.execArgv] the worker's node flags, `process.execArgv`
    */
   constructor({
     capacity = LONG_WINDOW.heapSpaceRows,
     bytes = capacity * LONG_WINDOW.heapSpaceRowBytes,
     statistics = () => v8.getHeapSpaceStatistics(),
+    heapUsed = () => v8.getHeapStatistics().used_heap_size,
+    execArgv = process.execArgv,
   } = {}) {
     this.rows = new FixedJournal({ name: 'heap spaces', capacity, bytes })
     this.statistics = statistics
+    this.heapUsed = heapUsed
+    this.flagsProblem = flagsProblem(['--expose-gc', ...LONG_WINDOW.v8Flags], execArgv)
   }
 
   /**
-   * Appends the heap spaces for a reading just taken; nothing about the reading changes.
+   * Appends one `readHeap` reading of the heap spaces for a reading just taken; nothing about the
+   * reading changes. A reading still torn after every attempt is kept with its `problem`.
    * @param {{at:number}} reading the reading's monotonic time
    * @param {number} collections the collections the engine reported so far
-   * @returns {void}
-   * @throws {Error} when the journal is full
+   * @returns {Promise<void>}
+   * @throws {Error} when the journal is full, or when the worker runs without exactly the
+   *   long-window flags (an invalid reading)
    */
-  record({ at }, collections) {
+  async record({ at }, collections) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
+    const heap = await readHeap({
+      usage: () => ({ heapUsed: this.heapUsed() }),
+      statistics: this.statistics,
+    })
     this.rows.push({
       at,
       collections,
-      spaces: this.statistics().map((space) => [
+      heapUsed: heap.usage.heapUsed,
+      heapUsedAfter: heap.heapUsedAfter,
+      attempts: heap.attempts,
+      problem: heap.problem,
+      spaces: heap.statistics.map((space) => [
         space.space_name,
         space.space_size,
         space.space_used_size,
@@ -224,28 +251,14 @@ class HeapSpaceJournal {
     return this.rows.journalState()
   }
 
-  /** @returns {Array<{at:number, collections:number, spaces:Array<[string,number,number,number]>}>} the rows, after the run */
+  /**
+   * @returns {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
+   *   attempts:number, problem:string|null, spaces:Array<[string,number,number,number]>}>} the
+   *   rows, after the run
+   */
   values() {
     return this.rows.values()
   }
-}
-
-/**
- * Median of every pairwise slope: the robust estimator the candidate reports beside OLS.
- * @param {Array<[number, number]>} points `[x, y]`
- * @returns {number} the median slope; the mean of the two middle slopes for an even count
- * @throws {Error} unless two points have different x
- */
-const theilSen = (points) => {
-  const slopes = []
-  for (let i = 0; i < points.length; i++)
-    for (let j = i + 1; j < points.length; j++)
-      if (points[j][0] !== points[i][0])
-        slopes.push((points[j][1] - points[i][1]) / (points[j][0] - points[i][0]))
-  if (slopes.length === 0) throw new Error('a slope needs at least two different x')
-  slopes.sort((a, b) => a - b)
-  const middle = slopes.length >> 1
-  return slopes.length % 2 ? slopes[middle] : (slopes[middle - 1] + slopes[middle]) / 2
 }
 
 /** Picks the readings taken in the quiet middle of a reopen cycle from the worker's own stage times. */
@@ -298,18 +311,25 @@ class ShadowReport {
    * @param {string} worker.kind the client kind
    * @param {'unseeded'|'seeded'|'warmup-seed'} worker.arm the arm of the job
    * @param {object[]} worker.samples the verdict input samples: `{admittedAtMs, completedAtMs,
-   *   snapshot.memory:{at, retainedBytes, gc:{admittedAt, completedAt, observed}}}`
-   * @param {{readings:Array<{at:number, code:number, bytecode:number}>}} worker.engine the engine
-   *   code archive of the worker, joined to a sample by the reading's clock time
-   * @param {Array<{at:number, collections:number, spaces:Array<Array>}>} [worker.heapSpaces] the heap
-   *   space rows of the worker, joined the same way; readings without one report `heap: null`
+   *   snapshot.memory:{at, heapUsed, external, retainedBytes, gc:{admittedAt, completedAt,
+   *   observed}}}`
+   * @param {{readings:Array<{at:number, code:number, bytecode:number, scripts:number}>}}
+   *   worker.engine the engine code archive of the worker, joined to a sample by the reading's
+   *   clock time
+   * @param {Array<{at:number, collections:number, heapUsed:number, heapUsedAfter:number,
+   *   problem?:string|null, spaces:Array<Array>}>} [worker.heapSpaces] the heap space rows of the
+   *   worker, joined the same way; every reading needs one, since data is the used size of the
+   *   object spaces plus external (`splitHeap` against the row's own two `heapUsed` reads; a row
+   *   with a `problem` is invalid)
    * @param {Array<{stage:string, startedAt:number, doneAt:number}>} worker.stages the worker's stages
    * @param {number} worker.endAt the worker clock time at the end of the window
    * @param {object|null} [worker.seed] the worker's seed summary, passed through
    * @param {object} [params] the candidate, `LONG_WINDOW` by default
    * @returns {object} `complete: true` with the readings, the mid-cycle and boundary series, first-use
-   *   growth, the masking flag and the would-be verdicts; otherwise `complete: false` with the
-   *   reason. It never throws and every record is `diagnostic` with `acceptance: false`.
+   *   growth, the code guards (bytecode plus script source flat, engine spaces under their cap,
+   *   both from the end of the warm-up), the masking flag and the would-be verdicts; otherwise
+   *   `complete: false` with the reason. It never throws and every record is `diagnostic` with
+   *   `acceptance: false`.
    */
   static of(
     { kind, arm, samples, engine, heapSpaces = [], stages, endAt, seed = null },
@@ -332,8 +352,9 @@ class ShadowReport {
    * @param {object[]} samples @param {object} engine @param {object[]} heapSpaces
    * @param {object[]} stages @param {number} endAt @param {string} arm @param {object} params
    * @returns {object} the measured part of the report
-   * @throws {Error} for an incomplete frozen grid, a reading without its engine row or collection
-   *   interval, or a prescribed mid-cycle reading outside the quiet interval
+   * @throws {Error} for an incomplete frozen grid, a reading without its engine row, heap space
+   *   row or collection interval, invalid heap spaces, or a prescribed mid-cycle reading outside
+   *   the quiet interval
    */
   static measure(samples, engine, heapSpaces, stages, endAt, arm, params) {
     if (!samples?.length) throw new Error('no readings')
@@ -343,14 +364,22 @@ class ShadowReport {
       const memory = sample.snapshot?.memory
       const code = codeAt.get(memory?.at)
       if (!code) throw new Error(`no engine reading for sample ${index}`)
+      const row = heapAt.get(memory.at)
+      if (!row) throw new Error(`no heap space reading for sample ${index}`)
       const gc = memory.gc
       if (![gc?.admittedAt, gc?.completedAt].every(Number.isFinite))
         throw new Error(`no collection interval for sample ${index}`)
       const raw = memory.retainedBytes
       const codeBytes = code.code + code.bytecode
-      if (![raw, codeBytes, sample.completedAtMs].every(Number.isFinite))
+      const sourceBytes = code.bytecode + code.scripts
+      if (
+        ![raw, codeBytes, sourceBytes, memory.external, sample.completedAtMs].every(Number.isFinite)
+      )
         throw new Error(`a non-finite reading at sample ${index}`)
-      const row = heapAt.get(memory.at)
+      const used = Object.fromEntries(row.spaces.map(([name, , usedBytes]) => [name, usedBytes]))
+      const heap = splitHeap(used, row.heapUsed, row.heapUsedAfter)
+      const problem = row.problem ?? heap.problem
+      if (problem) throw new Error(`invalid memory reading at sample ${index}: ${problem}`)
       return {
         index,
         admittedAtMs: sample.admittedAtMs,
@@ -358,9 +387,11 @@ class ShadowReport {
         minutes: sample.completedAtMs / MINUTE_MS,
         rawBytes: raw,
         codeBytes,
-        dataBytes: raw - codeBytes,
+        sourceBytes,
+        engineBytes: heap.engine,
+        dataBytes: heap.object + memory.external,
         gc: { admittedAt: gc.admittedAt, completedAt: gc.completedAt, observed: gc.observed },
-        heap: row ? ShadowReport.heapOf(row) : null,
+        heap: ShadowReport.heapOf(row),
       }
     })
     for (const [index, at] of SAMPLE_AT.entries()) {
@@ -411,6 +442,18 @@ class ShadowReport {
       dataBytes: entry.dataBytes - first.dataBytes,
     }
     const { thresholds } = params
+    const window = readings.filter((r) => r.admittedAtMs >= params.warmupMs)
+    const sourceGrowth = Math.max(0, ...window.map((r) => r.sourceBytes - entry.sourceBytes))
+    const engineGrowth = window.at(-1).engineBytes - entry.engineBytes
+    const code = {
+      fromAtMs: entry.admittedAtMs,
+      sourceGrowthBytes: sourceGrowth,
+      sourceBoundBytes: thresholds.sourceGrowthBytes,
+      engineGrowthBytes: engineGrowth,
+      engineBoundBytes: thresholds.engineWindowBytes,
+      tripped:
+        sourceGrowth > thresholds.sourceGrowthBytes || engineGrowth > thresholds.engineWindowBytes,
+    }
     const series = fitSeries(mid)
     const slopeBytes = series.data.slopeBytesPerMinute
     const masked = slopeBytes < thresholds.maskingSlopeBytesPerMinute
@@ -443,6 +486,7 @@ class ShadowReport {
         boundBytes: thresholds.firstUseBytes,
         tripped: growth.dataBytes > thresholds.firstUseBytes,
       },
+      code,
       masked,
       wouldBe: {
         s1:

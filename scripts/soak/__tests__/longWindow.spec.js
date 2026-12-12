@@ -108,34 +108,75 @@ const stagesOf = (lifecycleMs = 4000) =>
     ]
   }).flat()
 
-/** @returns {object} one worker sample taken at `at` ms into the phase, 350 ms of collection */
-const sampleOf = (at, data, code) => ({
-  admittedAtMs: at,
-  completedAtMs: at + 360,
-  snapshot: {
-    memory: {
-      at: PHASE_AT + at + 350,
-      retainedBytes: data + code,
-      gc: { admittedAt: PHASE_AT + at + 10, completedAt: PHASE_AT + at + 350, observed: 2 },
+/** The external bytes of every canned sample. */
+const EXTERNAL = MIB
+
+/**
+ * Space sizes are whole bytes, so the old space holds the whole part of the data less external,
+ * and external carries the rest of a fractional data series.
+ * @param {number} data object spaces plus external @param {number} code engine spaces
+ * @returns {{old: number, code: number, external: number}} the parts of one reading
+ */
+const partsOf = (data, code) => {
+  const old = Math.floor(data) - EXTERNAL
+  return { old, code: Math.round(code), external: data - old }
+}
+
+/**
+ * @returns {object} one worker sample taken at `at` ms into the phase, 350 ms of collection, whose
+ *   object spaces plus external are `data` and whose engine spaces are `code`
+ */
+const sampleOf = (at, data, code) => {
+  const parts = partsOf(data, code)
+  return {
+    admittedAtMs: at,
+    completedAtMs: at + 360,
+    snapshot: {
+      memory: {
+        at: PHASE_AT + at + 350,
+        heapUsed: parts.old + parts.code,
+        external: parts.external,
+        retainedBytes: data + code,
+        gc: { admittedAt: PHASE_AT + at + 10, completedAt: PHASE_AT + at + 350, observed: 2 },
+      },
     },
-  },
-})
+  }
+}
+
+/** @returns {Array<Array>} heap space rows `[name, size, used, physical]` for `data` and `code` */
+const spacesOf = (data, code) => {
+  const parts = partsOf(data, code)
+  return [
+    ['old_space', parts.old + 4096, parts.old, parts.old],
+    ['code_space', parts.code + 4096, parts.code, parts.code],
+  ]
+}
 
 const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
 
 /**
  * @param {object} options
- * @param {function(number):number} options.dataAt the data series (raw less engine code) by time
- * @param {function(number):number} [options.codeAt] engine code plus bytecode by time
+ * @param {function(number):number} options.dataAt the data series (object spaces plus external)
+ * @param {function(number):number} [options.codeAt] the engine spaces by time
+ * @param {function(number):number} [options.bytecodeAt] bytecode by time
+ * @param {function(number, number, number):Array<Array>} [options.spaces] heap space rows from
+ *   data, code and time
+ * @param {function(number):Array<number>} [options.heapUsedOf] the row's `heapUsed` before and
+ *   after its spaces, from the true used size
+ * @param {{index: number, problem: string}|null} [options.torn] a heap space row recorded invalid
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
   arm = 'unseeded',
   dataAt,
   codeAt = () => 4 * MIB,
+  bytecodeAt = () => MIB,
+  spaces = spacesOf,
+  heapUsedOf = (used) => [used, used + 2048],
   stages = stagesOf(),
-  heap = false,
   engineGap = null,
+  heapGap = null,
+  torn = null,
   grid = GRID,
 }) => {
   const samples = grid.map((at) => sampleOf(at, dataAt(at), codeAt(at)))
@@ -145,19 +186,23 @@ const reportOf = ({
       phase: 'settled',
       at: sample.snapshot.memory.at,
       code: codeAt(grid[i]) - MIB,
-      bytecode: MIB,
+      bytecode: bytecodeAt(grid[i]),
+      scripts: 64 * KIB,
     }))
     .filter((_, i) => i !== engineGap)
-  const heapSpaces = heap
-    ? samples.map((sample, i) => ({
+  const heapSpaces = samples
+    .map((sample, i) => {
+      const [heapUsed, heapUsedAfter] = heapUsedOf(sample.snapshot.memory.heapUsed)
+      return {
         at: sample.snapshot.memory.at,
         collections: 100 + i,
-        spaces: [
-          ['old_space', 8000 + i, 6000 + i, 7000],
-          ['new_space', 2000, 500, 1500],
-        ],
-      }))
-    : undefined
+        heapUsed,
+        heapUsedAfter,
+        problem: torn?.index === i ? torn.problem : null,
+        spaces: spaces(dataAt(grid[i]), codeAt(grid[i]), grid[i]),
+      }
+    })
+    .filter((_, i) => i !== heapGap)
   return ShadowReport.of({
     kind: 'producer',
     arm,
@@ -198,6 +243,8 @@ describe('long-window shadow candidate', () => {
       maskingSlopeBytesPerMinute: -32 * KIB,
       endpointBytes: MIB,
       firstUseBytes: MIB,
+      sourceGrowthBytes: KIB,
+      engineWindowBytes: 2 * MIB,
       sigmas: 3,
     })
     expect(LONG_WINDOW.arms).toEqual(['unseeded', 'seeded', 'warmup-seed'])
@@ -255,9 +302,9 @@ describe('long-window sizing', () => {
     expect(sizes.records).toBe(10000)
     expect(sizes.scenario).toBe('telemetry-churn')
     expect(sizes.plan).toMatchObject({ perKind: 7, cap: 16 })
-    expect(sizes.declared.share).toBe(23192560)
-    expect(sizes.declared.shareImplicit).toBe(23192560)
-    expect(sizes.allowance.share).toBe(sizes.allowance.setupPeak + 23192560)
+    expect(sizes.declared.share).toBe(23193584)
+    expect(sizes.declared.shareImplicit).toBe(23193584)
+    expect(sizes.allowance.share).toBe(sizes.allowance.setupPeak + 23193584)
     expect(sizes.allowance.producer).toBe(sizes.allowance.setupPeak)
     expect(sizes.plain.slots).toHaveLength(100)
     expect(sizes.plain.slots[0]).toBe(60000)
@@ -309,7 +356,7 @@ describe('long-window sizing', () => {
     expect(declaredJournalBytes('producer', { ...TELEMETRY, nativeRows: 1025 }) - base).toBe(
       2048 + 256
     )
-    expect(declaredJournalBytes('producer', { ...TELEMETRY, engineRows: 65 }) - base).toBe(64)
+    expect(declaredJournalBytes('producer', { ...TELEMETRY, engineRows: 65 }) - base).toBe(80)
     expect(declaredJournalBytes('producer', { ...TELEMETRY, heapSpaceRows: 2 }) - base).toBe(
       2 * LONG_WINDOW.heapSpaceRowBytes
     )
@@ -554,16 +601,37 @@ describe('HeapSpaceJournal', () => {
     { space_name: 'old_space', space_size: 8192, space_used_size: 6000, physical_space_size: 7000 },
     { space_name: 'new_space', space_size: 2048, space_used_size: 500, physical_space_size: 1500 },
   ]
+  const execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
 
-  test('records each reading in fixed storage with the collection count and every space', () => {
-    const journal = new HeapSpaceJournal({ capacity: 3, bytes: 3 * 1024, statistics: spaces })
+  test('records each reading in fixed storage with the collection count, every space and heapUsed on both sides of the spaces', async () => {
+    const calls = []
+    let used = 6400
+    const journal = new HeapSpaceJournal({
+      capacity: 3,
+      bytes: 3 * 1024,
+      statistics: () => {
+        calls.push('spaces')
+        return spaces()
+      },
+      heapUsed: () => {
+        calls.push('heapUsed')
+        return (used += 100)
+      },
+      execArgv,
+    })
     const before = journal.journalState()
-    journal.record({ at: 10.5 }, 4)
-    journal.record({ at: 40.25 }, 6)
+    await journal.record({ at: 10.5 }, 4)
+    await journal.record({ at: 40.25 }, 6)
+    const sequence = ['heapUsed', 'spaces', 'heapUsed', 'spaces', 'heapUsed']
+    expect(calls).toEqual([...sequence, ...sequence])
     expect(journal.values()).toEqual([
       {
         at: 10.5,
         collections: 4,
+        heapUsed: 6500,
+        heapUsedAfter: 6600,
+        attempts: 1,
+        problem: null,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -572,6 +640,10 @@ describe('HeapSpaceJournal', () => {
       {
         at: 40.25,
         collections: 6,
+        heapUsed: 6800,
+        heapUsedAfter: 6900,
+        attempts: 1,
+        problem: null,
         spaces: [
           ['old_space', 8192, 6000, 7000],
           ['new_space', 2048, 500, 1500],
@@ -584,19 +656,74 @@ describe('HeapSpaceJournal', () => {
     expect(after.cursor).toBeGreaterThan(before.cursor)
   })
 
-  test('refuses a row past its capacity instead of growing', () => {
-    const journal = new HeapSpaceJournal({ capacity: 1, bytes: 1024, statistics: spaces })
-    journal.record({ at: 1 }, 1)
-    expect(() => journal.record({ at: 2 }, 2)).toThrow('heap spaces journal overflow')
+  test('refuses a row past its capacity instead of growing', async () => {
+    const journal = new HeapSpaceJournal({
+      capacity: 1,
+      bytes: 1024,
+      statistics: spaces,
+      heapUsed: () => 6500,
+      execArgv,
+    })
+    await journal.record({ at: 1 }, 1)
+    await expect(journal.record({ at: 2 }, 2)).rejects.toThrow('heap spaces journal overflow')
     expect(journal.journalState().overflow).toBe(true)
     expect(journal.values()).toHaveLength(1)
   })
 
-  test('fits the real engine statistics of this Node in its reserved row', () => {
-    const journal = new HeapSpaceJournal({ capacity: 2 })
-    journal.record({ at: 1 }, 1)
-    journal.record({ at: 2 }, 2)
-    expect(journal.values()[0].spaces.length).toBeGreaterThanOrEqual(5)
+  test('takes no reading in a worker without exactly the single-threaded long-window flags', async () => {
+    for (const flags of [
+      ['--expose-gc', '--no-flush-bytecode'],
+      ['--expose-gc', '--single-threaded', '--no-flush-bytecode'],
+      [...execArgv, '--no-lazy'],
+    ]) {
+      const statistics = jest.fn(spaces)
+      const journal = new HeapSpaceJournal({
+        capacity: 1,
+        statistics,
+        heapUsed: () => 6500,
+        execArgv: flags,
+      })
+      await expect(journal.record({ at: 1 }, 1)).rejects.toThrow(
+        `Invalid memory reading: node ran with [${flags.join(' ')}], not [${execArgv.join(' ')}]`
+      )
+      expect(statistics).not.toHaveBeenCalled()
+      expect(journal.values()).toEqual([])
+    }
+  })
+
+  test('keeps a reading still torn after every attempt as an invalid row', async () => {
+    let torn = 0
+    const journal = new HeapSpaceJournal({
+      capacity: 1,
+      bytes: 1024,
+      statistics: () => {
+        const rows = spaces()
+        rows[0].space_used_size += torn++ % 2
+        return rows
+      },
+      heapUsed: () => 6500,
+      execArgv,
+    })
+    await journal.record({ at: 1 }, 1)
+    expect(journal.values()[0]).toMatchObject({
+      attempts: 10,
+      problem: 'heap space old_space moved from 6000 to 6001 across the reading',
+      spaces: [
+        ['old_space', 8192, 6000, 7000],
+        ['new_space', 2048, 500, 1500],
+      ],
+    })
+  })
+
+  test('fits the real engine statistics of this Node in its reserved row, read exactly', async () => {
+    const journal = new HeapSpaceJournal({ capacity: 2, execArgv })
+    await journal.record({ at: 1 }, 1)
+    await journal.record({ at: 2 }, 2)
+    const [row] = journal.values()
+    expect(row.spaces.length).toBeGreaterThanOrEqual(5)
+    expect(Number.isSafeInteger(row.heapUsedAfter)).toBe(true)
+    expect(row).toMatchObject({ problem: null })
+    expect(row.attempts).toBeLessThanOrEqual(10)
     expect(journal.journalState().overflow).toBe(false)
   })
 })
@@ -673,18 +800,106 @@ describe('shadow report', () => {
     expect(report.readings.filter((row) => row.class === 'warmup')).toHaveLength(12)
   })
 
-  test('subtracts engine code from the raw series for the data slope', () => {
+  test('reads data from the object spaces and external, so engine space growth never moves the data slope', () => {
     const report = reportOf({
       dataAt: () => 20 * MIB,
       codeAt: (at) => 4 * MIB + 100 * KIB * minutesOf(at),
     })
     expect(report.mid.raw.slopeBytesPerMinute).toBeCloseTo(100 * KIB, 3)
     expect(report.mid.data.slopeBytesPerMinute).toBeCloseTo(0, 3)
-    expect(report.readings[0]).toMatchObject({
-      rawBytes: expect.any(Number),
-      codeBytes: expect.any(Number),
+    const first = report.readings[0]
+    expect(first).toMatchObject({ sourceBytes: MIB + 64 * KIB, dataBytes: 20 * MIB })
+    expect(first.codeBytes).toBeGreaterThan(4 * MIB)
+    expect(first.engineBytes).toBe(Math.round(first.codeBytes))
+    expect(first.rawBytes).toBeCloseTo(first.dataBytes + first.codeBytes, 3)
+  })
+
+  test('trips the code guard when bytecode or script source grows more than 1 KiB after the warm-up, never for warm-up growth', () => {
+    const grown = (bytes) => (at) => MIB + (at >= 900000 ? bytes : 0)
+    expect(reportOf({ dataAt: line(0), bytecodeAt: grown(KIB) }).code).toEqual({
+      fromAtMs: 420000,
+      sourceGrowthBytes: KIB,
+      sourceBoundBytes: KIB,
+      engineGrowthBytes: 0,
+      engineBoundBytes: 2 * MIB,
+      tripped: false,
     })
-    expect(report.readings[0].dataBytes).toBeCloseTo(20 * MIB, 3)
+    expect(reportOf({ dataAt: line(0), bytecodeAt: grown(KIB + 1) }).code).toMatchObject({
+      sourceGrowthBytes: KIB + 1,
+      tripped: true,
+    })
+    const warmup = reportOf({ dataAt: line(0), bytecodeAt: (at) => MIB + (at >= 400000 ? MIB : 0) })
+    expect(warmup.code).toMatchObject({ sourceGrowthBytes: 0, tripped: false })
+    const fallen = reportOf({ dataAt: line(0), bytecodeAt: (at) => (at >= 900000 ? 0 : MIB) })
+    expect(fallen.code).toMatchObject({ sourceGrowthBytes: 0, tripped: false })
+  })
+
+  test('trips the code guard when the engine spaces grow more than 2 MiB from the end of the warm-up', () => {
+    const grown = (bytes) => (at) => 4 * MIB + (at >= 900000 ? bytes : 0)
+    expect(reportOf({ dataAt: line(0), codeAt: grown(2 * MIB) }).code).toMatchObject({
+      engineGrowthBytes: 2 * MIB,
+      tripped: false,
+    })
+    const tripped = reportOf({ dataAt: line(0), codeAt: grown(2 * MIB + 1) })
+    expect(tripped.code).toMatchObject({ engineGrowthBytes: 2 * MIB + 1, tripped: true })
+    expect(tripped.mid.data.slopeBytesPerMinute).toBeCloseTo(0, 3)
+    const warmup = reportOf({ dataAt: line(0), codeAt: (at) => (at >= 420000 ? 7 * MIB : 4 * MIB) })
+    expect(warmup.code).toMatchObject({ engineGrowthBytes: 0, tripped: false })
+  })
+
+  test('is incomplete when the heapUsed reads of a row disagree, as when the engine sweeps between them, even if the spaces match the later one', () => {
+    const swept = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used + 150 * KIB, used] })
+    expect(swept).toMatchObject({ complete: false })
+    expect(swept.error).toMatch(
+      /^invalid memory reading at sample 0: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+    )
+    const within = reportOf({ dataAt: line(0), heapUsedOf: (used) => [used, used + 16 * KIB] })
+    expect(within).toMatchObject({ complete: true })
+    expect(within.readings[0].dataBytes).toBe(20 * MIB)
+  })
+
+  test('is incomplete when the heap spaces lie below both heapUsed reads of their row, even if they match the sample heapUsed', () => {
+    const swept = reportOf({
+      dataAt: line(0),
+      heapUsedOf: (used) => [used + 150 * KIB, used + 140 * KIB],
+    })
+    expect(swept.error).toMatch(
+      /^invalid memory reading at sample 0: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+    )
+  })
+
+  test('is incomplete for a reading whose heap spaces are unknown or do not add up to heapUsed', () => {
+    const unknown = reportOf({
+      dataAt: line(0),
+      spaces: (data, code) => [...spacesOf(data, code), ['mystery_space', 0, 0, 0]],
+    })
+    expect(unknown).toMatchObject({ complete: false })
+    expect(unknown.error).toBe(
+      'invalid memory reading at sample 0: unknown heap space mystery_space'
+    )
+    const short = reportOf({
+      dataAt: line(0),
+      spaces: (data, code, at) =>
+        at === 450000 ? spacesOf(data - 16385, code) : spacesOf(data, code),
+    })
+    expect(short).toMatchObject({ complete: false })
+    expect(short.error).toMatch(
+      /^invalid memory reading at sample 13: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+    )
+    expect(reportOf({ dataAt: line(0), heapGap: 4 }).error).toBe(
+      'no heap space reading for sample 4'
+    )
+  })
+
+  test('is incomplete for a heap space row recorded invalid, even when its sums add up', () => {
+    const torn = reportOf({
+      dataAt: line(0),
+      torn: { index: 3, problem: 'heap space code_space moved from 1 to 2 across the reading' },
+    })
+    expect(torn).toMatchObject({ complete: false })
+    expect(torn.error).toBe(
+      'invalid memory reading at sample 3: heap space code_space moved from 1 to 2 across the reading'
+    )
   })
 
   test('reports the median of pairwise slopes so one outlier cannot move Theil-Sen', () => {
@@ -776,8 +991,8 @@ describe('shadow report', () => {
     expect(jump.wouldBe.s2).toMatchObject({ slopeOk: true, endpointOk: false, pass: false })
   })
 
-  test('attributes readings to heap spaces and collections when the journal rows exist', () => {
-    const report = reportOf({ dataAt: line(0), heap: true })
+  test('attributes every reading to its heap spaces and collections', () => {
+    const report = reportOf({ dataAt: line(0) })
     expect(report.readings[3]).toMatchObject({
       gc: {
         admittedAt: PHASE_AT + GRID[3] + 10,
@@ -785,17 +1000,16 @@ describe('shadow report', () => {
         observed: 2,
       },
       heap: {
-        committedBytes: 8003 + 2000,
-        usedBytes: 6003 + 500,
-        physicalBytes: 8500,
+        committedBytes: 23 * MIB + 8192,
+        usedBytes: 23 * MIB,
+        physicalBytes: 23 * MIB,
         collections: 103,
         spaces: [
-          ['old_space', 8003, 6003, 7000],
-          ['new_space', 2000, 500, 1500],
+          ['old_space', 19 * MIB + 4096, 19 * MIB, 19 * MIB],
+          ['code_space', 4 * MIB + 4096, 4 * MIB, 4 * MIB],
         ],
       },
     })
-    expect(reportOf({ dataAt: line(0) }).readings[3].heap).toBeNull()
   })
 
   test('is incomplete, never throwing, for a missing engine row, too few mid readings or no samples', () => {
@@ -862,8 +1076,16 @@ describe('shadow report', () => {
           at: sample.snapshot.memory.at,
           code: 3 * MIB,
           bytecode: MIB,
+          scripts: 0,
         })),
       },
+      heapSpaces: samples.map((sample, i) => ({
+        at: sample.snapshot.memory.at,
+        collections: i,
+        heapUsed: sample.snapshot.memory.heapUsed,
+        heapUsedAfter: sample.snapshot.memory.heapUsed,
+        spaces: spacesOf(line(0)(GRID[i]), 4 * MIB),
+      })),
       stages: stagesOf(),
       endAt: PHASE_AT + 1320000,
       seed,
@@ -886,7 +1108,7 @@ describe('long-window records', () => {
       },
     })
 
-  test('marks every record diagnostic and acceptance-ineligible and carries candidate v2 with its V8 flags and commit', () => {
+  test('marks every record diagnostic and acceptance-ineligible and carries the current candidate with its V8 flags and commit', () => {
     expect(identity()).toMatchObject({
       diagnostic: true,
       scope: 'shadow',
@@ -899,11 +1121,11 @@ describe('long-window records', () => {
       attempt: '1',
       kafka: '4.3.1',
       node: process.version,
-      flags: ['--expose-gc', '--no-flush-bytecode'],
+      flags: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     })
     expect(identity().candidate).toEqual({
-      version: 2,
-      v8Flags: ['--no-flush-bytecode'],
+      version: 4,
+      v8Flags: ['--no-flush-bytecode', '--single-threaded'],
       warmupMs: 420000,
       measureMs: 900000,
       sampleMs: 30000,
@@ -1014,7 +1236,7 @@ describe('long-window worker flags', () => {
         churn.KINDS.map((kind) => ({
           kind,
           execArgv: on
-            ? ['--expose-gc', '--no-flush-bytecode']
+            ? ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
             : ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
         }))
       )
@@ -1022,8 +1244,9 @@ describe('long-window worker flags', () => {
     expect(process.execArgv).toEqual(parentFlags)
   })
 
-  test('rejects each long-window worker handshake without no-flush-bytecode and accepts its actual flags', async () => {
+  test('rejects each long-window worker handshake without the long-window flags and accepts its actual flags', async () => {
     await withModules(true, ({ churn: c }) => {
+      const accepted = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
       const checks = []
       for (const execArgv of [
         undefined,
@@ -1032,6 +1255,8 @@ describe('long-window worker flags', () => {
         ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
         '--no-flush-bytecode',
         ['--expose-gc', '--no-flush-bytecode'],
+        ['--expose-gc', '--single-threaded'],
+        accepted,
       ]) {
         const processes = new c.TelemetryProcesses({ script: 'driver.js', spawn: child })
         for (const kind of c.KINDS) {
@@ -1043,9 +1268,11 @@ describe('long-window worker flags', () => {
       }
       return Promise.all(
         checks.map(async ({ hello, kind, execArgv }) => {
-          if (Array.isArray(execArgv) && execArgv.includes('--no-flush-bytecode'))
-            await expect(hello).resolves.toMatchObject({ kind, execArgv })
-          else await expect(hello).rejects.toThrow('--no-flush-bytecode')
+          if (execArgv === accepted) await expect(hello).resolves.toMatchObject({ kind, execArgv })
+          else
+            await expect(hello).rejects.toThrow(
+              'missing long-window worker flags --no-flush-bytecode --single-threaded'
+            )
         })
       )
     })

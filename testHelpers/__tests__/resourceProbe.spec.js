@@ -6,13 +6,19 @@ const vm = require('vm')
 const { createResourceProbe, compareSnapshots, ResourceRoles } = require('../resourceProbe')
 const { exposedGc } = require('../exposedGc')
 const { createFakeSocketFactory, socketCounts } = require('../fakeSocket')
+const { MEMORY_FLAGS, TREND } = require('../processMemory')
+const { deltaRows, sumRows } = require('../heapSpaces')
 const {
   ARMS,
+  FLOOR_PHASES,
   KINDS,
   LIMITS,
+  MemoryArmJudge,
   MemoryOutput,
   REGISTRY_PROBE,
   SCHEMA,
+  SETUP_INCREMENT,
+  floorPeak,
   foregroundCatalogue,
   judgeMemoryArm,
   maximumDescriptor,
@@ -664,6 +670,15 @@ describe('resource artifact validation', () => {
     psi: { memorySomeAvg10: 0.1 },
   })
 
+  /** Engine spaces of every fixture checkpoint; the old space holds the rest of `heapUsed`. */
+  const ENGINE_SPACES = { code_space: 100, trusted_space: 200, read_only_space: 0 }
+  /** Sets a checkpoint's old space and `heapUsedAfter` so its spaces add up to its `heapUsed` again. */
+  const balance = (point) => {
+    const total = Object.values(point.spaces).reduce((a, b) => a + b, 0)
+    point.spaces.old_space += point.heapUsed - total
+    point.heapUsedAfter = point.heapUsed
+  }
+
   /** One settled reading: heap is whatever makes heap plus external the retained bytes. */
   const settled = (at, rss, external, retained) => {
     const reading = {
@@ -679,13 +694,74 @@ describe('resource artifact validation', () => {
       at: completedAt,
       admittedAt: completedAt - 100,
       observed: 2,
-      engine: { bytecode: 100, code: 100 },
+      spaces: { new_space: 0, old_space: reading.heapUsed - 300, ...ENGINE_SPACES },
+      heapUsedAfter: reading.heapUsed,
+      engine: { bytecode: 100, code: 100, scripts: 50 },
     }))
     return {
       ...reading,
       gc: { admittedAt: at - 250, completedAt: at, observed: 4, checkpoints },
     }
   }
+
+  /** The space names of every fixture trend, in the order its rows carry them. */
+  const TREND_NAMES = ['new_space', 'old_space', ...Object.keys(ENGINE_SPACES)]
+
+  /**
+   * @param {number} data the read's data bytes (object spaces plus external)
+   * @param {{external?: number, young?: number}} [parts] external bytes, and how much of the data
+   *   sits in new space
+   * @returns {number[]} one packed trend read whose spaces add up to its `heapUsed`
+   */
+  const trendRow = (data, { external = 4e6, young = 0 } = {}) => {
+    const objects = data - external
+    const heapUsed = objects + 300
+    return [heapUsed, heapUsed, external, young, objects - young, 100, 200, 0]
+  }
+
+  /**
+   * @param {(lifecycle: number, read: number) => number} [dataOf] the data of each read
+   * @returns {object} a recorded trend of `TREND.lifecycles` points after the closed reading
+   */
+  const trendOf = (dataOf = () => 30e6) => ({
+    names: [...TREND_NAMES],
+    points: Array.from({ length: TREND.lifecycles }, (_, lifecycle) => ({
+      at: 7100 + lifecycle * 10,
+      bytecode: 100,
+      scripts: 50,
+      reads: Array.from({ length: TREND.reads }, (_, read) => trendRow(dataOf(lifecycle, read))),
+    })),
+  })
+
+  /** Adds `bytes` of compiled code to every read of one absolute trend point. */
+  const compileFrom = (point, bytes) => {
+    for (const row of point.reads) {
+      row[0] += bytes
+      row[1] += bytes
+      row[TREND_NAMES.indexOf('code_space') + 3] += bytes
+    }
+  }
+
+  /**
+   * Re-encodes a trend's reads across the whole series with `encode`, keeping each point's count.
+   * @param {object} trend a fixture trend @param {(rows: number[][]) => number[][]} encode
+   * @returns {object} a copy whose points carry the encoded rows
+   */
+  const reencoded = (trend, encode) => {
+    const series = encode(trend.points.flatMap((point) => point.reads))
+    let next = 0
+    return {
+      ...trend,
+      points: trend.points.map((point) => ({
+        ...point,
+        reads: point.reads.map(() => series[next++]),
+      })),
+    }
+  }
+  /** @param {object} trend absolute reads @returns {object} reads as `runTrend` records them */
+  const encoded = (trend) => reencoded(trend, deltaRows)
+  /** @param {object} trend recorded reads @returns {object} absolute reads, for a test to change */
+  const decoded = (trend) => reencoded(trend, sumRows)
 
   /** The high water, covered current RSS (MiB) and covered external bytes at each phase. */
   const PEAKS = {
@@ -768,6 +844,29 @@ describe('resource artifact validation', () => {
     ...REGISTRY_PROBE,
   })
 
+  /** A clean runtime floor whose high water peaks at 55 MiB at the control's release. */
+  const runtimeFloor = () => ({
+    exit: { code: 0, signal: null, stderrBytes: 0 },
+    readings: {
+      manifest: {
+        node: NODE,
+        v8: '14.0',
+        execArgv: [...MEMORY_FLAGS],
+        peakSource: { name: 'proc-self-status-vmhwm', units: 'bytes' },
+      },
+      marks: FLOOR_PHASES.map((phase, index) => ({
+        phase,
+        at: 10 + index,
+        rss: 50 * MIB,
+        vmhwm: (phase === 'control:released' ? 55 : 54) * MIB,
+        maxRss: 55 * MIB,
+        covered: 50 * MIB,
+        coveredExternal: 1e6,
+        imports: null,
+      })),
+    },
+  })
+
   /** A passing record of one arm, built fresh so each test can break exactly one fact. */
   const record = (arm, kind = 'producer') => {
     const phases = phaseCatalogue(arm, false)
@@ -810,18 +909,13 @@ describe('resource artifact validation', () => {
         closedAfterMarkMs: 250,
         producer: { arm, kind, ...child },
       },
+      floor: runtimeFloor(),
       readings: {
         manifest: {
           arm,
           kind,
           ...child,
-          execArgv: [
-            '--expose-gc',
-            '--no-lazy',
-            '--no-lazy-feedback-allocation',
-            '--min-semi-space-size=1',
-            '--max-semi-space-size=1',
-          ],
+          execArgv: [...MEMORY_FLAGS],
           instrumented: { inspector: false, coverage: false, jest: false },
           peakSource: { name: 'proc-self-status-vmhwm', units: 'bytes' },
           gc: { available: true, native: true },
@@ -837,6 +931,7 @@ describe('resource artifact validation', () => {
         startup: settled(10, 41 * MIB, 1e6, 2e6),
         loaded: settled(50, 70 * MIB, 3e6, 5e6),
         c0: settled(1500, 73 * MIB, 3e6, 6e6),
+        between: [settled(1750, 73 * MIB, 3e6, 6.05e6)],
         c1: settled(2000, 74 * MIB, 3e6, 6.1e6),
         released: settled(3000, 72 * MIB, 3e6, 5.9e6),
         warmup: {
@@ -851,7 +946,7 @@ describe('resource artifact validation', () => {
           probe: 'disabled',
           liveSockets: 0,
           liveRequests: 0,
-          ops: foreground.ops,
+          ops: { ...foreground.ops },
         },
         matched: { ...settled(4000, 80 * MIB, 4e6, 30e6), ...registry },
         actives: [
@@ -859,6 +954,7 @@ describe('resource artifact validation', () => {
           { phase: 'held', ...settled(6000, 85 * MIB, 6e6, 31.5e6), ...registry },
         ],
         closed: { ...settled(7000, 76 * MIB, 4e6, 30.1e6), ...registry },
+        trend: encoded(trendOf()),
         marks: phases.map(mark),
         samples: {
           count: 20,
@@ -891,13 +987,13 @@ describe('resource artifact validation', () => {
                 api72: 9,
                 liveSockets: 0,
                 liveRequests: 0,
-                ops: foreground.ops,
+                ops: { ...foreground.ops },
               },
               pushes: { gzip: { accepted: 4, transmittedBytes: 4000 } },
               decoded: [{ codec: 'gzip', format: true, rawBytes: 350000, transmittedBytes: 4000 }],
               reopens: [{ codec: 'gzip', events: witnessed(4500, 'connect') }],
               disconnect,
-              registry: registryCatalogue(),
+              registry: registryFingerprint(registryCatalogue(), UUID),
               uuid: UUID,
               uuidHeld: UUID,
               descriptors: 128,
@@ -923,6 +1019,7 @@ describe('resource artifact validation', () => {
     const broken = record(arm, kind)
     const checkpoints = [
       broken.readings.c0,
+      ...broken.readings.between,
       broken.readings.c1,
       broken.readings.released,
       broken.readings.warmup?.m0,
@@ -932,13 +1029,29 @@ describe('resource artifact validation', () => {
       broken.readings.closed,
     ].filter(Boolean)
     const previous = checkpoints.map((reading) => ({ ...reading }))
+    const spaces = new Map(
+      checkpoints.flatMap((reading) =>
+        reading.gc.checkpoints.map((point) => [point, JSON.stringify(point.spaces)])
+      )
+    )
+    // Tests change a trend's absolute reads; the judge reads them delta-encoded, as recorded.
+    broken.readings.trend = decoded(broken.readings.trend)
     change(broken.readings, broken)
-    // A scalar gate control changes the same final value in its otherwise unchanged GC history.
+    const { trend } = broken.readings
+    if (Array.isArray(trend?.points) && trend.points.every((point) => Array.isArray(point?.reads)))
+      broken.readings.trend = encoded(trend)
+    // A scalar gate control changes the same final value in its otherwise unchanged GC history,
+    // and its old space with it unless the change set the spaces itself.
     checkpoints.forEach((reading, index) => {
       for (const point of reading.gc?.checkpoints ?? []) {
         if (point === null || typeof point !== 'object') continue
         for (const field of ['rss', 'heapUsed', 'external', 'arrayBuffers', 'retained'])
           if (point[field] === previous[index][field]) point[field] = reading[field]
+        if (
+          JSON.stringify(point.spaces) === spaces.get(point) &&
+          Number.isSafeInteger(point.heapUsed)
+        )
+          balance(point)
       }
     })
     return judgeMemoryArm(broken)
@@ -953,10 +1066,22 @@ describe('resource artifact validation', () => {
     }
   }
   const B = 73 * MIB
+  /** The largest setup peak the records' Node 26 admits over their 55 MiB floor, and the problem past it. */
+  const SETUP = 55 * MIB + SETUP_INCREMENT[26]
+  const OVER_SETUP =
+    'setup exceeds the runtime floor by more than the 50 MiB admission allowance of Node 26'
+  const NO_FLOOR = 'runtime floor is missing or unusable'
+  /** Moves a record, its producer, stamp and floor to another Node version. */
+  const onNode = (version) => (r, whole) => {
+    r.manifest.node = version
+    whole.exit.producer.node = version
+    whole.stamp.node = version
+    whole.floor.readings.manifest.node = version
+  }
 
   describe('diagnostic acceptance isolation and recorded boundary replay', () => {
     test.each([{ diagnostic: true }, { acceptanceEligible: false }])(
-      'rejects diagnostic marker %p even in a schema-6 envelope',
+      'rejects diagnostic marker %p even in a current-schema envelope',
       (marker) => {
         expect(judgeMemoryArm({ ...record('public'), ...marker })).toEqual({
           verdict: 'fail',
@@ -965,41 +1090,55 @@ describe('resource artifact validation', () => {
       }
     )
 
-    test.each([262144, 262145, 8388608, 8388609])(
+    /**
+     * Writes a record through the recorder's output parser, as the parent reads a child.
+     * @param {object} whole a fixture record @returns {string} the replayed record's verdict
+     */
+    const replayed = (whole) => {
+      const output = new MemoryOutput(
+        { arm: 'public', kind: 'producer', childId: whole.readings.manifest.childId },
+        () => 1000
+      )
+      output.write(
+        Buffer.from(
+          JSON.stringify({
+            receipt: 'disconnect',
+            kind: 'producer',
+            uuid: whole.readings.uuid,
+            childId: whole.readings.manifest.childId,
+            at: whole.readings.disconnect[1].at,
+          }) + '\n'
+        )
+      )
+      output.write(Buffer.from(JSON.stringify({ readings: whole.readings }) + '\n'))
+      const parsed = output.finish()
+      expect(parsed.failure).toBeNull()
+      const copy = JSON.parse(JSON.stringify({ ...whole, readings: parsed.readings }))
+      return judgeMemoryArm(copy).verdict
+    }
+
+    test.each([8388608, 8388609])(
       'replays actual recorder bytes for retained boundary %s',
       (delta) => {
         const whole = record('public')
-        const reading = delta < 8388608 ? whole.readings.closed : whole.readings.actives[0]
+        const reading = whole.readings.actives[0]
         reading.retained = whole.readings.matched.retained + delta
         reading.heapUsed = reading.retained - reading.external
         for (const point of reading.gc.checkpoints) {
           point.retained = reading.retained
           point.heapUsed = reading.heapUsed
+          balance(point)
         }
-        const output = new MemoryOutput(
-          { arm: 'public', kind: 'producer', childId: whole.readings.manifest.childId },
-          () => 1000
-        )
-        output.write(
-          Buffer.from(
-            JSON.stringify({
-              receipt: 'disconnect',
-              kind: 'producer',
-              uuid: whole.readings.uuid,
-              childId: whole.readings.manifest.childId,
-              at: whole.readings.disconnect[1].at,
-            }) + '\n'
-          )
-        )
-        output.write(Buffer.from(JSON.stringify({ readings: whole.readings }) + '\n'))
-        const parsed = output.finish()
-        expect(parsed.failure).toBeNull()
-        const copy = JSON.parse(JSON.stringify({ ...whole, readings: parsed.readings }))
-        expect(judgeMemoryArm(copy).verdict).toBe(
-          delta === 262145 || delta === 8388609 ? 'fail' : 'pass'
-        )
+        expect(replayed(whole)).toBe(delta === 8388609 ? 'fail' : 'pass')
       }
     )
+
+    test.each([0, 1])('replays actual recorder bytes for the trend ceiling plus %s', (over) => {
+      const whole = record('public')
+      const slope = LIMITS.trendSlope + over
+      whole.readings.trend = encoded(trendOf((lifecycle) => 30e6 + lifecycle * slope))
+      expect(replayed(whole)).toBe(over ? 'fail' : 'pass')
+    })
   })
 
   describe('a complete record', () => {
@@ -1074,13 +1213,7 @@ describe('resource artifact validation', () => {
     })
 
     test.each([
-      [
-        'setup',
-        'control:c0',
-        96 * MIB + 1,
-        'inconclusive',
-        'setup exceeds the 96 MiB admission allowance',
-      ],
+      ['setup', 'control:c0', SETUP + 1, 'inconclusive', OVER_SETUP],
       [
         'delta',
         'enabled:gzip',
@@ -1153,6 +1286,80 @@ describe('resource artifact validation', () => {
       expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
     })
 
+    test('rejects schema 6, whose data bytes subtracted engine code instead of reading the object spaces', () => {
+      const old = record('public')
+      old.schema = 6
+      for (const reading of [old.readings.c0, old.readings.matched, old.readings.closed])
+        for (const point of reading.gc.checkpoints) delete point.spaces
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('rejects schema 7, whose children ran with background compiler threads', () => {
+      const old = record('public')
+      old.schema = 7
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('rejects schema 8, whose checkpoints were read two turns after the last collection', () => {
+      const old = record('public')
+      old.schema = 8
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('rejects schema 9, whose data gate compared two checkpoints instead of a trend', () => {
+      const old = record('public')
+      old.schema = 9
+      expect(SCHEMA).toBe(10)
+      expect(judgeMemoryArm(old)).toEqual({ verdict: 'fail', problems: ['unknown schema'] })
+    })
+
+    test('fails a reading whose heap spaces do not add up to heapUsed', () => {
+      const result = judged(
+        'public',
+        (r) => (r.matched.gc.checkpoints.at(-1).spaces.old_space += 16385)
+      )
+      expect(result.verdict).toBe('fail')
+      expect(result.problems).toContainEqual(
+        expect.stringMatching(
+          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+        )
+      )
+    })
+
+    test('fails heap spaces torn by a sweep between the heapUsed reads, one recorded torn, and one with no heapUsed after', () => {
+      const swept = judged('public', (r) => {
+        const point = r.matched.gc.checkpoints.at(-1)
+        point.spaces.old_space -= 150000
+        point.heapUsedAfter = point.heapUsed - 150000
+      })
+      expect(swept.verdict).toBe('fail')
+      expect(swept.problems).toContainEqual(
+        expect.stringMatching(
+          /^matched is an invalid memory reading: heap spaces sum to \d+, heapUsed is \d+ before and \d+ after$/
+        )
+      )
+      const torn = judged('public', (r) => {
+        r.matched.gc.checkpoints.at(-1).heapRead = {
+          attempts: 10,
+          problem: 'heap space code_space moved from 100 to 101 across the reading',
+        }
+      })
+      expect(torn.verdict).toBe('fail')
+      expect(torn.problems).toContainEqual(
+        'matched is an invalid memory reading: heap space code_space moved from 100 to 101 across the reading'
+      )
+      const missing = judged('public', (r) => {
+        const point = r.matched.gc.checkpoints.at(-1)
+        point.spaces.old_space -= 1
+        point.spaces.new_space += 1
+        delete point.heapUsedAfter
+      })
+      expect(missing.verdict).toBe('fail')
+      expect(missing.problems).toContainEqual(
+        expect.stringMatching(/^matched is an invalid memory reading: .* undefined after$/)
+      )
+    })
+
     test('rejects the earlier schema and an aggregate-only record', () => {
       const old = {
         schema: 1,
@@ -1221,7 +1428,7 @@ describe('resource artifact validation', () => {
       ],
       [
         'a changed foreground catalogue',
-        (r) => (r.manifest.foreground.ops[0].bytes = 1),
+        (r) => (r.manifest.foreground.ops.bytes = 1),
         'foreground catalogue is not the fixed one',
       ],
       [
@@ -1245,6 +1452,26 @@ describe('resource artifact validation', () => {
         'enabled:held mark is incomplete',
       ],
       ['an incomplete reading', (r) => delete r.c0.rss, 'c0 reading is incomplete'],
+      [
+        'an unknown heap space',
+        (r) => (r.closed.gc.checkpoints.at(-1).spaces.mystery_space = 0),
+        'closed is an invalid memory reading: unknown heap space mystery_space',
+      ],
+      [
+        'a checkpoint without heap spaces',
+        (r) => delete r.c1.gc.checkpoints[0].spaces,
+        'c1 is an invalid memory reading: heap spaces are missing',
+      ],
+      [
+        'a checkpoint without the script source size',
+        (r) => delete r.c0.gc.checkpoints[0].engine.scripts,
+        'c0 collection checkpoint facts are incomplete',
+      ],
+      [
+        'a control without one reading per lifecycle',
+        (r) => (r.between = []),
+        'control readings are not one per lifecycle',
+      ],
       [
         'retained bytes that are not heap plus external',
         (r) => (r.matched.retained += 1),
@@ -1629,39 +1856,48 @@ describe('resource artifact validation', () => {
       reading.gc.checkpoints = Array.from({ length: rounds }, (_, i) => {
         const distance = converges ? Math.max(0, rounds - i - 2) : rounds - i - 1
         const at = reading.at - (rounds - i - 1) * 100
-        return {
+        const point = {
           ...final,
           at,
           admittedAt: at - 100,
           heapUsed: reading.heapUsed - distance * 32768,
           retained: reading.retained - distance * 32768,
+          spaces: { ...final.spaces },
         }
+        balance(point)
+        return point
       })
       reading.gc.admittedAt = reading.gc.checkpoints[0].admittedAt
       reading.gc.observed = rounds * 2
     }
 
-    test.each(['c0', 'c1'])(
+    const CONTROL = [
+      ['c0', (r) => r.c0],
+      ['control lifecycle 2', (r) => r.between[0]],
+      ['c1', (r) => r.c1],
+    ]
+
+    test.each(CONTROL)(
       'accepts %s convergence on each round from seven through twelve',
-      (name) => {
+      (_, select) => {
         for (const rounds of [7, 8, 9, 10, 11, 12])
           for (const arm of ARMS)
-            expect(judged(arm, (r) => extend(r[name], rounds))).toEqual({
+            expect(judged(arm, (r) => extend(select(r), rounds))).toEqual({
               verdict: 'pass',
               problems: [],
             })
       }
     )
 
-    test.each(['c0', 'c1'])('keeps %s inconclusive after twelve unconverged rounds', (name) => {
-      expect(judged('public', (r) => extend(r[name], 12, false))).toEqual({
+    test.each(CONTROL)('keeps %s inconclusive after twelve unconverged rounds', (name, select) => {
+      expect(judged('public', (r) => extend(select(r), 12, false))).toEqual({
         verdict: 'inconclusive',
         problems: [`${name} collections did not settle`],
       })
     })
 
-    test.each(['c0', 'c1'])('rejects a thirteenth %s collection round', (name) => {
-      const result = judged('public', (r) => extend(r[name], 13))
+    test.each(CONTROL)('rejects a thirteenth %s collection round', (name, select) => {
+      const result = judged('public', (r) => extend(select(r), 13))
       expect(result.verdict).toBe('fail')
       expect(result.problems).toContain(`${name} collection checkpoints are incomplete`)
     })
@@ -1776,7 +2012,7 @@ describe('resource artifact validation', () => {
   })
 
   describe('memory child flags', () => {
-    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1'])(
+    test.each(['--min-semi-space-size=1', '--max-semi-space-size=1', '--single-threaded'])(
       'rejects a child missing %s',
       (flag) => {
         const result = judged('public', (r) => {
@@ -1794,6 +2030,7 @@ describe('resource artifact validation', () => {
         'conflicting extra semi-space flags',
         (argv) => [...argv, '--min-semi-space-size=16', '--max-semi-space-size=16'],
       ],
+      ['an extra engine flag', (argv) => [...argv, '--no-memory-pool']],
       ['reordered flags', (argv) => [...argv].reverse()],
       ['a flag string instead of an array', (argv) => argv.join(' ')],
     ])('rejects %s', (_name, change) => {
@@ -1807,128 +2044,310 @@ describe('resource artifact validation', () => {
     })
   })
 
-  describe('recorded retained growth', () => {
-    test.each([
-      ['producer', 785472, 969696, 131072],
-      ['consumer', 732000, 1343984, 130560],
-      ['admin', 477456, 759880, 131072],
-      ['shareConsumer', 820760, 1025512, 131072],
-    ])(
-      'preserves the public %s failure even with an unstable disabled control',
-      (kind, controlHeap, heap, backing) => {
-        const result = judged(
-          'public',
-          (r) => {
-            r.c1.heapUsed = r.c0.heapUsed + controlHeap
-            r.c1.retained = r.c1.heapUsed + r.c1.external
-            r.closed.heapUsed = r.matched.heapUsed + heap
-            r.closed.external = r.matched.external + backing
-            r.closed.arrayBuffers = r.matched.arrayBuffers + backing
-            r.closed.retained = r.closed.heapUsed + r.closed.external
-            markOf(r, 'enabled:closed').coveredExternal = r.closed.external
+  describe('the data trend', () => {
+    const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
+    const INCOMPLETE = 'trend lifecycles are incomplete'
+    const PASS = { verdict: 'pass', problems: [] }
+    /** A trend that grows by `slope` bytes per lifecycle. */
+    const linear = (slope) => trendOf((lifecycle) => 30e6 + lifecycle * slope)
+
+    test.each(ARMS)(
+      'passes a %s trend at the ceiling and fails one byte per lifecycle above it',
+      (arm) => {
+        expect(judged(arm, (r) => (r.trend = linear(LIMITS.trendSlope)))).toEqual(PASS)
+        expect(judged(arm, (r) => (r.trend = linear(LIMITS.trendSlope + 1)))).toEqual({
+          verdict: 'fail',
+          problems: [TREND_CEILING],
+          facts: {
+            trend: {
+              slope: LIMITS.trendSlope + 1,
+              ceiling: LIMITS.trendSlope,
+              sourceGrowth: 0,
+              engineGrowth: 0,
+            },
           },
-          kind
-        )
-        expect(result.verdict).toBe('fail')
-        expect(result.problems).toContain('closed transient data bytes exceed 256 KiB')
-        expect(result.problems).toContain('control data bytes are unstable')
+        })
+      }
+    )
+
+    test.each(KINDS)(
+      'judges the public %s on its trend, whatever the two-point control and closed figures say',
+      (kind) => {
+        const twoPoint = (r) => {
+          r.c1.retained = r.c0.retained + MIB
+          r.c1.heapUsed = r.c1.retained - r.c1.external
+          r.closed.retained = r.matched.retained + MIB
+          r.closed.heapUsed = r.closed.retained - r.closed.external
+        }
+        expect(judged('public', twoPoint, kind)).toEqual(PASS)
+        const growing = judged('public', (r) => (r.trend = linear(2 * LIMITS.trendSlope)), kind)
+        expect(growing.problems).toEqual([TREND_CEILING])
+      }
+    )
+
+    test('takes the median of each point, so one torn read per point moves nothing', () => {
+      const torn = trendOf(
+        (lifecycle, read) => 30e6 + (read === lifecycle % 3 ? lifecycle * MIB : 0)
+      )
+      expect(judged('public', (r) => (r.trend = torn))).toEqual(PASS)
+    })
+
+    test('takes the Theil–Sen slope, so a few outlying points move nothing', () => {
+      const outliers = trendOf((lifecycle) => (lifecycle % 8 === 3 ? 30e6 + MIB : 30e6))
+      expect(judged('public', (r) => (r.trend = outliers))).toEqual(PASS)
+    })
+
+    test('counts data kept in new space at the read', () => {
+      const young = trendOf()
+      young.points.forEach((point, lifecycle) => {
+        const bytes = lifecycle * (LIMITS.trendSlope + 1)
+        point.reads = point.reads.map(() => trendRow(30e6 + bytes, { young: bytes }))
+      })
+      expect(judged('public', (r) => (r.trend = young)).problems).toEqual([TREND_CEILING])
+    })
+
+    test('counts external memory as data', () => {
+      const growing = trendOf()
+      growing.points.forEach((point, lifecycle) => {
+        const external = 4e6 + lifecycle * (LIMITS.trendSlope + 1)
+        point.reads = point.reads.map(() => trendRow(26e6 + external, { external }))
+      })
+      expect(judged('collector', (r) => (r.trend = growing)).problems).toEqual([TREND_CEILING])
+    })
+
+    test('never counts compiled code in the trend as data', () => {
+      // 50,000 B per lifecycle: seven times the data ceiling, and inside the 2 MiB code cap.
+      const compiled = trendOf()
+      compiled.points.forEach((point, lifecycle) => compileFrom(point, lifecycle * 50000))
+      expect(judged('public', (r) => (r.trend = compiled))).toEqual(PASS)
+    })
+
+    test.each(ARMS)(
+      'fails %s trend bytecode that rises more than 1 KiB above the first point',
+      (arm) => {
+        const compile = (bytes) => (r) => (r.trend.points.at(-1).scripts += bytes)
+        expect(judged(arm, compile(LIMITS.sourceGrowth))).toEqual(PASS)
+        expect(judged(arm, compile(LIMITS.sourceGrowth + 1))).toEqual({
+          verdict: 'fail',
+          problems: ['trend bytecode grew after its first lifecycle'],
+          facts: {
+            trend: { slope: 0, ceiling: LIMITS.trendSlope, sourceGrowth: 1025, engineGrowth: 0 },
+          },
+        })
+      }
+    )
+
+    test.each(ARMS)(
+      'fails %s trend compiled code that grows more than 2 MiB over its points, to the byte',
+      (arm) => {
+        const compile = (bytes) => (r) => compileFrom(r.trend.points.at(-1), bytes)
+        expect(judged(arm, compile(LIMITS.engineWindow))).toEqual(PASS)
+        expect(judged(arm, compile(LIMITS.engineWindow + 1))).toEqual({
+          verdict: 'fail',
+          problems: ['trend compiled code grew more than 2 MiB'],
+          facts: {
+            trend: {
+              slope: 0,
+              ceiling: LIMITS.trendSlope,
+              sourceGrowth: 0,
+              engineGrowth: LIMITS.engineWindow + 1,
+            },
+          },
+        })
       }
     )
 
     test.each([
-      ['producer', 793544, 0, 300536, 65536],
-      ['consumer', 734896, 0, 287296, 65536],
-      ['admin', 479832, 0, 298128, 65536],
-      ['shareConsumer', 824976, 4608, 283392, 131072],
-    ])(
-      'preserves the collector %s failure even with an unstable disabled control',
-      (kind, controlHeap, controlExternal, heap, backing) => {
-        const result = judged(
-          'collector',
-          (r) => {
-            r.c1.heapUsed = r.c0.heapUsed + controlHeap
-            r.c1.external = r.c0.external + controlExternal
-            r.c1.retained = r.c1.heapUsed + r.c1.external
-            markOf(r, 'control:c1').coveredExternal = r.c1.external
-            r.closed.heapUsed = r.matched.heapUsed + heap
-            r.closed.external = r.matched.external + backing
-            r.closed.arrayBuffers = r.matched.arrayBuffers + backing
-            r.closed.retained = r.closed.heapUsed + r.closed.external
-            markOf(r, 'collector:closed').coveredExternal = r.closed.external
-          },
-          kind
-        )
-        expect(result.verdict).toBe('fail')
-        expect(result.problems).toContain('closed transient data bytes exceed 256 KiB')
-        expect(result.problems).toContain('control data bytes are unstable')
-      }
-    )
+      ['no trend', (r) => delete r.trend, INCOMPLETE],
+      ['one lifecycle short', (r) => r.trend.points.pop(), INCOMPLETE],
+      ['a point with two reads', (r) => r.trend.points[4].reads.pop(), INCOMPLETE],
+      ['a read one space short', (r) => r.trend.points[4].reads[1].pop(), INCOMPLETE],
+      ['a fractional value', (r) => (r.trend.points[4].reads[1][4] += 0.5), INCOMPLETE],
+      ['no space names', (r) => delete r.trend.names, INCOMPLETE],
+      ['a point without its bytecode', (r) => delete r.trend.points[4].bytecode, INCOMPLETE],
+      [
+        'a point taken before the closed reading',
+        (r) => (r.trend.points[0].at = r.closed.at - 1),
+        'trend readings are out of order',
+      ],
+      [
+        'points out of order',
+        (r) => (r.trend.points[5].at = r.trend.points[4].at - 1),
+        'trend readings are out of order',
+      ],
+      [
+        'a space the table does not classify',
+        (r) => (r.trend.names[0] = 'mystery_space'),
+        'trend lifecycle 1 is an invalid memory reading: unknown heap space mystery_space',
+      ],
+      [
+        'a space the names do not list',
+        (r) => (r.trend.points[6].reads[2][3] = -1),
+        'trend lifecycle 7 is an invalid memory reading: heap space new_space size is not a count',
+      ],
+      [
+        'spaces that do not add up to heapUsed',
+        (r) => (r.trend.points[2].reads[0][4] += 16385),
+        'trend lifecycle 3 is an invalid memory reading: heap spaces sum to 26016685, heapUsed is 26000300 before and 26000300 after',
+      ],
+      [
+        'negative external memory',
+        (r) => (r.trend.points[5].reads[0][2] = -1),
+        'trend lifecycle 6 is an invalid memory reading: external memory is not a count',
+      ],
+      [
+        'a torn read',
+        (r) =>
+          (r.trend.points[9].problem = 'heap space old_space moved from 1 to 2 across the reading'),
+        'trend lifecycle 10 is an invalid memory reading: heap space old_space moved from 1 to 2 across the reading',
+      ],
+    ])('fails %s', (_name, change, problem) => {
+      const result = judged('collector', change)
+      expect(result.verdict).toBe('fail')
+      expect(result.problems).toContain(problem)
+    })
   })
 
   describe('data bytes, the warm-up and the seeded controls', () => {
-    /** Moves a reading's data bytes by `data` from a reference reading, and its code bytes by `code`. */
+    /**
+     * Moves a reading's data bytes by `data` from a reference reading, and its code space by
+     * `code`, keeping its bytecode and script source.
+     */
     const grow = (reading, from, data, code = 0) => {
-      const base = from.gc.checkpoints.at(-1).engine
+      const base = from.gc.checkpoints.at(-1).spaces
+      const point = reading.gc.checkpoints.at(-1)
       reading.retained = from.retained + data + code
       reading.heapUsed = reading.retained - reading.external
-      reading.gc.checkpoints.at(-1).engine = { bytecode: base.bytecode, code: base.code + code }
+      Object.assign(point, { retained: reading.retained, heapUsed: reading.heapUsed })
+      point.spaces = { ...base, code_space: base.code_space + code }
+      balance(point)
     }
+    /** Moves the bytecode of a reading's final checkpoint by `bytes`. */
+    const compile = (reading, bytes) => (reading.gc.checkpoints.at(-1).engine.bytecode += bytes)
     /** Moves M and keeps the closed reading the same distance above it. */
     const moveMatched = (r, data, code = 0) => {
       grow(r.matched, r.warmup.m0, data, code)
       grow(r.closed, r.matched, 100000)
     }
     const PASS = { verdict: 'pass', problems: [] }
-    const CLOSED = 'closed transient data bytes exceed 256 KiB'
-    const UNSTABLE = 'control data bytes are unstable'
+    const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
     const FIRST_USE = 'warm-up first-use data bytes exceed 1 MiB'
+    /** Makes the trend grow by one byte per lifecycle more than its ceiling. */
+    const leak = (r) => {
+      r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
+    }
 
-    test('judges the closed ceiling on heap plus external without V8 code, to the byte', () => {
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, LIMITS.closedTransient, 150000))
-      ).toEqual(PASS)
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, LIMITS.closedTransient + 1, 150000))
-      ).toEqual({ verdict: 'fail', problems: [CLOSED] })
+    test('reports the two-point closed figure, both ways, and never judges it', () => {
+      for (const bytes of [MIB, -MIB]) {
+        const broken = record('public')
+        grow(broken.readings.closed, broken.readings.matched, bytes)
+        const [before, last] = broken.readings.closed.gc.checkpoints.slice(-2)
+        Object.assign(before, {
+          retained: last.retained,
+          heapUsed: last.heapUsed,
+          spaces: { ...last.spaces },
+        })
+        balance(before)
+        const judge = new MemoryArmJudge(broken)
+        expect(judge.evaluate()).toEqual(PASS)
+        expect(judge.measured.final.closed).toBe(bytes)
+      }
     })
 
-    test('records closed data more than 256 KiB below the matched baseline without blocking a pass', () => {
-      expect(judged('public', (r) => grow(r.closed, r.matched, -LIMITS.closedTransient))).toEqual(
-        PASS
-      )
-      expect(
-        judged('public', (r) => grow(r.closed, r.matched, -LIMITS.closedTransient - 1))
-      ).toEqual({
-        ...PASS,
-        facts: { closedDataDecrease: { matched: 29999800, closed: 29737655, delta: -262145 } },
-      })
-    })
-
-    test('records closed data decreases recomputed from the raw engine sizes', () => {
+    test('never counts bytecode or compiled-code statistics as data', () => {
       const result = judged('public', (r) => {
-        r.closed.gc.checkpoints.at(-1).engine = { bytecode: 100, code: 100 + MIB }
+        Object.assign(r.closed.gc.checkpoints.at(-1).engine, {
+          bytecode: 100 + MIB,
+          code: 100 + MIB,
+        })
       })
-      expect(result).toEqual({
-        ...PASS,
-        facts: { closedDataDecrease: { matched: 29999800, closed: 29051224, delta: -948576 } },
+      expect(result.problems).toEqual(['enabled bytecode grew after its first lifecycle'])
+      expect(result.facts).toEqual({
+        code: {
+          enabled: { readings: 5, sourceGrowth: MIB, engineGrowth: 0, engineSlope: 0 },
+        },
       })
+    })
+
+    test.each(ARMS)(
+      'fails bytecode that grows more than 1 KiB after the first lifecycle in the control and the %s pass',
+      (arm) => {
+        const pass = arm === 'public' ? 'enabled' : 'collector'
+        expect(LIMITS.sourceGrowth).toBe(1024)
+        expect(judged(arm, (r) => compile(r.between[0], 1024))).toEqual(PASS)
+        expect(judged(arm, (r) => compile(r.between[0], 1025))).toEqual({
+          verdict: 'fail',
+          problems: ['control bytecode grew after its first lifecycle'],
+          facts: {
+            code: { control: { readings: 3, sourceGrowth: 1025, engineGrowth: 0, engineSlope: 0 } },
+          },
+        })
+        expect(judged(arm, (r) => compile(r.actives[0], 1024))).toEqual(PASS)
+        expect(judged(arm, (r) => compile(r.actives[0], 1025)).problems).toEqual([
+          `${pass} bytecode grew after its first lifecycle`,
+        ])
+        expect(
+          judged(arm, (r) => (r.closed.gc.checkpoints.at(-1).engine.scripts += 1025)).problems
+        ).toEqual([`${pass} bytecode grew after its first lifecycle`])
+      }
+    )
+
+    test('counts only bytecode increases above the first lifecycle, never a decrease', () => {
+      expect(
+        judged('public', (r) => {
+          compile(r.between[0], -50)
+          compile(r.c1, 1000)
+        })
+      ).toEqual(PASS)
+    })
+
+    test.each(ARMS)(
+      'fails compiled code that grows more than 2 MiB over the control or the %s pass, to the byte',
+      (arm) => {
+        const pass = arm === 'public' ? 'enabled' : 'collector'
+        expect(LIMITS.engineWindow).toBe(2 * MIB)
+        expect(judged(arm, (r) => grow(r.c1, r.c0, 0, 2 * MIB))).toEqual(PASS)
+        const control = judged(arm, (r) => grow(r.c1, r.c0, 0, 2 * MIB + 1))
+        expect(control.problems).toEqual(['control compiled code grew more than 2 MiB'])
+        expect(control.facts.code.control).toEqual({
+          readings: 3,
+          sourceGrowth: 0,
+          engineGrowth: 2 * MIB + 1,
+          engineSlope: (2 * MIB + 1) / 2,
+        })
+        expect(judged(arm, (r) => grow(r.closed, r.matched, 0, 2 * MIB))).toEqual(PASS)
+        expect(judged(arm, (r) => grow(r.closed, r.matched, 0, 2 * MIB + 1)).problems).toEqual([
+          `${pass} compiled code grew more than 2 MiB`,
+        ])
+      }
+    )
+
+    test('passes pure tier-up: compiled code grows in every window while bytecode stays flat', () => {
+      expect(
+        judged('public', (r) => {
+          grow(r.between[0], r.between[0], 0, 700000)
+          grow(r.c1, r.c1, 0, 1400000)
+          grow(r.matched, r.matched, 0, 300000)
+          grow(r.closed, r.closed, 0, 1500000)
+          for (const point of r.trend.points.slice(TREND.lifecycles / 2)) compileFrom(point, 300000)
+        })
+      ).toEqual(PASS)
     })
 
     test('moves compiled code only through the code bytes and a 1 MiB array through the data bytes', () => {
-      expect(judged('public', (r) => grow(r.closed, r.matched, 0, MIB))).toEqual(PASS)
-      expect(judged('public', (r) => grow(r.closed, r.matched, MIB, 0))).toEqual({
-        verdict: 'fail',
-        problems: [CLOSED],
-      })
+      const moved = (data, code) => {
+        const broken = record('public')
+        grow(broken.readings.closed, broken.readings.matched, data, code)
+        const judge = new MemoryArmJudge(broken)
+        judge.evaluate()
+        return judge.measured.final.closed
+      }
+      expect(moved(0, MIB)).toBe(0)
+      expect(moved(MIB, 0)).toBe(MIB)
     })
 
-    test('judges control stability on data bytes, so control compilation is not instability', () => {
-      expect(judged('public', (r) => grow(r.c1, r.c0, LIMITS.controlRetained, 200000))).toEqual(
-        PASS
-      )
-      expect(judged('public', (r) => grow(r.c1, r.c0, LIMITS.controlRetained + 1, 200000))).toEqual(
-        { verdict: 'inconclusive', problems: [UNSTABLE] }
-      )
+    test('admits a control whose data moves, since only the trend judges retention', () => {
+      expect(judged('public', (r) => grow(r.c1, r.c0, 4 * MIB, 200000))).toEqual(PASS)
     })
 
     test('bounds the first-use step from M0 to M at 1 MiB of data bytes, to the byte', () => {
@@ -1940,12 +2359,12 @@ describe('resource artifact validation', () => {
       })
     })
 
-    test('keeps the first-use failure when the closed ceiling also fails', () => {
+    test('keeps the first-use failure when the trend also fails', () => {
       const result = judged('public', (r) => {
         moveMatched(r, MIB + 1)
-        grow(r.closed, r.matched, LIMITS.closedTransient + 1)
+        leak(r)
       })
-      expect(result).toEqual({ verdict: 'fail', problems: [FIRST_USE, CLOSED] })
+      expect(result).toMatchObject({ verdict: 'fail', problems: [FIRST_USE, TREND_CEILING] })
     })
 
     test.each([
@@ -2007,16 +2426,16 @@ describe('resource artifact validation', () => {
     })
 
     test.each(ARMS)(
-      'reports the closed ceiling and seed rejection for a valid seeded %s record',
+      'reports the trend ceiling and seed rejection for a valid seeded %s record',
       (arm) => {
         expect(
           judged(arm, (r) => {
             r.manifest.seed = { mode: 'close', closeBytes: 131072, warmupBytes: 1048577 }
-            grow(r.closed, r.matched, LIMITS.closedTransient + 1)
+            leak(r)
           })
-        ).toEqual({
+        ).toMatchObject({
           verdict: 'fail',
-          problems: [CLOSED, 'seeded control is not acceptance evidence'],
+          problems: [TREND_CEILING, 'seeded control is not acceptance evidence'],
         })
       }
     )
@@ -2135,11 +2554,17 @@ describe('resource artifact validation', () => {
     })
 
     test('fails a control whose foreground differs from the fixed catalogue, or from the enabled arm', () => {
-      expect(judged('public', (r) => (r.control.ops = r.control.ops.slice(1))).problems).toContain(
-        'control foreground differs from the fixed catalogue'
-      )
       expect(
-        judged('public', (r) => (r.enabled.ops = [...r.enabled.ops].reverse())).problems
+        judged(
+          'public',
+          (r) => (r.control.ops = { ...r.control.ops, count: r.control.ops.count - 1 })
+        ).problems
+      ).toContain('control foreground differs from the fixed catalogue')
+      expect(
+        judged(
+          'public',
+          (r) => (r.enabled.ops = { ...r.enabled.ops, bytes: r.enabled.ops.bytes + 1 })
+        ).problems
       ).toContain('enabled foreground differs from the fixed catalogue')
       expect(
         judged('collector', (r) => (r.control.ops = foregroundCatalogue('admin', 3).ops)).problems
@@ -2191,12 +2616,11 @@ describe('resource artifact validation', () => {
       expect(judged('public', (r) => delete markOf(r, 'control:c0').imports).verdict).toBe('fail')
       const result = judged('public', (r) => {
         markOf(r, 'enabled:gzip').imports = { count: 401, late: ['wire/pushTelemetryV0.js'] }
-        r.closed.heapUsed += LIMITS.closedTransient
-        r.closed.retained += LIMITS.closedTransient
+        r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
       })
       expect(result.verdict).toBe('fail')
       expect(result.problems).toEqual([
-        'closed transient data bytes exceed 256 KiB',
+        'data grows across lifecycles above the trend ceiling',
         'modules loaded after the disabled reference',
       ])
     })
@@ -2211,19 +2635,6 @@ describe('resource artifact validation', () => {
         (r, extra) => (r.c1.rss = r.c0.rss - extra),
         'control RSS is unstable',
       ],
-      [
-        'retained bytes',
-        LIMITS.controlRetained,
-        (r, extra) => {
-          r.c1.retained = r.c0.retained + extra
-          r.c1.heapUsed = r.c1.retained - r.c1.external
-        },
-        (r, extra) => {
-          r.c1.retained = r.c0.retained - extra
-          r.c1.heapUsed = r.c1.retained - r.c1.external
-        },
-        'control data bytes are unstable',
-      ],
     ])(
       'admits a control whose %s differ by the bound in either direction and not by one more',
       (_name, bound, higher, lower, problem) => {
@@ -2237,17 +2648,53 @@ describe('resource artifact validation', () => {
       }
     )
 
-    test('admits a setup peak of 96 MiB and not a byte more, whatever follows', () => {
-      const setup = (bytes) => (r) => {
-        markOf(r, 'control:released').vmhwm = bytes
-        raiseFrom(r, 'warmup:matched', Math.max(bytes, 120 * MIB))
+    test.each([
+      ['22', 'v22.23.5', 41],
+      ['24', 'v24.22.3', 48],
+      ['26', 'v26.13.1', 50],
+    ])(
+      'admits a Node %s setup peak up to its allowance above the runtime floor and not a byte more, whatever follows',
+      (major, version, mib) => {
+        const setup = (bytes) => (r, whole) => {
+          onNode(version)(r, whole)
+          markOf(r, 'control:released').vmhwm = 55 * MIB + bytes
+          raiseFrom(r, 'warmup:matched', Math.max(55 * MIB + bytes, 120 * MIB))
+        }
+
+        expect(SETUP_INCREMENT[major]).toBe(mib * MIB)
+        expect(judged('public', setup(mib * MIB))).toEqual({ verdict: 'pass', problems: [] })
+        expect(judged('public', setup(mib * MIB + 1))).toEqual({
+          verdict: 'inconclusive',
+          problems: [
+            `setup exceeds the runtime floor by more than the ${mib} MiB admission allowance of Node ${major}`,
+          ],
+        })
+      }
+    )
+
+    test('moves the setup admission with the runtime floor', () => {
+      const floorAt = (bytes) => (r, whole) => {
+        for (const mark of whole.floor.readings.marks) mark.vmhwm = bytes
+        markOf(r, 'control:released').vmhwm = SETUP
+        raiseFrom(r, 'warmup:matched', 120 * MIB)
       }
 
-      expect(LIMITS.setupPeak).toBe(100663296)
-      expect(judged('public', setup(LIMITS.setupPeak))).toEqual({ verdict: 'pass', problems: [] })
-      expect(judged('public', setup(LIMITS.setupPeak + 1))).toEqual({
+      expect(judged('public', floorAt(55 * MIB))).toEqual({ verdict: 'pass', problems: [] })
+      expect(judged('public', floorAt(55 * MIB - 1))).toEqual({
         verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
+        problems: [OVER_SETUP],
+      })
+      expect(judged('public', floorAt(60 * MIB))).toEqual({ verdict: 'pass', problems: [] })
+    })
+
+    test('admits no setup on a Node without a measured allowance', () => {
+      expect(judged('public', onNode('v28.0.0'))).toEqual({
+        verdict: 'inconclusive',
+        problems: ['no setup admission allowance for Node 28'],
+      })
+      expect(judged('public', onNode('28'))).toEqual({
+        verdict: 'inconclusive',
+        problems: ['no setup admission allowance for Node 28'],
       })
     })
 
@@ -2261,10 +2708,7 @@ describe('resource artifact validation', () => {
         raiseFrom(r, 'control:c0', 140 * MIB)
       })
 
-      expect(result).toEqual({
-        verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
-      })
+      expect(result).toEqual({ verdict: 'inconclusive', problems: [OVER_SETUP] })
     })
 
     test('counts an earlier peak: a high water set before the enabled arm still dominates it', () => {
@@ -2291,22 +2735,23 @@ describe('resource artifact validation', () => {
     })
 
     test('allows the whole arm to reach 160 MiB with a control of 96 MiB, and not a byte more', () => {
+      const control = 96 * MIB
       const arm = (peak) => (r) => {
-        for (const reading of [r.c0, r.c1, r.released]) reading.rss = LIMITS.setupPeak
+        for (const reading of [r.c0, r.c1, r.released]) reading.rss = control
         for (const phase of ['control:c0', 'control:c1', 'control:released']) {
-          markOf(r, phase).rss = LIMITS.setupPeak
-          markOf(r, phase).covered = LIMITS.setupPeak
+          markOf(r, phase).rss = control
+          markOf(r, phase).covered = control
         }
-        raiseFrom(r, 'control:c0', LIMITS.setupPeak)
+        raiseFrom(r, 'control:c0', control)
         raiseFrom(r, 'enabled:start', peak)
       }
 
       expect(LIMITS.absolutePeak).toBe(167772160)
-      expect(judged('public', arm(LIMITS.setupPeak + LIMITS.rssDelta))).toEqual({
+      expect(judged('public', arm(control + LIMITS.rssDelta))).toEqual({
         verdict: 'pass',
         problems: [],
       })
-      expect(judged('public', arm(LIMITS.setupPeak + LIMITS.rssDelta + 1)).problems).toEqual([
+      expect(judged('public', arm(control + LIMITS.rssDelta + 1)).problems).toEqual([
         'absolute current-image peak exceeds 160 MiB',
         'telemetry RSS peak exceeds 64 MiB above the disabled control',
       ])
@@ -2314,20 +2759,17 @@ describe('resource artifact validation', () => {
 
     test('judges the absolute backstop even when the control is inadmissible, and never passes it', () => {
       const inadmissible = (peak) => (r) => {
-        markOf(r, 'control:released').vmhwm = LIMITS.setupPeak + 1
+        markOf(r, 'control:released').vmhwm = SETUP + 1
         raiseFrom(r, 'warmup:matched', peak)
       }
 
       expect(judged('public', inadmissible(LIMITS.absolutePeak))).toEqual({
         verdict: 'inconclusive',
-        problems: ['setup exceeds the 96 MiB admission allowance'],
+        problems: [OVER_SETUP],
       })
       expect(judged('public', inadmissible(LIMITS.absolutePeak + 1))).toEqual({
         verdict: 'fail',
-        problems: [
-          'absolute current-image peak exceeds 160 MiB',
-          'setup exceeds the 96 MiB admission allowance',
-        ],
+        problems: ['absolute current-image peak exceeds 160 MiB', OVER_SETUP],
       })
     })
 
@@ -2369,15 +2811,6 @@ describe('resource artifact validation', () => {
         },
         'active retained bytes exceed the matched baseline by more than 8 MiB',
       ],
-      [
-        'closed transient bytes',
-        LIMITS.closedTransient,
-        (r, extra) => {
-          r.closed.retained = r.matched.retained + extra
-          r.closed.heapUsed = r.closed.retained - r.closed.external
-        },
-        'closed transient data bytes exceed 256 KiB',
-      ],
     ])('allows %s exactly at the bound and fails one more', (_name, bound, set, problem) => {
       expect(judged('public', (r) => set(r, bound))).toEqual({ verdict: 'pass', problems: [] })
       expect(judged('public', (r) => set(r, bound + 1))).toEqual({
@@ -2388,16 +2821,15 @@ describe('resource artifact validation', () => {
 
     test('keeps a retained violation as a failure on a noisy host and against an unstable control', () => {
       const result = judged('public', (r, whole) => {
-        r.closed.retained = r.matched.retained + LIMITS.closedTransient + 1
-        r.closed.heapUsed = r.closed.retained - r.closed.external
+        r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
         r.c0.rss = r.c1.rss - LIMITS.controlRss - 1
         whole.context.before.load = [4, 1, 1]
       })
 
-      expect(result).toEqual({
+      expect(result).toMatchObject({
         verdict: 'fail',
         problems: [
-          'closed transient data bytes exceed 256 KiB',
+          'data grows across lifecycles above the trend ceiling',
           'host load was high',
           'control RSS is unstable',
         ],
@@ -2663,14 +3095,25 @@ describe('resource artifact validation', () => {
       [
         'a same-count substitution of one registration',
         (r) => {
+          const entries = registryCatalogue()
           const metric = maximumDescriptor(5)
-          r.registry[5] = registryEntry({ ...metric, name: `y${metric.name.slice(1)}` })
+          entries[5] = registryEntry({ ...metric, name: `y${metric.name.slice(1)}` })
+          r.registry = registryFingerprint(entries, UUID)
         },
         'retained registry fingerprint differs from successful public registrations',
       ],
       [
         'a registration charged below its metadata',
-        (r) => (r.registry[0].charge -= 1),
+        (r) => {
+          const entries = registryCatalogue()
+          entries[0] = { ...entries[0], charge: entries[0].charge - 1 }
+          r.registry = registryFingerprint(entries, UUID)
+        },
+        'retained registry fingerprint differs from successful public registrations',
+      ],
+      [
+        'the full registration catalogue instead of its fingerprint',
+        (r) => (r.registry = registryCatalogue()),
         'retained registry fingerprint differs from successful public registrations',
       ],
       [
@@ -2813,6 +3256,30 @@ describe('resource artifact validation', () => {
       expect(checked.ok).toBe(true)
     })
 
+    test('reports the code windows of every readable arm without judging them', () => {
+      writeAll()
+      const grown = record('public', 'producer')
+      grown.readings.closed.gc.checkpoints.at(-1).spaces.code_space += 4000
+      grown.readings.closed.gc.checkpoints.at(-1).spaces.old_space -= 4000
+      write('public', 'producer', grown)
+      fs.writeFileSync(path.join(directory, 'resources-collector-admin.json'), '{')
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+
+      expect(checked.code).toHaveLength(7)
+      expect(checked.code[0]).toEqual({
+        arm: 'public',
+        kind: 'producer',
+        windows: [
+          { name: 'control', readings: 3, sourceGrowth: 0, engineGrowth: 0, engineSlope: 0 },
+          { name: 'enabled', readings: 5, sourceGrowth: 0, engineGrowth: 4000, engineSlope: 1000 },
+        ],
+      })
+      expect(checked.code.some(({ arm, kind }) => arm === 'collector' && kind === 'admin')).toBe(
+        false
+      )
+    })
+
     test('rejects seeded artifacts for every arm and kind, with or without exposed GC', () => {
       for (const available of [true, false]) {
         for (const arm of ARMS)
@@ -2926,6 +3393,137 @@ describe('resource artifact validation', () => {
       ).toMatchObject({
         verdict: 'fail',
         problems: ['unknown schema'],
+      })
+    })
+
+    /** @param {object} point a checkpoint @param {number} bytes data it gains, kept valid */
+    const grow = (point, bytes) => {
+      point.heapUsed += bytes
+      point.retained += bytes
+      balance(point)
+    }
+
+    test('reports every judged arm and each step inside a settled reading, without judging them', () => {
+      writeAll()
+      const noisy = record('public', 'producer')
+      grow(noisy.readings.actives[0].gc.checkpoints[0], -20000)
+      write('public', 'producer', noisy)
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+
+      expect(checked.ok).toBe(true)
+      expect(checked.measures).toHaveLength(8)
+      for (const measured of checked.measures) {
+        expect(measured).not.toHaveProperty('series')
+        expect(measured.median).toEqual(measured.final)
+        expect(measured).toMatchObject({ invalid: 0, rssDelta: expect.any(Number) })
+      }
+      expect(checked.measures[0]).toMatchObject({
+        arm: 'public',
+        kind: 'producer',
+        final: {
+          controlData: expect.any(Number),
+          firstUse: expect.any(Number),
+          closed: expect.any(Number),
+        },
+      })
+      expect(checked.noise.steps).toBe(checked.noise.series)
+      expect(checked.noise).toEqual({
+        series: checked.noise.series,
+        steps: checked.noise.steps,
+        low: 0,
+        high: 20000,
+        over: [
+          {
+            arm: 'public',
+            kind: 'producer',
+            name: 'active 1',
+            step: 20000,
+            parts: { new: 0, old: 20000, largeObject: 0, shared: 0, external: 0 },
+          },
+        ],
+      })
+    })
+
+    test('reports data without new space, the Theil–Sen control slope and the settle rounds, without judging them', () => {
+      writeAll()
+      const moved = record('public', 'producer')
+      const point = moved.readings.c1.gc.checkpoints.at(-1)
+      point.spaces.new_space += 40000
+      point.spaces.old_space -= 40000
+      moved.readings.between[0] = settled(1750, 73 * MIB, 3e6, 7.05e6)
+      write('public', 'producer', moved)
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+      const measured = checked.measures.find((m) => m.arm === 'public' && m.kind === 'producer')
+
+      expect(checked.ok).toBe(true)
+      expect(measured.oldGeneration).toEqual({
+        ...measured.final,
+        controlData: measured.final.controlData - 40000,
+      })
+      expect(measured.controlSlope).toBe(50000)
+      expect(measured.settleRounds).toEqual({ control: 2, other: 2 })
+    })
+
+    test('reports every setup peak above the runtime floor, seeded controls included, without judging it', () => {
+      writeAll()
+      const seeded = record('public', 'consumer')
+      seeded.readings.manifest.seed = { mode: 'tierup' }
+      fs.mkdirSync(path.join(directory, 'controls'))
+      fs.writeFileSync(
+        path.join(directory, 'controls', 'seeded-tierup-consumer.json'),
+        JSON.stringify(seeded)
+      )
+
+      const checked = validateResourceArtifacts(directory, { tree: TREE, node: NODE })
+
+      expect(checked.ok).toBe(true)
+      for (const measured of checked.measures)
+        expect(measured).toMatchObject({
+          setupPeak: 80 * MIB,
+          runtimeFloor: 55 * MIB,
+          setupIncrement: 25 * MIB,
+        })
+      expect(checked.controls).toEqual([
+        expect.objectContaining({
+          file: 'seeded-tierup-consumer.json',
+          setupPeak: 80 * MIB,
+          setupIncrement: 25 * MIB,
+        }),
+      ])
+    })
+  })
+
+  describe('the runtime floor', () => {
+    test('is the largest high water or covered RSS through the release of its control', () => {
+      const floor = runtimeFloor()
+      expect(floorPeak(floor, NODE)).toBe(55 * MIB)
+      floor.readings.marks[2].covered = 56 * MIB
+      expect(floorPeak(floor, NODE)).toBe(56 * MIB)
+    })
+
+    test.each([
+      ['missing', (f) => Object.keys(f).forEach((key) => delete f[key])],
+      ['without readings', (f) => (f.readings = null)],
+      ['that exited with a code', (f) => (f.exit.code = 1)],
+      ['that was killed', (f) => (f.exit.signal = 'SIGKILL')],
+      ['that wrote to stderr', (f) => (f.exit.stderrBytes = 1)],
+      ['on another Node', (f) => (f.readings.manifest.node = 'v24.0.0')],
+      ['without the memory flags', (f) => f.readings.manifest.execArgv.pop()],
+      ['without the peak source', (f) => (f.readings.manifest.peakSource = null)],
+      ['missing a mark', (f) => f.readings.marks.pop()],
+      ['with a mark without high water', (f) => (f.readings.marks[1].vmhwm = null)],
+    ])('reports no floor and no increment for a floor %s, and admits no setup', (_, change) => {
+      const r = record('public')
+      change(r.floor)
+      expect(floorPeak(r.floor, NODE)).toBeNull()
+      const judge = new MemoryArmJudge(r)
+      expect(judge.evaluate()).toEqual({ verdict: 'inconclusive', problems: [NO_FLOOR] })
+      expect(judge.measured).toMatchObject({
+        setupPeak: 80 * MIB,
+        runtimeFloor: null,
+        setupIncrement: null,
       })
     })
   })

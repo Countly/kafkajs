@@ -8,13 +8,16 @@
  * measured warm-up (its readings at the matched position, M0, and after its release) and then
  * measures the enabled client: the 128 maximum descriptors through the public API, the assigned
  * UUID, accepted ordinary pushes with real GZIP and detected ZSTD, a retired native completion
- * with an immediate same-object reopen per codec, and a final public close. Each reopen calls
- * connect, and the final close prints its explicit disconnect receipt, in the public
- * disconnect's own resolution continuation, with the observed order recorded for replay; then,
- * once everything is released, it prints one JSON line with every reading. The run, tree and
- * child identity come from the parent. `RESOURCE_SEED` selects a seeded control, which leaks
- * through a product-reachable root and declares itself in the manifest. It never calls
- * `process.exit`: a handle it leaves behind keeps the process alive, which the parent fails.
+ * with an immediate same-object reopen per codec, and a public close. Each reopen calls connect.
+ * The same client then runs the data trend (`runTrend`): public lifecycles with uncompressed
+ * pushes, one trend point after each close. The trend's last close is the client's final close:
+ * it prints the explicit disconnect receipt, in the public disconnect's own resolution
+ * continuation, with the observed order recorded for replay, so the parent times natural exit from
+ * the client's real last close. Once everything is released, it prints one JSON line with every
+ * reading. The run, tree and child identity come from the parent. `RESOURCE_SEED` selects a seeded
+ * control, which leaks through a product-reachable root and declares itself in the manifest. It
+ * never calls `process.exit`: a handle it leaves behind keeps the process alive, which the parent
+ * fails.
  */
 const path = require('node:path')
 const Module = require('node:module')
@@ -29,11 +32,12 @@ const {
   ProcessMemory,
   SAMPLE_MS,
   hostContext,
+  MEMORY_FLAGS,
 } = require(path.join(ROOT, 'testHelpers', 'processMemory.js'))
 
 // Everything above is a builtin or the builtin-only probe: the startup reading precedes any import
 // of the application.
-const memory = new ProcessMemory()
+const memory = new ProcessMemory({ flags: MEMORY_FLAGS })
 const startup = { ...memory.current(), modules: process.moduleLoadList.length }
 memory.mark('startup')
 
@@ -57,11 +61,12 @@ const {
   descriptor,
   foregroundCatalogue,
   runControl,
+  runTrend,
   until,
   within,
 } = require('./memoryForeground')
 const { ResourceRoles } = require(path.join(ROOT, 'testHelpers', 'resourceProbe.js'))
-const { phaseCatalogue } = require(
+const { phaseCatalogue, registryFingerprint } = require(
   path.join(ROOT, 'scripts', 'e2e', 'telemetry', 'resourceArtifact.js')
 )
 const gzipModule = require('../../../protocol/message/compression/gzip')
@@ -216,9 +221,9 @@ const measure = async (kind) => {
   /**
    * Runs the enabled catalogue once on a fresh client: the descriptors, the open and the UUID, a
    * close and the settled matched reading, every codec with its retired job and immediate reopen,
-   * the held state and the final public close. The warm-up and the measured arm run this same
-   * code; the warm-up marks only its matched position (M0), prints no receipt and returns only
-   * that reading.
+   * the held state and a public close. The warm-up and the measured arm run this same code; the
+   * warm-up marks only its matched position (M0) and returns only that reading, and the measured
+   * arm then runs the trend, whose last close prints the disconnect receipt.
    * @param {boolean} warm whether this is the warm-up pass
    * @returns {Promise<object>} the matched reading for the warm-up, every reading of the arm
    *   otherwise
@@ -333,15 +338,8 @@ const measure = async (kind) => {
         const uuidHeld = await enabled.client.clientInstanceId({ timeout: 0 })
         hooks.epoch += 1
         const disconnect = new BoundaryWitness(() => memory.now())
-        const closing = enabled.close(3000).then(() => {
-          disconnect.resolved()
-          if (warm) return
-          disconnect.call('receipt')
-          const at = disconnect.events[1].at
-          const receipt = { receipt: 'disconnect', kind, uuid, childId: manifest.childId, at }
-          process.stdout.write(`${JSON.stringify(receipt)}\n`)
-        })
-        await within(closing, 'the final public close')
+        const closing = enabled.close(3000).then(() => disconnect.resolved())
+        await within(closing, 'the measured public close')
         await enabled.drain()
         await until(() => journal.live.size === 0, 'the final native completion')
         sampler.stop()
@@ -379,7 +377,31 @@ const measure = async (kind) => {
         const closed = { ...settledClosed, registry: enabled.fingerprint(uuid) }
         memory.mark('enabled:closed')
         const closedResources = roles.read()
-        const registry = enabled.registry.map((entry) => ({ ...entry }))
+        const registry = registryFingerprint(enabled.registry, uuid)
+        // Uncompressed pushes from here on: the trend runs no native job, so the journal stays the
+        // measured pass's own.
+        enabled.codecs = [0]
+        const final = new BoundaryWitness(() => memory.now())
+        const trend = await runTrend({
+          memory,
+          roles,
+          cycle: async (last) => {
+            await enabled.open()
+            if (!last) await enabled.close(0)
+            else {
+              const closing = enabled.close(0).then(() => {
+                final.resolved()
+                final.call('receipt')
+                const at = final.events[1].at
+                const receipt = { receipt: 'disconnect', kind, uuid, childId: manifest.childId, at }
+                process.stdout.write(`${JSON.stringify(receipt)}\n`)
+              })
+              await within(closing, 'the final public close')
+            }
+            await enabled.drain()
+          },
+          beforeRead: seed ? () => seed.beforeRead() : null,
+        })
         enabled.release()
         live.splice(live.indexOf(enabled), 1)
         return {
@@ -395,8 +417,9 @@ const measure = async (kind) => {
           pushes,
           decoded,
           reopens,
-          disconnect: disconnect.summary(),
+          disconnect: final.summary(),
           registry,
+          trend,
           samples: sampler.summary(),
           native: journal.summary(),
           seed: seed?.summary() ?? null,
@@ -419,6 +442,7 @@ const measure = async (kind) => {
   try {
     const control = await runControlObserved()
     contexts.boundary = hostContext()
+    ProductSeed.prepare(process.env.RESOURCE_SEED)
 
     if (witnesses)
       witnesses.exclude(
@@ -456,6 +480,7 @@ const measure = async (kind) => {
       startup,
       loaded,
       c0: control.c0,
+      between: control.between,
       c1: control.c1,
       released: control.released,
       control: control.facts,
@@ -470,6 +495,9 @@ const measure = async (kind) => {
       reopens: arm.reopens,
       disconnect: arm.disconnect,
       registry: arm.registry,
+      // Only the judged arm prints the trend: a diagnostic child does not judge it, and the
+      // trend's ~8 KB would crowd the shared 64 KiB output bound.
+      ...(witnesses || activeCensus ? {} : { trend: arm.trend }),
       uuid: arm.uuid,
       uuidHeld: arm.uuidHeld,
       ...(activeCensus ? { activeCensus: arm.censusCoverage } : {}),

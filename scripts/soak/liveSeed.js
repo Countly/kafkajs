@@ -3,7 +3,7 @@
 /**
  * The seeded control of the live telemetry churn. Each worker retains one fresh, touched buffer for
  * every scheduled sample, through the product's own `Kafka` class, at twice the slope limit. The
- * diagnostic control reports real growth through its shadow data slope.
+ * diagnostic control reports real growth through its shadow raw (heap plus external) slope.
  * A seeded run is never acceptance evidence: its records live only under `controls/` and the churn
  * archive verifier refuses any row that carries a seed.
  */
@@ -12,8 +12,8 @@ const fs = require('node:fs')
 const path = require('node:path')
 
 /**
- * The control's switch, mode and rate, and how far the shadow data slope may fall short of it.
- * `toleranceFraction` is of the seeded rate: a quarter, so the data slope must reach 96 KiB/min of
+ * The control's switch, mode and rate, and how far the shadow raw slope may fall short of it.
+ * `toleranceFraction` is of the seeded rate: a quarter, so the raw slope must reach 96 KiB/min of
  * the 128 KiB/min seeded, beside natural drift. `allowed` is every violation a seeded run may
  * report; the five-minute verdict has no growth check that the seed may violate.
  */
@@ -131,7 +131,7 @@ const factsOf = (worker) => ({
 })
 
 /**
- * Checks the optional five-minute seed diagnostic: data slope, exact seed storage, unexplained
+ * Checks the optional five-minute seed diagnostic: raw slope, exact seed storage, unexplained
  * resource failures and natural exit. Slope and endpoint acceptance belong to the long lane.
  * @param {object[]} workers the facts of every worker, from `factsOf`, in kind order
  * @param {{slopeBytesPerMinute: number, sampleMs: number, exitMs: number}} limits the `TELEMETRY` limits
@@ -163,8 +163,8 @@ const judgeSeededRun = (workers, limits) => {
       `${kind}: a complete shadow report`
     )
     assert(
-      shadow.data?.slopeBytesPerMinute >= rate * (1 - LIVE_SEED.toleranceFraction),
-      `${kind}: shadow data slope ${shadow.data?.slopeBytesPerMinute} is below the seeded rate ${rate} less ${LIVE_SEED.toleranceFraction * 100}%`
+      shadow.raw?.slopeBytesPerMinute >= rate * (1 - LIVE_SEED.toleranceFraction),
+      `${kind}: shadow raw slope ${shadow.raw?.slopeBytesPerMinute} is below the seeded rate ${rate} less ${LIVE_SEED.toleranceFraction * 100}%`
     )
     assert(
       exit?.event === 'close' &&

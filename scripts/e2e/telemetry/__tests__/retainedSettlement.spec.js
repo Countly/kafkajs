@@ -43,6 +43,7 @@ const run = async (
       }
     },
     usage: () => ({ rss: 10000, heapUsed: heap, external: 50, arrayBuffers: 20 }),
+    spaces: () => [{ space_name: 'old_space', space_used_size: heap }],
   }
   const memory =
     Meter === ProcessMemory ? new Meter(sources) : new Meter(log, dir, 'scalar', sources)
@@ -84,7 +85,7 @@ test('records ordered post-GC and settlement-turn scalars with phase and native 
   }
   expect(validateSettlements(events, [reading])).toEqual([])
   expect(settlementReport(events).pairs.map((pair) => pair.postGcToReading.retained)).toEqual([
-    2048, 2048,
+    0, 0,
   ])
 })
 
@@ -102,10 +103,12 @@ test('adds no collections, settlement turns, waits or timer resources to the rea
     'turn',
     'turn',
     'gc',
+    'gc',
     'sleep:100',
     'gc',
     'turn',
     'turn',
+    'gc',
   ])
   expect(interval).not.toHaveBeenCalled()
   expect(timeout).not.toHaveBeenCalled()
@@ -168,6 +171,7 @@ test('invokes scalar hooks immediately after the second GC and around only the o
     sleep: async (ms) => order.push(`sleep:${ms}`),
     settleTurn: async () => order.push('turn'),
     usage: () => ({ rss: 100, heapUsed: 10, external: 7, arrayBuffers: 3 }),
+    spaces: () => [{ space_name: 'old_space', space_used_size: 10 }],
   })
   try {
     await memory.settled((_round, stage) => order.push(stage))
@@ -184,6 +188,7 @@ test('invokes scalar hooks immediately after the second GC and around only the o
           'before-turn-2',
           'turn',
           'after-turn-2',
+          'gc',
         ])
         .flat()
     )

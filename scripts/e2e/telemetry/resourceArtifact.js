@@ -16,16 +16,37 @@
  * P       = max over marks of max(high water, current RSS covered by the mark), every recorded
  *           current reading (native submission and settlement included) and the sampled peak
  * Epeak   = the same maximum over the external bytes
- * data(x) = heapUsed + external - (V8 bytecode + compiled code), at the final settle checkpoint
+ * data(x) = used bytes of V8's object spaces + external, at the final settle checkpoint
  * RSS     delta P - B <= 64 MiB,  P <= 160 MiB,  external delta Epeak - Eref <= 64 MiB
- * control C1 and C0 settled readings within 2 MiB RSS and 256 KiB data; setup peak <= 96 MiB
- * closed  data(closed) - data(M) <= 256 KiB; below -256 KiB is recorded as a fact
+ * control C1 and C0 settled readings within 2 MiB RSS; setup peak - runtime floor <= the
+ *         SETUP_INCREMENT of the Node
  * warm-up one full throwaway pass of the same kind and arm runs before M; M0 is its reading at the
  *         M position, and data(M) - data(M0) <= 1 MiB
+ * trend   after the measured pass, 40 more lifecycles of the same client (or collector), one point
+ *         after each: the median data of 3 stable reads, each in the same tick as a full
+ *         collection; the Theil–Sen slope of the points <= LIMITS.trendSlope bytes per lifecycle
+ * source  bytecode + external script source never rises more than 1 KiB above the control's first
+ *         lifecycle (C0, the readings between, C1), the warm-up's end (end, M, actives, closed) or
+ *         the first trend point
+ * code    engine spaces (code, trusted, read-only) grow at most 2 MiB over the control, the pass
+ *         or the trend
  * ```
  *
- * Only the control, closed and first-use gates use `data`; the RSS, external, peak and active
- * retained gates read the raw bytes. A record that declares a seed is a control, never acceptance.
+ * Every checkpoint and trend read carries the used size of every heap space. A space the shared
+ * table does not classify, or spaces whose sum lies outside the `heapUsed` read before and after
+ * them, make the record fail: there is no fallback formula. Only the first-use and trend gates use
+ * `data`; the RSS, external, peak and active retained gates read the raw bytes. The two-point
+ * control and closed data figures are reported, never judged. A record that declares a seed is a
+ * control, never acceptance.
+ *
+ * Every child runs with exactly `MEMORY_FLAGS`. Each checkpoint is read in the same tick as a full
+ * collection, so garbage the settlement turns allocated is not data. The runtime floor is a
+ * `MEMORY_FLAGS` child of the same job that loads no package, recorded with every arm. The summary
+ * also reports, never judges, each arm's peaks, its setup peak, floor and increment, data
+ * quantities and times, its data quantities without new
+ * space, the Theil–Sen data slope per control lifecycle, its trend, settle rounds, the data steps
+ * inside settled readings split by heap space, and every seeded control's verdict and trend
+ * (`controls/`).
  *
  * Usage: node scripts/e2e/telemetry/resourceArtifact.js <directory> --tree <hash> --node <version>
  */
@@ -38,27 +59,144 @@ const {
   MEMORY_FLAGS,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
+  TREND,
   collectionsSettled,
   dataBytes,
+  checkpointData,
+  sourceBytes,
   peakReadingDecreases,
 } = require('../../../testHelpers/processMemory')
+const { splitCheckpoint, sumRows, unpackRead } = require('../../../testHelpers/heapSpaces')
+const { median, theilSen } = require('../../../testHelpers/robustTrend')
 
-/** The version of the recorded shape; an older artifact is not evidence for the current gate. */
-const SCHEMA = 6
+/**
+ * The version of the recorded shape; an older artifact is not evidence for the current gate.
+ * Version 10: the data gate is the trend of `TREND.lifecycles` lifecycles after the measured pass,
+ * and the public arm records its registry as a fingerprint.
+ */
+const SCHEMA = 10
+
+/** The largest data step between two collection checkpoints of one settled reading the report
+ * expects, in bytes; a larger step is listed, never judged. */
+const NOISE_STEP_BYTES = 16384
+
+/** The parts the report splits data into, by heap space; `external` is the fifth part. */
+const DATA_PARTS = Object.freeze({
+  new: ['new_space', 'new_large_object_space'],
+  old: ['old_space'],
+  largeObject: ['large_object_space'],
+  shared: ['shared_space', 'shared_large_object_space'],
+})
+
+/**
+ * @param {{spaces: Record<string, number>, external: number}} point one valid checkpoint
+ * @returns {{new: number, old: number, largeObject: number, shared: number, external: number}}
+ *   its data by part; the parts sum to `checkpointData(point)`
+ */
+const dataParts = (point) => ({
+  ...Object.fromEntries(
+    Object.entries(DATA_PARTS).map(([part, names]) => [
+      part,
+      names.reduce((sum, name) => sum + (point.spaces[name] ?? 0), 0),
+    ])
+  ),
+  external: point.external,
+})
+
+/** @param {object} point one valid checkpoint @returns {number} its data without new space */
+const oldGenerationData = (point) => checkpointData(point) - dataParts(point).new
+
+/**
+ * @param {number[]} values readings at equal steps, at least two
+ * @returns {number} their Theil–Sen slope per step
+ */
+const stepSlope = (values) => theilSen(values.map((value, step) => [step, value]))
+
+/**
+ * Decodes a recorded trend into checkpoint-shaped reads, so the shared split and data functions
+ * read them exactly as they read a settled checkpoint. A read whose external bytes are not a
+ * count carries that as its problem.
+ * @param {{names: string[], points: Array<{reads: number[][], bytecode: number, scripts: number,
+ *   problem?: string}>}} trend what `runTrend` recorded, its reads delta-encoded across the series
+ * @returns {Array<object[]>} per point its reads, each with `spaces`, `heapUsed`, `heapUsedAfter`,
+ *   `external`, `heapRead.problem` and the point's `engine` bytecode and script source
+ */
+const trendReads = ({ names, points }) => {
+  const rows = sumRows(points.flatMap((point) => point.reads))
+  return points.map((point, p) =>
+    rows.slice(p * TREND.reads, (p + 1) * TREND.reads).map((row) => {
+      const read = unpackRead(names, row)
+      const problem =
+        point.problem ?? (count(read.external) ? null : 'external memory is not a count')
+      return {
+        ...read,
+        heapRead: { problem },
+        engine: { bytecode: point.bytecode, scripts: point.scripts },
+      }
+    })
+  )
+}
+
+/**
+ * @param {Array<object[]>} reads what `trendReads` returned, every read valid
+ * @returns {{medians: number[], slope: number}} the median data of each point and their Theil–Sen
+ *   slope in bytes per lifecycle
+ */
+const trendSlope = (reads) => {
+  const medians = reads.map((point) => median(point.map(checkpointData)))
+  return { medians, slope: stepSlope(medians) }
+}
 
 const KINDS = Object.freeze(['producer', 'consumer', 'admin', 'shareConsumer'])
 const ARMS = Object.freeze(['public', 'collector'])
+
+/**
+ * The setup admission allowance by Node major, in bytes: the setup peak through the control's
+ * release (`peaks().setupPeak`) may exceed the job's runtime floor (`floorPeak`) by at most this.
+ * The floor moves with the runtime (Node patch, snapshot, allocator, runner image), so the
+ * increment is what the package and the control add.
+ *
+ * Measured on 30 GitHub resource jobs per Node (2026-12-12; Node 22.23.5, 24.22.3, 26.13.1), every
+ * arm the bound judges (240 unseeded and 960 seeded per Node). Largest increment: 36,777,984 /
+ * 44,695,552 / 46,219,264 B. Entry = largest + 5 MiB, rounded up to a whole MiB. 5 MiB is twice the
+ * widest increment range of one kind on any Node (2,306,048 B, Node 26 consumer), rounded up. The
+ * largest increment differs by about 9 MB between Node 22 and Node 24/26, so the allowance is per
+ * Node. A Node without an entry is inconclusive until it is measured the same way. Measure again
+ * after a Node minor or V8 change, or when a job lands within 1 MiB of its entry.
+ */
+const SETUP_INCREMENT = Object.freeze({ 22: 42991616, 24: 50331648, 26: 52428800 })
+
+/**
+ * @param {string|undefined} node a Node version such as `v26.15.0`
+ * @returns {{major: string|null, bytes: number|null}} its major and setup increment allowance,
+ *   null when the version is not readable or the major has no entry in `SETUP_INCREMENT`
+ */
+const setupAllowance = (node) => {
+  const major = /^v(\d+)\./.exec(node ?? '')?.[1] ?? null
+  return {
+    major,
+    bytes: Object.hasOwn(SETUP_INCREMENT, major ?? '') ? SETUP_INCREMENT[major] : null,
+  }
+}
 
 /** The acceptance values of one single-client memory arm, in bytes and milliseconds. */
 const LIMITS = Object.freeze({
   rssDelta: 67108864,
   externalDelta: 67108864,
-  setupPeak: 100663296,
   absolutePeak: 167772160,
   controlRss: 2097152,
+  /** Two-point control drift the retained-ownership diagnostic reports against; never a gate. */
   controlRetained: 262144,
   retained: 8388608,
+  /** Two-point closed growth the retained-ownership diagnostic reports against; never a gate. */
   closedTransient: 262144,
+  /**
+   * The data trend ceiling, in bytes per lifecycle (`MemoryArmJudge#trend`). Unseeded slopes
+   * stayed within 1.8 KB on Node 22 and 0.9 KB on Node 24 and 26, so this is at least three times
+   * the largest. The smallest seeded data slope (fresh source compiled at every close) is 14.9 KB,
+   * more than twice this; every deliberate data leak is 131 KB or more.
+   */
+  trendSlope: 7168,
   firstUse: 1048576,
   closeAfterMarkMs: 10000,
   outputBytes: 65536,
@@ -68,6 +206,15 @@ const LIMITS = Object.freeze({
   gcPauseMs: 100,
   minCollections: 2,
   acceptedPushes: 3,
+  sourceGrowth: 1024,
+  /**
+   * Compiled-code growth cap of one window (control, pass or trend). Over 42 GitHub resource jobs
+   * per Node, the largest unseeded control or pass windows were 105,264 B on Node 22, 934,752 B
+   * on Node 24 and 937,984 B on Node 26 (each a control), and the largest trend windows 191,112 /
+   * 372,400 / 322,696 B. 2 MiB is about 2.2 times the largest, tier-up headroom that still trips
+   * when compiled code keeps growing.
+   */
+  engineWindow: 2097152,
 })
 
 /** What a host may look like at the start of a run before its numbers stop meaning anything. */
@@ -341,19 +488,20 @@ const phaseCatalogue = (arm, zstdSupported) => {
  * @param {string} kind public client kind
  * @param {number} lifecycles how many times the client is opened and works
  * @returns {{lifecycles:number, opsPerLifecycle:number, recordBytes:number,
- *   ops:Array<{lifecycle:number, op:string, bytes:number, ok:boolean}>}} the fixed foreground
- *   catalogue, with the outcome every operation must have
+ *   ops:{op:string, lifecycles:number, count:number, bytes:number}}} the fixed foreground
+ *   catalogue, with the counts every client must report once it has run (each operation must
+ *   succeed for it to be counted)
  */
 const foregroundCatalogue = (kind, lifecycles) => ({
   lifecycles,
   opsPerLifecycle: OPS_PER_LIFECYCLE,
   recordBytes: RECORD_BYTES,
-  ops: Array.from({ length: lifecycles * OPS_PER_LIFECYCLE }, (_, index) => ({
-    lifecycle: Math.floor(index / OPS_PER_LIFECYCLE),
+  ops: {
     op: OPERATION[kind],
-    bytes: RECORD_BYTES,
-    ok: true,
-  })),
+    lifecycles,
+    count: lifecycles * OPS_PER_LIFECYCLE,
+    bytes: lifecycles * OPS_PER_LIFECYCLE * RECORD_BYTES,
+  },
 })
 
 /**
@@ -384,6 +532,259 @@ const noiseOf = (context) => {
   return noisy
 }
 
+/**
+ * @param {object} readings an arm's structurally valid readings
+ * @param {'public'|'collector'} arm which arm
+ * @returns {Array<{name: string, points: object[]}>} the final checkpoints of the control (C0,
+ *   one per lifecycle in between, C1) and of the measured pass from the warm-up's end (end, M,
+ *   actives, closed), each series in order
+ */
+const codeWindows = (readings, arm) => {
+  const last = (reading) => reading.gc.checkpoints.at(-1)
+  const { c0, between, c1, warmup, matched, actives, closed } = readings
+  return [
+    { name: 'control', points: [c0, ...between, c1].map(last) },
+    {
+      name: arm === 'public' ? 'enabled' : 'collector',
+      points: [warmup.end, matched, ...actives, closed].map(last),
+    },
+  ]
+}
+
+/**
+ * @param {object[]} points settled checkpoints in order, the first being the baseline
+ * @returns {{readings: number, sourceGrowth: number, engineGrowth: number, engineSlope: number}}
+ *   the largest rise of bytecode plus external script source above the baseline (only increases
+ *   count), the engine-space growth from first to last, and that growth per step, which in the
+ *   control is one lifecycle
+ */
+const codeWindow = (points) => {
+  const engine = (point) => splitCheckpoint(point).engine
+  const base = sourceBytes(points[0])
+  const engineGrowth = engine(points.at(-1)) - engine(points[0])
+  return {
+    readings: points.length,
+    sourceGrowth: Math.max(0, ...points.map((point) => sourceBytes(point) - base)),
+    engineGrowth,
+    engineSlope: engineGrowth / (points.length - 1),
+  }
+}
+
+/**
+ * @param {object} record one recorded arm
+ * @returns {Array<object>|null} its code windows for the report, or null when its readings do not
+ *   carry valid ones; never a verdict
+ */
+const codeReport = (record) => {
+  try {
+    const windows = codeWindows(record.readings, record.arm)
+    if (windows.some(({ points }) => points.some((p) => splitCheckpoint(p).problem))) return null
+    return windows.map(({ name, points }) => ({ name, ...codeWindow(points) }))
+  } catch {
+    return null
+  }
+}
+
+/** The marks a runtime floor child (`runtimeFloorChild.js`) records, in order. */
+const FLOOR_PHASES = Object.freeze([
+  'startup',
+  'loaded',
+  'control:c0',
+  'control:c1',
+  'control:released',
+])
+
+/**
+ * Recomputes the setup peak of the job's runtime floor: a child with exactly `MEMORY_FLAGS` on the
+ * arm's Node that loads no package and takes the control's settled readings.
+ * @param {{exit?: object, readings?: object|null}|undefined} floor the floor the record carries
+ * @param {string|undefined} node the Node version the arm's child declared
+ * @returns {number|null} its largest high water or covered RSS through `control:released`, or
+ *   null when the floor is missing, did not exit cleanly, ran another Node, flags or peak source,
+ *   or lacks a mark
+ */
+const floorPeak = (floor, node) => {
+  const { exit, readings } = floor ?? {}
+  const manifest = readings?.manifest
+  const marks = readings?.marks
+  if (exit?.code !== 0 || exit.signal !== null || exit.stderrBytes !== 0) return null
+  if (
+    typeof node !== 'string' ||
+    manifest?.node !== node ||
+    !same(manifest.execArgv, MEMORY_FLAGS) ||
+    !same(manifest.peakSource, PEAK_SOURCE) ||
+    !Array.isArray(marks) ||
+    !same(
+      marks.map((mark) => mark?.phase),
+      FLOOR_PHASES
+    ) ||
+    !marks.every((mark) => count(mark.vmhwm) && count(mark.covered))
+  )
+    return null
+  return Math.max(...marks.map((mark) => Math.max(mark.vmhwm, mark.covered)))
+}
+
+/**
+ * @param {object} r one arm's readings
+ * @returns {Array<[string, object]>} every settled reading with its name, in catalogue order
+ */
+const settledOf = (r) => [
+  ['c0', r.c0],
+  ...(Array.isArray(r.between) ? r.between : []).map((reading, i) => [
+    `control lifecycle ${i + 2}`,
+    reading,
+  ]),
+  ['c1', r.c1],
+  ['released', r.released],
+  ['warm-up matched', r.warmup.m0],
+  ['warm-up closed', r.warmup.end],
+  ['matched', r.matched],
+  ...(Array.isArray(r.actives) ? r.actives.map((a, i) => [`active ${i + 1}`, a]) : []),
+  ['closed', r.closed],
+]
+
+/** @param {() => *} fn a report computation @returns {*} its result, or null when it throws */
+const attempt = (fn) => {
+  try {
+    return fn()
+  } catch {
+    return null
+  }
+}
+
+/**
+ * @param {object} trend a recorded trend whose reads are all valid
+ * @returns {{slope: number, medians: number[], spread: number, engineGrowth: number,
+ *   sourceGrowth: number}} report-only: the slope and point medians, the widest gap between the
+ *   reads of one point, and the code window over the points' first reads
+ * @throws {Error} when a read is invalid
+ */
+const trendReport = (trend) => {
+  const reads = trendReads(trend)
+  const { medians, slope } = trendSlope(reads)
+  const { engineGrowth, sourceGrowth } = codeWindow(reads.map((point) => point[0]))
+  const spread = Math.max(
+    ...reads.map((point) => {
+      const data = point.map(checkpointData)
+      return Math.max(...data) - Math.min(...data)
+    })
+  )
+  return { slope, medians, spread, engineGrowth, sourceGrowth }
+}
+
+/**
+ * Report-only numbers of one arm, so runs and engine modes can be compared; never a verdict.
+ * Checkpoints whose spaces are invalid are counted and left out of the medians and steps.
+ * @param {object} r the arm's readings @param {object|null} peaks what `peaks` returned
+ * @param {object} exit the child's exit facts
+ * @param {number|null} floor the job's runtime floor (`floorPeak`), null when unusable
+ * @returns {object|null} the peak, the gated peak differences, the setup peak with the runtime
+ *   floor and the setup increment above it (null without a usable floor), the data gate quantities (final
+ *   checkpoint, null when one is invalid, and median over each settled reading's valid
+ *   checkpoints; two-point figures, never judged), the same quantities without new space
+ *   (`oldGeneration`), the Theil–Sen data slope per control lifecycle, the trend (`trendReport`,
+ *   null when a read is invalid), the invalid checkpoint count, the run and settle times, the
+ *   most settle rounds of a control and of any other reading, and per settled reading its rounds
+ *   and the data steps between consecutive valid checkpoints with each step split by part
+ *   (`dataParts`); null when unreadable
+ */
+const armMeasures = (r, peaks, exit, floor) => {
+  try {
+    const settled = settledOf(r)
+    const validPoints = (reading) =>
+      reading.gc.checkpoints.filter((point) => !splitCheckpoint(point).problem)
+    const valid = (reading) => validPoints(reading).map(checkpointData)
+    const data = (reading) => {
+      const points = valid(reading)
+      if (!points.length) throw new Error('no valid checkpoint')
+      return median(points)
+    }
+    const finalPoint = (reading) => {
+      const point = reading.gc.checkpoints.at(-1)
+      if (splitCheckpoint(point).problem) throw new Error('invalid final checkpoint')
+      return point
+    }
+    const gates = (of) => ({
+      controlData: of(r.c1) - of(r.c0),
+      firstUse: of(r.matched) - of(r.warmup.m0),
+      closed: of(r.closed) - of(r.matched),
+    })
+    const control = [r.c0, ...(Array.isArray(r.between) ? r.between : []), r.c1]
+    const rounds = (readings) => Math.max(...readings.map((x) => x.gc.checkpoints.length))
+    return {
+      peak: peaks?.P ?? null,
+      rssDelta: peaks ? peaks.P - peaks.B : null,
+      externalDelta: peaks ? peaks.Epeak - peaks.Eref : null,
+      setupPeak: peaks?.setupPeak ?? null,
+      runtimeFloor: floor,
+      setupIncrement: peaks && floor !== null ? peaks.setupPeak - floor : null,
+      controlRss: r.c1.rss - r.c0.rss,
+      final: attempt(() => gates(dataBytes)),
+      median: gates(data),
+      oldGeneration: attempt(() => gates((x) => oldGenerationData(finalPoint(x)))),
+      controlSlope: attempt(() => stepSlope(control.map(dataBytes))),
+      trend: attempt(() => trendReport(r.trend)),
+      invalid: settled.reduce((n, [, x]) => n + x.gc.checkpoints.length - valid(x).length, 0),
+      durationMs: r.marks.at(-1).at - r.marks[0].at,
+      closedAfterMarkMs: exit?.closedAfterMarkMs ?? null,
+      settleMs: Math.max(...settled.map(([, x]) => x.gc.completedAt - x.gc.admittedAt)),
+      settleRounds: {
+        control: rounds(control),
+        other: rounds(settled.map(([, x]) => x).filter((x) => !control.includes(x))),
+      },
+      series: settled.map(([name, reading]) => {
+        const points = validPoints(reading)
+        const parts = points.map(dataParts)
+        return {
+          name,
+          rounds: reading.gc.checkpoints.length,
+          steps: points
+            .slice(1)
+            .map((point, i) => checkpointData(point) - checkpointData(points[i])),
+          parts: parts
+            .slice(1)
+            .map((part, i) =>
+              Object.fromEntries(
+                Object.entries(part).map(([key, bytes]) => [key, bytes - parts[i][key]])
+              )
+            ),
+        }
+      }),
+    }
+  } catch {
+    return null
+  }
+}
+
+/**
+ * Summarises the data noise of a run's gated arms: every step between consecutive collection
+ * checkpoints of one settled reading, where nothing but the reading itself runs.
+ * @param {Array<{arm:string, kind:string, measured:object|null}>} arms judged gated arms
+ * @returns {{series:number, steps:number, low:number|null, high:number|null, over:object[]}}
+ *   settled readings with at least one step, their steps, the step band and every step larger
+ *   than `NOISE_STEP_BYTES` in size with its split by part
+ */
+const dataNoise = (arms) => {
+  const steps = []
+  const over = []
+  let series = 0
+  for (const { arm, kind, measured } of arms)
+    for (const { name, steps: own, parts } of measured?.series ?? []) {
+      if (own.length) series += 1
+      own.forEach((step, i) => {
+        steps.push(step)
+        if (Math.abs(step) > NOISE_STEP_BYTES) over.push({ arm, kind, name, step, parts: parts[i] })
+      })
+    }
+  return {
+    series,
+    steps: steps.length,
+    low: steps.length ? Math.min(...steps) : null,
+    high: steps.length ? Math.max(...steps) : null,
+    over,
+  }
+}
+
 /** Judges one recorded memory arm by recomputing every fact, difference and ceiling from it. */
 class MemoryArmJudge {
   /**
@@ -397,6 +798,8 @@ class MemoryArmJudge {
     this.failures = []
     this.inconclusive = []
     this.facts = {}
+    /** @type {object|null} report-only numbers (`armMeasures`), once the readings were judged */
+    this.measured = null
   }
 
   /** @param {string} problem a broken fact or an observed violation @returns {void} */
@@ -487,8 +890,12 @@ class MemoryArmJudge {
     if (!this.structure()) return
     this.imports()
     const peaks = this.peaks()
-    const admitted = this.control(peaks)
+    const floor = floorPeak(this.record.floor, manifest?.node)
+    const admitted = this.control(peaks, floor)
     this.limits(peaks, admitted)
+    this.trend()
+    this.measured = armMeasures(this.readings, peaks, this.record.exit, floor)
+    this.code()
     this.native()
     if (this.record.arm === 'public') this.publicFacts()
     else this.collectorFacts()
@@ -527,13 +934,15 @@ class MemoryArmJudge {
    * Replays every collection pair and convergence, without trusting a declared settled flag.
    * @param {string} name checkpoint name @param {object} reading the final reading and GC journal
    * @returns {void} records incomplete facts or unconverged collections; only active readings may
-   *   remain unconverged without making the measurement inconclusive. Only c0/c1 may use twelve
-   *   pairs; all other readings retain the six-pair budget and the same 16 KiB convergence rule.
+   *   remain unconverged without making the measurement inconclusive. Control readings (c0, the
+   *   lifecycles between, c1) may use twelve pairs; all other readings retain the six-pair budget
+   *   and the same 16 KiB convergence rule.
    */
   collectionHistory(name, reading) {
     const gc = reading.gc
     const points = gc?.checkpoints
-    const rounds = ['c0', 'c1'].includes(name) ? CONTROL_SETTLE_ROUNDS : SETTLE.rounds
+    const control = name === 'c0' || name === 'c1' || /^control lifecycle \d+$/.test(name)
+    const rounds = control ? CONTROL_SETTLE_ROUNDS : SETTLE.rounds
     if (!Array.isArray(points) || points.length < 2 || points.length > rounds) {
       this.fail(`${name} collection checkpoints are incomplete`)
       return
@@ -548,9 +957,12 @@ class MemoryArmJudge {
         point.at - point.admittedAt < LIMITS.gcPauseMs ||
         !count(point.observed) ||
         !count(point.engine?.bytecode) ||
-        !count(point.engine?.code)
+        !count(point.engine?.code) ||
+        !count(point.engine?.scripts)
       )
         this.fail(`${name} collection checkpoint facts are incomplete`)
+      const { problem } = splitCheckpoint(point)
+      if (problem) this.fail(`${name} is an invalid memory reading: ${problem}`)
       if (point.observed < LIMITS.minCollections) this.wait(`${name} collections were not observed`)
       if (index > 0 && index < points.length - 1 && collectionsSettled(points[index - 1], point))
         this.fail(`${name} collection continued after convergence`)
@@ -614,16 +1026,9 @@ class MemoryArmJudge {
       ['loaded', r.loaded],
     ])
       this.checkReading(name, reading, false)
-    const settled = [
-      ['c0', r.c0],
-      ['c1', r.c1],
-      ['released', r.released],
-      ['warm-up matched', r.warmup.m0],
-      ['warm-up closed', r.warmup.end],
-      ['matched', r.matched],
-      ...(Array.isArray(r.actives) ? r.actives.map((a, i) => [`active ${i + 1}`, a]) : []),
-      ['closed', r.closed],
-    ]
+    if (!Array.isArray(r.between) || r.between.length !== manifest.foreground?.lifecycles - 2)
+      this.fail('control readings are not one per lifecycle')
+    const settled = settledOf(r)
     if (!Array.isArray(r.actives) || r.actives.length !== codecCount + 1)
       this.fail('active readings are not one per codec and one held')
     for (const [name, reading] of settled) this.checkReading(name, reading, true)
@@ -698,6 +1103,7 @@ class MemoryArmJudge {
       : []
     const checkpoints = [
       r.c0,
+      ...r.between,
       r.c1,
       r.released,
       r.warmup.m0,
@@ -711,6 +1117,7 @@ class MemoryArmJudge {
       r.startup,
       r.loaded,
       r.c0,
+      ...r.between,
       r.c1,
       r.released,
       r.warmup.m0,
@@ -787,9 +1194,10 @@ class MemoryArmJudge {
   /**
    * Judges the control's facts, release and admission, and that no reading is understated.
    * @param {object|null} peaks what `peaks` returned
+   * @param {number|null} floor the job's runtime floor (`floorPeak`), null when unusable
    * @returns {boolean} whether the control is admitted, so the incremental gates can decide
    */
-  control(peaks) {
+  control(peaks, floor) {
     const r = this.readings
     const { manifest, control, resources } = r
     const arm = this.record.arm
@@ -820,6 +1228,7 @@ class MemoryArmJudge {
       ['startup', r.startup],
       ['loaded', r.loaded],
       ['control:c0', r.c0],
+      ...r.between.map((reading) => ['control:c1', reading]),
       ['control:c1', r.c1],
       ['control:released', r.released],
       ['warmup:matched', r.warmup.m0],
@@ -852,12 +1261,17 @@ class MemoryArmJudge {
       this.wait('control RSS is unstable')
       admitted = false
     }
-    if (Math.abs(dataBytes(r.c1) - dataBytes(r.c0)) > LIMITS.controlRetained) {
-      this.wait('control data bytes are unstable')
+    const allowance = setupAllowance(manifest.node)
+    if (allowance.bytes === null) {
+      this.wait(`no setup admission allowance for Node ${allowance.major ?? manifest.node}`)
       admitted = false
-    }
-    if (peaks.setupPeak > LIMITS.setupPeak) {
-      this.wait('setup exceeds the 96 MiB admission allowance')
+    } else if (floor === null) {
+      this.wait('runtime floor is missing or unusable')
+      admitted = false
+    } else if (peaks.setupPeak - floor > allowance.bytes) {
+      this.wait(
+        `setup exceeds the runtime floor by more than the ${allowance.bytes / 1048576} MiB admission allowance of Node ${allowance.major}`
+      )
       admitted = false
     }
     return admitted
@@ -865,9 +1279,8 @@ class MemoryArmJudge {
 
   /**
    * Judges the incremental RSS and external gates against the admitted control, the absolute
-   * backstop, the active retained gate on raw bytes, and the first-use and closed transient gates
-   * on data bytes (heap plus external without V8 code) against the matched baseline. Closed data
-   * below the matched baseline by more than the transient ceiling is recorded without blocking a pass.
+   * backstop, the active retained gate on raw bytes, and the first-use gate on data bytes (object
+   * spaces plus external) from M0 to M. Retention after M is the trend's to judge (`trend`).
    * @param {object|null} peaks what `peaks` returned @param {boolean} admitted the control verdict
    * @returns {void}
    */
@@ -887,14 +1300,76 @@ class MemoryArmJudge {
         this.fail('active retained bytes exceed the matched baseline by more than 8 MiB')
     if (dataBytes(r.matched) - dataBytes(r.warmup.m0) > LIMITS.firstUse)
       this.fail('warm-up first-use data bytes exceed 1 MiB')
-    const closed = dataBytes(r.closed) - dataBytes(r.matched)
-    if (closed > LIMITS.closedTransient) this.fail('closed transient data bytes exceed 256 KiB')
-    else if (closed < -LIMITS.closedTransient)
-      this.facts.closedDataDecrease = {
-        matched: dataBytes(r.matched),
-        closed: dataBytes(r.closed),
-        delta: closed,
-      }
+  }
+
+  /**
+   * Judges retention after the measured pass as a trend: each point's data is the median of its
+   * stable reads, and the Theil–Sen slope of the points, in bytes per lifecycle, may not exceed
+   * `LIMITS.trendSlope`. Bytecode and external script source may not rise more than
+   * `LIMITS.sourceGrowth` above the first point, and engine spaces not more than
+   * `LIMITS.engineWindow`. A missing, short, unordered or invalid trend fails; there is no
+   * fallback to a two-point figure.
+   * @returns {void} records `trend` facts when the slope or a code guard fails
+   */
+  trend() {
+    const { trend, closed } = this.readings
+    const width = 3 + (Array.isArray(trend?.names) ? trend.names.length : 0)
+    if (
+      !Array.isArray(trend?.names) ||
+      !trend.names.every((name) => typeof name === 'string') ||
+      !Array.isArray(trend.points) ||
+      trend.points.length !== TREND.lifecycles ||
+      !trend.points.every(
+        (point) =>
+          time(point?.at) &&
+          count(point.bytecode) &&
+          count(point.scripts) &&
+          Array.isArray(point.reads) &&
+          point.reads.length === TREND.reads &&
+          point.reads.every(
+            (row) => Array.isArray(row) && row.length === width && row.every(Number.isSafeInteger)
+          )
+      )
+    ) {
+      this.fail('trend lifecycles are incomplete')
+      return
+    }
+    if (!trend.points.every((point, i) => point.at >= (i ? trend.points[i - 1].at : closed.at)))
+      this.fail('trend readings are out of order')
+    const reads = trendReads(trend)
+    const invalid = reads.findIndex((point) => point.some((read) => splitCheckpoint(read).problem))
+    if (invalid !== -1) {
+      const problem = reads[invalid].map((read) => splitCheckpoint(read).problem).find(Boolean)
+      this.fail(`trend lifecycle ${invalid + 1} is an invalid memory reading: ${problem}`)
+      return
+    }
+    const { slope } = trendSlope(reads)
+    const { sourceGrowth, engineGrowth } = codeWindow(reads.map((point) => point[0]))
+    const growing = slope > LIMITS.trendSlope
+    const compiling = sourceGrowth > LIMITS.sourceGrowth
+    const compiled = engineGrowth > LIMITS.engineWindow
+    if (growing) this.fail('data grows across lifecycles above the trend ceiling')
+    if (compiling) this.fail('trend bytecode grew after its first lifecycle')
+    if (compiled) this.fail('trend compiled code grew more than 2 MiB')
+    if (growing || compiling || compiled)
+      this.facts.trend = { slope, ceiling: LIMITS.trendSlope, sourceGrowth, engineGrowth }
+  }
+
+  /**
+   * Guards what the data gates leave out. Bytecode and external script source grow only when new
+   * source is compiled, so per-instance compilation fails here even though it is not data; compiled
+   * code and its metadata may grow while functions tier up, but only up to the window cap.
+   * @returns {void} records `code` facts only when a guard fails
+   */
+  code() {
+    for (const { name, points } of codeWindows(this.readings, this.record.arm)) {
+      const window = codeWindow(points)
+      const source = window.sourceGrowth > LIMITS.sourceGrowth
+      const engine = window.engineGrowth > LIMITS.engineWindow
+      if (source) this.fail(`${name} bytecode grew after its first lifecycle`)
+      if (engine) this.fail(`${name} compiled code grew more than 2 MiB`)
+      if (source || engine) (this.facts.code ??= {})[name] = window
+    }
   }
 
   /**
@@ -1017,10 +1492,10 @@ class MemoryArmJudge {
       this.fail('descriptor population is not the maximum')
     if (!same(r.matchedState, { connected: false, descriptors: LIMITS.descriptors, uuid: r.uuid }))
       this.fail('matched baseline is not the disconnected registry')
-    const catalogue = registryCatalogue()
-    const retained = { ...registryFingerprint(catalogue, r.uuid), ...REGISTRY_PROBE }
+    const registered = registryFingerprint(registryCatalogue(), r.uuid)
+    const retained = { ...registered, ...REGISTRY_PROBE }
     if (
-      !same(r.registry, catalogue) ||
+      !same(r.registry, registered) ||
       ![r.matched, ...r.actives, r.closed].every((reading) => same(reading.registry, retained))
     )
       this.fail('retained registry fingerprint differs from successful public registrations')
@@ -1112,13 +1587,18 @@ const judgeMemoryArm = (record) => new MemoryArmJudge(record).evaluate()
  * @param {string} directory holds `resources-<arm>-<kind>.json`, one file per arm and kind
  * @param {{ tree: string, node: string }} expected the tree and Node this run belongs to
  * @returns {{ ok: boolean, results: Array<{ arm: string, kind: string, verdict: string,
- *   problems: string[] }> }} one result per expected arm and kind; `ok` only when all pass. The
- *   child must also have run on the Node the artifact is stamped for. Two
- *   artifacts that claim the same child identity fail both, so one child's control cannot serve
- *   another arm.
+ *   problems: string[] }>, code: object[], measures: object[], noise: object,
+ *   controls: object[] }} one result per expected arm and kind; `ok` only when all pass. The
+ *   child must also have run on the Node the artifact is stamped for. Two artifacts that claim the
+ *   same child identity fail both, so one child's control cannot serve another arm. The rest
+ *   reports and never judges: `code` each readable arm's code windows (`codeWindow`), `measures`
+ *   its peaks, data quantities and times (`armMeasures`), `noise` the gated data steps
+ *   (`dataNoise`) and `controls` the seeded controls (`seededControls`).
  */
 const validateResourceArtifacts = (directory, { tree, node }) => {
   const results = []
+  const code = []
+  const measures = []
   const children = new Map()
   for (const arm of ARMS)
     for (const kind of KINDS) {
@@ -1130,7 +1610,11 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           const childNode = record.readings?.manifest?.node
           const stamped =
             record.stamp?.tree === tree && record.stamp?.node === node && childNode === node
-          verdict = judgeMemoryArm(record)
+          const judge = new MemoryArmJudge(record)
+          verdict = judge.evaluate()
+          if (judge.measured) measures.push({ arm, kind, measured: judge.measured })
+          const windows = codeReport(record)
+          if (windows) code.push({ arm, kind, windows })
           const child = record.readings?.manifest?.childId
           if (typeof child === 'string' && child.length > 0)
             children.set(child, [...(children.get(child) ?? []), results.length])
@@ -1161,8 +1645,48 @@ const validateResourceArtifacts = (directory, { tree, node }) => {
           verdict: 'fail',
           problems: ['artifact shares a child identity with another', ...results[index].problems],
         }
-  return { ok: results.every((result) => result.verdict === 'pass'), results }
+  return {
+    ok: results.every((result) => result.verdict === 'pass'),
+    results,
+    code,
+    measures: measures.map(({ arm, kind, measured: { series, ...numbers } }) => ({
+      arm,
+      kind,
+      ...numbers,
+    })),
+    noise: dataNoise(measures),
+    controls: seededControls(path.join(directory, 'controls')),
+  }
 }
+
+/**
+ * Reports the seeded controls a run recorded beside its acceptance artifacts, so the trend ceiling
+ * keeps its evidence in every run: each control's verdict, problems, trend and setup peak with its
+ * increment over the runtime floor. Never a verdict.
+ * @param {string} directory the `controls/` directory of a run
+ * @returns {Array<{file: string, verdict: string, problems: string[], slope: number|null,
+ *   spread: number|null, setupPeak: number|null, setupIncrement: number|null}>} one row per
+ *   control record, by file name
+ */
+const seededControls = (directory) =>
+  (fs.existsSync(directory) ? fs.readdirSync(directory).sort() : [])
+    .filter((file) => file.endsWith('.json'))
+    .map((file) => {
+      const judge = new MemoryArmJudge(
+        attempt(() => JSON.parse(fs.readFileSync(path.join(directory, file), 'utf8')))
+      )
+      const { verdict, problems } = judge.evaluate()
+      const trend = judge.measured?.trend ?? null
+      return {
+        file,
+        verdict,
+        problems,
+        slope: trend?.slope ?? null,
+        spread: trend?.spread ?? null,
+        setupPeak: judge.measured?.setupPeak ?? null,
+        setupIncrement: judge.measured?.setupIncrement ?? null,
+      }
+    })
 
 /**
  * @param {string[]} argv `<directory> --tree <hash> --node <version>`
@@ -1186,8 +1710,10 @@ const main = (argv) => {
 
 module.exports = {
   ARMS,
+  FLOOR_PHASES,
   KINDS,
   LIMITS,
+  MemoryArmJudge,
   MemoryOutput,
   NOISE,
   OPERATION,
@@ -1196,6 +1722,12 @@ module.exports = {
   RECORD_BYTES,
   REGISTRY_PROBE,
   SCHEMA,
+  SETUP_INCREMENT,
+  NOISE_STEP_BYTES,
+  armMeasures,
+  codeReport,
+  dataNoise,
+  floorPeak,
   foregroundCatalogue,
   immediateBoundary,
   judgeMemoryArm,
@@ -1204,6 +1736,8 @@ module.exports = {
   registryCatalogue,
   registryEntry,
   registryFingerprint,
+  setupAllowance,
+  trendReads,
   validateResourceArtifacts,
 }
 

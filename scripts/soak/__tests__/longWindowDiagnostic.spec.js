@@ -21,6 +21,8 @@ const workerOf = (kind) => {
       snapshot: {
         memory: {
           at: at + 100,
+          heapUsed: 90000,
+          external: 10000,
           retainedBytes: 100000,
           gc: { admittedAt: at, completedAt: at + 100, observed: 2 },
         },
@@ -30,7 +32,7 @@ const workerOf = (kind) => {
   )
   return {
     kind,
-    execArgv: ['--expose-gc', '--no-flush-bytecode'],
+    execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     input: {
       diagnostic: true,
       acceptanceEligible: false,
@@ -65,8 +67,19 @@ const workerOf = (kind) => {
           at: snapshot.memory.at,
           code: 1000,
           bytecode: 1000,
+          scripts: 0,
         })),
       },
+      heapSpaces: samples.map(({ snapshot }, i) => ({
+        at: snapshot.memory.at,
+        collections: i,
+        heapUsed: 90000,
+        heapUsedAfter: 90000,
+        spaces: [
+          ['old_space', 96000, 88000, 88000],
+          ['code_space', 4096, 2000, 2000],
+        ],
+      })),
     },
   }
 }
@@ -255,7 +268,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -284,7 +297,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -297,9 +310,12 @@ describe('long-window driver', () => {
     const read = (name) => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
     for (const name of ['long-window.json', 'workers.json']) {
       const archived = read(name)
-      expect(archived.candidate).toMatchObject({ version: 2, v8Flags: ['--no-flush-bytecode'] })
+      expect(archived.candidate).toMatchObject({
+        version: LONG_WINDOW.version,
+        v8Flags: ['--no-flush-bytecode', '--single-threaded'],
+      })
       for (const worker of archived.workers)
-        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode'])
+        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode', '--single-threaded'])
     }
     for (const kind of KINDS) {
       const handshake = result.archive.handshakes.find((row) => row.kind === kind)
@@ -308,14 +324,15 @@ describe('long-window driver', () => {
         [],
         ['--expose-gc'],
         ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
+        ['--expose-gc', '--no-flush-bytecode'],
       ]) {
         handshake.execArgv = execArgv
-        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)
+        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode --single-threaded/)
         const worker = read('long-window.json').workers.find((row) => row.kind === kind)
         expect(worker.complete).toBe(false)
         expect(worker).not.toHaveProperty('wouldBe')
       }
-      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode']
+      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
     }
     result.archive.handshakes.pop()
     await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)
