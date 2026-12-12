@@ -8,7 +8,11 @@ const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
-const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
+const {
+  isConnectionFailure,
+  isConnectionLoss,
+  isRetriableSetupFailure,
+} = require('../network/connectionFailure')
 const createRetry = require('../retry')
 const CancellableDelays = require('../retry/cancellableDelays')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
@@ -1905,6 +1909,8 @@ module.exports = class Cluster {
    *   it closed, no broker is asked and no socket opens
    * @returns {Promise<Object>}
    * @throws {KafkaJSBrokerNotFound} when the seed broker's connection failed or timed out
+   * @throws {KafkaJSConnectionError} when no broker answered, none refused, and a cached broker
+   *   failed to connect or lost the connection under its request (also `KafkaJSRequestTimeoutError`)
    * @throws {KafkaJSGroupCoordinatorNotFound} when no broker answered; its `lastError` is the
    *   last failure a broker's FindCoordinator request ended with, and its `cause` the first
    *   non-retriable error answer (an authorization refusal, for example), which also replaces a
@@ -1914,6 +1920,7 @@ module.exports = class Cluster {
   async findGroupCoordinatorMetadata({ groupId, coordinatorType, fence }) {
     let lastError
     let refusal
+    let unreachable
     const findCoordinator = async ({ nodeId, broker }) => {
       return await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
         try {
@@ -1943,6 +1950,7 @@ module.exports = class Cluster {
           if (refusal === undefined && e instanceof KafkaJSProtocolError && e.retriable === false) {
             refusal = e
           }
+          if (isConnectionLoss(e)) unreachable = e
 
           if (e.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
             this.logger.debug('Group coordinator not available, retrying...', {
@@ -1987,6 +1995,7 @@ module.exports = class Cluster {
     if (brokerMetadata) {
       return brokerMetadata
     }
+    if (refusal === undefined && unreachable !== undefined) throw unreachable
 
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
       cause: refusal,

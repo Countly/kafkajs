@@ -1862,6 +1862,29 @@ describe('Transaction coordinator discovery that runs out', () => {
       expect(manager.stateManager.transaction.commitPending()).toBe(true)
     })
 
+    test('a lookup that spent its retries on a refused connection holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const refused = new KafkaJSNumberOfRetriesExceeded(
+        new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+          code: 'ECONNREFUSED',
+        }),
+        { retryCount: 3, retryTime: 1 }
+      )
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw refused
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(refused)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
     /**
      * @param {object} broker
      * @returns {{ endTxn: Array, initProducerId: Array }} the pairs each request carried

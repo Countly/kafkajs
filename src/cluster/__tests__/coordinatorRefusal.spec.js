@@ -186,3 +186,35 @@ describe('Cluster > a coordinator lookup refused by a broker', () => {
     expect(connectionError).toBeInstanceOf(KafkaJSConnectionError)
   })
 })
+
+describe('Cluster > a coordinator lookup a cached broker lost under its request', () => {
+  test.each([
+    ['lost', KafkaJSConnectionError],
+    ['timed out', KafkaJSRequestTimeoutError],
+  ])(
+    'a cached broker that %s on FindCoordinator ends the lookup with that retriable error, as one that failed to connect does',
+    async (behaviour, ErrorClass) => {
+      const { cluster, outcomes } = createCluster([NOT_COORDINATOR, behaviour])
+
+      const error = await lookUp(cluster)
+
+      expect(outcomes).toEqual(['broker 1 answered 16', `broker 2 ${behaviour}`])
+      expect(error).toBeInstanceOf(ErrorClass)
+      expect(error).not.toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+      expect(error.retriable).toBe(true)
+    }
+  )
+
+  test("a refusal still ends the lookup as not-found when another broker's request was lost", async () => {
+    const { cluster, thrown, outcomes } = createCluster([
+      TRANSACTIONAL_ID_AUTHORIZATION_FAILED,
+      'lost',
+    ])
+
+    const error = await lookUp(cluster)
+
+    expect(outcomes).toEqual(['broker 1 answered 53', 'broker 2 lost'])
+    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error.cause).toBe(thrown[0])
+  })
+})

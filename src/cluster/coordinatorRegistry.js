@@ -4,6 +4,7 @@ const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOpti
 const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
 const {
   isConnectionFailure,
+  isConnectionLoss,
   isIllegalSaslState,
   isRetriableSetupFailure,
   illegalSaslStateFailure,
@@ -922,6 +923,11 @@ module.exports = class CoordinatorRegistry {
    * attribution, and inner `GROUP_COORDINATOR_NOT_AVAILABLE` retry semantics. Tracks owner and
    * write state per physical probe so retry probes remain revocable even after an earlier probe
    * in the same attempt wrote and failed.
+   *
+   * A cached broker whose FindCoordinator request lost its connection (refused, closed, timed out)
+   * counts as one that failed to connect: when no broker answered and none refused, the pass
+   * rejects with that connection error, which the attempt's retrier retries, as 2.2.4 retried a
+   * refused coordinator lookup. A refusal still ends it with `KafkaJSGroupCoordinatorNotFound`.
    * @private
    */
   async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
@@ -929,6 +935,7 @@ module.exports = class CoordinatorRegistry {
     const { key: groupId, coordinatorType } = slot
     let lastError
     let refusal
+    let unreachable
 
     const findCoordinator = async ({ nodeId, broker }) => {
       if (attempt.supersededBy || attempt.cancelled) {
@@ -982,6 +989,7 @@ module.exports = class CoordinatorRegistry {
           ) {
             refusal = error
           }
+          if (isConnectionLoss(error)) unreachable = error
 
           if (error?.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
             this.logger.debug('Group coordinator not available, retrying...', {
@@ -1056,6 +1064,7 @@ module.exports = class CoordinatorRegistry {
     if (brokerMetadata) {
       return brokerMetadata
     }
+    if (refusal === undefined && unreachable !== undefined) throw unreachable
 
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
       cause: refusal,

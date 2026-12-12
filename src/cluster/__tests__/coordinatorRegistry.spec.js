@@ -2226,8 +2226,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     const failedChallenger = cluster.resolveCoordinator(leaseFailChal, { force: true })
     mockPeerOrder = (items) => items
 
-    // Challenger fails unwritten on both peers; winner2 stays eligible as writtenAttempt.
-    await expect(failedChallenger).rejects.toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    // Challenger fails unwritten on both peers, one with a lost connection, so it spends its
+    // retries on that connection; winner2 stays eligible as writtenAttempt.
+    const challengerError = await failedChallenger.catch((e) => e)
+    expect(challengerError).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(challengerError.cause).toBeInstanceOf(KafkaJSConnectionError)
     expect(leaseFailChal.slot.writtenAttempt).toBe(writtenAttempt2)
 
     const findsBeforeNormal2 = scripted
