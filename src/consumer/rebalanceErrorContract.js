@@ -9,6 +9,7 @@ const {
   isStaleCoordinator,
   isPollIntervalExceeded,
   isFatalMembership,
+  lookupOutcomeOf,
   CONSUMER_PROTOCOL_UNSUPPORTED,
 } = require('../errors')
 
@@ -68,6 +69,18 @@ const walkAttributedCauses = (error, match) => {
   }
   return null
 }
+
+/**
+ * `walkAttributedCauses` over the group answers an error carries. A coordinator lookup that ended
+ * carries none: its causes are FindCoordinator results and its wrappers' codes are copies, so its
+ * own outcome decides, never this contract.
+ * @template T
+ * @param {unknown} error the thrown error
+ * @param {(cause: object) => T|null|undefined} match inspects one compatible layer in the chain
+ * @returns {T|null} the first match, or null for an ended lookup and when no layer matches
+ */
+const walkGroupAnswers = (error, match) =>
+  lookupOutcomeOf(error) !== null ? null : walkAttributedCauses(error, match)
 
 /**
  * Reads a private stamp off an error or a compatible attributed layer in its cause chain.
@@ -288,9 +301,7 @@ const isDirectConsumerProtocolFatal = (cause) =>
  * @returns {boolean}
  */
 const isConsumerProtocolFatal = (error) =>
-  Boolean(
-    walkAttributedCauses(error, (cause) => (isDirectConsumerProtocolFatal(cause) ? true : null))
-  )
+  Boolean(walkGroupAnswers(error, (cause) => (isDirectConsumerProtocolFatal(cause) ? true : null)))
 
 /**
  * Classifies one rebalance-class error.
@@ -404,7 +415,7 @@ const resolveRebalanceAction = (error, path, { kind = 'classic' } = {}) => {
     throw new Error(`Unknown rebalance path "${path}"`)
   }
 
-  if (kind === 'manual') {
+  if (kind === 'manual' || lookupOutcomeOf(error) !== null) {
     return null
   }
 
@@ -554,7 +565,7 @@ const isDirectRebalanceOrLoading = (cause, kind) => {
 const isObsoleteLoopError = (error, group) => {
   const { ownership, kind } = group
   return (
-    walkAttributedCauses(error, (cause) => {
+    walkGroupAnswers(error, (cause) => {
       const hasOwnershipStamp = cause[SENT_OWNERSHIP] != null
       const obsoleteOwner = isLayerObsoleteOwnership(ownership, cause)
       if (cause instanceof KafkaJSCommitFailedError) {
@@ -683,7 +694,7 @@ const rebalanceReasonOnLayer = (error, { kind }) => {
 
 const rebalanceReason = (error, { kind = 'classic' } = {}) => {
   if (kind === 'manual') return null
-  return walkAttributedCauses(error, (cause) => rebalanceReasonOnLayer(cause, { kind }))
+  return walkGroupAnswers(error, (cause) => rebalanceReasonOnLayer(cause, { kind }))
 }
 
 /**

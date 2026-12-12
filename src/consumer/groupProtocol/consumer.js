@@ -8,6 +8,7 @@ const CoordinatorLookup = require('../coordinatorLookup')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const { SentFields, buildRequest } = require('./heartbeatState')
 const describeThrown = require('../../network/describeThrown')
+const { lookupOutcomeOf } = require('../../errors')
 const {
   MEMBER_STATES,
   transition,
@@ -1774,6 +1775,14 @@ module.exports = class ConsumerGroupProtocol {
     if (obsoleteOwnership(this.ownership, error)) return error
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.HEARTBEAT, 'consumer')
     const { code } = error
+
+    // A coordinator lookup that ended is no answer, whatever code its wrapper copied: it backs off.
+    if (lookupOutcomeOf(error) !== null) {
+      if (this.invalidateCoordinatorBinding(usedBinding, error)) {
+        this.backoff.onFailedAttempt(Date.now())
+      }
+      return error
+    }
 
     if (losesCoordinator(error)) {
       // Only the failed binding is invalidated, so a stale failure cannot drop a newer one. A

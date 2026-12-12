@@ -1,7 +1,13 @@
 const createAdmin = require('../index')
 const createConsumer = require('../../consumer')
 const createProducer = require('../../producer')
-const { KafkaJSProtocolError } = require('../../errors')
+const {
+  KafkaJSDeliveryTimeout,
+  KafkaJSNumberOfRetriesExceeded,
+  KafkaJSProtocolError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+} = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
@@ -171,6 +177,53 @@ describe('Admin > deleteGroups > stale coordinator recovery', () => {
       expect(cluster.refreshMetadata).toHaveBeenCalledTimes(2)
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(2)
       expect(broker.deleteGroups).toHaveBeenCalledTimes(1)
+    }
+  )
+
+  test.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 100,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])(
+    'rejects with the lookup itself, its class kept and nothing sent, when the lookup %s',
+    async (_how, make) => {
+      const groupId = `consumer-group-id-${secureRandom()}`
+      const ended = make()
+      const broker = { nodeId: 1, deleteGroups: jest.fn() }
+      const cluster = withCoordinatorLeases({
+        targetTopics: new Set(),
+        refreshMetadata: jest.fn(async () => {}),
+        findGroupCoordinator: jest.fn(async () => {
+          throw ended
+        }),
+      })
+      const admin = createAdmin({
+        cluster,
+        logger: newLogger(),
+        retry: { retries: 3, initialRetryTime: 1, factor: 0 },
+      })
+
+      await expect(admin.deleteGroups([groupId])).rejects.toBe(ended)
+
+      expect(typeof ended.code).toBe('number')
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.deleteGroups).not.toHaveBeenCalled()
     }
   )
 })

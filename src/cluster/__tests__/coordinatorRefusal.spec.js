@@ -5,8 +5,11 @@ const {
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
   KafkaJSGroupCoordinatorNotFound,
+  KafkaJSNumberOfRetriesExceeded,
   KafkaJSRequestTimeoutError,
   KafkaJSSASLAuthenticationError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
 } = require('../../errors')
 const Generation = require('../../producer/generation')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -231,7 +234,9 @@ describe('Cluster > a coordinator lookup whose request a cached broker lost', ()
 
     expect(outcomes).toEqual(['broker 1 login rejected', 'broker 2 lost'])
     expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
     expect(error.lastError).toBeInstanceOf(KafkaJSConnectionError)
+    expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
   })
 
   test('a rejected login still ends the lookup as not-found when another broker fails to connect', async () => {
@@ -241,6 +246,46 @@ describe('Cluster > a coordinator lookup whose request a cached broker lost', ()
 
     expect(outcomes).toEqual(['broker 1 login rejected', 'broker 2 failed to connect'])
     expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+  })
+
+  test.each([
+    [
+      ['login rejected', 'lost'],
+      ['broker 1 login rejected', 'broker 2 lost'],
+    ],
+    [
+      ['login rejected', 'down'],
+      ['broker 1 login rejected', 'broker 2 failed to connect'],
+    ],
+  ])(
+    'through the coordinator registry, a rejected login among %j ends the lookup as refused with the login as its cause',
+    async (behaviours, expected) => {
+      const { cluster, outcomes } = createCluster(behaviours)
+
+      const error = await cluster
+        .findGroupCoordinator({ groupId: 'group-a', coordinatorType: COORDINATOR_TYPES.GROUP })
+        .catch((e) => e)
+
+      expect(outcomes).toEqual(expected)
+      expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+      expect(error.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+    }
+  )
+
+  test('through the coordinator registry, a lookup that only lost connections ends as unavailable, not refused', async () => {
+    const { cluster } = createCluster(['lost', 'down'])
+
+    const error = await cluster
+      .findGroupCoordinator({ groupId: 'group-b', coordinatorType: COORDINATOR_TYPES.GROUP })
+      .catch((e) => e)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.cause).toBeInstanceOf(KafkaJSConnectionError)
+    expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
   })
 
   test('a COORDINATOR_NOT_AVAILABLE answer from every broker ends the lookup with that retriable answer', async () => {

@@ -11,6 +11,7 @@ const {
   KafkaJSConnectionError,
   KafkaJSGroupCoordinatorNotFound,
   KafkaJSNumberOfRetriesExceeded,
+  lookupOutcomeOf,
 } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -235,6 +236,32 @@ describe('Cluster > coordinator lookup errors through the public lookup', () => 
     expect(error.cause).toBeInstanceOf(KafkaJSConnectionError)
     expect(error.cause.retriable).toBe(true)
     expect(lookupsOf(scripted, 'peers-reset')).toEqual([1, 2])
+    expect(cluster.coordinatorRegistry.slots.size).toBe(0)
+  })
+
+  test('a lookup whose connection is refused on every cached peer spends one retry budget, though the spent lookup copies ECONNREFUSED', async () => {
+    const { scripted, schedule, cluster } = await ready({
+      retry: { retries: 1, initialRetryTime: 1, factor: 0, multiplier: 2 },
+    })
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+      coordinatorAnswer({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+    )
+    for (let attempt = 0; attempt < 4; attempt += 1) {
+      for (const node of [1, 2]) {
+        schedule.once(
+          { api: 'FindCoordinator', node },
+          Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' })
+        )
+      }
+    }
+
+    const error = await outcome(cluster.findGroupCoordinator({ groupId: 'peers-refused' }))
+
+    expect(error.constructor).toBe(KafkaJSNumberOfRetriesExceeded)
+    expect(error.code).toBe('ECONNREFUSED')
+    expect(error.cause).toBeInstanceOf(KafkaJSConnectionError)
+    expect(lookupOutcomeOf(error)).toBe('unavailable')
+    expect(lookupsOf(scripted, 'peers-refused')).toEqual([1, 2, 1, 2])
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
   })
 

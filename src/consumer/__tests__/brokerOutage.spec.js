@@ -1,8 +1,9 @@
 const { Kafka, PartitionAssigners } = require('../../../index')
-const { KafkaJSConnectionError } = require('../../errors')
+const { KafkaJSConnectionError, LOOKUP_OUTCOMES, lookupOutcomeOf } = require('../../errors')
 const createConsumer = require('../index')
 const Runner = require('../runner')
 const ClassicMembership = require('../groupProtocol/classic')
+const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const HeartbeatBackoff = require('../groupProtocol/heartbeatBackoff')
 const { createCluster, newLogger } = require('testHelpers')
 const {
@@ -363,12 +364,24 @@ describe('Consumer > broker outages', () => {
       await start(events)
       await until(() => events.records.length > 0, 'the first record')
 
+      const rideOutage = Runner.prototype.rideOutage
+      const deadlineRides = []
+      jest.spyOn(Runner.prototype, 'rideOutage').mockImplementation(function (error, ...rest) {
+        const delay = rideOutage.call(this, error, ...rest)
+        if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) deadlineRides.push(delay)
+        return delay
+      })
       const lookup = cluster.schedule.hold({ api: 'FindCoordinator' })
       cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
       await lookup.arrived()
       breaker.take(LEADER, 'refused')
       lookup.release()
-      await sleep(OUTAGE_MS)
+      await until(
+        () => deadlineRides.length > 0 || events.crashes.length > 0,
+        'a ride of the lookup retry.maxTotalTime ended, or a crash',
+        2000
+      )
+      expect(deadlineRides[0]).toEqual(expect.any(Number))
       const restoredAt = cluster.requests().length
       breaker.restore(LEADER)
       await until(
@@ -1478,6 +1491,60 @@ describe('Consumer > broker outages', () => {
     await consumer.disconnect()
     consumer = undefined
     cluster.assertClean()
+  })
+
+  it('a consumer-protocol member backs off a coordinator lookup that retry.maxTotalTime ended, keeps its membership and heartbeats once the coordinator is back', async () => {
+    const cluster = consumerProtocolScript(
+      createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
+      { coordinator: COORDINATOR, batches: 1 }
+    )
+    const breaker = outages(cluster)
+    const kafka = new Kafka(
+      cluster.kafkaOptions({ retry: { ...RETRY, retries: 100, maxTotalTime: 60 } })
+    )
+    consumer = kafka.consumer({
+      groupId: 'outage-group',
+      groupProtocol: 'consumer',
+      maxWaitTimeInMs: 20,
+      retry: RETRY,
+    })
+    const events = { crashes: [], records: [], joins: [], rebalancing: [] }
+    consumer.on(consumer.events.GROUP_JOIN, ({ payload }) => events.joins.push(payload))
+    consumer.on(consumer.events.CRASH, ({ payload }) => events.crashes.push(payload))
+    await start(events)
+    await until(() => events.records.length === 1, 'the first record')
+    const joins = events.joins.length
+
+    const classify = ConsumerGroupProtocol.prototype.classifyHeartbeatError
+    const timedOut = []
+    jest
+      .spyOn(ConsumerGroupProtocol.prototype, 'classifyHeartbeatError')
+      .mockImplementation(function (error, ...rest) {
+        if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) timedOut.push(error)
+        return classify.call(this, error, ...rest)
+      })
+    breaker.take(COORDINATOR, 'refused')
+    await until(
+      () => timedOut.length > 0 || events.crashes.length > 0,
+      'a heartbeat lookup that retry.maxTotalTime ended, or a crash',
+      4000
+    )
+    const restoredAt = cluster.requests().length
+    breaker.restore(COORDINATOR)
+    await until(
+      () =>
+        events.crashes.length > 0 ||
+        wire(cluster, 'ConsumerGroupHeartbeat', restoredAt).some(
+          ({ node, answeredOrder }) => node === COORDINATOR && answeredOrder !== undefined
+        ),
+      'a heartbeat answered after the coordinator is back, or a crash'
+    )
+
+    expect(events.crashes).toEqual([])
+    expect(timedOut.length).toBeGreaterThan(0)
+    expect(events.joins).toHaveLength(joins)
+    await consumer.disconnect()
+    consumer = undefined
   })
 
   describe('a consumer-protocol member and its fencing', () => {

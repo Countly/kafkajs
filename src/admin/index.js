@@ -36,6 +36,7 @@ const {
   KafkaJSBrokerNotFound,
   KafkaJSDeleteTopicRecordsError,
   isStaleCoordinator,
+  lookupOutcomeOf,
   COORDINATOR_LOAD_IN_PROGRESS_CODE,
 } = require('../errors')
 const { staleMetadata, staleLeaderEpoch, createErrorFromCode } = require('../protocol/error')
@@ -2317,7 +2318,7 @@ module.exports = ({
         if (endsCall(e) || isAnsweredError(e)) return bail(e)
         if (
           isStaleCoordinator(e) ||
-          e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE ||
+          (e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE && lookupOutcomeOf(e) === null) ||
           routes.bindingMoved(e)
         ) {
           logger.warn('Could not remove members from the group', {

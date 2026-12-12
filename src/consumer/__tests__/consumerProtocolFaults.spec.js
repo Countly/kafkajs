@@ -3,8 +3,12 @@ const GroupOwnership = require('../groupOwnership')
 const Emitter = require('../../instrumentation/emitter')
 const {
   KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 const ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
@@ -148,6 +152,46 @@ describe('Consumer > heartbeat fault matrix', () => {
       expect(jest.getTimerCount()).toBe(0)
     }
   )
+  test.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 300,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])(
+    'a heartbeat whose coordinator lookup %s backs off and keeps the membership, whatever code the lookup copied',
+    async (_how, make) => {
+      const h = build('RECONCILING', failure(16))
+      const ended = make()
+      h.cluster.findGroupCoordinator.mockRejectedValue(ended)
+      const token = h.ownership.token()
+
+      await expect(h.p.sendHeartbeat({ sendAllFields: false })).rejects.toBe(ended)
+
+      expect(typeof ended.code).toBe('number')
+      expect(h.broker.consumerGroupHeartbeat).not.toHaveBeenCalled()
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.fatalError ?? null).toBeNull()
+      expect(h.ownership.refusal(token)).toBeNull()
+      expect(h.manager.requestTick).not.toHaveBeenCalled()
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
+
   it('logs an authorization message once until the distinct message changes', async () => {
     const h = build('RECONCILING', failure(29))
     for (let i = 0; i < 3; i++) h.p.classifyHeartbeatError(failure(29))

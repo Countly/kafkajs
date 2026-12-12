@@ -21,6 +21,9 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  spentLookup,
 } = require('../errors')
 
 const ABORTED = Symbol('private:CoordinatorRegistry:aborted')
@@ -905,7 +908,7 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy) {
         return await this.followWinner(attempt)
       }
-      throw error
+      throw spentLookup(error)
     } finally {
       cancelWaiters(
         attempt.delayCancelers,
@@ -936,7 +939,10 @@ module.exports = class CoordinatorRegistry {
    * (refused, closed, timed out; such a peer counts as one that failed to connect, as 2.2.4
    * retried a lookup whose connection was refused), else the last retriable error answer such as
    * COORDINATOR_NOT_AVAILABLE, which the Java client also retries after a backoff. Otherwise it
-   * rejects with `KafkaJSGroupCoordinatorNotFound`, `cause` the first refusal.
+   * rejects with `KafkaJSGroupCoordinatorNotFound`, `cause` the first refusal answer, else the
+   * first permanent failure, and `lastError` the last failure: a `refused` lookup outcome when a
+   * permanent failure decided it, else `unavailable`. The attempt marks what its retrier spends
+   * (`spentLookup`), so every caller reads the outcome rather than the codes the errors copy.
    * @private
    */
   async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
@@ -1067,10 +1073,13 @@ module.exports = class CoordinatorRegistry {
     if (permanent === undefined && (unreachable ?? unready)) throw unreachable ?? unready
 
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-      cause: refusal,
+      cause: refusal ?? permanent,
     })
     notFound.lastError = lastError
-    throw notFound
+    throw markLookupOutcome(
+      notFound,
+      permanent === undefined ? LOOKUP_OUTCOMES.UNAVAILABLE : LOOKUP_OUTCOMES.REFUSED
+    )
   }
 
   /**

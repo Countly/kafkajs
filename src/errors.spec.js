@@ -1383,3 +1383,118 @@ test('an error built from an object whose message cannot be read still gets a fi
   }
   expect(new KafkaJSError(unreadable).message).toBe('<unreadable thrown value>')
 })
+
+describe('coordinator lookup outcomes', () => {
+  const {
+    LOOKUP_OUTCOMES,
+    markLookupOutcome,
+    lookupOutcomeOf,
+    spentLookup,
+    nonRetriableOver,
+    KafkaJSGroupCoordinatorNotFound,
+  } = errors
+  const spentOn = (cause) =>
+    new KafkaJSNumberOfRetriesExceeded(cause, { retryCount: 2, retryTime: 1 })
+
+  test('an outcome is kept by identity: a wrapper that copies the code of a marked lookup does not carry it', () => {
+    const exhausted = markLookupOutcome(
+      spentOn(createErrorFromCode(15)),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
+    const copy = new KafkaJSError(exhausted)
+
+    expect(exhausted.code).toBe(15)
+    expect(copy.code).toBe(15)
+    expect(lookupOutcomeOf(exhausted)).toBe('unavailable')
+    expect(lookupOutcomeOf(copy)).toBeNull()
+    expect(lookupOutcomeOf(new KafkaJSError('wrapped', { cause: exhausted }))).toBe('unavailable')
+  })
+
+  test('isStaleCoordinator is false for a lookup that ended, whatever code it copied, and true for an answer', () => {
+    const answer = createErrorFromCode(15)
+    const exhausted = markLookupOutcome(spentOn(answer), LOOKUP_OUTCOMES.UNAVAILABLE)
+    const timedOut = markLookupOutcome(
+      new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+      LOOKUP_OUTCOMES.DEADLINE
+    )
+
+    expect(isStaleCoordinator(answer)).toBe(true)
+    expect(isStaleCoordinator(exhausted)).toBe(false)
+    expect(isStaleCoordinator(timedOut)).toBe(false)
+  })
+
+  test('spentLookup marks a spent budget unavailable and a deadline as such, and leaves everything else as it is', () => {
+    const exhausted = spentOn(createErrorFromCode(15))
+    const timedOut = new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(15) })
+    const refused = markLookupOutcome(
+      new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator'),
+      LOOKUP_OUTCOMES.REFUSED
+    )
+    const closed = new KafkaJSConnectionError('The cluster disconnected')
+
+    expect(lookupOutcomeOf(spentLookup(exhausted))).toBe('unavailable')
+    expect(lookupOutcomeOf(spentLookup(timedOut))).toBe('deadline')
+    expect(lookupOutcomeOf(spentLookup(refused))).toBe('refused')
+    expect(spentLookup(closed)).toBe(closed)
+    expect(lookupOutcomeOf(closed)).toBeNull()
+  })
+
+  test('nonRetriableOver keeps the outcome of what it flattens, and the retrier passes it on', async () => {
+    const exhausted = markLookupOutcome(
+      spentOn(createErrorFromCode(15)),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
+    const plain = spentOn(createErrorFromCode(15))
+
+    const flattened = nonRetriableOver(exhausted)
+    expect(flattened).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(flattened.cause).toBe(exhausted.cause)
+    expect(lookupOutcomeOf(flattened)).toBe('unavailable')
+    expect(lookupOutcomeOf(nonRetriableOver(plain))).toBeNull()
+
+    const retried = await createRetry({ retries: 3, initialRetryTime: 1, maxRetryTime: 1 })(
+      async () => {
+        throw exhausted
+      }
+    ).catch((e) => e)
+    expect(retried).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(lookupOutcomeOf(retried)).toBe('unavailable')
+    expect(isStaleCoordinator(retried)).toBe(false)
+  })
+
+  test('isRetriableSetupFailure takes a raw refused connection and never a lookup that ended, whatever code it copied', () => {
+    const { isRetriableSetupFailure } = require('./network/connectionFailure')
+    const raw = { code: 'ECONNREFUSED' }
+    const refusedConnection = () =>
+      new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+        code: 'ECONNREFUSED',
+      })
+    const exhausted = markLookupOutcome(spentOn(refusedConnection()), LOOKUP_OUTCOMES.UNAVAILABLE)
+    const timedOut = markLookupOutcome(
+      new KafkaJSDeliveryTimeout('Gave up', { cause: refusedConnection() }),
+      LOOKUP_OUTCOMES.DEADLINE
+    )
+
+    expect(isRetriableSetupFailure(raw)).toBe(true)
+    expect(isRetriableSetupFailure(refusedConnection())).toBe(true)
+    expect(exhausted.code).toBe('ECONNREFUSED')
+    expect(timedOut.code).toBe('ECONNREFUSED')
+    expect(isRetriableSetupFailure(exhausted)).toBe(false)
+    expect(isRetriableSetupFailure(timedOut)).toBe(false)
+    expect(isRetriableSetupFailure(nonRetriableOver(exhausted))).toBe(false)
+    expect(isRetriableSetupFailure({ code: 'ECONNREFUSED', retriable: false })).toBe(false)
+  })
+
+  test('the outcome helpers stay off the public entry point', () => {
+    for (const name of [
+      'LOOKUP_OUTCOMES',
+      'markLookupOutcome',
+      'endedLookupOf',
+      'lookupOutcomeOf',
+      'spentLookup',
+      'nonRetriableOver',
+    ]) {
+      expect(packageEntry).not.toHaveProperty(name)
+    }
+  })
+})

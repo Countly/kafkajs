@@ -16,7 +16,10 @@ const {
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProducerClosedError,
+  KafkaJSSASLAuthenticationError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -1647,12 +1650,27 @@ describe('Transaction coordinator discovery that runs out', () => {
   const PENDING =
     'The transaction coordinator could not be found; the commit is pending, call commit() again'
   const TOPICS = [{ topic: 'topic-a', partitions: [{ partition: 0, offset: '5' }] }]
-  const notFound = () => new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator')
+  /**
+   * @template {Error} E
+   * @param {E} error
+   * @returns {E} `error` as the end of a lookup whose retries ran out
+   */
+  const unavailable = (error) => markLookupOutcome(error, LOOKUP_OUTCOMES.UNAVAILABLE)
+  /**
+   * @template {Error} E
+   * @param {E} error
+   * @returns {E} `error` as the end of a lookup that `retry.maxTotalTime` ended
+   */
+  const pastDeadline = (error) => markLookupOutcome(error, LOOKUP_OUTCOMES.DEADLINE)
+  const notFound = () =>
+    unavailable(new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator'))
   const spent = () =>
-    new KafkaJSNumberOfRetriesExceeded(new KafkaJSBrokerNotFound('Broker 1 not found'), {
-      retryCount: 3,
-      retryTime: 1,
-    })
+    unavailable(
+      new KafkaJSNumberOfRetriesExceeded(new KafkaJSBrokerNotFound('Broker 1 not found'), {
+        retryCount: 3,
+        retryTime: 1,
+      })
+    )
 
   /**
    * A transactional manager over the fake cluster at transaction version `level`, its producer id
@@ -1781,6 +1799,114 @@ describe('Transaction coordinator discovery that runs out', () => {
     expect(manager.stateManager.state()).toBe('READY')
   })
 
+  /** @returns {Error} a refused connection, as the socket reports it */
+  const connectionRefused = () =>
+    new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', { code: 'ECONNREFUSED' })
+
+  const SPENT_LOOKUPS = [
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 3,
+            retryTime: 1,
+          })
+        ),
+    ],
+    [
+      'spent its retries on reset connections',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(
+            new KafkaJSConnectionError('Connection error: read ECONNRESET', { code: 'ECONNRESET' }),
+            { retryCount: 3, retryTime: 1 }
+          )
+        ),
+    ],
+    [
+      'spent its retries on refused connections',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(connectionRefused(), { retryCount: 3, retryTime: 1 })
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on refused connections',
+      () =>
+        pastDeadline(
+          new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: connectionRefused() })
+        ),
+    ],
+  ]
+
+  test.each(SPENT_LOOKUPS)(
+    'sendOffsets arms ABORTABLE_ERROR, not a fatal error, when the AddOffsetsToTxn lookup %s (TV1)',
+    async (_how, make) => {
+      const { manager, cluster, broker } = await build()
+      const exhausted = make()
+      cluster.findGroupCoordinator.mockRejectedValueOnce(exhausted)
+
+      const error = await manager
+        .sendOffsets({ consumerGroupId: 'g', topics: TOPICS })
+        .catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+      expect(error.cause).toBe(exhausted)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.addOffsetsToTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('ABORTABLE_ERROR')
+      await manager.abort()
+      expect(manager.stateManager.state()).toBe('READY')
+      await manager.beginTransaction()
+      expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    }
+  )
+
+  describe.each([1, 2])('transaction version %i group lookup', (level) => {
+    test.each(SPENT_LOOKUPS)(
+      'sendOffsets arms ABORTABLE_ERROR after one lookup budget when the group lookup %s',
+      async (_how, make) => {
+        const { manager, cluster, broker } = await build({ level })
+        const exhausted = make()
+        failGroupLookups(cluster, () => exhausted)
+
+        const error = await manager
+          .sendOffsets({ consumerGroupId: 'g', topics: TOPICS })
+          .catch((e) => e)
+
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error.cause).toBe(exhausted)
+        expect(lookupsOf(cluster, COORDINATOR_TYPES.GROUP)).toBe(1)
+        expect(broker.txnOffsetCommit).not.toHaveBeenCalled()
+        expect(manager.stateManager.state()).toBe('ABORTABLE_ERROR')
+        await manager.abort()
+        expect(manager.stateManager.state()).toBe('READY')
+        await manager.beginTransaction()
+        expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+      }
+    )
+  })
+
+  test('an InitProducerId whose lookup a rejected login decided rejects with it, not as a lookup that ran out', async () => {
+    const { manager, cluster, broker } = await build({ begun: false })
+    const login = new KafkaJSSASLAuthenticationError('SASL PLAIN authentication failed')
+    const refused = markLookupOutcome(
+      Object.assign(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', { cause: login }),
+        { lastError: new KafkaJSConnectionError('Connection lost') }
+      ),
+      LOOKUP_OUTCOMES.REFUSED
+    )
+    cluster.findGroupCoordinator.mockRejectedValueOnce(refused)
+
+    const error = await manager.initProducerId().catch((e) => e)
+
+    expect(error).toBe(refused)
+    expect(error.retriable).toBe(false)
+    expect(broker.initProducerId).not.toHaveBeenCalled()
+  })
+
   describe.each([1, 2])('transaction version %i', (level) => {
     test('commit holds the commit when the coordinator cannot be found', async () => {
       const { manager, cluster, broker } = await build({ level })
@@ -1865,11 +1991,13 @@ describe('Transaction coordinator discovery that runs out', () => {
     test('a lookup that spent its retries on a refused connection holds the commit as one that found no coordinator', async () => {
       const { manager, cluster, broker } = await build({ level })
       manager.stateManager.markOffsetsAdded()
-      const refused = new KafkaJSNumberOfRetriesExceeded(
-        new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
-          code: 'ECONNREFUSED',
-        }),
-        { retryCount: 3, retryTime: 1 }
+      const refused = unavailable(
+        new KafkaJSNumberOfRetriesExceeded(
+          new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+            code: 'ECONNREFUSED',
+          }),
+          { retryCount: 3, retryTime: 1 }
+        )
       )
       cluster.findGroupCoordinator.mockImplementation(async () => {
         throw refused
@@ -1888,18 +2016,20 @@ describe('Transaction coordinator discovery that runs out', () => {
     test('a lookup that spent its retries on COORDINATOR_NOT_AVAILABLE answers holds the commit as one that found no coordinator', async () => {
       const { manager, cluster, broker } = await build({ level })
       manager.stateManager.markOffsetsAdded()
-      const unavailable = new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
-        retryCount: 3,
-        retryTime: 1,
-      })
+      const exhausted = unavailable(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 3,
+          retryTime: 1,
+        })
+      )
       cluster.findGroupCoordinator.mockImplementation(async () => {
-        throw unavailable
+        throw exhausted
       })
 
       const error = await manager.commit().catch((e) => e)
 
       expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
-      expect(error.cause).toBe(unavailable)
+      expect(error.cause).toBe(exhausted)
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       expect(broker.endTxn).not.toHaveBeenCalled()
       expect(manager.stateManager.state()).toBe('COMMITTING')
@@ -1909,9 +2039,9 @@ describe('Transaction coordinator discovery that runs out', () => {
     test('a lookup that retry.maxTotalTime ended on a retriable answer holds the commit as one that found no coordinator', async () => {
       const { manager, cluster, broker } = await build({ level })
       manager.stateManager.markOffsetsAdded()
-      const timedOut = new KafkaJSDeliveryTimeout('Gave up after 2 attempts', {
-        cause: createErrorFromCode(15),
-      })
+      const timedOut = pastDeadline(
+        new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: createErrorFromCode(15) })
+      )
       cluster.findGroupCoordinator.mockImplementation(async () => {
         throw timedOut
       })
@@ -1928,9 +2058,9 @@ describe('Transaction coordinator discovery that runs out', () => {
 
     test('an InitProducerId whose lookup retry.maxTotalTime ended on a retriable answer is retriable and arms nothing', async () => {
       const { manager, cluster, broker } = await build({ level, begun: false })
-      const timedOut = new KafkaJSDeliveryTimeout('Gave up after 2 attempts', {
-        cause: createErrorFromCode(15),
-      })
+      const timedOut = pastDeadline(
+        new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: createErrorFromCode(15) })
+      )
       cluster.findGroupCoordinator.mockRejectedValueOnce(timedOut)
 
       const error = await manager.initProducerId().catch((e) => e)

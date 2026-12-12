@@ -30,6 +30,9 @@ const {
   KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSNonRetriableError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  spentLookup,
 } = require('../errors')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const apiKeys = require('../protocol/requests/apiKeys')
@@ -1815,7 +1818,7 @@ module.exports = class Cluster {
             `The cluster disconnected while looking up the coordinator of "${groupId}"`
           )
         : null
-    return this.retryFor(fence)(async (bail) => {
+    const retried = this.retryFor(fence)(async (bail) => {
       const before = ended()
       if (before) return bail(before)
       const lease = registry.acquireLease({ coordinatorType, key: groupId })
@@ -1837,6 +1840,9 @@ module.exports = class Cluster {
       } finally {
         lease.release()
       }
+    })
+    return retried.catch((error) => {
+      throw spentLookup(error)
     })
   }
 
@@ -1917,8 +1923,9 @@ module.exports = class Cluster {
    *   failure was non-retriable
    * @throws {KafkaJSGroupCoordinatorNotFound} when no broker answered; its `lastError` is the
    *   last failure a broker's FindCoordinator request ended with, and its `cause` the first
-   *   non-retriable error answer (an authorization refusal, for example), which also replaces a
-   *   later broker's connection failure
+   *   non-retriable error answer (an authorization refusal, for example), else the first other
+   *   non-retriable failure (a rejected login, say); either also replaces a later broker's
+   *   connection failure
    * @throws {Error} the lifecycle's close error
    */
   async findGroupCoordinatorMetadata({ groupId, coordinatorType, fence }) {
@@ -2006,10 +2013,13 @@ module.exports = class Cluster {
     if (permanent === undefined && (unreachable ?? unready)) throw unreachable ?? unready
 
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-      cause: refusal,
+      cause: refusal ?? permanent,
     })
     notFound.lastError = lastError
-    throw notFound
+    throw markLookupOutcome(
+      notFound,
+      permanent === undefined ? LOOKUP_OUTCOMES.UNAVAILABLE : LOOKUP_OUTCOMES.REFUSED
+    )
   }
 
   /**

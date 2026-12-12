@@ -11,6 +11,8 @@ const {
   KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 
 const TOPIC = 'topic-a'
@@ -178,7 +180,10 @@ describe('Producer > a commit whose outcome is unknown', () => {
     const refused = new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
       code: 'ECONNREFUSED',
     })
-    const spent = new KafkaJSNumberOfRetriesExceeded(refused, { retryCount: 2, retryTime: 1 })
+    const spent = markLookupOutcome(
+      new KafkaJSNumberOfRetriesExceeded(refused, { retryCount: 2, retryTime: 1 }),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
     cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockRejectedValue(spent)
 
@@ -588,7 +593,10 @@ describe('Producer > a transaction coordinator that cannot be found while a tran
     const lost = new KafkaJSConnectionError('Connection error')
     cluster.dropCoordinatorBindings()
     cluster.findGroupCoordinator.mockRejectedValue(
-      new KafkaJSNumberOfRetriesExceeded(lost, { retryCount: 2, retryTime: 1 })
+      markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(lost, { retryCount: 2, retryTime: 1 }),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      )
     )
     const inits = broker.initProducerId.mock.calls.length
 

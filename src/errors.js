@@ -941,9 +941,97 @@ const COORDINATOR_LOAD_IN_PROGRESS_CODE = 14
 const COORDINATOR_NOT_AVAILABLE_CODE = 15
 const NOT_COORDINATOR_CODE = 16
 
-/** The cached group coordinator is wrong or gone: re-run FindCoordinator before retrying. */
+/**
+ * How a coordinator lookup ended without a coordinator. Set only where the lookup ends (the
+ * coordinator registry and the cluster's lookups) and kept by error identity, so a wrapper that
+ * copies `code` or `type` never carries it; only `nonRetriableOver` passes it on.
+ * - `unavailable`: its retries were spent on lost connections or retriable answers, or no broker
+ *   answered and none refused
+ * - `deadline`: `retry.maxTotalTime` ended it on such failures
+ * - `refused`: a permanent failure decided it (an error answer, a rejected login, an unsupported API)
+ * @enum {string}
+ */
+const LOOKUP_OUTCOMES = Object.freeze({
+  UNAVAILABLE: 'unavailable',
+  DEADLINE: 'deadline',
+  REFUSED: 'refused',
+})
+
+const lookupOutcomes = new WeakMap()
+
+/**
+ * Marks `error` as the end of a coordinator lookup.
+ * @template {Error} E
+ * @param {E} error
+ * @param {string} outcome one of `LOOKUP_OUTCOMES`
+ * @returns {E} the same error
+ */
+const markLookupOutcome = (error, outcome) => {
+  lookupOutcomes.set(error, outcome)
+  return error
+}
+
+/**
+ * @param {*} error
+ * @returns {Error|null} the first link of `error`'s cause chain that ended a coordinator lookup,
+ *   else null
+ */
+const endedLookupOf = (error) => {
+  const seen = new Set()
+  for (let link = error; link !== null && typeof link === 'object'; link = link.cause) {
+    if (seen.has(link)) break
+    seen.add(link)
+    if (lookupOutcomes.has(link)) return link
+  }
+  return null
+}
+
+/**
+ * @param {*} error
+ * @returns {string|null} the outcome of `endedLookupOf(error)`, else null
+ */
+const lookupOutcomeOf = (error) => {
+  const ended = endedLookupOf(error)
+  return ended === null ? null : lookupOutcomes.get(ended)
+}
+
+/**
+ * Marks what a coordinator lookup's own retrier rejected with: `unavailable` once its retries
+ * were spent, `deadline` once `retry.maxTotalTime` ended it. An error that already carries an
+ * outcome, and any other error (a refusal the retrier bailed with, a cancellation), is left as is.
+ * @param {*} error what the lookup's retrier rejected with
+ * @returns {*} the same error
+ */
+const spentLookup = (error) => {
+  if (lookupOutcomeOf(error) !== null) return error
+  if (error instanceof KafkaJSNumberOfRetriesExceeded) {
+    return markLookupOutcome(error, LOOKUP_OUTCOMES.UNAVAILABLE)
+  }
+  if (error instanceof KafkaJSDeliveryTimeout) {
+    return markLookupOutcome(error, LOOKUP_OUTCOMES.DEADLINE)
+  }
+  return error
+}
+
+/**
+ * The non-retriable error a retrier ends with for a non-retriable `error`: `cause` the error
+ * `error` wraps, else `error` itself, and the lookup outcome `error` carries.
+ * @param {*} error
+ * @returns {KafkaJSNonRetriableError}
+ */
+const nonRetriableOver = (error) => {
+  const flattened = new KafkaJSNonRetriableError(error, { cause: error?.cause || error })
+  const outcome = lookupOutcomeOf(error)
+  return outcome === null ? flattened : markLookupOutcome(flattened, outcome)
+}
+
+/**
+ * The cached group coordinator is wrong or gone: re-run FindCoordinator before retrying. Only a
+ * request's answer says so; a coordinator lookup that ended, whatever code it copied, does not.
+ */
 const isStaleCoordinator = (e) =>
-  e.code === COORDINATOR_NOT_AVAILABLE_CODE || e.code === NOT_COORDINATOR_CODE
+  (e.code === COORDINATOR_NOT_AVAILABLE_CODE || e.code === NOT_COORDINATOR_CODE) &&
+  lookupOutcomeOf(e) === null
 
 const isRebalancing = (e) =>
   e.type === 'REBALANCE_IN_PROGRESS' ||
@@ -1118,6 +1206,12 @@ module.exports = {
   KafkaJSRecordTooLargeError,
   isRebalancing,
   isStaleCoordinator,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  endedLookupOf,
+  lookupOutcomeOf,
+  spentLookup,
+  nonRetriableOver,
   COORDINATOR_LOAD_IN_PROGRESS_CODE,
   isLostMember,
   isRevoked,

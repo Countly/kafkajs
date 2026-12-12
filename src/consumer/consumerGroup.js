@@ -73,8 +73,6 @@ const {
   isLostMember,
   isFatalMembership,
   isFencedInstance,
-  isStaleCoordinator,
-  COORDINATOR_LOAD_IN_PROGRESS_CODE,
 } = require('../errors')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const {
@@ -104,7 +102,6 @@ const {
 } = require('./rebalanceErrorContract')
 const { EAGER, COOPERATIVE } = require('./groupProtocol/interface')
 const describeThrown = require('../network/describeThrown')
-const { isConnectionLoss } = require('../network/connectionFailure')
 const dictionary = require('../utils/dictionary')
 const { ON_WRITE } = require('../broker/privateOptions')
 
@@ -2175,13 +2172,8 @@ module.exports = class ConsumerGroup {
       try {
         return await this.joinAndSyncAttempt(round, last, { riding: true })
       } catch (e) {
-        if (
-          this.isStopping() &&
-          (isConnectionLoss(e) ||
-            (e != null && (isStaleCoordinator(e) || e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE)))
-        ) {
-          throw consumerStoppingError()
-        }
+        // A stopping consumer reports any outage, one at `retry.maxTotalTime` too, as the stop.
+        if (this.isStopping() && Outage.ridable(e, true)) throw consumerStoppingError()
         if (round.guard() || !outage.absorbs(e)) throw this.finishJoinFailure(round, last, e)
 
         const delay = this.backoff.initial()

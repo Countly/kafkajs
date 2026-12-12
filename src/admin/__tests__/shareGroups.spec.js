@@ -18,6 +18,9 @@ const {
   KafkaJSDeleteGroupsError,
   KafkaJSConnectionError,
   KafkaJSShareGroupsNotSupportedError,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createGroupApiBroker } = require('../../broker/__tests__/fixtures/groupApiHarness')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
@@ -375,6 +378,43 @@ describe('share administration', () => {
       ])
       expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(retry.retries + 1)
       expect(f.brokers[0].shareGroupDescribe).not.toHaveBeenCalled()
+    })
+
+    test('keeps a lookup that spent its own retries on COORDINATOR_NOT_AVAILABLE as the group own row, without retrying it', async () => {
+      f = fixture()
+      const ended = markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 5,
+          retryTime: 100,
+        }),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      )
+      f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+      const result = await f.admin.describeShareGroups(['a'])
+
+      expect(result.groups.map((g) => [g.groupId, g.errorCode, g.errorMessage])).toEqual([
+        ['a', -1, ended.message],
+      ])
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(f.brokers[0].shareGroupDescribe).not.toHaveBeenCalled()
+    })
+
+    test('rejects the call with a lookup that spent its own retries on refused connections', async () => {
+      f = fixture()
+      const ended = markLookupOutcome(
+        new KafkaJSNumberOfRetriesExceeded(
+          new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+            code: 'ECONNREFUSED',
+          }),
+          { retryCount: 5, retryTime: 100 }
+        ),
+        LOOKUP_OUTCOMES.UNAVAILABLE
+      )
+      f.cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+      await expect(f.admin.describeShareGroups(['a'])).rejects.toBe(ended)
+      expect(f.cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
     })
 
     test('keeps a healthy group beside one whose coordinator never resolves', async () => {

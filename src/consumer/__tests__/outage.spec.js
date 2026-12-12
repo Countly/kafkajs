@@ -8,6 +8,11 @@ const {
   KafkaJSInvalidFrameError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSGroupCoordinatorNotFound,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  nonRetriableOver,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
 
@@ -132,5 +137,63 @@ describe('Consumer > FetchOutage', () => {
     expect(outage.absorbs(refused(), 900, 2)).toBe(true)
     expect(outage.absorbs(refused(), 1000, 1)).toBe(false)
     expect(outage.absorbs(refused(), 1000, 2)).toBe(true)
+  })
+
+  it('passes its options to every broker clock', () => {
+    const timedOut = new KafkaJSDeliveryTimeout('Gave up', { cause: refused() })
+
+    expect(new FetchOutage(1000).absorbs(timedOut, 0, 1)).toBe(false)
+    expect(new FetchOutage(1000, { ignoresDeadline: true }).absorbs(timedOut, 0, 1)).toBe(true)
+  })
+})
+
+describe('Consumer > Outage and a coordinator lookup that ended', () => {
+  const { ridable } = Outage
+  const spentOn = (cause) =>
+    new KafkaJSNumberOfRetriesExceeded(cause, { retryCount: 2, retryTime: 1 })
+
+  it('does not ride a lookup that retry.maxTotalTime ended on a path that keeps the deadline, whatever code it copied', () => {
+    const timedOut = markLookupOutcome(
+      new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: createErrorFromCode(15) }),
+      LOOKUP_OUTCOMES.DEADLINE
+    )
+
+    expect(timedOut.code).toBe(15)
+    expect(new Outage(10000).absorbs(timedOut, 0)).toBe(false)
+    expect(new Outage(10000).absorbs(nonRetriableOver(timedOut), 0)).toBe(false)
+    expect(new Outage(10000, { ignoresDeadline: true }).absorbs(timedOut, 0)).toBe(true)
+    expect(
+      new Outage(10000, { ignoresDeadline: true }).absorbs(nonRetriableOver(timedOut), 0)
+    ).toBe(true)
+  })
+
+  it('rides a lookup that spent its retries on transient failures, also once flattened', () => {
+    const exhausted = markLookupOutcome(
+      spentOn(createErrorFromCode(15)),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
+
+    expect(new Outage(10000).absorbs(exhausted, 0)).toBe(true)
+    expect(new Outage(10000).absorbs(nonRetriableOver(exhausted), 0)).toBe(true)
+  })
+
+  it('never rides a lookup a permanent failure decided, whatever its last error was', () => {
+    const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+      cause: createErrorFromCode(30),
+    })
+    notFound.lastError = refused()
+    const decided = markLookupOutcome(notFound, LOOKUP_OUTCOMES.REFUSED)
+
+    expect(ridable(decided, true)).toBe(false)
+    expect(new Outage(10000, { ignoresDeadline: true }).absorbs(decided, 0)).toBe(false)
+  })
+
+  it('judges any other error that gave up at the deadline by its cause only on a path that ignores the deadline', () => {
+    const timedOut = new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) })
+    const unrelated = new KafkaJSDeliveryTimeout('Gave up', { cause: new Error('other') })
+
+    expect(ridable(timedOut)).toBe(false)
+    expect(ridable(timedOut, true)).toBe(true)
+    expect(ridable(unrelated, true)).toBe(false)
   })
 })
