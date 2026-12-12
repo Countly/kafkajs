@@ -1735,15 +1735,21 @@ describe('resource artifact validation', () => {
       expect(result.problems).toContain(problem)
     })
 
-    test('keeps the resource host-load ceiling at 0.75 per CPU', () => {
-      for (const loadPerCpu of [0.75, 0.76, 0.99]) {
-        const result = judged('public', (_r, whole) => {
-          whole.context.before.load[0] = whole.context.before.cpus * loadPerCpu
-        })
-        expect(result).toEqual({
-          verdict: loadPerCpu <= 0.75 ? 'pass' : 'inconclusive',
-          problems: loadPerCpu <= 0.75 ? [] : ['host load was high'],
-        })
+    test('records host load without judging it, at every point it is read', () => {
+      for (const loadPerCpu of [0.76, 1.01, 2]) {
+        for (const where of [
+          (r, whole) => whole.context.before,
+          (r, whole) => whole.context.after,
+          (r) => r.contexts.control,
+          (r) => r.contexts.boundary,
+          (r) => r.contexts.final,
+        ]) {
+          const result = judged('public', (r, whole) => {
+            const context = where(r, whole)
+            context.load = [context.cpus * loadPerCpu, 1, 1]
+          })
+          expect(result).toEqual({ verdict: 'pass', problems: [] })
+        }
       }
     })
 
@@ -1756,7 +1762,6 @@ describe('resource artifact validation', () => {
     })
 
     test.each([
-      ['load', (c) => (c.load = [4, 1, 1]), 'host load was high'],
       ['free memory', (c) => (c.freeBytes = 1e6), 'free memory was low'],
       ['memory pressure', (c) => (c.psi = { memorySomeAvg10: 9 }), 'memory pressure was high'],
     ])('is inconclusive on a noisy host: %s, at every point it is read', (_name, change, text) => {
@@ -1776,12 +1781,12 @@ describe('resource artifact validation', () => {
     test('lets a failure take precedence over noise, and keeps both in the artifact', () => {
       const result = judged('public', (r, whole) => {
         whole.exit.code = 1
-        whole.context.before.load = [4, 1, 1]
+        whole.context.before.freeBytes = 1e6
       })
 
       expect(result).toEqual({
         verdict: 'fail',
-        problems: ['child did not exit with code 0 and no signal', 'host load was high'],
+        problems: ['child did not exit with code 0 and no signal', 'free memory was low'],
       })
     })
   })
@@ -2824,13 +2829,14 @@ describe('resource artifact validation', () => {
         r.trend = trendOf((lifecycle) => 30e6 + lifecycle * (LIMITS.trendSlope + 1))
         r.c0.rss = r.c1.rss - LIMITS.controlRss - 1
         whole.context.before.load = [4, 1, 1]
+        whole.context.before.freeBytes = 1e6
       })
 
       expect(result).toMatchObject({
         verdict: 'fail',
         problems: [
           'data grows across lifecycles above the trend ceiling',
-          'host load was high',
+          'free memory was low',
           'control RSS is unstable',
         ],
       })

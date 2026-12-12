@@ -463,8 +463,11 @@ describe('telemetry resource documentation', () => {
     expect(testing).toContain('live-flags control')
     expect(testing).toContain('23,192,560')
     expect(testing).toContain('123,855,856')
-    expect(testing).toContain('one-minute load per CPU above 1.0')
-    expect(testing).toContain('resource verifier keeps its load-per-CPU threshold at 0.75')
+    expect(testing).not.toContain('one-minute load per CPU above')
+    expect(testing).not.toContain('load-per-CPU threshold')
+    expect(testing).toContain('The one-minute load is recorded and required but never judged')
+    expect(testing).toContain('a skipped sample time or a missed workload tick fails')
+    expect(testing).toContain('The resource verifier treats load the same way.')
     expect(testing).toContain('`--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`')
     expect(squeeze('docs/TelemetryJournals.md')).toContain(
       '`WORKER_FLAGS`, `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`'
