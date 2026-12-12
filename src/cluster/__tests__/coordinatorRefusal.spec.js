@@ -5,6 +5,7 @@ const {
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
   KafkaJSGroupCoordinatorNotFound,
+  KafkaJSLockTimeout,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRequestTimeoutError,
   KafkaJSSASLAuthenticationError,
@@ -24,9 +25,10 @@ const COORDINATOR_NOT_AVAILABLE = 15
  * A real `Cluster` whose broker pool holds stub brokers, one per behaviour: `'down'` fails to
  * connect, a number answers FindCoordinator with that error code, `'lost'` and `'timed out'` fail
  * the request with a connection error or a request timeout, `'login rejected'` fails it with a
- * SASL authentication error, and `'ok'` names itself as the coordinator. With `seedOnly`, the pool
- * holds no broker table and the first behaviour is the seed.
- * @param {Array<'down'|'lost'|'timed out'|'login rejected'|'ok'|number>} behaviours
+ * SASL authentication error, `'lock timed out'` fails it with a broker lock timeout, `'login rejected
+ * on dial'` fails the connect with a SASL authentication error, and `'ok'` names itself as the
+ * coordinator. With `seedOnly`, the pool holds no broker table and the first behaviour is the seed.
+ * @param {Array<string|number>} behaviours
  * @param {{ seedOnly?: boolean }} [options]
  * @returns {{ cluster: Cluster, thrown: Error[], outcomes: string[], requests: object[] }} the
  *   cluster, the errors the brokers' FindCoordinator answers threw, broker outcomes in observed
@@ -50,6 +52,10 @@ const createCluster = (behaviours, { seedOnly = false } = {}) => {
         if (behaviour === 'login rejected') {
           outcomes.push(`broker ${nodeId} ${behaviour}`)
           throw new KafkaJSSASLAuthenticationError('SASL authentication failed')
+        }
+        if (behaviour === 'lock timed out') {
+          outcomes.push(`broker ${nodeId} ${behaviour}`)
+          throw new KafkaJSLockTimeout('Timeout while acquiring lock (1 waiting locks)')
         }
         if (behaviour === 'lost' || behaviour === 'timed out') {
           outcomes.push(`broker ${nodeId} ${behaviour}`)
@@ -78,6 +84,10 @@ const createCluster = (behaviours, { seedOnly = false } = {}) => {
       throw new KafkaJSConnectionError(
         `Connection error: connect ECONNREFUSED kafka${broker.nodeId}`
       )
+    }
+    if (broker.behaviour === 'login rejected on dial') {
+      outcomes.push(`broker ${broker.nodeId} rejected the login on dial`)
+      throw new KafkaJSSASLAuthenticationError('SASL authentication failed')
     }
   }
   if (seedOnly) {
@@ -298,5 +308,66 @@ describe('Cluster > a coordinator lookup whose request a cached broker lost', ()
 
     expect(error).toBe(thrown[1])
     expect(error).toMatchObject({ type: 'GROUP_COORDINATOR_NOT_AVAILABLE', retriable: true })
+  })
+})
+
+describe('Cluster > a coordinator lookup that met a broker lock timeout or a login rejected on dial', () => {
+  const viaRegistry = (cluster) =>
+    cluster
+      .findGroupCoordinator({ groupId: 'group-c', coordinatorType: COORDINATOR_TYPES.GROUP })
+      .catch((error) => error)
+
+  test('a broker lock that timed out ends the lookup as a retriable connection error over it, not a refusal', async () => {
+    const { cluster, outcomes } = createCluster(['lock timed out'])
+
+    const error = await lookUp(cluster)
+
+    expect(outcomes).toEqual(['broker 1 lock timed out'])
+    expect(error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(error.retriable).toBe(true)
+    expect(error.cause).toBeInstanceOf(KafkaJSLockTimeout)
+    expect(lookupOutcomeOf(error)).toBeNull()
+  })
+
+  test('through the coordinator registry, a broker lock that timed out ends the lookup as unavailable, not refused', async () => {
+    const { cluster } = createCluster(['lock timed out'])
+
+    const error = await viaRegistry(cluster)
+
+    expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(error.cause).toBeInstanceOf(KafkaJSConnectionError)
+    expect(error.cause.cause).toBeInstanceOf(KafkaJSLockTimeout)
+    expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
+  })
+
+  test.each([[['lock timed out', 'login rejected']], [['login rejected', 'lock timed out']]])(
+    'a rejected login among %j ends the lookup as refused with the login as its cause, on both lookup paths',
+    async (behaviours) => {
+      const twin = await lookUp(createCluster(behaviours).cluster)
+      const registered = createCluster(behaviours)
+      const viaSlot = await viaRegistry(registered.cluster)
+
+      for (const error of [twin, viaSlot]) {
+        expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+        expect(error.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+        expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      }
+      expect(registered.cluster.coordinatorRegistry.slots.size).toBe(0)
+    }
+  )
+
+  test('a login rejected while dialing the broker ends the lookup as refused with the login as its cause, on both lookup paths', async () => {
+    const twin = createCluster(['login rejected on dial'])
+    const registered = createCluster(['login rejected on dial'])
+
+    const errors = [await lookUp(twin.cluster), await viaRegistry(registered.cluster)]
+
+    expect(twin.outcomes).toEqual(['broker 1 rejected the login on dial'])
+    expect(registered.outcomes).toEqual(['broker 1 rejected the login on dial'])
+    for (const error of errors) {
+      expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+      expect(error.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+      expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+    }
   })
 })

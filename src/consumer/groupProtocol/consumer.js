@@ -1776,11 +1776,12 @@ module.exports = class ConsumerGroupProtocol {
     learnOwnershipLoss(this.ownership, error, REBALANCE_PATHS.HEARTBEAT, 'consumer')
     const { code } = error
 
-    // A coordinator lookup that ended is no answer, whatever code its wrapper copied: it backs off.
+    // A coordinator lookup that ended is no answer, whatever code its wrapper copied: the member
+    // keeps its membership and backs off, as connect() does, also when the lookup was refused
+    // (Java's CoordinatorRequestManager reports that refusal and keeps the member).
     if (lookupOutcomeOf(error) !== null) {
-      if (this.invalidateCoordinatorBinding(usedBinding, error)) {
-        this.backoff.onFailedAttempt(Date.now())
-      }
+      this.invalidateCoordinatorBinding(usedBinding, error)
+      this.backoff.onFailedAttempt(Date.now())
       return error
     }
 

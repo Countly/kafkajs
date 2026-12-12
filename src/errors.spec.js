@@ -1485,6 +1485,66 @@ describe('coordinator lookup outcomes', () => {
     expect(isRetriableSetupFailure({ code: 'ECONNREFUSED', retriable: false })).toBe(false)
   })
 
+  test('reading an outcome runs no accessor or proxy trap, ends on a throwing or cyclic chain and reads at most 32 links', () => {
+    const getter = jest.fn(() => {
+      throw new Error('cause getter refused')
+    })
+    const accessor = Object.defineProperty(new KafkaJSError('accessor'), 'cause', {
+      get: getter,
+      configurable: true,
+    })
+    const throwingSecond = new KafkaJSNonRetriableError('outer', { cause: accessor })
+    const first = new KafkaJSError('first')
+    const second = new KafkaJSError('second', { cause: first })
+    first.cause = second
+    const trap = jest.fn()
+    const proxy = new Proxy(new KafkaJSError('proxy'), {
+      getOwnPropertyDescriptor: trap,
+      get: trap,
+    })
+    const hidden = markLookupOutcome(spentOn(createErrorFromCode(15)), LOOKUP_OUTCOMES.UNAVAILABLE)
+    let deep = hidden
+    for (let depth = 0; depth < 40; depth++) deep = new KafkaJSError('wrap', { cause: deep })
+
+    for (const error of [accessor, throwingSecond, first, proxy, deep]) {
+      expect(lookupOutcomeOf(error)).toBeNull()
+    }
+    expect(getter).not.toHaveBeenCalled()
+    expect(trap).not.toHaveBeenCalled()
+    expect(lookupOutcomeOf(new KafkaJSError('near', { cause: hidden }))).toBe('unavailable')
+  })
+
+  test.each([
+    ['plain', (options) => createRetry(options)],
+    ['fenced', (options) => createRetry({ ...options, fence: { register: () => () => {} } })],
+  ])(
+    'the %s retrier settles on a non-retriable error whose second cause cannot be read',
+    async (_kind, retrier) => {
+      const unreadable = Object.defineProperty(new KafkaJSError('second'), 'cause', {
+        get() {
+          throw new Error('cause getter refused')
+        },
+        configurable: true,
+      })
+      const failure = new KafkaJSNonRetriableError('first', { cause: unreadable })
+      const pending = retrier({ retries: 2, initialRetryTime: 1, maxRetryTime: 1 })(async () => {
+        throw failure
+      })
+
+      const outcome = await Promise.race([
+        pending.then(
+          () => 'resolved',
+          (error) => error
+        ),
+        new Promise((resolve) => setTimeout(resolve, 200, 'pending')),
+      ])
+
+      expect(outcome).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(outcome.cause).toBe(unreadable)
+      expect(lookupOutcomeOf(outcome)).toBeNull()
+    }
+  )
+
   test('the outcome helpers stay off the public entry point', () => {
     for (const name of [
       'LOOKUP_OUTCOMES',

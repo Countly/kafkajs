@@ -1,9 +1,15 @@
 const { Kafka, PartitionAssigners } = require('../../../index')
-const { KafkaJSConnectionError, LOOKUP_OUTCOMES, lookupOutcomeOf } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  LOOKUP_OUTCOMES,
+  endedLookupOf,
+  lookupOutcomeOf,
+} = require('../../errors')
 const createConsumer = require('../index')
 const Runner = require('../runner')
+const CoordinatorLookup = require('../coordinatorLookup')
 const ClassicMembership = require('../groupProtocol/classic')
-const ConsumerGroupProtocol = require('../groupProtocol/consumer')
 const HeartbeatBackoff = require('../groupProtocol/heartbeatBackoff')
 const { createCluster, newLogger } = require('testHelpers')
 const {
@@ -354,6 +360,54 @@ describe('Consumer > broker outages', () => {
       expect(events.records).toEqual(events.records.map((_, offset) => String(offset)))
     })
 
+    it.each(
+      [
+        ['spent its retries', { retries: 1 }, 'unavailable'],
+        ['reached retry.maxTotalTime', { retries: 100, maxTotalTime: 60 }, 'deadline'],
+      ].flatMap(([how, lookupRetry, outcome]) =>
+        [14, 15, 16].map((code) => [how, code, lookupRetry, outcome])
+      )
+    )(
+      'a classic join whose coordinator lookup %s on code %i is decided by that lookup, never as a fresh group answer, and writes no JoinGroup',
+      async (_how, code, lookupRetry, outcome) => {
+        const { cluster, events } = scenario(
+          {
+            sessionTimeout: 1000,
+            retry: { ...RETRY, retries: 5, restartOnFailure: async () => false },
+          },
+          { retry: { ...RETRY, ...lookupRetry } },
+          { nodes: ONLY }
+        )
+        cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+          coordinators: coordinatorKeys.map((key) => ({
+            key,
+            nodeId: -1,
+            host: '',
+            port: -1,
+            errorCode: code,
+            errorMessage: null,
+          })),
+        }))
+        const startedAt = performance.now()
+        await start(events)
+        await until(() => events.crashes.length > 0, 'a crash', 1000)
+        const crashedIn = events.crashedAt[0] - startedAt
+        const { error } = events.crashes[0]
+
+        expect(wire(cluster, 'JoinGroup')).toHaveLength(0)
+        expect(lookupOutcomeOf(error)).toBe(outcome)
+        expect(endedLookupOf(error).cause).toMatchObject({ code })
+        if (outcome === 'deadline') {
+          // Decided at once: the join's outage keeps retry.maxTotalTime, and the consumer's own
+          // join retries do not start another discovery.
+          expect(crashedIn).toBeLessThan(1000)
+          expect(wire(cluster, 'FindCoordinator').length).toBeLessThanOrEqual(8)
+        }
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
     it('rides out the same lost lookup when retry.maxTotalTime ends it first, as the fetch loop ignores that deadline', async () => {
       const { cluster, breaker, events } = scenario(
         {},
@@ -364,11 +418,21 @@ describe('Consumer > broker outages', () => {
       await start(events)
       await until(() => events.records.length > 0, 'the first record')
 
+      // Only the loop's own requests are ridden; an error a handler path raised has no request
+      // class and counts against retry.retries, so it is left out of the claim.
       const rideOutage = Runner.prototype.rideOutage
-      const deadlineRides = []
+      const ownDeadlineRides = []
       jest.spyOn(Runner.prototype, 'rideOutage').mockImplementation(function (error, ...rest) {
         const delay = rideOutage.call(this, error, ...rest)
-        if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) deadlineRides.push(delay)
+        const requestClass = this.requestClassOf(error)
+        if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE && requestClass !== undefined) {
+          ownDeadlineRides.push({
+            delay,
+            requestClass,
+            timedOut: error instanceof KafkaJSDeliveryTimeout,
+            lost: lostConnection(error),
+          })
+        }
         return delay
       })
       const lookup = cluster.schedule.hold({ api: 'FindCoordinator' })
@@ -377,11 +441,19 @@ describe('Consumer > broker outages', () => {
       breaker.take(LEADER, 'refused')
       lookup.release()
       await until(
-        () => deadlineRides.length > 0 || events.crashes.length > 0,
-        'a ride of the lookup retry.maxTotalTime ended, or a crash',
+        () => ownDeadlineRides.length > 0 || events.crashes.length > 0,
+        "a ride of the loop's own request whose lookup retry.maxTotalTime ended, or a crash",
         2000
       )
-      expect(deadlineRides[0]).toEqual(expect.any(Number))
+      expect(events.crashes).toEqual([])
+      for (const ride of ownDeadlineRides) {
+        expect(ride).toEqual({
+          delay: expect.any(Number),
+          requestClass: expect.stringMatching(/^(fetch|heartbeat|commit)$/),
+          timedOut: true,
+          lost: true,
+        })
+      }
       const restoredAt = cluster.requests().length
       breaker.restore(LEADER)
       await until(
@@ -1493,12 +1565,22 @@ describe('Consumer > broker outages', () => {
     cluster.assertClean()
   })
 
-  it('a consumer-protocol member backs off a coordinator lookup that retry.maxTotalTime ended, keeps its membership and heartbeats once the coordinator is back', async () => {
+  it('a consumer-protocol member whose coordinator moved and whose new lookup retry.maxTotalTime ended on COORDINATOR_NOT_AVAILABLE backs off, keeps its member id and epoch, and heartbeats once the coordinator is back', async () => {
     const cluster = consumerProtocolScript(
       createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
       { coordinator: COORDINATOR, batches: 1 }
     )
-    const breaker = outages(cluster)
+    let unavailable = false
+    cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: unavailable ? -1 : COORDINATOR,
+        host: unavailable ? '' : NODES[COORDINATOR].host,
+        port: unavailable ? -1 : NODES[COORDINATOR].port,
+        errorCode: unavailable ? COORDINATOR_NOT_AVAILABLE : 0,
+        errorMessage: null,
+      })),
+    }))
     const kafka = new Kafka(
       cluster.kafkaOptions({ retry: { ...RETRY, retries: 100, maxTotalTime: 60 } })
     )
@@ -1515,22 +1597,30 @@ describe('Consumer > broker outages', () => {
     await until(() => events.records.length === 1, 'the first record')
     const joins = events.joins.length
 
-    const classify = ConsumerGroupProtocol.prototype.classifyHeartbeatError
-    const timedOut = []
-    jest
-      .spyOn(ConsumerGroupProtocol.prototype, 'classifyHeartbeatError')
-      .mockImplementation(function (error, ...rest) {
-        if (lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) timedOut.push(error)
-        return classify.call(this, error, ...rest)
+    const resolve = CoordinatorLookup.prototype.resolve
+    const rejections = []
+    jest.spyOn(CoordinatorLookup.prototype, 'resolve').mockImplementation(function (...args) {
+      return resolve.apply(this, args).catch((error) => {
+        rejections.push({ error, at: performance.now() })
+        throw error
       })
-    breaker.take(COORDINATOR, 'refused')
+    })
+    const backoff = jest.spyOn(HeartbeatBackoff.prototype, 'onFailedAttempt')
+    unavailable = true
+    cluster.schedule.once({ api: 'ConsumerGroupHeartbeat' }, { errorCode: NOT_COORDINATOR })
     await until(
-      () => timedOut.length > 0 || events.crashes.length > 0,
+      () =>
+        rejections.some(({ error }) => lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) ||
+        events.crashes.length > 0,
       'a heartbeat lookup that retry.maxTotalTime ended, or a crash',
       4000
     )
+    const ended = rejections.find(
+      ({ error }) => lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE
+    )
+    const backedOff = backoff.mock.calls.length
     const restoredAt = cluster.requests().length
-    breaker.restore(COORDINATOR)
+    unavailable = false
     await until(
       () =>
         events.crashes.length > 0 ||
@@ -1541,8 +1631,15 @@ describe('Consumer > broker outages', () => {
     )
 
     expect(events.crashes).toEqual([])
-    expect(timedOut.length).toBeGreaterThan(0)
+    expect(ended.error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(ended.error.cause).toMatchObject({ code: COORDINATOR_NOT_AVAILABLE })
+    expect(backedOff).toBeGreaterThan(0)
     expect(events.joins).toHaveLength(joins)
+    const members = wire(cluster, 'ConsumerGroupHeartbeat')
+      .slice(1)
+      .map(({ fields }) => [fields.memberId, fields.memberEpoch])
+    expect(new Set(members.map(([memberId]) => memberId)).size).toBe(1)
+    expect(new Set(members.map(([, epoch]) => epoch))).toEqual(new Set([1]))
     await consumer.disconnect()
     consumer = undefined
   })

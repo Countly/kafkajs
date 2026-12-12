@@ -73,6 +73,7 @@ const {
   isLostMember,
   isFatalMembership,
   isFencedInstance,
+  lookupOutcomeOf,
 } = require('../errors')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const {
@@ -2298,7 +2299,8 @@ module.exports = class ConsumerGroup {
         )
       } catch (e) {
         const refusal = attempt.guard()
-        if (refusal || isHeartbeatFatal(e)) return bail(e)
+        // A coordinator lookup that ended is no group answer: the join's outage decides it.
+        if (refusal || isHeartbeatFatal(e) || lookupOutcomeOf(e) !== null) return bail(e)
         if (isRebalancing(e)) {
           throw new KafkaJSError(e)
         }

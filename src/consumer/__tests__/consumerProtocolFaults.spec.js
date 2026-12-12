@@ -4,6 +4,7 @@ const Emitter = require('../../instrumentation/emitter')
 const {
   KafkaJSConnectionError,
   KafkaJSDeliveryTimeout,
+  KafkaJSGroupCoordinatorNotFound,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
@@ -191,6 +192,64 @@ describe('Consumer > heartbeat fault matrix', () => {
       expect(h.p.backoff.remaining(Date.now())).toBe(300)
     }
   )
+
+  test.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 300,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+    [
+      'was refused with GROUP_AUTHORIZATION_FAILED',
+      () => {
+        const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+          cause: createErrorFromCode(30),
+        })
+        return markLookupOutcome(notFound, LOOKUP_OUTCOMES.REFUSED)
+      },
+    ],
+  ])(
+    'a heartbeat whose send-path coordinator lookup %s, before any frame was written, backs off and keeps the membership',
+    (_how, make) => {
+      const h = build('RECONCILING', failure(16))
+      const ended = make()
+      const token = h.ownership.token()
+
+      expect(h.p.classifyHeartbeatError(ended, null)).toBe(ended)
+
+      expect(h.p.state).toBe('RECONCILING')
+      expect(h.p.memberEpoch).toBe(7)
+      expect(h.p.fatalError ?? null).toBeNull()
+      expect(h.ownership.refusal(token)).toBeNull()
+      expect(h.manager.requestTick).not.toHaveBeenCalled()
+      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    }
+  )
+
+  it('a heartbeat answered GROUP_AUTHORIZATION_FAILED ends the membership, as Java makes such a member fatal', () => {
+    const h = build('RECONCILING', failure(30))
+    const token = h.ownership.token()
+    const answer = failure(30)
+
+    h.p.classifyHeartbeatError(answer, null)
+
+    expect(h.p.state).toBe('FATAL')
+    expect(h.ownership.refusal(token)).not.toBeNull()
+  })
 
   it('logs an authorization message once until the distinct message changes', async () => {
     const h = build('RECONCILING', failure(29))

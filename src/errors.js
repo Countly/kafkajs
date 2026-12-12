@@ -1,4 +1,4 @@
-const { isNativeError } = require('util').types
+const { isNativeError, isProxy } = require('util').types
 const pkgJson = require('../package.json')
 const { bugs } = pkgJson
 
@@ -971,17 +971,34 @@ const markLookupOutcome = (error, outcome) => {
   return error
 }
 
+const LOOKUP_CAUSE_DEPTH = 32
+
 /**
+ * The own data `cause` of `link`, never running an accessor or a proxy trap.
+ * @param {object} link
+ * @returns {*} the cause, else undefined
+ */
+const ownDataCause = (link) => {
+  if (isProxy(link)) return undefined
+  const descriptor = Object.getOwnPropertyDescriptor(link, 'cause')
+  return descriptor !== undefined && Object.hasOwn(descriptor, 'value')
+    ? descriptor.value
+    : undefined
+}
+
+/**
+ * Walks at most 32 links of own data causes, so it never throws, runs no getter and ends on a
+ * cycle or an endless chain.
  * @param {*} error
  * @returns {Error|null} the first link of `error`'s cause chain that ended a coordinator lookup,
  *   else null
  */
 const endedLookupOf = (error) => {
-  const seen = new Set()
-  for (let link = error; link !== null && typeof link === 'object'; link = link.cause) {
-    if (seen.has(link)) break
-    seen.add(link)
+  let link = error
+  for (let depth = 0; depth < LOOKUP_CAUSE_DEPTH; depth++) {
+    if (link === null || (typeof link !== 'object' && typeof link !== 'function')) return null
     if (lookupOutcomes.has(link)) return link
+    link = ownDataCause(link)
   }
   return null
 }
@@ -1033,11 +1050,16 @@ const isStaleCoordinator = (e) =>
   (e.code === COORDINATOR_NOT_AVAILABLE_CODE || e.code === NOT_COORDINATOR_CODE) &&
   lookupOutcomeOf(e) === null
 
+/**
+ * A group answer that asks the member to rebalance or rejoin, or says the coordinator moved or is
+ * still loading. A coordinator lookup that ended is no such answer, whatever it copied.
+ */
 const isRebalancing = (e) =>
-  e.type === 'REBALANCE_IN_PROGRESS' ||
-  e.type === 'NOT_COORDINATOR_FOR_GROUP' ||
-  e.type === 'ILLEGAL_GENERATION' ||
-  e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE
+  (e.type === 'REBALANCE_IN_PROGRESS' ||
+    e.type === 'NOT_COORDINATOR_FOR_GROUP' ||
+    e.type === 'ILLEGAL_GENERATION' ||
+    e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE) &&
+  lookupOutcomeOf(e) === null
 
 const ILLEGAL_GENERATION_CODE = 22
 const UNKNOWN_MEMBER_ID_CODE = 25

@@ -1628,20 +1628,35 @@ now logged.
   `KafkaJSDeliveryTimeout` with the same `cause`). Before the client knows the broker table, when
   only the seed broker can be asked, that `cause` is a `KafkaJSBrokerNotFound` whose own `cause` is
   the connection error. `cluster.findGroupCoordinatorMetadata()`, which has no retries around the
-  whole lookup, rejects with that retriable error itself. A lookup that a broker refuses with a
-  non-retriable answer, such as `GROUP_AUTHORIZATION_FAILED`, or whose login a broker rejects,
-  still ends with `KafkaJSGroupCoordinatorNotFound`; its `cause` is that answer, else the rejected
-  login, and `lastError` the last failure of the lookup. Either way the lookup is not retried again
-  by the call that made it. This applies to the admin calls that look up a group or transaction
-  coordinator (`describeGroups`, `fetchOffsets`, `deleteGroups`,
-  `removeMembersFromConsumerGroup` and the others) and to `cluster.findGroupCoordinator()`;
-  `deleteGroups()` and `removeMembersFromConsumerGroup()` reject with the lookup's error itself,
-  where a call that retries other failures may wrap it in a `KafkaJSNonRetriableError` with the
-  same `cause`. One admin call
-  returns rows instead: `describeShareGroups()` keeps a lookup that spent its retries on
-  `COORDINATOR_NOT_AVAILABLE` as that group's own row (`errorCode: -1`, with the lookup's message)
-  and rejects the whole call for any other lookup failure. A consumer rides such a lookup out
-  without crashing (see [Consuming](Consuming.md)), and a transactional producer treats it as a
+  whole lookup, rejects with that retriable error itself. A broker lock that timed out while the
+  lookup waited for a connection counts as a lost connection (a retriable `KafkaJSConnectionError`
+  whose `cause` is the `KafkaJSLockTimeout`). A lookup that a broker refuses with a non-retriable
+  answer, such as `GROUP_AUTHORIZATION_FAILED`, whose login a broker rejects (while the lookup
+  dials it or sends its FindCoordinator request), or that meets another non-retriable failure,
+  still ends with `KafkaJSGroupCoordinatorNotFound`; its `cause` is that answer, else the first
+  such failure, and `lastError` the last failure of the lookup. A login the coordinator rejects
+  after it was found, when the call connects to it, rejects with that login error itself. Either
+  way the lookup is not retried again by the call that made it. This applies to the admin calls
+  that look up a group or transaction coordinator (`describeGroups`, `fetchOffsets`,
+  `deleteGroups`, `removeMembersFromConsumerGroup` and the others) and to
+  `cluster.findGroupCoordinator()`; `deleteGroups()`, `removeMembersFromConsumerGroup()` and the
+  share-group offset calls (`listShareGroupOffsets()`, `alterShareGroupOffsets()`,
+  `deleteShareGroupOffsets()`) reject with the lookup's error itself, where a call that retries
+  other failures may wrap it in a `KafkaJSNonRetriableError` with the same `cause`. The admin calls
+  that answer per group or per transactional id return rows instead, and do not look that
+  coordinator up again: `fetchOffsets()` for several groups, `describeTransactions()` and
+  `fenceProducers()` keep an ended lookup as that item's own final row (`errorCode: -1`, `error`
+  the lookup's error) beside the items that succeeded, unless the call's own `retry.maxTotalTime`
+  deadline ended the whole call; `describeShareGroups()` keeps a lookup that
+  ended on `COORDINATOR_LOAD_IN_PROGRESS`, `COORDINATOR_NOT_AVAILABLE` or `NOT_COORDINATOR`
+  (spent its retries or reached `retry.maxTotalTime`) as that group's own row (`errorCode: -1`,
+  with the lookup's message) and rejects the whole call for any other lookup failure. A consumer
+  rides a lookup that lost its connection or was answered `COORDINATOR_NOT_AVAILABLE` out without
+  crashing (see [Consuming](Consuming.md)); a classic join crashes on a lookup that ended, whatever
+  code it carries, instead of looking up again, and with `groupProtocol: 'consumer'` the
+  background heartbeat keeps its membership on a refused lookup, backs off and logs it at error
+  level, while a heartbeat answered `GROUP_AUTHORIZATION_FAILED` stays fatal, as in the Java
+  client. A transactional producer treats a spent lookup as a
   coordinator that could not be found: `commit()` stays pending and can be called again, and
   `sendOffsets()` and a send inside the transaction make it abortable, so `abort()` ends it and the
   producer stays usable. The wrappers copy `code` and `type` from their `cause`, so a spent lookup

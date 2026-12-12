@@ -7,6 +7,7 @@ const {
   KafkaJSProtocolError,
   KafkaJSShareGroupsNotSupportedError,
   endedLookupOf,
+  lookupOutcomeOf,
 } = require('../errors')
 const shareCapability = require('../consumer/share/shareCapability')
 const { capabilityRefusal, runtimeRefusal } = require('../consumer/share/shareRefusal')
@@ -589,7 +590,8 @@ class ShareGroups {
    * Runs one offset operation on the group's coordinator. Loading (14) is retried in place; an
    * answered moved coordinator (15/16) is looked up again once, for the list operation only; any
    * other group-level code ends the call. A thrown 15/16 is retried under the retry budget, with a
-   * new coordinator lookup before each retry.
+   * new coordinator lookup before each retry. A coordinator lookup that ended spent its own budget:
+   * the call rejects with it, never with a code it copied.
    * @param {string} groupId validated id
    * @param {number} key the API to send
    * @param {string} method Broker method name
@@ -635,7 +637,8 @@ class ShareGroups {
         } catch (error) {
           if (
             error instanceof KafkaJSShareGroupsNotSupportedError ||
-            error instanceof KafkaJSInvariantViolation
+            error instanceof KafkaJSInvariantViolation ||
+            lookupOutcomeOf(error) !== null
           )
             return bail(error)
           throw error
@@ -643,7 +646,7 @@ class ShareGroups {
       })
     } catch (error) {
       currentDeadline()?.check()
-      if (endsCall(error) || isAnsweredError(error)) throw error
+      if (endsCall(error) || isAnsweredError(error) || lookupOutcomeOf(error) !== null) throw error
       throw causeOf(error, [KafkaJSShareGroupsNotSupportedError, KafkaJSProtocolError]) || error
     } finally {
       routes.releaseAll()

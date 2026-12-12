@@ -7,6 +7,8 @@ const {
 } = require('../errors')
 const { isConnectionLoss } = require('../network/connectionFailure')
 
+const MAX_TIMEOUT_DEPTH = 32
+
 /**
  * Whether `error` is an outage a consumer path may ride out: a lost connection, a coordinator that
  * moved, is unavailable or is still loading the group (16, 15, 14), or a coordinator lookup that
@@ -19,7 +21,6 @@ const { isConnectionLoss } = require('../network/connectionFailure')
  * @returns {boolean}
  */
 const ridable = (error, ignoresDeadline = false) => {
-  if (error == null) return false
   const outcome = lookupOutcomeOf(error)
   if (outcome !== null) {
     return (
@@ -27,13 +28,16 @@ const ridable = (error, ignoresDeadline = false) => {
       (ignoresDeadline && outcome === LOOKUP_OUTCOMES.DEADLINE)
     )
   }
-  if (error instanceof KafkaJSDeliveryTimeout) {
-    return ignoresDeadline && error.cause != null && ridable(error.cause, true)
+  let judged = error
+  for (let depth = 0; judged instanceof KafkaJSDeliveryTimeout; depth++) {
+    if (!ignoresDeadline || depth === MAX_TIMEOUT_DEPTH) return false
+    judged = judged.cause
   }
   return (
-    isConnectionLoss(error) ||
-    isStaleCoordinator(error) ||
-    error.code === COORDINATOR_LOAD_IN_PROGRESS_CODE
+    judged != null &&
+    (isConnectionLoss(judged) ||
+      isStaleCoordinator(judged) ||
+      judged.code === COORDINATOR_LOAD_IN_PROGRESS_CODE)
   )
 }
 

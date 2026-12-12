@@ -304,7 +304,8 @@ const isConsumerProtocolFatal = (error) =>
   Boolean(walkGroupAnswers(error, (cause) => (isDirectConsumerProtocolFatal(cause) ? true : null)))
 
 /**
- * Classifies one rebalance-class error.
+ * Classifies one rebalance-class error. A coordinator lookup that ended is no group answer: no
+ * action, whatever code it copied.
  *
  * The consumer-protocol rows are the coordinator's own handling of the same codes: a loading
  * coordinator is retried by the heartbeat itself rather than being treated as a rebalance, a moved
@@ -323,7 +324,7 @@ const isConsumerProtocolFatal = (error) =>
  * @throws {Error} when `path` is not one of the four known paths
  */
 const rebalanceActionOnLayer = (error, path, { kind }) => {
-  if (kind === 'manual') {
+  if (kind === 'manual' || lookupOutcomeOf(error) !== null) {
     return { action: null, fatal: false, clearsMemberId: false }
   }
 
@@ -480,7 +481,8 @@ const rebalanceAction = (error, path, { kind = 'classic' } = {}) => {
  * Finds the consumer request error behind a coordinator outage a handler rethrew, including
  * through transparent or status-preserving wrappers. Both this consumer's request stamp and the
  * outage code must sit on the same error object, and any outer or intervening layer carrying a
- * conflicting status code breaks attribution.
+ * conflicting status code breaks attribution. The code must be the request's answer: a lookup
+ * that ended before the request was sent copies a code but is no outage of this kind.
  * @param {unknown} error what a handler threw
  * @param {object|undefined} ownership the consumer's membership fence
  * @returns {{ requestClass: 'commit'|'heartbeat', error: Error }|null} the matched request error
@@ -490,6 +492,7 @@ const ownCoordinatorOutage = (error, ownership) => {
   const owner = ownership && requestOwners.get(ownership)
   if (!owner) return null
   return walkAttributedCauses(error, (cause) => {
+    if (lookupOutcomeOf(cause) !== null) return null
     const commitOutage =
       cause[OFFSET_COMMIT_ORIGIN] === owner &&
       (cause.code === NOT_COORDINATOR || cause.code === COORDINATOR_LOAD_IN_PROGRESS)

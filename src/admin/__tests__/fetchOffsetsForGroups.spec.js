@@ -1,5 +1,14 @@
 const createAdmin = require('..')
-const { KafkaJSInvariantViolation, KafkaJSInvalidConfigurationError } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSInvariantViolation,
+  KafkaJSInvalidConfigurationError,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+} = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
@@ -530,6 +539,65 @@ describe('offset routing isolation', () => {
     expect(healthy.offsetFetch).toHaveBeenCalledTimes(1)
     expect(healthy.offsetFetch.mock.calls[0][0].groups.map((g) => g.groupId)).toEqual(['g0', 'g2'])
   })
+
+  it.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 1,
+            retryTime: 1,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'spent its retries on lost connections',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(new KafkaJSConnectionError('Connection lost'), {
+            retryCount: 1,
+            retryTime: 1,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(15) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])(
+    'keeps a group whose coordinator lookup %s as its own final row, asked once, beside a successful group',
+    async (_how, make) => {
+      const healthy = broker(0, 9)
+      const ended = make()
+      const cluster = withCoordinatorLeases({
+        findGroupCoordinator: jest.fn(async ({ groupId }) => {
+          if (groupId === 'g1') throw ended
+          return healthy
+        }),
+      })
+      const result = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
+        groups: groups.slice(0, 2),
+      })
+
+      expect(result.map((g) => [g.groupId, g.errorCode])).toEqual([
+        ['g0', 0],
+        ['g1', -1],
+      ])
+      expect(result[1].error).toBe(ended)
+      expect(
+        cluster.findGroupCoordinator.mock.calls.filter(([g]) => g.groupId === 'g1')
+      ).toHaveLength(1)
+      expect(healthy.offsetFetch).toHaveBeenCalledTimes(1)
+      expect(healthy.offsetFetch.mock.calls[0][0].groups.map((g) => g.groupId)).toEqual(['g0'])
+    }
+  )
 
   it('retains completed cells when a replacement route fails beside an unstable peer', async () => {
     const first = broker(0, 9)

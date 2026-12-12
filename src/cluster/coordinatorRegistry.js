@@ -3,8 +3,6 @@ const createRetry = require('../retry')
 const { ON_WRITE, OWNER, withRequestAuthority } = require('../broker/privateOptions')
 const { checked, sharedSetup, waitOf, withDiscoveryScope } = require('../admin/deadline')
 const {
-  isConnectionFailure,
-  isConnectionLoss,
   isIllegalSaslState,
   isRetriableSetupFailure,
   illegalSaslStateFailure,
@@ -12,17 +10,14 @@ const {
 const { evaluateGuard, normalizeGuardThrown, throwIfRefused } = require('../network/evaluateGuard')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const { MAX_DELAY } = require('../producer/deadline')
+const LookupFailures = require('./lookupFailures')
 const {
   KafkaJSError,
   KafkaJSBrokerNotFound,
   KafkaJSConnectionError,
-  KafkaJSGroupCoordinatorNotFound,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
-  KafkaJSProtocolError,
   KafkaJSRequestTimeoutError,
-  LOOKUP_OUTCOMES,
-  markLookupOutcome,
   spentLookup,
 } = require('../errors')
 
@@ -801,8 +796,15 @@ module.exports = class CoordinatorRegistry {
         }),
     }
 
+    // What the attempt forwards with `bail` (a coordinator setup failure, a refusal) is someone
+    // else's error: only what its own retrier spent ends the lookup.
+    let forwarded
     try {
-      return await attempt.retrier(async (bail, retryCount, retryTime) => {
+      return await attempt.retrier(async (bailWith, retryCount, retryTime) => {
+        const bail = (error) => {
+          forwarded = error
+          return bailWith(error)
+        }
         if (attempt.supersededBy) {
           return await this.followWinner(attempt)
         }
@@ -908,7 +910,7 @@ module.exports = class CoordinatorRegistry {
       if (attempt.supersededBy) {
         return await this.followWinner(attempt)
       }
-      throw spentLookup(error)
+      throw error === forwarded ? error : spentLookup(error)
     } finally {
       cancelWaiters(
         attempt.delayCancelers,
@@ -934,25 +936,18 @@ module.exports = class CoordinatorRegistry {
    * retry. Tracks owner and write state per physical probe so a probe stays revocable even after
    * an earlier probe in the same attempt wrote and failed.
    *
-   * When no peer answered with a coordinator and no failure of the pass was non-retriable, the
-   * pass rejects with a retriable error for the attempt's retrier: the last lost connection
-   * (refused, closed, timed out; such a peer counts as one that failed to connect, as 2.2.4
-   * retried a lookup whose connection was refused), else the last retriable error answer such as
-   * COORDINATOR_NOT_AVAILABLE, which the Java client also retries after a backoff. Otherwise it
-   * rejects with `KafkaJSGroupCoordinatorNotFound`, `cause` the first refusal answer, else the
-   * first permanent failure, and `lastError` the last failure: a `refused` lookup outcome when a
-   * permanent failure decided it, else `unavailable`. The attempt marks what its retrier spends
-   * (`spentLookup`), so every caller reads the outcome rather than the codes the errors copy.
+   * A peer's failure, and a dial that failed before any peer was asked (a rejected login, say), are
+   * counted by `LookupFailures`, which ends a pass no peer answered: a transient failure goes to
+   * the attempt's retrier (2.2.4 also retried a refused connection; the Java client retries
+   * COORDINATOR_NOT_AVAILABLE after a backoff), a permanent one ends the lookup as `refused`. The
+   * attempt marks what its retrier spends (`spentLookup`), so every caller reads the outcome
+   * rather than the codes the errors copy.
    * @private
    */
   async discoverMetadata(attempt, { attemptGuard, createOnPhysicalWrite, attemptScope = null }) {
     const { slot } = attempt
     const { key: groupId, coordinatorType } = slot
-    let lastError
-    let refusal
-    let permanent
-    let unreachable
-    let unready
+    const failures = new LookupFailures()
 
     const findCoordinator = async ({ nodeId, broker }) => {
       if (attempt.supersededBy || attempt.cancelled) {
@@ -996,19 +991,14 @@ module.exports = class CoordinatorRegistry {
           groupId,
           error,
         })
-        lastError = error
-        if (
-          refusal === undefined &&
-          error instanceof KafkaJSProtocolError &&
-          error.retriable === false
-        ) {
-          refusal = error
-        }
-        if (error?.retriable === false) permanent ??= error
-        else if (isConnectionLoss(error)) unreachable = error
-        else if (error instanceof KafkaJSProtocolError) unready = error
-        throw error
+        throw failures.record(error, nodeId)
       }
+    }
+
+    const dialFailed = (error) => {
+      if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
+      failures.record(error)
+      return null
     }
 
     throwIfRefused(attemptGuard)
@@ -1020,11 +1010,7 @@ module.exports = class CoordinatorRegistry {
           guard: attemptGuard,
           ...(attemptScope ? { preDialCancel: (fn) => attemptScope.own(fn) } : null),
         })
-        .catch((error) => {
-          if (attempt.supersededBy || attempt.cancelled || evaluateGuard(attemptGuard)) throw error
-          if (permanent === undefined || !isConnectionFailure(error)) throw error
-          return null
-        })
+        .catch(dialFailed)
     } else {
       throwIfRefused(attemptGuard)
       let broker
@@ -1041,7 +1027,8 @@ module.exports = class CoordinatorRegistry {
           const message = `FindCoordinator failed on the seed broker: ${transportCause.message}`
           throw new KafkaJSBrokerNotFound(message, { cause: transportCause })
         }
-        throw error
+        failures.record(error)
+        failures.end()
       }
       throwIfRefused(attemptGuard)
       brokerMetadata = await findCoordinator({
@@ -1070,16 +1057,7 @@ module.exports = class CoordinatorRegistry {
     if (brokerMetadata) {
       return brokerMetadata
     }
-    if (permanent === undefined && (unreachable ?? unready)) throw unreachable ?? unready
-
-    const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-      cause: refusal ?? permanent,
-    })
-    notFound.lastError = lastError
-    throw markLookupOutcome(
-      notFound,
-      permanent === undefined ? LOOKUP_OUTCOMES.UNAVAILABLE : LOOKUP_OUTCOMES.REFUSED
-    )
+    failures.end()
   }
 
   /**

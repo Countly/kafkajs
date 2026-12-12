@@ -205,13 +205,19 @@ describe('Admin > deleteGroups > stale coordinator recovery', () => {
     async (_how, make) => {
       const groupId = `consumer-group-id-${secureRandom()}`
       const ended = make()
-      const broker = { nodeId: 1, deleteGroups: jest.fn() }
+      const broker = {
+        nodeId: 1,
+        deleteGroups: jest.fn(() => ({ results: [{ groupId, errorCode: 0, error: null }] })),
+      }
       const cluster = withCoordinatorLeases({
         targetTopics: new Set(),
         refreshMetadata: jest.fn(async () => {}),
-        findGroupCoordinator: jest.fn(async () => {
-          throw ended
-        }),
+        findGroupCoordinator: jest
+          .fn()
+          .mockImplementationOnce(async () => {
+            throw ended
+          })
+          .mockImplementation(async () => broker),
       })
       const admin = createAdmin({
         cluster,

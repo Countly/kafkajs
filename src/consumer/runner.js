@@ -12,6 +12,8 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRebalanceListenerError,
   KafkaJSRebalanceNotConvergedError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
 } = require('../errors')
 const Batch = require('./batch')
 const handlerContext = require('./handlerContext')
@@ -400,8 +402,10 @@ module.exports = class Runner extends EventEmitter {
     if (!verdict) {
       // Nothing else reports this one: the timer discards the tick's promise, so an authorization
       // failure or a connection error on the heartbeat path would otherwise be silent until the
-      // fetch loop happens to hit the same error.
-      this.logger.debug('Background heartbeat failed without a rebalance verdict', {
+      // fetch loop happens to hit the same error. A refused coordinator lookup (a group
+      // authorization failure, say) keeps the membership but needs an operator, so it is an error.
+      const level = lookupOutcomeOf(error) === LOOKUP_OUTCOMES.REFUSED ? 'error' : 'debug'
+      this.logger[level]('Background heartbeat failed without a rebalance verdict', {
         groupId: this.consumerGroup.groupId,
         memberId: this.consumerGroup.memberId,
         path: REBALANCE_PATHS.HEARTBEAT,
@@ -1553,7 +1557,11 @@ module.exports = class Runner extends EventEmitter {
    * @returns {boolean}
    */
   isClassicNotCoordinator(error) {
-    return (this.consumerGroup.kind || 'classic') === 'classic' && error.code === NOT_COORDINATOR
+    return (
+      (this.consumerGroup.kind || 'classic') === 'classic' &&
+      error.code === NOT_COORDINATOR &&
+      lookupOutcomeOf(error) === null
+    )
   }
 
   /**
