@@ -5,9 +5,12 @@
  * the CPU time by category, the top functions by self and by inclusive time, and the inclusive
  * time by client source file. Diagnostic only; it judges nothing.
  *
- * usage: node scripts/benchmarks/diagnostics/sendLatencyProfile.js <armDir>... > summary.txt
+ * usage: node scripts/benchmarks/diagnostics/sendLatencyProfile.js [--under <fn>] [--per N]
+ *          <armDir>... > summary.txt
  * Each `<armDir>` holds that arm's `*.cpuprofile` files and a `result.json` per run (the
- * clientCompare result line), whose `measuredMessages` and `elapsedMs` scale the totals per send.
+ * clientCompare result line), whose `measuredMessages` and `elapsedMs` scale the totals per send
+ * call of `--per` records (1 by default). `--under` keeps only samples whose stack holds that
+ * benchmark-script function, such as `call`, the synchronous part of each `send()` call.
  */
 
 const fs = require('node:fs')
@@ -47,9 +50,10 @@ const categoryOf = (url, name) => {
  * @param {object} profile a `.cpuprofile`
  * @param {{ self: Map<string, number>, total: Map<string, number>, files: Map<string, number>,
  *   categories: Map<string, number> }} into
+ * @param {string} [under] keep only samples below this benchmark-script function
  * @returns {void}
  */
-const addProfile = (profile, into) => {
+const addProfile = (profile, into, under) => {
   const byId = new Map(profile.nodes.map((node) => [node.id, node]))
   const parent = new Map()
   for (const node of profile.nodes) {
@@ -60,7 +64,15 @@ const addProfile = (profile, into) => {
     selfUs.set(id, (selfUs.get(id) ?? 0) + (profile.timeDeltas[i + 1] ?? 0))
   })
   const add = (map, key, us) => map.set(key, (map.get(key) ?? 0) + us)
+  const isUnder = (id) => {
+    for (let at = id; at !== undefined; at = parent.get(at)) {
+      const { functionName, url } = byId.get(at).callFrame
+      if (functionName === under && url.includes('/scripts/benchmarks/')) return true
+    }
+    return false
+  }
   for (const [id, us] of selfUs) {
+    if (under && !isUnder(id)) continue
     const { callFrame } = byId.get(id)
     add(into.self, keyOf(callFrame), us)
     add(into.categories, categoryOf(callFrame.url, callFrame.functionName), us)
@@ -96,9 +108,10 @@ const rows = (map, sends, limit = TOP) =>
 
 /**
  * @param {string} dir
+ * @param {{ under?: string, per?: number }} [options]
  * @returns {string} that arm's summary
  */
-const summarise = (dir) => {
+const summarise = (dir, { under, per = 1 } = {}) => {
   const into = { self: new Map(), total: new Map(), files: new Map(), categories: new Map() }
   const names = fs.readdirSync(dir)
   let sends = 0
@@ -107,20 +120,17 @@ const summarise = (dir) => {
     const result = JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8'))
     results.push(result)
     // The warm-up is profiled too: count its sends at the measured rate.
-    sends += result.measuredMessages * (1 + 5000 / result.elapsedMs)
+    sends += (result.measuredMessages * (1 + 5000 / result.elapsedMs)) / per
   }
   const profiles = names.filter((n) => n.endsWith('.cpuprofile'))
   for (const name of profiles) {
-    addProfile(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')), into)
+    addProfile(JSON.parse(fs.readFileSync(path.join(dir, name), 'utf8')), into, under)
   }
   const busy = [...into.categories].filter(([k]) => k !== '(idle)').reduce((s, [, v]) => s + v, 0)
   return [
-    `## ${path.basename(dir)}: ${profiles.length} profiles, ~${Math.round(sends)} sends`,
-    ...results.map(
-      (r) =>
-        `run: p50 ${r.p50.toFixed(4)} p90 ${r.p90.toFixed(4)} p99 ${r.p99.toFixed(4)} ms, ` +
-        `${r.messagesPerSecond.toFixed(0)} msg/s`
-    ),
+    `## ${path.basename(dir)}${under ? ` under ${under}` : ''}: ${profiles.length} profiles, ` +
+      `~${Math.round(sends)} sends of ${per}`,
+    ...results.map((r) => `run: ${JSON.stringify(r)}`),
     `busy (not idle): ${(busy / sends).toFixed(2)} µs/send`,
     '### by category',
     ...rows(into.categories, sends),
@@ -135,7 +145,15 @@ const summarise = (dir) => {
 }
 
 if (require.main === module) {
-  for (const dir of process.argv.slice(2)) console.log(summarise(dir))
+  const args = process.argv.slice(2)
+  const options = {}
+  while (args[0]?.startsWith('--')) {
+    const [flag, value] = args.splice(0, 2)
+    if (flag === '--under') options.under = value
+    else if (flag === '--per') options.per = Number(value)
+    else throw new Error(`unknown flag ${flag}`)
+  }
+  for (const dir of args) console.log(summarise(dir, options))
 }
 
 module.exports = { summarise, addProfile }

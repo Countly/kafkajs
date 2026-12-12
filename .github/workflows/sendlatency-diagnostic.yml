@@ -1,6 +1,7 @@
-# Dispatch-only diagnostic: CPU profiles of the produce-latency workload (one awaited send at a time)
-# for the packed fork (its defaults and kafkajs 2.2.4's settings) and kafkajs 2.2.4, interleaved on one
-# cluster, with the process CPU time of each run. Diagnostic only; nothing here gates anything.
+# Diagnostic: memory over the produce-latency workload (one awaited send at a time) for the packed fork
+# (its defaults and kafkajs 2.2.4's settings) and kafkajs 2.2.4, interleaved on one cluster without a
+# profiler, then CPU profiles of the synchronous send() call of the throughput workload on both packages.
+# Diagnostic only; nothing here gates anything.
 name: Send latency diagnostic
 on:
   push:
@@ -15,7 +16,7 @@ on:
       duration:
         description: Measured window of each run, ms
         required: false
-        default: '20000'
+        default: '30000'
         type: string
 permissions:
   contents: read
@@ -45,30 +46,42 @@ jobs:
           NO_LOGS: '1'
         run: ./scripts/dockerComposeUp.sh
       - run: node scripts/waitForKafka.js
-      - name: Profile the arms
+      - name: Sample memory on the latency workload, without a profiler
         env:
           ROUNDS: ${{ inputs.rounds || '3' }}
-          DURATION: ${{ inputs.duration || '20000' }}
+          DURATION: ${{ inputs.duration || '30000' }}
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/diag"
+          out="$RUNNER_TEMP/diag/memory"
           run_arm() {
             local arm=$1 prefix=$2 pkg=$3 round=$4; shift 4
-            local dir="$out/$arm"
-            mkdir -p "$dir"
-            /usr/bin/time -f "$arm round $round: user %U s, sys %S s, wall %e s, maxrss %M KiB" -a -o "$out/cpu.txt" \
-              node --cpu-prof --cpu-prof-interval 100 --cpu-prof-dir "$dir" \
+            mkdir -p "$out/$arm"
+            MEM_SAMPLES_OUT="$out/$arm/mem-$round.json" \
+              node -r ./scripts/benchmarks/diagnostics/memorySampler.js \
               scripts/benchmarks/clientCompare.js --client "$prefix" --package "$pkg" \
-              --workload produce-latency --duration-ms "$DURATION" "$@" > "$dir/result-$round.json"
-            cat "$dir/result-$round.json"
+              --workload produce-latency --duration-ms "$DURATION" "$@" | tee "$out/$arm/result-$round.json"
           }
           for round in $(seq 1 "$ROUNDS"); do
             run_arm fork-defaults "$RUNNER_TEMP/fork" @countly/kafkajs "$round"
             run_arm base-same "$RUNNER_TEMP/base" kafkajs "$round" --settings same
             run_arm fork-same "$RUNNER_TEMP/fork" @countly/kafkajs "$round" --settings same
           done
-          cat "$out/cpu.txt"
-          node scripts/benchmarks/diagnostics/sendLatencyProfile.js "$out/fork-defaults" "$out/fork-same" "$out/base-same" > "$out/summary.txt"
+          node scripts/benchmarks/diagnostics/memorySummary.js "$out/fork-defaults" "$out/fork-same" "$out/base-same" | tee "$out/summary.txt"
+          cat "$out/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+      - name: Profile the synchronous send() call of the throughput workload
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/diag/throughput"
+          run_arm() {
+            local arm=$1 prefix=$2 pkg=$3
+            mkdir -p "$out/$arm"
+            node --cpu-prof --cpu-prof-interval 100 --cpu-prof-dir "$out/$arm" \
+              scripts/benchmarks/clientCompare.js --client "$prefix" --package "$pkg" \
+              --workload produce-throughput --duration-ms 20000 --probe on | tee "$out/$arm/result-1.json"
+          }
+          run_arm fork-defaults "$RUNNER_TEMP/fork" @countly/kafkajs
+          run_arm base-defaults "$RUNNER_TEMP/base" kafkajs
+          node scripts/benchmarks/diagnostics/sendLatencyProfile.js --under call --per 500 "$out/fork-defaults" "$out/base-defaults" > "$out/summary.txt"
           cat "$out/summary.txt" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
