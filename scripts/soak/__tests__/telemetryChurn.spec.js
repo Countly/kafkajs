@@ -59,6 +59,9 @@ const {
   verifyChurnTransition,
   verifyChurnWorker,
   verifyDecoderMemory,
+  assertStreamAccounted,
+  churnReopens,
+  STALE_GET_MS,
 } = require('../../e2e/telemetry/evidence')
 
 const mockReads = { symbols: 0 }
@@ -4317,6 +4320,302 @@ describe('telemetry churn complete-stream accounting', () => {
     expect(() => verifyChurnStream({ 'producer-lc-99': segment() })).toThrow(
       'Segment producer-lc-99 is outside the catalogue'
     )
+  })
+})
+
+describe('telemetry churn stale-broker 117 refresh', () => {
+  const ID = 'shareConsumer-lc-4'
+  const UUID = '32c730ef-4ce1-4b35-836e-a639ad93228a'
+  const STALE = 1773105284
+  const FRESH = -1552415973
+  /** The archived telemetry requests of this segment in a Kafka 4.3.1 run, trimmed to their fields. */
+  const real = () => {
+    const base = (key, apiKey, writeAt, over) => ({
+      type: 'request',
+      requestKey: key,
+      socketId: 4,
+      node: '3',
+      apiKey,
+      apiVersion: 0,
+      uuid: UUID,
+      writeAt,
+      index: Number(key.slice(1)),
+      ...over,
+    })
+    const get = (key, writeAt, responseAt, subscriptionId, metrics) =>
+      base(key, 71, writeAt, {
+        response: {
+          responseAt,
+          errorCode: 0,
+          uuid: UUID,
+          subscriptionId,
+          pushIntervalMs: 1000,
+          requestedMetrics: metrics,
+        },
+      })
+    const push = (key, writeAt, responseAt, subscriptionId, errorCode, over = {}) =>
+      base(key, 72, writeAt, {
+        subscriptionId,
+        terminating: false,
+        metricsBytes: 571,
+        response: { responseAt, errorCode },
+        ...over,
+      })
+    return {
+      records: [
+        get('r16', 209452.439626, 209454.022516, STALE, ['com.example.']),
+        push('r39', 210811.827178, 210812.831368, STALE, 117),
+        get('r40', 210814.257392, 210814.679917, FRESH, ['org.apache.kafka.']),
+        push('r44', 211427.162792, 211428.201393, FRESH, 89),
+        get('r55', 212429.444898, 212430.041254, FRESH, ['org.apache.kafka.']),
+        push('r64', 213697.700902, 213699.812516, FRESH, 0),
+        push('r72', 214702.128822, 214703.07873, FRESH, 0),
+        push('r515', 268829.806002, 268831.924517, FRESH, 0, {
+          socketId: 9,
+          node: '1',
+          terminating: true,
+          metricsBytes: 233,
+        }),
+      ],
+      sockets: [
+        { id: 4, kind: 'telemetry', node: '3', closedAt: 224728.50487 },
+        { id: 9, kind: 'telemetry', node: '1', closedAt: 268832.30584 },
+      ],
+      faults: [],
+      cancellations: [],
+      closures: [{ at: 268828.571697, end: 268880.564347, pending: [] }],
+    }
+  }
+  /** The archived worker claims of the reopen into this segment, at boundary tick 8. */
+  const archive = () => ({
+    workers: {
+      shareConsumer: {
+        claims: {
+          reopens: [{ tick: 8, from: 'shareConsumer-lc-3', to: ID }],
+          transitions: [
+            {
+              tick: 8,
+              index: 18,
+              selection: 'org.apache.kafka.',
+              segment: ID,
+              releasedAt: 209408.273907,
+              get: 'r40',
+              proof: { get: 'r16', push: 'r64' },
+            },
+          ],
+        },
+      },
+    },
+  })
+  const key = (t, k) => t.records.find((r) => r.requestKey === k)
+  const verify = (change = () => {}, reopen = (r) => r) => {
+    const transcript = real()
+    change(transcript)
+    const reopens = churnReopens(archive())
+    reopens[ID] = reopen({ ...reopens[ID] })
+    return () => verifyChurnStream({ [ID]: transcript }, {}, reopens)
+  }
+
+  test('derives the boundary batch from the fixed schedule and the worker claims', () => {
+    expect(churnReopens(archive())).toEqual({
+      [ID]: {
+        batch: ['com.example.', '', 'org.apache.kafka.', 'com.example.', '', 'org.apache.kafka.'],
+        releasedAt: 209408.273907,
+        get: 'r40',
+        proofPush: 'r64',
+      },
+    })
+  })
+
+  test('accepts the archived stale Get, 117 and immediate recovery, and reports it', () => {
+    expect(verify()()).toEqual({
+      staleRefreshes: [
+        { segment: ID, node: '3', push: 'r39', lagMs: 209452.439626 - 209408.273907 },
+      ],
+    })
+  })
+
+  test('keeps every 117 outside churn segments undeclared', () => {
+    expect(() => assertStreamAccounted({ [ID]: real() }, { errors: { [ID]: [42] } })).toThrow(
+      /^Undeclared error 117 for r39 of shareConsumer-lc-4$/
+    )
+  })
+
+  test.each([
+    [
+      'a segment without a preceding batch',
+      () => {},
+      () => undefined,
+      'r39',
+      'no subscription batch precedes the segment',
+    ],
+    [
+      'a second 117 in the segment',
+      (t) => (key(t, 'r64').response.errorCode = 117),
+      undefined,
+      'r64',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a failed reconnect Get',
+      (t) => (key(t, 'r16').response.errorCode = 42),
+      undefined,
+      'r39',
+      'the reconnect Get failed',
+    ],
+    [
+      'a reconnect Get on another socket',
+      (t) => (key(t, 'r16').socketId = 5),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get on another node',
+      (t) => (key(t, 'r16').node = '1'),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get later than the bound after the release',
+      () => {},
+      (r) => ({ ...r, releasedAt: 209452.439626 - STALE_GET_MS - 1 }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the release`,
+    ],
+    [
+      'a reconnect Get written before the release',
+      () => {},
+      (r) => ({ ...r, releasedAt: 209452.439626 + 1 }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the release`,
+    ],
+    [
+      'a 117 after a Get that answered the final selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['org.apache.kafka.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered the final selection',
+    ],
+    [
+      'a stale value the batch never set',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['never.scheduled.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale value from an earlier batch only',
+      () => {},
+      (r) => ({ ...r, batch: ['', 'org.apache.kafka.'] }),
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale empty selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = []),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a Push under another ID than the reconnect Get',
+      (t) => (key(t, 'r39').subscriptionId = 5),
+      undefined,
+      'r39',
+      'the Push carried another ID than the reconnect Get',
+    ],
+    [
+      'a recovery Get after one interval',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 + 1000),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get before the 117 answer',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 - 1),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'no recovery Get',
+      (t) => (t.records = t.records.filter((r) => r.requestKey !== 'r40')),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get on another socket',
+      (t) => (key(t, 'r40').socketId = 5),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a failed recovery Get',
+      (t) => (key(t, 'r40').response.errorCode = 42),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get with a non-final selection',
+      (t) => (key(t, 'r40').response.requestedMetrics = ['com.example.']),
+      undefined,
+      'r39',
+      'the recovery Get answered another selection than the final one',
+    ],
+    [
+      'a recovery Get that kept the stale ID',
+      (t) => (key(t, 'r40').response.subscriptionId = STALE),
+      undefined,
+      'r39',
+      'the recovery Get kept the stale ID',
+    ],
+    [
+      'a recovery Get the confirmation did not prove',
+      () => {},
+      (r) => ({ ...r, get: 'r55' }),
+      'r39',
+      'the recovery Get is not the confirmed selection Get',
+    ],
+    [
+      'a 117 Push named as the proof',
+      () => {},
+      (r) => ({ ...r, proofPush: 'r39' }),
+      'r39',
+      'the Push is the proving Push',
+    ],
+  ])('refuses %s', (_name, change, reopen, push, reason) => {
+    expect(verify(change, reopen)).toThrow(`Undeclared error 117 for ${push} of ${ID}: ${reason}`)
+  })
+
+  test.each([
+    [
+      'a terminating 117 outside the deleted-subscription rule',
+      (t) => (key(t, 'r515').response.errorCode = 117),
+      `Unqualified final subscription error for r515 of ${ID}`,
+    ],
+    [
+      'a recovery Get for another instance',
+      (t) => (key(t, 'r40').uuid = U),
+      'Get rotated accepted UUID',
+    ],
+    [
+      'a 76 in place of the 117',
+      (t) => (key(t, 'r39').response.errorCode = 76),
+      `Undeclared error 76 for r39 of ${ID}`,
+    ],
+    [
+      'an 89 the refresh does not explain',
+      (t) => (key(t, 'r44').writeAt = 210814.679917 + 100),
+      `Unqualified broker throttle for r44 of ${ID}`,
+    ],
+  ])('still refuses %s', (_name, change, message) => {
+    expect(verify(change)).toThrow(message)
   })
 })
 

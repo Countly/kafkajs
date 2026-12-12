@@ -188,8 +188,7 @@
     "test:e2e:telemetry-unsupported": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/unsupportedLive.spec.js 'unsupported telemetry'",
     "test:e2e:telemetry-java": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/javaInteropLive.spec.js 'java telemetry interoperability'",
     "test:e2e:telemetry-outcomes": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/outcomesLive.spec.js 'foreground outcomes'",
-    "test:e2e:telemetry-soak": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/shutdownLive.spec.js 'telemetry churn'",
-    "test:group:telemetry-seeded-control": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --reporters=./testHelpers/quietReporter.js --testPathPatterns 'src/telemetry/__tests__/shutdownLive\\.spec\\.js' --testNamePattern '^telemetry seeded control$'"
+    "test:e2e:telemetry-soak": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/shutdownLive.spec.js 'telemetry churn'"
   },
   "devDependencies": {
     "@eslint/compat": "^1.4.1",

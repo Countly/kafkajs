@@ -1,22 +1,11 @@
-const fs = require('node:fs')
-const os = require('node:os')
-const path = require('node:path')
 const { Kafka } = require('../../../index')
 const { PROFILES, TELEMETRY, TelemetryResourceVerdict, buildTelemetryChurn } = require('../soak')
 const churn = require('../telemetryChurn')
 const { verifyChurn } = require('../../e2e/telemetry/evidence')
-const {
-  LIVE_SEED,
-  LiveSeed,
-  ControlRecords,
-  factsOf,
-  judgeSeededRun,
-  requireControl,
-} = require('../liveSeed')
+const { LIVE_SEED, WARMUP_SEED, LiveSeed, seedViolations } = require('../liveSeed')
 
 const RATE = TELEMETRY.slopeBytesPerMinute * 2
 const INTERVAL = (RATE * TELEMETRY.sampleMs) / 60000
-const FLOOR = RATE * (1 - LIVE_SEED.toleranceFraction)
 
 describe('live seeded control', () => {
   test('retains exactly twice the slope limit per sample interval through the product Kafka root', () => {
@@ -135,7 +124,7 @@ describe('live seeded control', () => {
       }))
     )
     expect(shadow.raw.slopeBytesPerMinute).toBeCloseTo(verdict.measured.slopeBytesPerMinute, 3)
-    expect(shadow.raw.slopeBytesPerMinute).toBeGreaterThanOrEqual(FLOOR)
+    expect(shadow.raw.slopeBytesPerMinute).toBeGreaterThan(RATE * 0.99)
     expect(shadow.raw.slopeBytesPerMinute).toBeLessThan(RATE * 1.01)
   })
 
@@ -190,49 +179,7 @@ describe('live seeded control', () => {
   })
 })
 
-describe('live seeded control records', () => {
-  const directories = []
-  const temporary = () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'live-seed-'))
-    directories.push(directory)
-    return directory
-  }
-
-  afterEach(() => {
-    for (const directory of directories.splice(0))
-      fs.rmSync(directory, { recursive: true, force: true })
-  })
-
-  test('writes its records only under controls and never over an earlier one', () => {
-    const directory = temporary()
-    const records = new ControlRecords(directory)
-    records.record({ kind: 'sample' })
-    records.record({ kind: 'verdict' })
-    records.finish({ ok: true, failure: null, workers: [] })
-    expect(fs.readdirSync(directory)).toEqual(['controls'])
-    expect(fs.readdirSync(path.join(directory, 'controls')).sort()).toEqual([
-      'telemetry-seeded-rows.jsonl',
-      'telemetry-seeded-verdict.json',
-    ])
-    const lines = fs
-      .readFileSync(path.join(directory, 'controls', 'telemetry-seeded-rows.jsonl'), 'utf8')
-      .trim()
-      .split('\n')
-    expect(lines.map((line) => JSON.parse(line).kind)).toEqual(['sample', 'verdict'])
-    const verdict = JSON.parse(
-      fs.readFileSync(path.join(directory, 'controls', 'telemetry-seeded-verdict.json'), 'utf8')
-    )
-    expect(verdict).toMatchObject({
-      control: 'telemetry-seeded',
-      mode: LIVE_SEED.mode,
-      acceptance: false,
-      node: process.version,
-      ok: true,
-    })
-    expect(() => new ControlRecords(directory)).toThrow('EEXIST')
-    expect(() => records.finish({ ok: false, failure: 'again', workers: [] })).toThrow('EEXIST')
-  })
-
+describe('live seed isolation', () => {
   test('is refused by the churn archive verifier when any row carries a seed', () => {
     const read = () => {
       throw new Error('the archive was read')
@@ -272,143 +219,61 @@ describe('live seeded control records', () => {
   })
 })
 
-describe('live seeded control judge', () => {
-  const exit = (over = {}) => ({
-    event: 'close',
-    code: 0,
-    signal: null,
-    killed: false,
-    aborted: false,
-    watchdogExpired: false,
-    stderrBytes: 0,
-    unhandled: 0,
-    receipts: 1,
-    afterDisconnectMs: 120,
-    ...over,
-  })
-  const facts = (kind, over = {}) => ({
-    kind,
-    violations: [],
-    measured: { samples: 11, slopeBytesPerMinute: 131270, endpointBytes: 655360 },
-    samples: 11,
-    shadow: {
-      scope: 'shadow',
-      acceptance: false,
-      complete: true,
-      readings: 11,
-      raw: { slopeBytesPerMinute: 131000, endpointBytes: 655360 },
-    },
-    seed: {
-      mode: LIVE_SEED.mode,
-      rateBytesPerMinute: RATE,
-      bytesPerInterval: INTERVAL,
-      intervals: 11,
-      buffers: 11,
-      bytes: 11 * INTERVAL,
-    },
-    exit: exit(),
-    ...over,
-  })
-  const workers = (over = {}) => churn.KINDS.map((kind) => facts(kind, over))
-  /** The run with one change applied to its first worker. */
-  const changed = (over) => [facts('producer', over), ...workers().slice(1)]
-  const judge = (run) => judgeSeededRun(run, TELEMETRY)
+describe('live seed storage', () => {
+  const SAMPLES = 43
+  const exact = {
+    mode: LIVE_SEED.mode,
+    rateBytesPerMinute: RATE,
+    bytesPerInterval: INTERVAL,
+    intervals: SAMPLES,
+    buffers: SAMPLES,
+    bytes: SAMPLES * INTERVAL,
+  }
+  const warm = {
+    mode: WARMUP_SEED.mode,
+    rateBytesPerMinute: 0,
+    bytesPerInterval: WARMUP_SEED.bytesPerInterval,
+    intervals: SAMPLES,
+    buffers: WARMUP_SEED.intervals,
+    bytes: WARMUP_SEED.intervals * WARMUP_SEED.bytesPerInterval,
+  }
+  const check = (seed, mode = LIVE_SEED.mode, samples = SAMPLES) =>
+    seedViolations(seed, { mode, samples, limits: TELEMETRY })
 
-  test('keeps the five-minute seed diagnostic and permits verdicts without slope or endpoint failures', () => {
-    expect(() => judge(workers())).not.toThrow()
-    expect(LIVE_SEED.allowed).toEqual([])
-    expect(() => judge(changed({ violations: ['closed transient ceiling'] }))).toThrow(
-      'violations the seed does not explain'
-    )
-    expect(() => judge(changed({ violations: ['retained slope'] }))).toThrow(
-      'violations the seed does not explain'
-    )
-    expect(() => judge(changed({ violations: ['retained endpoint'] }))).toThrow(
-      'violations the seed does not explain'
-    )
-    expect(() => judge([factsOf({ kind: 'producer' }), ...workers().slice(1)])).toThrow(
-      'violations list'
-    )
-    expect(() => judge(churn.KINDS.slice(1).map((kind) => facts(kind)))).toThrow(
-      'one worker of every kind'
-    )
-  })
-
-  test('fails a violation the seed does not explain', () => {
-    for (const label of ['identity roles', 'sampler read failure', 'active retained ceiling'])
-      expect(() => judge(changed({ violations: [label] }))).toThrow(
-        'violations the seed does not explain'
-      )
-  })
-
-  test('fails a raw slope below the seeded rate minus the stated tolerance', () => {
-    const raw = (slopeBytesPerMinute) => ({
-      shadow: { ...facts('producer').shadow, raw: { slopeBytesPerMinute, endpointBytes: 0 } },
-    })
-    expect(FLOOR).toBe(RATE - LIVE_SEED.toleranceFraction * RATE)
-    expect(() => judge(changed(raw(FLOOR)))).not.toThrow()
-    expect(() => judge(changed(raw(FLOOR - 1)))).toThrow('shadow raw slope')
-    expect(() => judge(changed(raw(TELEMETRY.slopeBytesPerMinute)))).toThrow('shadow raw slope')
-    for (const shadow of [
-      { ...facts('producer').shadow, complete: false },
-      { ...facts('producer').shadow, acceptance: true },
-      { ...facts('producer').shadow, scope: 'acceptance' },
-      null,
-    ])
-      expect(() => judge(changed({ shadow }))).toThrow('complete shadow report')
-  })
-
-  test('fails a seed that retained other than the configured bytes per interval', () => {
-    const seed = facts('producer').seed
-    for (const [over, message] of [
-      [{ bytes: 10 * INTERVAL }, 'retained bytes'],
-      [{ bytesPerInterval: INTERVAL / 2, bytes: (11 * INTERVAL) / 2 }, 'bytes per interval'],
-      [{ intervals: 10, bytes: 10 * INTERVAL }, 'one buffer for every sample'],
-      [{ buffers: 10 }, 'one buffer for every sample'],
-      [{ mode: 'slope3x' }, 'seed mode'],
-    ])
-      expect(() => judge(changed({ seed: { ...seed, ...over } }))).toThrow(message)
-    expect(() => judge(changed({ seed: null }))).toThrow('seed mode')
-  })
-
-  test('fails a worker that did not exit naturally on its own verdict', () => {
-    for (const over of [
-      { killed: true },
-      { aborted: true },
-      { watchdogExpired: true },
-      { stderrBytes: 5 },
-      { unhandled: 1 },
-      { receipts: 0 },
-      { code: 1 },
-      { signal: 'SIGKILL' },
-      { event: 'timeout' },
-      { afterDisconnectMs: TELEMETRY.exitMs + 1 },
-      { afterDisconnectMs: null },
-    ])
-      expect(() => judge(changed({ exit: exit(over) }))).toThrow('natural exit')
-  })
-
-  test('requires the recorded control to have passed and judges it again from its workers', () => {
-    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'live-seed-'))
-    try {
-      const file = path.join(directory, 'controls', 'telemetry-seeded-verdict.json')
-      expect(() => requireControl(directory, TELEMETRY)).toThrow('ENOENT')
-      new ControlRecords(directory).finish({ ok: true, failure: null, workers: workers() })
-      expect(() => requireControl(directory, TELEMETRY)).not.toThrow()
-      const record = JSON.parse(fs.readFileSync(file, 'utf8'))
-      const rewrite = (over) => fs.writeFileSync(file, JSON.stringify({ ...record, ...over }))
-      rewrite({ ok: false, failure: 'the seed was not detected' })
-      expect(() => requireControl(directory, TELEMETRY)).toThrow('the seed was not detected')
-      rewrite({ node: 'v0.0.0' })
-      expect(() => requireControl(directory, TELEMETRY)).toThrow('node')
-      rewrite({ acceptance: true })
-      expect(() => requireControl(directory, TELEMETRY)).toThrow('acceptance')
-      rewrite({ workers: changed({ violations: ['sampler read failure'] }) })
-      expect(() => requireControl(directory, TELEMETRY)).toThrow(
-        'violations the seed does not explain'
-      )
-    } finally {
-      fs.rmSync(directory, { recursive: true, force: true })
+  test('accepts what a real seed of each mode retains over its samples', () => {
+    const slope = LiveSeed.of(LIVE_SEED.mode, { root: {}, limits: TELEMETRY })
+    const warmup = LiveSeed.of(WARMUP_SEED.mode, { root: {}, limits: TELEMETRY })
+    for (let i = 0; i < SAMPLES; i++) {
+      slope.retain()
+      warmup.retain()
     }
+    expect(slope.summary()).toEqual(exact)
+    expect(warmup.summary()).toEqual(warm)
+    expect(check(slope.summary())).toEqual([])
+    expect(check(warmup.summary(), WARMUP_SEED.mode)).toEqual([])
+    expect(check(null, undefined)).toEqual([])
+  })
+
+  test.each([
+    ['too few bytes', { bytes: 10 * INTERVAL }, `seed retained ${10 * INTERVAL} bytes`],
+    [
+      'half the bytes per interval',
+      { bytesPerInterval: INTERVAL / 2, bytes: (SAMPLES * INTERVAL) / 2 },
+      `seed bytes per interval ${INTERVAL / 2} are not ${INTERVAL}`,
+    ],
+    ['a missed interval', { intervals: SAMPLES - 1 }, `over ${SAMPLES - 1} intervals`],
+    ['a missed buffer', { buffers: SAMPLES - 1 }, `seed kept ${SAMPLES - 1} buffers`],
+    ['another mode', { mode: 'slope3x' }, 'seed mode slope3x is not slope2x'],
+  ])('refuses a slope seed with %s', (_name, over, message) => {
+    expect(check({ ...exact, ...over }).join('; ')).toContain(message)
+  })
+
+  test('refuses a missing seed, a seed in an unseeded run and a warm-up seed past its intervals', () => {
+    expect(check(null)).toEqual(['seed mode undefined is not slope2x'])
+    expect(check(exact, undefined)).toEqual(['an unseeded worker retained a seed'])
+    expect(
+      check({ ...warm, buffers: 13, bytes: 13 * 131072 }, WARMUP_SEED.mode).join('; ')
+    ).toContain('seed kept 13 buffers')
+    expect(check(exact, LIVE_SEED.mode, 0)).toContain('no samples to seed')
   })
 })

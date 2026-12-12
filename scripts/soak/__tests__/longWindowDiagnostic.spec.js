@@ -4,6 +4,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { LongWindowDiagnostic } = require('../longWindowDiagnostic')
 const { LONG_WINDOW, ShadowReport, identityOf } = require('../longWindow')
+const { TELEMETRY } = require('../soak')
 
 const KINDS = ['producer', 'consumer', 'admin', 'shareConsumer']
 
@@ -98,7 +99,7 @@ describe('long-window driver', () => {
       directory,
       arm,
       identity: identityOf({ arm, replicate: '1', tree: 'a'.repeat(40), env: {} }),
-      modules: { ShadowReport, LONG_WINDOW },
+      modules: { ShadowReport, LONG_WINDOW, TELEMETRY },
     })
 
   test('refuses to run outside diagnostic CI, for an unknown arm or with a stale switch', async () => {
@@ -234,6 +235,97 @@ describe('long-window driver', () => {
       expect(report.error).toMatch(/oracle/)
       expect(report).not.toHaveProperty('wouldBe')
     }
+  })
+
+  describe('seed storage', () => {
+    const oracle = { ok: true, violations: [] }
+    const SAMPLES = workerOf('producer').input.samples.length
+    const seeds = {
+      seeded: {
+        mode: 'slope2x',
+        rateBytesPerMinute: 131072,
+        bytesPerInterval: 65536,
+        intervals: SAMPLES,
+        buffers: SAMPLES,
+        bytes: SAMPLES * 65536,
+      },
+      'warmup-seed': {
+        mode: 'warmup1p5mib',
+        rateBytesPerMinute: 0,
+        bytesPerInterval: 131072,
+        intervals: SAMPLES,
+        buffers: 12,
+        bytes: 12 * 131072,
+      },
+    }
+    const seededWorker = (arm, over = {}) => ({
+      ...workerOf('producer'),
+      seed: seeds[arm] && { ...seeds[arm], ...over },
+    })
+
+    test.each(['seeded', 'warmup-seed'])('accepts the exact %s storage', (arm) => {
+      expect(driver(arm).functionalViolations(seededWorker(arm), oracle)).toEqual([])
+    })
+
+    test.each([
+      [
+        'seeded',
+        'too few bytes',
+        { bytes: (SAMPLES - 1) * 65536 },
+        `seed retained ${(SAMPLES - 1) * 65536} bytes`,
+      ],
+      [
+        'seeded',
+        'half the bytes per interval',
+        { bytesPerInterval: 32768 },
+        'seed bytes per interval 32768 are not 65536',
+      ],
+      [
+        'seeded',
+        'a missed interval',
+        { intervals: SAMPLES - 1 },
+        `seed kept ${SAMPLES} buffers over ${SAMPLES - 1}`,
+      ],
+      ['seeded', 'a missed buffer', { buffers: SAMPLES - 1 }, `seed kept ${SAMPLES - 1} buffers`],
+      [
+        'seeded',
+        'the warm-up mode',
+        { mode: 'warmup1p5mib' },
+        'seed mode warmup1p5mib is not slope2x',
+      ],
+      [
+        'warmup-seed',
+        'a buffer past the warm-up',
+        { buffers: 13, bytes: 13 * 131072 },
+        'seed kept 13 buffers',
+      ],
+      [
+        'warmup-seed',
+        'the slope mode',
+        { mode: 'slope2x' },
+        'seed mode slope2x is not warmup1p5mib',
+      ],
+    ])('refuses a %s worker whose seed has %s', (arm, _name, over, message) => {
+      const run = driver(arm)
+      expect(run.functionalViolations(seededWorker(arm, over), oracle).join('; ')).toContain(
+        message
+      )
+      const report = run.reportOf(seededWorker(arm, over), oracle)
+      expect(report.complete).toBe(false)
+      expect(report.error).toContain(`functional failure: ${message}`)
+    })
+
+    test.each(['seeded', 'warmup-seed'])('refuses a %s worker without a seed', (arm) => {
+      expect(driver(arm).functionalViolations(workerOf('producer'), oracle)).toEqual([
+        `seed mode undefined is not ${seeds[arm].mode}`,
+      ])
+    })
+
+    test('refuses an unseeded worker that retained a seed', () => {
+      expect(driver('unseeded').functionalViolations(seededWorker('seeded'), oracle)).toEqual([
+        'an unseeded worker retained a seed',
+      ])
+    })
   })
 
   test('rejects journal overflow, storage changes and cursor regression before reporting slopes', () => {
