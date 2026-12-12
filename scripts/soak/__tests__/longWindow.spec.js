@@ -968,12 +968,15 @@ describe('shadow report', () => {
     expect(seeded.firstUse).toMatchObject({ dataBytes: 11 * 131072, tripped: true })
   })
 
-  test('makes the report incomplete when the closing first-use reading is not quiet', () => {
+  test('makes the report incomplete when a first-use reading is off the frozen grid or the closing one is not quiet', () => {
     const params = { ...LONG_WINDOW, firstUseToMs: 480000 }
     const report = reportOf({ dataAt: line(0), params })
     expect(report.complete).toBe(false)
-    expect(report.error).toMatch(/mid-cycle.*480000/)
+    expect(report.error).toMatch(/first-use mid-cycle.*480000/)
     expect(report).not.toHaveProperty('firstUse')
+    const offGrid = reportOf({ dataAt: line(0), params: { ...LONG_WINDOW, firstUseFromMs: 75000 } })
+    expect(offGrid.complete).toBe(false)
+    expect(offGrid.error).toBe('first-use reading at 75000 ms is not on the frozen grid')
   })
 
   test('makes the report incomplete when the 90 s first-use reading overlaps a lifecycle', () => {

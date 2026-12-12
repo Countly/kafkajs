@@ -23,10 +23,10 @@ const MINUTE_MS = 60000
  * Workers run single-threaded because their two-point data series is judged. First-use growth runs
  * between two quiet mid-cycle readings (`firstUseFromMs` to `firstUseToMs`): the 60 s and 420 s
  * readings fall on a reopen and swing by up to 1.5 MiB. Version 5 refuses the records of version 4,
- * which measured first-use between those reopen readings. The first reopen (60 s) now lies before
- * every long-window check; the one-time growth of a first reconnect is judged by the broker-free
- * resource arms (`src/telemetry/__tests__/resources.spec.js`), whose warm-up pass connects, reopens
- * and closes before `resourceArtifact.js` bounds data(M) - data(M0) at 1 MiB.
+ * which measured first-use between those reopen readings. The first reopen (60 s) lies before the
+ * window; one-time growth of a first lifecycle is judged by the resource arms, whose warm-up pass
+ * runs one full lifecycle between M0 and M, and `scripts/e2e/telemetry/resourceArtifact.js` fails
+ * data(M) - data(M0) above 1 MiB.
  */
 const LONG_WINDOW = Object.freeze({
   version: 5,
@@ -373,7 +373,7 @@ class ShadowReport {
    * @returns {object} the measured part of the report
    * @throws {Error} for an incomplete frozen grid, a reading without its engine row, heap space
    *   row or collection interval, invalid heap spaces, or a prescribed mid-cycle or first-use
-   *   reading outside the quiet interval
+   *   reading outside the quiet interval, or a first-use reading off the frozen grid
    */
   static measure(samples, engine, heapSpaces, stages, endAt, arm, params) {
     if (!samples?.length) throw new Error('no readings')
@@ -445,7 +445,13 @@ class ShadowReport {
     const prescribed = SAMPLE_AT.filter(
       (at) => at > params.warmupMs && at % params.reopenMs === params.sampleMs
     )
-    for (const at of new Set([params.firstUseFromMs, params.firstUseToMs, ...prescribed]))
+    for (const at of [params.firstUseFromMs, params.firstUseToMs]) {
+      const index = SAMPLE_AT.indexOf(at)
+      if (index < 0) throw new Error(`first-use reading at ${at} ms is not on the frozen grid`)
+      if (!middle.has(index))
+        throw new Error(`first-use mid-cycle reading at ${at} ms is not quiet`)
+    }
+    for (const at of prescribed)
       if (!middle.has(SAMPLE_AT.indexOf(at)))
         throw new Error(`prescribed mid-cycle reading at ${at} ms is not quiet`)
     if (mid.length !== prescribed.length)
