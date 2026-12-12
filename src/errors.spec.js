@@ -1462,6 +1462,22 @@ describe('coordinator lookup outcomes', () => {
     expect(isStaleCoordinator(retried)).toBe(false)
   })
 
+  test('nonRetriableOver keeps a rejected value that is no Error whole as its cause, and follows the cause of an Error', () => {
+    const inner = new Error('inner')
+    const values = [
+      Object.assign(Object.create(null), { retriable: false, cause: 'inner' }),
+      { retriable: false, cause: inner },
+      'refused',
+      null,
+    ]
+    for (const value of values) {
+      const flattened = nonRetriableOver(value)
+      expect(flattened).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(flattened.cause).toBe(value)
+    }
+    expect(nonRetriableOver(new KafkaJSError('outer', { cause: inner })).cause).toBe(inner)
+  })
+
   test('isRetriableSetupFailure takes a raw refused connection and never a lookup that ended, whatever code it copied', () => {
     const { isRetriableSetupFailure } = require('./network/connectionFailure')
     const raw = { code: 'ECONNREFUSED' }

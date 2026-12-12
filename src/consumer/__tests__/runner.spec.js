@@ -217,7 +217,7 @@ describe('Consumer > Runner', () => {
     }
 
     const batchOf = (partitionId, ...offsets) =>
-      new Batch(topicName, partitionId, {
+      new Batch(topicName, String(offsets[0] ?? 0), {
         partition: partitionId,
         highWatermark: 100,
         messages: offsets.map((offset) => ({ offset: String(offset), key: 'k', value: 'v' })),
@@ -535,6 +535,9 @@ describe('Consumer > Runner', () => {
       it("outranks a sibling Fetch's own failure of the same round and is reported through one crash", async () => {
         const refused = endedLookup()
         const sibling = new KafkaJSError('a sibling Fetch failed', { retriable: true })
+        // A runner that has not started: the shared one is marked running, which start() skips.
+        runner = createTestRunner()
+        wireGroup()
         let first = true
         consumerGroup.fetch.mockImplementation(async () => {
           if (!first) return []
@@ -1433,6 +1436,7 @@ describe('Consumer > Runner', () => {
         interval: 500,
         guard: expect.any(Function),
         onAccepted: expect.any(Function),
+        onRefused: expect.any(Function),
       })
     })
 

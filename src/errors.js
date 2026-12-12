@@ -1068,13 +1068,15 @@ const spentBudgetOf = (error) => {
 }
 
 /**
- * The non-retriable error a retrier ends with for a non-retriable `error`: `cause` the error
- * `error` wraps, else `error` itself, and the lookup outcome `error` carries.
+ * The non-retriable error a retrier ends with for a non-retriable `error`: `cause` the error an
+ * `Error` wraps, else `error` itself, and the lookup outcome `error` carries. A rejected value that
+ * is no `Error` (a plain object, a primitive, null) is kept whole: its `cause` is data, not a link.
  * @param {*} error
  * @returns {KafkaJSNonRetriableError}
  */
 const nonRetriableOver = (error) => {
-  const flattened = new KafkaJSNonRetriableError(error, { cause: error?.cause || error })
+  const cause = error instanceof Error ? error.cause || error : error
+  const flattened = new KafkaJSNonRetriableError(error, { cause })
   const outcome = lookupOutcomeOf(error)
   return outcome === null ? flattened : markLookupOutcome(flattened, outcome)
 }

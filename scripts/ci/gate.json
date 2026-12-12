@@ -13090,6 +13090,7 @@
         "src/errors.spec.js \u203a coordinator lookup outcomes an outcome is kept by identity: a wrapper that copies the code of a marked lookup does not carry it",
         "src/errors.spec.js \u203a coordinator lookup outcomes isStaleCoordinator is false for a lookup that ended, whatever code it copied, and true for an answer",
         "src/errors.spec.js \u203a coordinator lookup outcomes spentLookup marks a spent budget unavailable and a deadline as such, and leaves everything else as it is",
+        "src/errors.spec.js \u203a coordinator lookup outcomes nonRetriableOver keeps a rejected value that is no Error whole as its cause, and follows the cause of an Error",
         "src/errors.spec.js \u203a coordinator lookup outcomes nonRetriableOver keeps the outcome of what it flattens, and the retrier passes it on",
         "src/errors.spec.js \u203a coordinator lookup outcomes isRetriableSetupFailure takes a raw refused connection and never a lookup that ended, whatever code it copied",
         "src/errors.spec.js \u203a coordinator lookup outcomes the outcome helpers stay off the public entry point",
