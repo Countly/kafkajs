@@ -17,8 +17,8 @@
  *          [--base-fork-dir <dir>] [--only <name>[,<name>...]]
  * `--fork-dir` and `--baseline-dir` are npm install prefixes: the fork's packed tarball and
  * kafkajs@2.2.4. `--base-fork-dir` is the prefix of the fork packed from the base branch, which the
- * `fork@base` arm and its A/A control `fork@base-aa` run; an entry with those arms is an `error` row
- * without it. An entry with `paired` adds the per-round deltas of its three arms (see
+ * `fork@base` arm, its A/A control `fork@base-aa` and the planted arm `fork@base-planted` run; an
+ * entry with those arms is an `error` row without it. An entry with `paired` adds the per-round deltas of its three arms (see
  * `pairedDeltas.js`). `--only` runs just the named manifest entries; an empty value runs them all
  * except those marked `namedOnly`, which run only when named.
  * Exit codes: 0 a report was written, 2 a bad argument (an unknown `--only` name included).
@@ -27,7 +27,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { median, setupFailure } = require('./session')
-const { pairedDeltas } = require('./pairedDeltas')
+const { pairedDeltas, pairedSchedule, ROUNDS } = require('./pairedDeltas')
 const defaultManifest = require('./manifest.json')
 
 const ROOT = path.resolve(__dirname, '..', '..')
@@ -35,14 +35,20 @@ const RUN_TIMEOUT_MS = 15 * 60 * 1000
 const MAX_BUFFER = 16 * 1024 * 1024
 const BASELINE = 'kafkajs@2.2.4'
 const BASELINE_VERSION = '2.2.4'
-/** The fork packed from the base branch, and the same build again as the A/A control arm. */
+/**
+ * The fork packed from the base branch, the same build again as the A/A control arm, and the same
+ * build once more as the planted arm, whose runs get the entry's `paired.candidateArgs`.
+ */
 const BASE_FORK = 'fork@base'
 const BASE_FORK_CONTROL = 'fork@base-aa'
+const BASE_FORK_PLANTED = 'fork@base-planted'
+const BASE_ARMS = [BASE_FORK, BASE_FORK_CONTROL, BASE_FORK_PLANTED]
 const PACKAGES = {
   fork: '@countly/kafkajs',
   [BASELINE]: 'kafkajs',
   [BASE_FORK]: '@countly/kafkajs',
   [BASE_FORK_CONTROL]: '@countly/kafkajs',
+  [BASE_FORK_PLANTED]: '@countly/kafkajs',
 }
 const HEADER = ['benchmark', 'arm', 'metric', 'status', 'median', 'range', 'unit', 'runs', 'ratio']
 const STATUSES = ['valid', 'inconclusive', 'invalid', 'error', 'omitted', 'not selected']
@@ -74,14 +80,16 @@ const USAGE =
  *   report's for every arm; `interleave` alternates the arms run by run
  * @typedef {{ name: string, command: string[], broker: boolean,
  *   metrics: { key: string, unit: string }[],
- *   arms: ('fork'|'kafkajs@2.2.4'|'fork@base'|'fork@base-aa')[],
+ *   arms: ('fork'|'kafkajs@2.2.4'|'fork@base'|'fork@base-aa'|'fork@base-planted')[],
  *   adapter?: string, profile?: boolean, namedOnly?: boolean,
  *   diagnostic?: { args: string[], metrics: { key: string, unit: string }[],
  *     expected?: Record<string, number> },
- *   paired?: { base: string, control: string, candidate: string, metrics: string[] },
+ *   paired?: { base: string, control: string, candidate: string, judged: string,
+ *     metrics: string[], candidateArgs?: string[] },
  *   omitted?: { reason: string, decision: string, evidenceRun: string } }} ManifestEntry
- *   `paired` names the base, A/A control and candidate arms and the metrics whose per-round
- *   deltas are reported; `profile` adds one CPU-profiled run per arm; `diagnostic` adds one run per arm with `args`
+ *   `paired` names the base, A/A control and candidate arms, the one metric judged and the
+ *   metrics whose per-round deltas are reported, and arguments added to every candidate run;
+ *   its rounds and their order are `pairedDeltas.js`'s, whatever the adapter's runs; `profile` adds one CPU-profiled run per arm; `diagnostic` adds one run per arm with `args`
  *   appended to the command, whose `metrics` are reported from that run alone; `expected` names
  *   the exact value of a metric the row's known case must report (an adapter's check)
  */
@@ -184,7 +192,9 @@ const readRun = (result, entry, arm) => {
 /**
  * Runs `entry` on each of its arms `runs` times: every run of one arm before the next arm, or, for
  * an adapter with `interleave`, one run of each arm in turn (fork, 2.2.4, fork, ...) so drift on
- * the runner reaches both arms alike. An arm stops at its first failed run; the others go on.
+ * the runner reaches both arms alike; an entry with `paired` runs the rounds `pairedSchedule` gives,
+ * its candidate's runs with `paired.candidateArgs` added. An arm stops at its first failed run; the
+ * others go on.
  * After each run, every run of that arm so far (arguments, exit, stdout, stderr) is rewritten to
  * `<rawDir>/<arm>.json`. An entry with `profile` then runs each arm that did not fail once more
  * under `node --cpu-prof`, writing the profile to `<rawDir>/<arm>-cpu-profile/`; that run's
@@ -204,14 +214,19 @@ const runArms = (entry, adapter, { runs, forkDir, baselineDir, baseForkDir, spaw
     [BASELINE]: baselineDir,
     [BASE_FORK]: baseForkDir,
     [BASE_FORK_CONTROL]: baseForkDir,
+    [BASE_FORK_PLANTED]: baseForkDir,
   }
   const state = new Map(
     entry.arms.map((arm) => [arm, { evidence: { arm, runs: [] }, outputs: [] }])
   )
   const numbers = Array.from({ length: runs }, (_, i) => i + 1)
-  const schedule = adapter.interleave
-    ? numbers.flatMap((n) => entry.arms.map((arm) => [arm, n]))
-    : entry.arms.flatMap((arm) => numbers.map((n) => [arm, n]))
+  const schedule = entry.paired
+    ? pairedSchedule(entry.paired)
+    : adapter.interleave
+      ? numbers.flatMap((n) => entry.arms.map((arm) => [arm, n]))
+      : entry.arms.flatMap((arm) => numbers.map((n) => [arm, n]))
+  const armArgs = (arm) =>
+    entry.paired && arm === entry.paired.candidate ? (entry.paired.candidateArgs ?? []) : []
   const timeout = adapter.timeoutMs ?? RUN_TIMEOUT_MS
   const options = { cwd: ROOT, encoding: 'utf8', timeout, maxBuffer: MAX_BUFFER }
   const run = (arm, n, nodeArgs = [], extraArgs = []) => {
@@ -222,6 +237,7 @@ const runArms = (entry, adapter, { runs, forkDir, baselineDir, baseForkDir, spaw
         baselinePackageDir: path.join(baselineDir, 'node_modules', 'kafkajs'),
         raw: path.join(rawDir, `${arm}-run-${n}.jsonl`),
       }),
+      ...armArgs(arm),
       ...extraArgs,
     ]
     const result = spawn(process.execPath, [...nodeArgs, ...args], options)
@@ -421,12 +437,12 @@ const runEntry = (entry, options) => {
   } catch (error) {
     return { rows: [entryRow(entry, 'error', error.message)], details: [] }
   }
-  const usesBase = entry.arms.some((arm) => arm === BASE_FORK || arm === BASE_FORK_CONTROL)
+  const usesBase = entry.arms.some((arm) => BASE_ARMS.includes(arm))
   if (usesBase && !(options.baseForkDir && fs.existsSync(options.baseForkDir))) {
     const reason = 'its base-branch arms need --base-fork-dir, an existing install prefix'
     return { rows: [entryRow(entry, 'error', reason)], details: [] }
   }
-  const runs = adapter.runs ?? options.runs
+  const runs = entry.paired ? ROUNDS : (adapter.runs ?? options.runs)
   const outcomes = runArms(entry, adapter, { ...options, runs, rawDir })
   const results = entry.arms.map((arm) => {
     try {
