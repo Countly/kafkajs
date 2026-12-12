@@ -12,6 +12,7 @@ const {
   markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { exchangeAuthority } = require('../lookupRefusals')
 const ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const STEPS = Object.freeze([
   ['before join', 'JOINING'],
@@ -1930,16 +1931,19 @@ describe('Consumer > a joining member whose heartbeat coordinator lookup ended',
   ]
 
   test.each(SITES)(
-    '%s, a refused lookup fails the waiting join with that refusal at once, writing no heartbeat',
+    '%s, a refused lookup fails the waiting join with that refusal at once, writing no heartbeat, and tells the runner once that the join took it',
     async (_site, lookupFailingWith) => {
       const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
       const coordinator = { consumerGroupHeartbeat: jest.fn() }
       const h = build('JOINING', failure(16), lookupFailingWith(refused, coordinator))
       const join = h.p.rebalance({}).catch((error) => error)
+      const sentUnder = exchangeAuthority(h.p)
+      const onRefused = jest.fn()
 
-      await expect(h.p.heartbeat({ interval: 0 })).rejects.toBe(refused)
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
 
       expect(await join).toBe(refused)
+      expect(onRefused.mock.calls).toEqual([[refused, sentUnder, true]])
       expect(coordinator.consumerGroupHeartbeat).not.toHaveBeenCalled()
       expect(h.broker.consumerGroupHeartbeat).not.toHaveBeenCalled()
       expect(h.p.state).toBe('JOINING')
@@ -1947,17 +1951,51 @@ describe('Consumer > a joining member whose heartbeat coordinator lookup ended',
   )
 
   test.each(SITES)(
-    '%s, a lookup that spent its retries leaves the waiting join to its own deadline',
+    '%s, a refused lookup of a member in the group tells the runner once, under the epoch and ownership the heartbeat began under',
+    async (_site, lookupFailingWith) => {
+      const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+      const h = build('STABLE', failure(16), lookupFailingWith(refused, {}))
+      const sentUnder = exchangeAuthority(h.p)
+      const onRefused = jest.fn()
+
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
+
+      expect(sentUnder.generation).toBe(7)
+      expect(onRefused.mock.calls).toEqual([[refused, sentUnder, false]])
+    }
+  )
+
+  test('with a coordinator known, a refusal of an exchange whose ownership was renewed during its lookup names the ownership the exchange began under', async () => {
+    const refused = endedLookup(LOOKUP_OUTCOMES.REFUSED)
+    const lookup = SITES[1][1](refused, {})
+    const h = build('STABLE', failure(16), lookup)
+    const sentUnder = exchangeAuthority(h.p)
+    lookup.send.mockImplementation(async () => {
+      h.ownership.renew()
+      throw refused
+    })
+    const onRefused = jest.fn()
+
+    await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(refused)
+
+    expect(h.ownership.token()).not.toBe(sentUnder.token)
+    expect(onRefused.mock.calls).toEqual([[refused, sentUnder, false]])
+  })
+
+  test.each(SITES)(
+    '%s, a lookup that spent its retries leaves the waiting join to its own deadline and tells the runner nothing',
     async (_site, lookupFailingWith) => {
       const spent = endedLookup(LOOKUP_OUTCOMES.UNAVAILABLE)
       const h = build('JOINING', failure(16), lookupFailingWith(spent, {}))
       let settled = null
       const join = h.p.rebalance({}).catch((error) => (settled = error))
+      const onRefused = jest.fn()
 
-      await expect(h.p.heartbeat({ interval: 0 })).rejects.toBe(spent)
+      await expect(h.p.heartbeat({ interval: 0, onRefused })).rejects.toBe(spent)
       await new Promise(setImmediate)
 
       expect(settled).toBeNull()
+      expect(onRefused).not.toHaveBeenCalled()
       h.p.onStopRequested()
       expect(await join).toMatchObject({ type: 'CONSUMER_STOPPING' })
     }

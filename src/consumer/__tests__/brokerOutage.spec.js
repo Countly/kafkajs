@@ -1,4 +1,4 @@
-const { Kafka, PartitionAssigners } = require('../../../index')
+const { Kafka, PartitionAssigners, logLevel } = require('../../../index')
 const {
   KafkaJSConnectionError,
   KafkaJSDeliveryTimeout,
@@ -1721,20 +1721,11 @@ describe('Consumer > broker outages', () => {
     }
 
     /**
-     * Holds the first record's handler, moves the coordinator and refuses every lookup after it,
-     * so only the heartbeat timer meets the refusal, and waits until it has.
-     * @returns {Promise<{ release: () => void, refusedAt: number }>}
+     * Moves the coordinator and refuses every lookup after it, so the next heartbeat meets the
+     * refusal, and waits until a lookup was refused.
+     * @returns {Promise<number>} the index of the first request after the move
      */
-    const refuseWhileHeld = async (kind, cluster, events) => {
-      let release
-      const held = new Promise((resolve) => (release = resolve))
-      await start(events, {
-        eachMessage: async ({ message }) => {
-          events.records.push(message.offset)
-          await held
-        },
-      })
-      await until(() => events.records.length === 1, 'the first record')
+    const refuseHeartbeats = async (kind, cluster) => {
       const refusedAt = cluster.requests().length
       refuseLookups(cluster)
       cluster.schedule.once(
@@ -1748,7 +1739,36 @@ describe('Consumer > broker outages', () => {
           ),
         'a refused coordinator lookup'
       )
-      return { release, refusedAt }
+      return refusedAt
+    }
+
+    /**
+     * Holds every handler until released, and refuses the heartbeat lookups once `workers`
+     * records are in their handlers, so only the heartbeat timer meets the refusal.
+     * @returns {Promise<{ release: () => void, refusedAt: number }>}
+     */
+    const refuseWhileHeld = async (kind, cluster, events, run = {}, workers = 1) => {
+      let release
+      const held = new Promise((resolve) => (release = resolve))
+      await start(events, {
+        eachMessage: async ({ partition, message }) => {
+          events.records.push(workers === 1 ? message.offset : `${partition}:${message.offset}`)
+          await held
+        },
+        ...run,
+      })
+      await until(() => events.records.length === workers, 'a record in every worker')
+      return { release, refusedAt: await refuseHeartbeats(kind, cluster) }
+    }
+
+    /** @returns {Error} the run's one crash, after checking it ended the run without a restart */
+    const onlyCrash = (events) => {
+      expect(events.crashes).toHaveLength(1)
+      const [{ error, restart }] = events.crashes
+      expect(restart).toBe(false)
+      expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      expect(endedLookupOf(error).cause).toMatchObject({ type: 'GROUP_AUTHORIZATION_FAILED' })
+      return error
     }
 
     it.each(['classic', 'consumer'])(
@@ -1799,6 +1819,97 @@ describe('Consumer > broker outages', () => {
         expect(events.crashes).toHaveLength(1)
         expect(events.crashes[0].restart).toBe(true)
         expect(lookupOutcomeOf(restartOnFailure.mock.calls[0][0])).toBe(LOOKUP_OUTCOMES.REFUSED)
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it.each([
+      [1, true],
+      [2, true],
+      [2, false],
+    ])(
+      'a classic member with %i worker(s) and auto-commit %s lets the handlers already running finish, then delivers nothing more and crashes once with the refusal',
+      async (workers, autoCommit) => {
+        const { cluster, events } = scenario({}, {}, { partitions: 2, batches: 3 })
+        const { release, refusedAt } = await refuseWhileHeld(
+          'classic',
+          cluster,
+          events,
+          { autoCommit, partitionsConsumedConcurrently: workers },
+          workers
+        )
+        await sleep(300)
+        const delivered = [...events.records]
+
+        expect(events.crashes).toEqual([])
+        release()
+        await until(() => events.crashes.length > 0, 'a crash', 2000)
+        await sleep(100)
+
+        onlyCrash(events)
+        expect(events.records).toEqual(delivered)
+        expect(events.records).toHaveLength(workers)
+        expect(wire(cluster, 'JoinGroup', refusedAt)).toEqual([])
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it('a classic member whose fetcher is backing off from a lost leader crashes once with the refusal while the leader is still down', async () => {
+      const warnings = []
+      const { cluster, breaker, events } = scenario(
+        {},
+        {
+          logLevel: logLevel.WARN,
+          logCreator:
+            () =>
+            ({ log }) =>
+              warnings.push(log.message),
+        }
+      )
+      await start(events)
+      await until(() => events.records.length === 1, 'the first record')
+      breaker.take(LEADER, 'refused')
+      await until(
+        () => warnings.includes('Lost a connection while fetching, trying again'),
+        'a local Fetch retry'
+      )
+      const refusingAt = performance.now()
+      await refuseHeartbeats('classic', cluster)
+      await until(() => events.crashes.length > 0, 'a crash', 2000)
+
+      onlyCrash(events)
+      // Without the admission on the fetcher's retry the round never ends, and only the end of
+      // the leader outage window, a session timeout later, would crash it, with the Fetch error.
+      expect(events.crashedAt[0] - refusingAt).toBeLessThan(SESSION_TIMEOUT)
+      expect(events.records).toHaveLength(1)
+      expect(events.joins).toHaveLength(1)
+      await consumer.disconnect()
+      consumer = undefined
+      breaker.restore(LEADER)
+    })
+
+    it.each(['classic', 'consumer'])(
+      'a %s member stopped while its restartOnFailure is still deciding is not restarted, even when the callback returns true',
+      async (kind) => {
+        let decide
+        const restartOnFailure = jest.fn(() => new Promise((resolve) => (decide = resolve)))
+        const { cluster, events } = member(kind, { ...RETRY, restartOnFailure })
+        const { release } = await refuseWhileHeld(kind, cluster, events)
+        release()
+        await until(() => restartOnFailure.mock.calls.length === 1, 'the restart decision')
+
+        refuseLookups(cluster, false)
+        const stopping = consumer.stop()
+        decide(true)
+        await stopping
+        await sleep(300)
+
+        expect(restartOnFailure).toHaveBeenCalledTimes(1)
+        expect(events.crashes).toHaveLength(1)
+        expect(events.crashes[0].restart).toBe(false)
+        expect(events.joins).toHaveLength(1)
         await consumer.disconnect()
         consumer = undefined
       }

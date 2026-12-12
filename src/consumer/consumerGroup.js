@@ -3175,13 +3175,15 @@ module.exports = class ConsumerGroup {
 
   /**
    * One heartbeat through the membership's own gate.
-   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: () => void }} options
-   *   `onAccepted` is the runner's effect of an accepted heartbeat; both group protocols run it
+   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: Function,
+   *   onRefused?: Function }} options `onAccepted` and `onRefused` are the runner's effects of an
+   *   answered heartbeat and of a refused coordinator lookup; both group protocols run them once,
+   *   inside the exchange, with the membership it was sent under (see `HeartbeatManager`)
    * @returns {Promise<boolean|void>} void for classic and manual; under the consumer protocol, true
    *   only when a heartbeat was sent and answered with success for the membership the member holds
    */
-  async heartbeat({ interval, guard, onAccepted }) {
-    return this.groupMembership.heartbeat({ interval, guard, onAccepted })
+  async heartbeat({ interval, guard, onAccepted, onRefused }) {
+    return this.groupMembership.heartbeat({ interval, guard, onAccepted, onRefused })
   }
 
   /**
@@ -3504,16 +3506,17 @@ module.exports = class ConsumerGroup {
 
   /**
    * Parks a Fetch that found the fetch authority closed (a withheld assignment): it sends nothing
-   * and returns after `maxWaitTime`, or sooner when a usable install replaces that authority or the
-   * run ends. Any other wake (a routing change, a resume) re-arms the wait for the time left, so it
-   * cannot shorten the round. There is always at least one wait, so a zero wait time cannot spin.
+   * and returns after `maxWaitTime`, or sooner when a usable install replaces that authority, work
+   * waits for the fetch loop (`IdleWait#interrupt`) or the run ends. Any other wake (a routing
+   * change, a resume) re-arms the wait for the time left, so it cannot shorten the round. There is
+   * always at least one wait, so a zero wait time cannot spin.
    * @private
    * @param {IdleWait} run the run of the call
    * @param {Generation} authority the closed authority the call found
    * @returns {Promise<Batch[]>} always empty
    */
   async parkWithheld(run, authority) {
-    const parked = () => this.authority === authority && !run.fence.closed
+    const parked = () => this.authority === authority && !run.fence.closed && !run.interrupted
     const deadline = performance.now() + this.maxWaitTime
     let left = this.maxWaitTime
     do {

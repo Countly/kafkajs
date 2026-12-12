@@ -901,7 +901,7 @@ module.exports = class CoordinatorRegistry {
             throw error
           }
 
-          if (isRetriableSetupFailure(error)) throw error
+          if (isRetriableSetupFailure(error) || LookupFailures.isTransientEnd(error)) throw error
 
           return bail(error)
         }

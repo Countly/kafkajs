@@ -1634,7 +1634,10 @@ now logged.
   retries on a lost connection, or whose seed dial reached `retry.maxTotalTime`, ends the lookup
   at once as spent, writing no FindCoordinator: `KafkaJSNumberOfRetriesExceeded` or
   `KafkaJSDeliveryTimeout` over that failure, never a refusal, while
-  `cluster.findGroupCoordinatorMetadata()` rejects with the connection's own retry error. An
+  `cluster.findGroupCoordinatorMetadata()` rejects with the connection's own retry error. The
+  exception is a seed dial, when only the seed broker can be asked, that gave up after its own
+  retries on a lost connection or a request timeout: like any transport failure of the seed
+  broker it is a `KafkaJSBrokerNotFound` that the lookup retries after a metadata refresh. An
   unexpected error is retried, except a programming error such as a `TypeError`, which counts as
   non-retriable. A lookup that a broker refuses with a non-retriable
   answer, such as `GROUP_AUTHORIZATION_FAILED`, whose login a broker rejects (while the lookup
@@ -1667,14 +1670,16 @@ now logged.
   lookup that spent its retries and looks up again until `sessionTimeout`, as the Java client
   keeps looking up the coordinator while it joins, and a lookup that reached `retry.maxTotalTime`
   or was refused crashes the consumer at once. A heartbeat lookup refused while the consumer
-  runs, under either group protocol, keeps the membership until the fetch loop's next step,
-  which reports it with `consumer.crash` (`restart: false` unless `retry.restartOnFailure`
-  returns `true`); it is logged at error level at once and then at most once a minute, with the
-  refusal's `name`, `type` and `code` as `refusedBy`, and a heartbeat accepted before that step
-  cancels it. In kafkajs 2.2.4 heartbeats were sent only from the fetch loop, so such a
-  refusal crashed the consumer there too; a refusal met only by this client's background
-  heartbeat timer, which 2.2.4 did not have, now reaches that same crash instead of only a log
-  line. The Java client reports the lookup error from `poll()` and keeps the member; a heartbeat
+  runs, under either group protocol, keeps the membership until the fetch loop's next step; if
+  it is still unresolved there, no Fetch, batch or handler call starts after it, handlers
+  already running finish, and the run reports it with `consumer.crash` (`restart: false` unless
+  `retry.restartOnFailure` returns `true` and the consumer is not stopped before the callback
+  settles). It is logged at error level at once and then at most once a minute, with the
+  refusal's `name`, `type` and `code` as `refusedBy`, and a heartbeat of the same membership
+  that the coordinator accepts, and the member takes, before that step cancels it. kafkajs
+  2.2.4 sent heartbeats to the coordinator its join had found and looked the coordinator up
+  only when it joined, so a refusal reached it at its next join, which crashed. The Java client
+  reports the lookup error from `poll()` and keeps the member; a heartbeat
   answered `GROUP_AUTHORIZATION_FAILED` stays a fatal consumer-protocol membership error, as in
   the Java client. A transactional producer treats a spent lookup as a
   coordinator that could not be found: `commit()` stays pending and can be called again, and

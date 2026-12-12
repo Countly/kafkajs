@@ -2,11 +2,23 @@
 const REPEAT_LOG_MS = 60000
 
 /**
+ * The membership a heartbeat exchange was sent under, taken before its coordinator lookup.
  * @typedef {object} MembershipIdentity
  * @property {unknown} revision the membership revision of the group protocol
- * @property {unknown} generation the classic generation; undefined under the consumer protocol
+ * @property {unknown} generation the classic generation, or the consumer protocol's member epoch
  * @property {unknown} token the ownership identity
  */
+
+/**
+ * @param {{ membershipRevision: unknown, generationId: unknown,
+ *   ownership?: { token: () => unknown } | null }} membership a group protocol
+ * @returns {MembershipIdentity} the membership it holds now
+ */
+const exchangeAuthority = (membership) => ({
+  revision: membership.membershipRevision,
+  generation: membership.generationId,
+  token: membership.ownership?.token(),
+})
 
 /**
  * @param {MembershipIdentity} a
@@ -18,8 +30,8 @@ const sameMembership = (a, b) =>
 
 /**
  * One run's coordinator lookups a broker refused on the heartbeat path: the first one not yet
- * reported, held for the fetch loop, and the rate limit of their ERROR log. One refused exchange
- * rejects every caller that shares it with one error object, so the object identifies the exchange.
+ * reported for the membership it was refused for, held for the fetch loop, and the rate limit of
+ * their ERROR log. Each refused exchange is recorded once, by the exchange itself.
  */
 class LookupRefusals {
   /**
@@ -32,27 +44,18 @@ class LookupRefusals {
     this.pending = null
     /** @type {{ identity: MembershipIdentity, loggedAt: number }|null} */
     this.episode = null
-    this.seen = new WeakSet()
   }
 
   /**
-   * @param {Error} error a refused exchange's rejection
-   * @returns {boolean} whether no caller of that exchange was seen before
-   */
-  see(error) {
-    if (this.seen.has(error)) return false
-    this.seen.add(error)
-    return true
-  }
-
-  /**
-   * Holds `error` for the fetch loop unless an earlier refusal is still held.
+   * Holds `error` for the fetch loop. The first refusal of a membership is kept; one held for
+   * another membership is replaced.
    * @param {Error} error
    * @param {MembershipIdentity} identity the membership it was refused for
    * @returns {void}
    */
   hold(error, identity) {
-    this.pending ??= { error, identity }
+    if (this.pending && sameMembership(this.pending.identity, identity)) return
+    this.pending = { error, identity }
   }
 
   /**
@@ -65,6 +68,16 @@ class LookupRefusals {
     const { pending } = this
     this.pending = null
     return pending && identity && sameMembership(pending.identity, identity) ? pending.error : null
+  }
+
+  /**
+   * A heartbeat of `identity` was answered and applied: its held refusal and log episode end.
+   * @param {MembershipIdentity} identity the membership the accepted heartbeat was sent under
+   * @returns {void}
+   */
+  accept(identity) {
+    if (this.pending && sameMembership(this.pending.identity, identity)) this.pending = null
+    if (this.episode && sameMembership(this.episode.identity, identity)) this.episode = null
   }
 
   /**
@@ -86,15 +99,11 @@ class LookupRefusals {
     return true
   }
 
-  /**
-   * Ends the held refusal and the log episode: a heartbeat of the live membership was accepted,
-   * or the run stopped. A refusal already claimed is not affected.
-   * @returns {void}
-   */
+  /** The run stopped: drops the held refusal and the log episode. @returns {void} */
   clear() {
     this.pending = null
     this.episode = null
   }
 }
 
-module.exports = { LookupRefusals, REPEAT_LOG_MS, sameMembership }
+module.exports = { LookupRefusals, REPEAT_LOG_MS, exchangeAuthority, sameMembership }

@@ -3595,6 +3595,65 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(releaseInWindow).toHaveBeenCalledTimes(1)
   })
 
+  describe("a plain failure of the only broker's FindCoordinator", () => {
+    const failure = new Error('unexpected probe failure')
+
+    /**
+     * Resolves the coordinator of one group on a one-broker cluster whose probe `fail` scripts.
+     * @param {(probe: jest.SpyInstance) => void} fail
+     * @returns {Promise<{ outcome: *, probe: jest.SpyInstance }>}
+     */
+    const lookUpOnOneBroker = async (fail) => {
+      const scripted = new ScriptedCluster({
+        schedule: new Schedule(),
+        nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+      })
+      scripted.answer('Metadata', () => ({
+        brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+        controllerId: 1,
+        topics: [],
+        errorCode: 0,
+      }))
+      scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+        coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+      )
+      const cluster = createTestCluster({
+        scripted,
+        brokers: ['127.0.0.1:9092'],
+        retry: { retries: 2, initialRetryTime: 1, maxRetryTime: 2 },
+      })
+      clusters.push(cluster)
+      await cluster.connect()
+      await cluster.refreshMetadata()
+
+      const probe = jest.spyOn(await cluster.findBroker({ nodeId: '1' }), 'findGroupCoordinator')
+      fail(probe)
+      const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+      const outcome = await cluster.resolveCoordinator(lease).catch((e) => e)
+      lease.release()
+      return { outcome, probe }
+    }
+
+    test('is transient: the lookup asks again and takes the next answer', async () => {
+      const { outcome, probe } = await lookUpOnOneBroker((spy) =>
+        spy.mockRejectedValueOnce(failure)
+      )
+
+      expect(outcome).not.toBeInstanceOf(Error)
+      expect(outcome.port).toBe(9092)
+      expect(probe).toHaveBeenCalledTimes(2)
+    })
+
+    test('is transient: a lookup that meets it on every try spends its retries and ends unavailable, never with it raw', async () => {
+      const { outcome, probe } = await lookUpOnOneBroker((spy) => spy.mockRejectedValue(failure))
+
+      expect(outcome).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+      expect(outcome.cause).toBe(failure)
+      expect(lookupOutcomeOf(outcome)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
+      expect(probe).toHaveBeenCalledTimes(3)
+    })
+  })
+
   test('releasing the last discovery lease during a held seed dial preserves shared setup for a waiting ordinary caller without recording endpoint failure backoff', async () => {
     const schedule = new Schedule()
     const scripted = new ScriptedCluster({

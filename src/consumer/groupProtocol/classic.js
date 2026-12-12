@@ -9,7 +9,13 @@ const {
   isMalformedGroupAnswer,
   INVALID_ASSIGNER_OUTPUT,
 } = require('../../protocol/requests/groupProtocolCheck')
-const { KafkaJSError, KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSError,
+  KafkaJSNonRetriableError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
+} = require('../../errors')
+const { exchangeAuthority, sameMembership } = require('../lookupRefusals')
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const {
   events: { HEARTBEAT },
@@ -286,10 +292,10 @@ module.exports = class ClassicGroupProtocol {
     /** @type {Object|null} set by `attach`, absent until a `Runner` exists */
     this.heartbeatManager = null
 
-    this.sharedHeartbeat = sharedPromiseTo(async ({ interval, guard, onAccepted }) => {
+    this.sharedHeartbeat = sharedPromiseTo(async ({ interval, guard, onAccepted, onRefused }) => {
       const { groupId, generationId, memberId } = this
-      const token = this.ownership?.token()
-      const { membershipRevision } = this
+      const authority = exchangeAuthority(this)
+      const { token, revision: membershipRevision } = authority
 
       if (this.heartbeatDue(interval)) {
         const payload = {
@@ -324,10 +330,19 @@ module.exports = class ClassicGroupProtocol {
           }
           // A heartbeat sent before a rebalance and answered after it is answered about the
           // generation it was sent under, not the one this member holds by then.
-          throw stampMembership(
+          const failure = stampMembership(
             stampOwnership(stampGeneration(e, generationId), token),
             membershipRevision
           )
+          // One that lands inside a JoinGroup's window belongs to the membership the join replaces;
+          // the heartbeat manager discards it as well.
+          if (
+            lookupOutcomeOf(failure) === LOOKUP_OUTCOMES.REFUSED &&
+            this.heartbeatSuspension === null
+          ) {
+            onRefused?.(failure, authority, false)
+          }
+          throw failure
         }
 
         // A caller that refused while the answer was in flight takes no effect from it.
@@ -335,7 +350,8 @@ module.exports = class ClassicGroupProtocol {
         if (late) throw late
         this.instrumentationEmitter.emit(HEARTBEAT, payload)
         this.lastRequest = Date.now()
-        if (this.membershipRevision === membershipRevision) onAccepted?.()
+        // A JoinGroup or an install can replace the membership without moving the revision.
+        onAccepted?.(authority, sameMembership(authority, exchangeAuthority(this)))
       }
     })
   }
@@ -1384,15 +1400,18 @@ module.exports = class ClassicGroupProtocol {
   /**
    * Sends a heartbeat when the interval has passed, on a coordinator found again if the cached one
    * was retired. Concurrent calls share one request, and the first caller's options govern it.
-   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: () => void }} options
-   *   `guard` is the caller's refusal, checked again after the coordinator lookup and before the
-   *   write; `onAccepted` runs once, inside the exchange, when a heartbeat was answered with success
-   *   for the membership it was sent under, never for a call that sent nothing
+   * @param {{ interval: number, guard?: () => Error|null, onAccepted?: Function,
+   *   onRefused?: Function }} options `guard` is the caller's refusal, checked again after the
+   *   coordinator lookup and before the write. Each callback runs once, inside the exchange, with
+   *   the membership the heartbeat was sent under (taken before its lookup), never for a call that
+   *   sent nothing: `onAccepted(authority, applied)` for a success, `applied` when the member still
+   *   holds that membership; `onRefused(error, authority, false)` for a lookup a broker refused,
+   *   unless it ended inside a JoinGroup's window
    * @returns {Promise<void>}
    * @throws {Error} the guard's refusal, when it refuses after the lookup
    */
-  async heartbeat({ interval, guard, onAccepted }) {
-    return this.sharedHeartbeat({ interval, guard, onAccepted })
+  async heartbeat({ interval, guard, onAccepted, onRefused }) {
+    return this.sharedHeartbeat({ interval, guard, onAccepted, onRefused })
   }
 
   /**

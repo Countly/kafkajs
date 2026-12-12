@@ -44,8 +44,12 @@ module.exports = class HeartbeatManager {
    *   it waits for a usable assignment; the deadline is not evaluated meanwhile
    * @param {() => Error|null} [options.guard] the owner's refusal, handed to every heartbeat so a
    *   request still awaiting its coordinator lookup sends nothing once the owner is retired
-   * @param {() => void} [options.onAccepted] the owner's success effect, handed to every heartbeat;
-   *   a membership that accounts successes inside its exchange runs it once, others ignore it
+   * @param {(authority: import('./lookupRefusals').MembershipIdentity, applied: boolean) => void}
+   *   [options.onAccepted] the owner's success effect, handed to every heartbeat; the exchange runs
+   *   it once, inside itself
+   * @param {(error: Error, authority: import('./lookupRefusals').MembershipIdentity,
+   *   joinFailed: boolean) => void} [options.onRefused] the owner's effect of a refused
+   *   coordinator lookup, handed to every heartbeat; the exchange runs it once, inside itself
    * @param {boolean} [options.detachOnStop=false] whether `stop()` detaches a heartbeat still in
    *   flight, so the chain armed after it sends at once. Only a membership that scopes each
    *   exchange to its own membership (the consumer protocol) may set it: there the stopped
@@ -61,6 +65,7 @@ module.exports = class HeartbeatManager {
     isRebalancing = () => false,
     guard,
     onAccepted,
+    onRefused,
     detachOnStop = false,
   }) {
     this.groupMembership = groupMembership
@@ -72,6 +77,7 @@ module.exports = class HeartbeatManager {
     this.isRebalancing = isRebalancing
     this.guard = guard
     this.onAccepted = onAccepted
+    this.onRefused = onRefused
     this.detachOnStop = detachOnStop
 
     this.handle = null
@@ -294,6 +300,7 @@ module.exports = class HeartbeatManager {
         interval: this.nextInterval(),
         guard: this.guard,
         onAccepted: this.onAccepted,
+        onRefused: this.onRefused,
       })
     } catch (error) {
       // A result that landed after `stop()`, after the chain was re-armed under a new generation,

@@ -12,6 +12,9 @@ const {
   spentBudgetOf,
 } = require('../errors')
 
+/** The transient failures passes ended with: their attempt's retrier asks again on each. */
+const transientEnds = new WeakSet()
+
 /**
  * The failures of one FindCoordinator pass over the brokers, and how the pass ends when no broker
  * named a coordinator. A failure is transient when the retrier would ask again on it
@@ -24,6 +27,17 @@ const {
  * is a spent budget, not a refusal.
  */
 class LookupFailures {
+  /**
+   * Whether a pass ended with `error` as its transient failure (`end`), so the attempt's retrier
+   * asks again on it, as `createRetry.isRetriable` counts it, even without `retriable: true` (a
+   * plain error from a throwing socket write).
+   * @param {*} error
+   * @returns {boolean}
+   */
+  static isTransientEnd(error) {
+    return error !== null && typeof error === 'object' && transientEnds.has(error)
+  }
+
   /**
    * @param {object} [options]
    * @param {boolean} [options.ownsBudgets=false] a pass ended by a spent connection budget ends
@@ -107,7 +121,10 @@ class LookupFailures {
     if (!this.decided) {
       if (this.spentDial !== undefined) throw this.spentBudget()
       const transient = this.unreachable ?? this.unready ?? this.other
-      if (transient !== undefined) throw transient
+      if (transient !== undefined) {
+        if (transient !== null && typeof transient === 'object') transientEnds.add(transient)
+        throw transient
+      }
     }
     const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
       cause: this.refusal ?? this.permanent,
