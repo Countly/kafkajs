@@ -12,6 +12,7 @@ const HELPERS = [
   'fetchFrameCounter.js',
   'subscribeChannels.js',
   'report.js',
+  'pairedDeltas.js',
 ]
 const KNOWN_PLACEHOLDERS = ['{client}', '{package}', '{baselinePackageDir}', '{raw}']
 const FORK = { package: '@countly/kafkajs', version: '3.0.0-test' }
@@ -44,7 +45,14 @@ const compared = (overrides) => ({
   arms: ['fork', 'kafkajs@2.2.4'],
   ...overrides,
 })
-const options = (spawn, runs = 3) => ({ runs, forkDir, baselineDir, spawn, rawDir })
+const options = (spawn, runs = 3) => ({
+  runs,
+  forkDir,
+  baselineDir,
+  baseForkDir: rawDir,
+  spawn,
+  rawDir,
+})
 const valueAfter = (args, flag) => args[args.indexOf(flag) + 1]
 /** A spawn stub: `respond(args, callNumber)` answers each call; every call is kept in `calls`. */
 const stub = (respond) => {
@@ -247,6 +255,114 @@ describe('Benchmarks > report', () => {
         fs.readFileSync(path.join(rawDir, 'compared', 'kafkajs@2.2.4.json'), 'utf8')
       )
       expect(evidence.runs.map(({ run }) => run)).toEqual([1, 2, 3, 4, 5])
+    })
+
+    test('a paired entry runs its base and A/A arms from the base-branch prefix in 13 rounds of fixed arm orders, whatever the adapter runs, and adds the judged deltas', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+        paired: {
+          base: 'fork@base',
+          control: 'fork@base-aa',
+          candidate: 'fork',
+          judged: 'a',
+          metrics: ['a'],
+        },
+      })
+      const baseForkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-base-fork-'))
+      const values = { [forkDir]: 90, [baseForkDir]: 100 }
+      const { spawn, calls } = stub((args) =>
+        json({ ...identityOf(args), a: values[valueAfter(args, '--client')], elapsedMs: 30000 })
+      )
+
+      const { rows, details } = runEntry(entry, { ...options(spawn), baseForkDir })
+
+      fs.rmSync(baseForkDir, { recursive: true, force: true })
+      const candidateAt = Array.from({ length: 13 }, (_, round) =>
+        calls
+          .slice(3 * round, 3 * round + 3)
+          .findIndex(({ args }) => valueAfter(args, '--client') === forkDir)
+      )
+      expect(calls).toHaveLength(39)
+      expect(candidateAt).toEqual([1, 1, 2, 0, 0, 2, 1, 1, 2, 0, 0, 2, 1])
+      expect(calls.map(({ args }) => valueAfter(args, '--package'))).toEqual(
+        Array(39).fill('@countly/kafkajs')
+      )
+      expect(rows.filter(({ metric }) => metric === 'aDelta')).toEqual([
+        expect.objectContaining({ arm: 'fork@base-aa minus fork@base', median: 0, runs: 12 }),
+        expect.objectContaining({
+          arm: 'fork minus the mean of fork@base and fork@base-aa',
+          median: -10,
+          runs: 12,
+        }),
+      ])
+      expect(details.at(-1).table.rows).toEqual([
+        [
+          'a',
+          'judged',
+          '0, -10',
+          Array(12).fill('0').join(', '),
+          '0',
+          '0',
+          Array(12).fill('-10').join(', '),
+          '-10',
+          '12 of 12',
+          'shown, lower',
+          'msg/s',
+        ],
+      ])
+    })
+
+    test('a planted paired entry runs every arm from the base-branch prefix and adds its candidate arguments to the candidate runs only', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork@base-planted', 'fork@base-aa'],
+        paired: {
+          base: 'fork@base',
+          control: 'fork@base-aa',
+          candidate: 'fork@base-planted',
+          candidateArgs: ['--busy-micros-per-send', '5'],
+          judged: 'a',
+          metrics: ['a'],
+        },
+      })
+      const baseForkDir = fs.mkdtempSync(path.join(os.tmpdir(), 'bench-base-fork-'))
+      const { spawn, calls } = stub((args) =>
+        json({
+          ...identityOf(args),
+          a: args.includes('--busy-micros-per-send') ? 105 : 100,
+          elapsedMs: 30000,
+        })
+      )
+
+      const { details } = runEntry(entry, { ...options(spawn), baseForkDir })
+
+      fs.rmSync(baseForkDir, { recursive: true, force: true })
+      const planted = calls.filter(({ args }) => args.includes('--busy-micros-per-send'))
+      expect(calls.every(({ args }) => valueAfter(args, '--client') === baseForkDir)).toBe(true)
+      expect(planted).toHaveLength(13)
+      expect(planted.every(({ args }) => valueAfter(args, '--busy-micros-per-send') === '5')).toBe(
+        true
+      )
+      expect(details.at(-1).table.rows[0].slice(7, 10)).toEqual(['5', '12 of 12', 'shown, higher'])
+    })
+
+    test('an entry with base-branch arms and no base-branch prefix is one error row and runs nothing', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+      })
+      const { spawn, calls } = stub(() => json({}))
+
+      const { rows } = runEntry(entry, { ...options(spawn), baseForkDir: undefined })
+
+      expect(calls).toEqual([])
+      expect(rows).toEqual([
+        expect.objectContaining({
+          status: 'error',
+          reason: expect.stringContaining('--base-fork-dir'),
+        }),
+      ])
     })
 
     test('an entry with profile runs each arm that did not fail once more under --cpu-prof, after its measured runs and outside its medians', () => {
@@ -485,8 +601,23 @@ describe('Benchmarks > report', () => {
           expect(metric.unit).toEqual(expect.any(String))
           expect(metric.unit).not.toBe('')
         }
-        expect(entry.arms[0]).toBe('fork')
-        expect([['fork'], ['fork', 'kafkajs@2.2.4']]).toContainEqual(entry.arms)
+        expect([
+          ['fork'],
+          ['fork', 'kafkajs@2.2.4'],
+          ['fork@base', 'fork', 'fork@base-aa'],
+          ['fork@base', 'fork@base-planted', 'fork@base-aa'],
+        ]).toContainEqual(entry.arms)
+        if (entry.arms.length === 3) {
+          expect(entry.paired).toMatchObject({
+            base: 'fork@base',
+            control: 'fork@base-aa',
+            candidate: entry.arms[1],
+          })
+          expect(['mainThreadCpuMicrosPerSend', 'mainThreadCpuMicrosPerMessage']).toContain(
+            entry.paired.judged
+          )
+          expect(entry.paired.metrics).toContain(entry.paired.judged)
+        }
       }
     })
 

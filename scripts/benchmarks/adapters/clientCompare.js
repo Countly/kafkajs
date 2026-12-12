@@ -38,6 +38,10 @@ const OPTIONAL_METRICS = {
     supported: 'threadCpuUsageSupported',
     reason: 'the Node running this arm has no process.threadCpuUsage',
   },
+  mainThreadCpuMicrosPerSend: {
+    supported: 'threadCpuUsageSupported',
+    reason: 'the Node running this arm has no process.threadCpuUsage',
+  },
 }
 
 /**
