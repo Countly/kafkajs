@@ -710,7 +710,7 @@ stays at most 160 MiB, and the external-memory peak at most
 image (`/proc/self/status`), read before any application module is loaded and at every phase boundary;
 the raw `maxRSS` is recorded beside it and never subtracted. A control whose resident size grows by more than
 2 MiB (a larger decrease is recorded as a fact) or whose retained heap drifts by more than 256 KiB, a setup above its allowance, a missing collection or peak
-capability, or a memory-starved host (free memory below 256 MiB, memory pressure above 5) makes the
+capability, or a noisy host (free memory below 256 MiB, memory pressure above 5) makes the
 measurement inconclusive, with the facts retained; a broken or contradicted fact fails. The one-minute
 load is recorded and required but never judged: it is mostly the job's own brokers and workers starting,
 and CPU starvation is judged directly, because a skipped sample time or a missed workload tick fails.

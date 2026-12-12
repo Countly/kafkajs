@@ -164,6 +164,7 @@ const isBoundary = (at) => at % 60000 === 0 || at === GRID.at(-1)
  * @param {function(number):Array<number>} [options.heapUsedOf] the row's `heapUsed` before and
  *   after its spaces, from the true used size
  * @param {{index: number, problem: string}|null} [options.torn] a heap space row recorded invalid
+ * @param {object} [options.params] the candidate, `LONG_WINDOW` by default
  * @returns {object} the report of canned samples on the candidate grid
  */
 const reportOf = ({
@@ -178,6 +179,7 @@ const reportOf = ({
   heapGap = null,
   torn = null,
   grid = GRID,
+  params = LONG_WINDOW,
 }) => {
   const samples = grid.map((at) => sampleOf(at, dataAt(at), codeAt(at)))
   const readings = samples
@@ -203,15 +205,18 @@ const reportOf = ({
       }
     })
     .filter((_, i) => i !== heapGap)
-  return ShadowReport.of({
-    kind: 'producer',
-    arm,
-    samples,
-    engine: { readings },
-    heapSpaces,
-    stages,
-    endAt: PHASE_AT + LONG.warmupMs + LONG.measureMs,
-  })
+  return ShadowReport.of(
+    {
+      kind: 'producer',
+      arm,
+      samples,
+      engine: { readings },
+      heapSpaces,
+      stages,
+      endAt: PHASE_AT + LONG.warmupMs + LONG.measureMs,
+    },
+    params
+  )
 }
 
 /** @param {number} perMinute bytes per minute @returns {function(number):number} an exact line */
@@ -234,6 +239,8 @@ describe('long-window shadow candidate', () => {
       measureMs: 900000,
       sampleMs: 30000,
       firstSampleMs: 60000,
+      firstUseFromMs: 90000,
+      firstUseToMs: 450000,
       reopenMs: 60000,
       corpusRecords: 44000,
     })
@@ -932,12 +939,12 @@ describe('shadow report', () => {
     ).toThrow('a slope needs at least two different x')
   })
 
-  test('measures first-use growth from the 60 s reading to the first window reading', () => {
+  test('measures first-use growth between the quiet 90 s and 450 s readings', () => {
     const step = (size) => (at) => 20 * MIB + (at >= 420000 ? size : 0)
     const tripped = reportOf({ dataAt: step(1.5 * MIB) })
     expect(tripped.firstUse).toMatchObject({
-      fromAtMs: 60000,
-      toAtMs: 420000,
+      fromAtMs: 90000,
+      toAtMs: 450000,
       boundBytes: MIB,
       tripped: true,
     })
@@ -947,6 +954,41 @@ describe('shadow report', () => {
     expect(quiet.firstUse.tripped).toBe(false)
     const exact = reportOf({ dataAt: step(MIB) })
     expect(exact.firstUse.tripped).toBe(false)
+  })
+
+  test('ignores reopen spikes at 60 s and 420 s and still trips on the warm-up seed', () => {
+    const spikeAt = (spikedAt) => (at) => (at === spikedAt ? 1.5 * MIB : 0)
+    const late = spikeAt(420000)
+    const clean = reportOf({ dataAt: (at) => 20 * MIB + late(at) })
+    expect(clean.complete).toBe(true)
+    expect(clean.firstUse).toMatchObject({ dataBytes: 0, tripped: false })
+    const early = spikeAt(60000)
+    const held = (at) => Math.min(12, GRID.filter((t) => t < at).length) * 131072
+    const seeded = reportOf({ arm: 'warmup-seed', dataAt: (at) => 20 * MIB + early(at) + held(at) })
+    expect(seeded.firstUse).toMatchObject({ dataBytes: 11 * 131072, tripped: true })
+  })
+
+  test('makes the report incomplete when a first-use reading is off the frozen grid or the closing one is not quiet', () => {
+    const params = { ...LONG_WINDOW, firstUseToMs: 480000 }
+    const report = reportOf({ dataAt: line(0), params })
+    expect(report.complete).toBe(false)
+    expect(report.error).toMatch(/first-use mid-cycle.*480000/)
+    expect(report).not.toHaveProperty('firstUse')
+    const offGrid = reportOf({ dataAt: line(0), params: { ...LONG_WINDOW, firstUseFromMs: 75000 } })
+    expect(offGrid.complete).toBe(false)
+    expect(offGrid.error).toBe('first-use reading at 75000 ms is not on the frozen grid')
+  })
+
+  test('makes the report incomplete when the 90 s first-use reading overlaps a lifecycle', () => {
+    const stages = stagesOf().map((stage) =>
+      stage.stage === 'lifecycle' && stage.tick === 0
+        ? { ...stage, doneAt: PHASE_AT + 95000 }
+        : stage
+    )
+    const report = reportOf({ dataAt: line(0), stages })
+    expect(report.complete).toBe(false)
+    expect(report.error).toMatch(/mid-cycle.*90000/)
+    expect(report).not.toHaveProperty('firstUse')
   })
 
   test('flags masking below -32 KiB/min and fails the would-be unseeded verdict with it', () => {
@@ -1061,7 +1103,7 @@ describe('shadow report', () => {
     const report = reportOf({ dataAt: line(0), grid: GRID.map((at) => at + 5) })
     expect(report.complete).toBe(true)
     expect(report.counts.mid).toBe(15)
-    expect(report.firstUse).toMatchObject({ fromAtMs: 60005, toAtMs: 420005 })
+    expect(report.firstUse).toMatchObject({ fromAtMs: 90005, toAtMs: 450005 })
   })
 
   test('passes the worker seed summary through beside the series', () => {
@@ -1124,12 +1166,14 @@ describe('long-window records', () => {
       flags: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     })
     expect(identity().candidate).toEqual({
-      version: 4,
+      version: 5,
       v8Flags: ['--no-flush-bytecode', '--single-threaded'],
       warmupMs: 420000,
       measureMs: 900000,
       sampleMs: 30000,
       sampleAt: GRID,
+      firstUseFromMs: 90000,
+      firstUseToMs: 450000,
       reopenMs: 60000,
       corpusRecords: 44000,
       recordsPerMinute: 2000,

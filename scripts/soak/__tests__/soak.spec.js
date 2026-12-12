@@ -7701,10 +7701,14 @@ describe('telemetry resident-size reference', () => {
   })
 
   test('still requires the recorded load of every host context', () => {
-    const input = make()
-    delete input.reference.host.boundary.load1
-    expect(evaluate(input)).toMatchObject({ ok: false, outcome: 'failed' })
-    expect(evaluate(input).violations).toContain('host context boundary')
+    for (const name of ['before', 'boundary', 'after']) {
+      for (const change of [(c) => delete c.load1, (c) => (c.load1 = NaN)]) {
+        const input = make()
+        change(input.reference.host[name])
+        expect(evaluate(input)).toMatchObject({ ok: false, outcome: 'failed' })
+        expect(evaluate(input).violations).toContain(`host context ${name}`)
+      }
+    }
   })
 
   test('fails a seeded violation under high load instead of calling it inconclusive', () => {
