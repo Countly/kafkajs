@@ -30,7 +30,8 @@ const LIVE_SEED = Object.freeze({
 /**
  * The warm-up-only seed of the long-window lane: 128 KiB retained after each of the first twelve
  * samples (the 60 s to 390 s readings), 1.5 MiB in all, and nothing once the window opens. It is the
- * positive control of the first-use bound and, like every seed, never acceptance evidence.
+ * positive control of the first-use bound: 1.375 MiB of it lands between the 90 s and 450 s
+ * first-use readings. Like every seed, it is never acceptance evidence.
  */
 const WARMUP_SEED = Object.freeze({ mode: 'warmup1p5mib', intervals: 12, bytesPerInterval: 131072 })
 

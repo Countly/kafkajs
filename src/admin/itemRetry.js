@@ -1,4 +1,4 @@
-const { KafkaJSError, KafkaJSInvariantViolation } = require('../errors')
+const { KafkaJSError, KafkaJSInvariantViolation, lookupOutcomeOf } = require('../errors')
 const { createErrorFromCode } = require('../protocol/error')
 const { retrierOf, currentDeadline, checked, endsCall, isAnsweredError } = require('./deadline')
 
@@ -55,7 +55,8 @@ class ItemRetry {
   /**
    * Saves a broker or internal local-failure row once, retaining its typed error.
    * Code -1 plus an Error is reserved for local unresolved routing/RPC failure; wire -1 without
-   * that Error still becomes the protocol UNKNOWN_SERVER_ERROR.
+   * that Error still becomes the protocol UNKNOWN_SERVER_ERROR. A coordinator lookup that ended
+   * spent its own budget, so its row is final.
    * @param {object} item original requested cell
    * @param {object} row correlated broker row, with numeric errorCode
    * @returns {Error|null} retriable child to request another attempt, or null
@@ -72,7 +73,7 @@ class ItemRetry {
           ? row.error
           : createErrorFromCode(row.errorCode)
     const result = { ...item, ...row, error, errorMessage: this.sanitize(row.errorMessage ?? null) }
-    if (error && !answered && this.retryable(row, item)) {
+    if (error && !answered && lookupOutcomeOf(error) === null && this.retryable(row, item)) {
       this.last.set(this.keyOf(item), result)
       return new KafkaJSError(error, { retriable: true, cause: error })
     }
