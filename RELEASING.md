@@ -126,7 +126,7 @@ These steps apply only after the release owner separately approves an npm releas
 
 ### U3. Checked bootstrap for a future npm release
 
-Obtain written approval for the version and the possibility that npm will assign `latest` on the initial publish even with `--tag next`. Use the verified checkout of that approved release candidate. Stop if the version, tag or integrity differs from the approved release. The following commands are for the first npm candidate only.
+Obtain written approval for the version, the checked archive's SHA-512 integrity value and the possibility that npm will assign `latest` on the initial publish even with `--tag next`. Use the verified checkout of that approved release candidate. Set `APPROVED_VERSION` and `APPROVED_SRI` from the approval record before running the commands. Stop if the version, tag or integrity differs from the approved release. The following commands are for the first npm candidate only.
 
 ```sh
 set -eu
@@ -138,7 +138,7 @@ tgz=$(npm pack --silent)
 ./scripts/assertCleanTarball.sh "$tgz"
 ./scripts/packSmoke.sh "$tgz"
 SRI=$(./scripts/sri.sh "$tgz")
-echo "$SRI"
+test "$SRI" = "${APPROVED_SRI:?set the approved sha512 integrity value}"
 npm publish "./$tgz" --access public --tag next --ignore-scripts
 test "$(npm view "@countly/kafkajs@$version" dist.integrity)" = "$SRI"
 npm view @countly/kafkajs dist-tags --json
