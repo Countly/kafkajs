@@ -57,6 +57,11 @@ const verifyShareProtocol = (rows) => {
   const requests = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'request')
   const replies = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'response')
   const operations = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'operation')
+  const passedShareCalls = new Map(
+    operations
+      .filter((r) => r.role === 'share' && r.status === 'passed' && Number.isSafeInteger(r.id))
+      .map((r) => [r.id, r.name])
+  )
   const inventory = new Map()
   const responseFrames = new Map()
   for (const reply of replies) {
@@ -111,6 +116,15 @@ const verifyShareProtocol = (rows) => {
         header.apiVersion !== (header.apiKey === 76 ? 1 : 2)
       )
         throw new Error('share negotiated version')
+      if (
+        header.apiKey === 3 &&
+        request.role === 'share' &&
+        ['subscribe', 'run'].includes(request.operation)
+      ) {
+        if (!matched.length) throw new Error(`unanswered share ${request.operation} Metadata`)
+        if (passedShareCalls.get(request.operationId) !== request.operation)
+          problems.push(`protocol: share ${request.operation} Metadata lacks a successful call`)
+      }
       if (!matched.length) continue
       const responseErrorCode =
         header.apiKey === 18 ? Buffer.from(matched[0].bytes, 'base64').readInt16BE(8) : null
@@ -158,6 +172,8 @@ const verifyShareProtocol = (rows) => {
       problems.push(`protocol: missing public operation ${operation}`)
   if (!observed.some((r) => r.role === 'raw' && r.apiKey === 1))
     problems.push('protocol: missing raw Fetch')
+  if (!observed.some((r) => r.role === 'share' && r.operation === 'subscribe' && r.apiKey === 3))
+    problems.push('protocol: missing share subscribe Metadata')
   return {
     problems,
     inventory: observed,
@@ -170,21 +186,27 @@ const verifyShareProtocol = (rows) => {
  * Literal endpoints remain in each manifest; independent groups may select different brokers.
  * ApiVersions has its own client-role/version inventory: reconnect timing can put the same
  * negotiation under a different public call without selecting a different implementation.
+ * Coordinator discovery can repeat subscription Metadata during run. Only an actual subscribe
+ * in this scope can remove its matching run entry from the comparison.
  * @param {object[]} inventory Validated original manifest entries.
  * @returns {string[]} Distinct corresponding implementations in a stable order.
  */
-const correspondingImplementations = (inventory) =>
-  [
-    ...new Set(
-      inventory.map(({ endpoint, ...implementation }) =>
-        JSON.stringify(
-          implementation.apiKey === 18
-            ? { ...implementation, operation: 'ApiVersions' }
-            : implementation
-        )
-      )
-    ),
-  ].sort()
+const correspondingImplementations = (inventory) => {
+  const implementations = new Set()
+  for (const { endpoint, ...implementation } of inventory) {
+    if (implementation.apiKey === 18) implementation.operation = 'ApiVersions'
+    implementations.add(JSON.stringify(implementation))
+  }
+  for (const { endpoint, ...implementation } of inventory)
+    if (
+      implementation.role === 'share' &&
+      implementation.operation === 'subscribe' &&
+      implementation.apiKey === 3 &&
+      implementation.attempt === 'answered'
+    )
+      implementations.delete(JSON.stringify({ ...implementation, operation: 'run' }))
+  return [...implementations].sort()
+}
 
 /**
  * Binds actual cycle/verifier work to its original slot, cleanup and absolute scope cutoffs.

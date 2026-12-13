@@ -11,10 +11,14 @@ const {
 const { produceCodecs } = require('../shareProtocol')
 const { primingReceiptHash } = require('../../evidence/sharePrimingLink')
 const { verifySharePriming, verifyShareProtocol } = require('../../evidence/sharePriming')
+const { verifyProtocolAnswers } = require('../../evidence/shareSoakProtocol')
 const { verifyFiles } = require('../../evidence/verify')
 const { CleanupStack } = require('../../../src/producer/__tests__/fixtures/liveProbe')
 const { LiveRun, delay, liveRun } = require('../../../src/producer/__tests__/fixtures/bounded')
 const { createCycleFacts } = require('./fixtures/shareCycleFacts')
+const { reply } = require('./fixtures/soakReplies')
+
+const subscription = ['subscribe', 3, 13, 'share']
 
 /** @returns {object} Complete independent quiet source observation. */
 const quiet = () => ({
@@ -37,7 +41,7 @@ const quiet = () => ({
 })
 
 /**
- * Encodes an actual Produce v9 batch; other operations retain independently framed headers.
+ * Encodes Produce v9 batches and Metadata requests with independently framed headers.
  * @param {number} apiKey Original API key.
  * @param {number} apiVersion Encoded version.
  * @param {number} correlationId Original correlation.
@@ -72,19 +76,28 @@ const request = async (apiKey, apiVersion, correlationId, compression = 0) => {
     })
     header.writeEncoder(await produce.encode())
   }
+  if (apiKey === 3) {
+    const metadata = require(`../../../src/protocol/requests/metadata/v${apiVersion}/request`)
+    header.writeEncoder(await metadata({ topics: ['control'] }).encode())
+  }
   return new Encoder().writeInt32(header.size()).writeEncoder(header).buffer
 }
 
 /**
  * Sends split original frames through the actual passive socket tap and serializing recorder.
  * @param {ShareFetchTap} tap Original call-through transport observer.
+ * @param {object} [options] Broker placement, Metadata calls and ApiVersions fallback.
  * @returns {Promise<void>} Complete fixed header/codec coverage.
  */
 const coverage = async (
   tap,
-  endpoint = 'node:1',
-  metadataVersion = 13,
-  negotiationOperation = 'connect'
+  {
+    endpoint = 'node:1',
+    metadataVersion = 13,
+    negotiationOperation = 'connect',
+    metadataCalls = [subscription],
+    fallbackCode = 35,
+  } = {}
 ) => {
   const calls = [
     ['send', 0, 9, 'producer'],
@@ -103,6 +116,7 @@ const coverage = async (
     ['incrementalAlterConfigs:0', 44, 1],
     ['incrementalAlterConfigs:1', 44, 1],
     ['describeCluster', 60, 2],
+    ...metadataCalls,
     ['run', 76, 1, 'share'],
     ['describeShareGroups', 77, 1],
     ['run', 78, 2, 'share'],
@@ -118,9 +132,11 @@ const coverage = async (
     tap.operation(role, apiKey === 18 ? negotiationOperation : operation, () => {
       expect(socket.write(bytes.subarray(0, 7))).toBe(false)
       expect(socket.write(bytes.subarray(7))).toBe(false)
-      const body = new Encoder()
-        .writeInt32(index)
-        .writeInt16(apiKey === 18 && version === 5 ? 35 : 0)
+      const body = new Encoder().writeInt32(index)
+      if (apiKey === 3) {
+        const topic = { Name: 'control', TopicId: '00000000-0000-4000-8000-000000000001' }
+        body.writeTaggedFields().writeBuffer(reply('Metadata', version, { Topics: [topic] }))
+      } else body.writeInt16(apiKey === 18 && version === 5 ? fallbackCode : 0)
       const response = new Encoder().writeInt32(body.size()).writeEncoder(body).buffer
       socket.emit('data', response.subarray(0, 5))
       socket.emit('data', response.subarray(5))
@@ -150,8 +166,8 @@ const recording = async ({
   translatedMs = 0,
   damagePrime,
   separateCoordinators = false,
-  scoredMetadataVersion = 13,
-  scoredNegotiationOperation = 'connect',
+  primeProtocol = {},
+  scoredProtocol = {},
 } = {}) => {
   const environment = { ...process.env }
   Object.assign(process.env, {
@@ -207,12 +223,10 @@ const recording = async ({
           this.cleanupClock = { origin: 'hrtime', completedAt: this.completedAt }
           if (priming && failCleanup) throw new Error('priming deletion failed')
         })
-        await coverage(
-          tap,
-          separateCoordinators ? (priming ? 'node-a:9092' : 'node-b:9092') : 'node:1',
-          priming ? 13 : scoredMetadataVersion,
-          priming ? 'connect' : scoredNegotiationOperation
-        )
+        await coverage(tap, {
+          endpoint: separateCoordinators ? (priming ? 'node-a:9092' : 'node-b:9092') : 'node:1',
+          ...(priming ? primeProtocol : scoredProtocol),
+        })
       }),
       openPhase: async () => {
         if (!priming && phase++ === 0) armedAt = performance.now()
@@ -335,7 +349,7 @@ describe('fixed same-realm share priming', () => {
 
   test('accepts identical ApiVersions attempts made during different public operations', async () => {
     const { rows, result, error, problems } = await recording({
-      scoredNegotiationOperation: 'deleteTopics',
+      scoredProtocol: { negotiationOperation: 'deleteTopics' },
     })
     expect(error).toBeUndefined()
     expect(result.ok).toBe(true)
@@ -354,10 +368,56 @@ describe('fixed same-realm share priming', () => {
   test('rejects a corresponding negotiated version mismatch across separate coordinators', async () => {
     const { result, problems } = await recording({
       separateCoordinators: true,
-      scoredMetadataVersion: 12,
+      scoredProtocol: { metadataVersion: 12 },
     })
     expect(result.ok).toBe(true)
     expect(problems).toContain('share.jsonl: priming/scored negotiated implementations differ')
+  }, 120000)
+
+  test('accepts a one-sided share run Metadata repeat and preserves both manifests', async () => {
+    const { rows, result, problems } = await recording({
+      primeProtocol: { metadataCalls: [subscription, ['run', 3, 13, 'share']] },
+    })
+    expect(result.ok).toBe(true)
+    expect(problems).toEqual([])
+    const manifests = rows.filter((r) => r.event === 'soak-protocol-manifest')
+    expect(manifests[0].sha256).not.toBe(manifests[1].sha256)
+    expect(
+      manifests.map(({ inventory }) =>
+        inventory
+          .filter((r) => r.role === 'share' && r.apiKey === 3)
+          .map((r) => [r.operation, r.apiVersion, r.attempt])
+      )
+    ).toEqual([
+      [
+        ['run', 13, 'answered'],
+        ['subscribe', 13, 'answered'],
+      ],
+      [['subscribe', 13, 'answered']],
+    ])
+  }, 120000)
+
+  test.each([
+    ['run Metadata version', { metadataCalls: [subscription, ['run', 3, 12, 'share']] }],
+    ['run Metadata role', { metadataCalls: [subscription, ['run', 3, 13, 'producer']] }],
+    ['share Metadata operation', { metadataCalls: [subscription, ['connect', 3, 13, 'share']] }],
+    ['ApiVersions rejection code', { fallbackCode: 42 }],
+  ])(
+    'rejects a changed %s across scopes',
+    async (_name, primeProtocol) => {
+      const { result, problems } = await recording({ primeProtocol })
+      expect(result.ok).toBe(true)
+      expect(problems).toEqual(['share.jsonl: priming/scored negotiated implementations differ'])
+    },
+    120000
+  )
+
+  test('rejects share run Metadata in place of subscribe', async () => {
+    const { error, scoredDriver } = await recording({
+      primeProtocol: { metadataCalls: [['run', 3, 13, 'share']] },
+    })
+    expect(error.message).toContain('protocol: missing share subscribe Metadata')
+    expect(scoredDriver.prepare).not.toHaveBeenCalled()
   }, 120000)
 
   test('uses the settled timer census when a pre-priming Immediate completes during collection', async () => {
@@ -699,6 +759,37 @@ describe('fixed same-realm share priming', () => {
 })
 
 describe('streamed share protocol evidence', () => {
+  test.each(['subscribe', 'run'])('rejects failed or unanswered %s Metadata', async (name) => {
+    const rows = []
+    const tap = new ShareFetchTap()
+    tap.archive = (fact) => rows.push(JSON.parse(JSON.stringify({ event: 'soak-wire', ...fact })))
+    await coverage(tap, { metadataCalls: [subscription, ['run', 3, 13, 'share']] })
+    expect(verifyShareProtocol(rows).problems).toEqual([])
+    const frame = rows.find((r) => r.operation === name && r.apiKey === 3)
+    const response = rows.find((r) => r.kind === 'response' && r.frame === frame.frame)
+    const operation = rows.find((r) => r.id === frame.operationId && r.status === 'passed')
+    const exchange = [frame, response, operation]
+    expect((await verifyProtocolAnswers(exchange)).successes).toHaveLength(1)
+    expect(verifyShareProtocol(rows.filter((r) => r !== response)).problems).toContain(
+      `protocol: unanswered share ${name} Metadata`
+    )
+    operation.status = 'failed'
+    expect(verifyShareProtocol(rows).problems).toContain(
+      `protocol: share ${name} Metadata lacks a successful call`
+    )
+    operation.status = 'passed'
+    const body = new Encoder()
+      .writeInt32(frame.correlationId)
+      .writeTaggedFields()
+      .writeBuffer(reply('Metadata', 13, { Topics: [{ Name: 'control', ErrorCode: 3 }] }))
+    const bytes = new Encoder().writeInt32(body.size()).writeEncoder(body).buffer
+    response.bytes = bytes.toString('base64')
+    const decoded = await verifyProtocolAnswers(exchange)
+    expect(decoded.problems).toContain(
+      `Original protocol answer 3/13: share ${name} Metadata error response`
+    )
+  })
+
   test('preserves partial writes, original return values, matched replies and ApiVersions attempts', async () => {
     const rows = []
     const tap = new ShareFetchTap()

@@ -107,6 +107,12 @@ const verifyProtocolAnswers = async (rows) => {
       const codes = errors(decoded)
       if (codes.some((code) => !Number.isInteger(code))) throw new Error('Invalid wire error code')
       if (codes.some((code) => code !== 0)) {
+        if (
+          header.apiKey === 3 &&
+          request.role === 'share' &&
+          ['subscribe', 'run'].includes(request.operation)
+        )
+          throw new Error(`share ${request.operation} Metadata error response`)
         if (errors(operationResults.get(request.operationId)).some((code) => code !== 0))
           answers.push({ request, decoded, answeredAt: reply.at })
         continue
