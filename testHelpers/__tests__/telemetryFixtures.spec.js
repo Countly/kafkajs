@@ -463,6 +463,213 @@ describe('client metrics resource ownership', () => {
       expect(jest.getTimerCount()).toBe(0)
     })
   })
+  describe('subscription readiness', () => {
+    beforeEach(() => jest.useFakeTimers())
+    const brokers = [19092, 19095, 19098].map((port, index) => ({
+      nodeId: index + 1,
+      host: 'localhost',
+      port,
+    }))
+    const setup = ({ replies = [], hold } = {}) => {
+      const admin = fixture()
+      const controller = new AbortController()
+      const sockets = []
+      const observations = []
+      const dial = jest.fn(({ port }, onConnect) => {
+        const socket = fakeSocket(port)
+        const reply = replies[sockets.length]
+        sockets.push(socket)
+        socket.destroy = jest.fn(() => {
+          socket.destroyed = true
+          if (hold !== 'close') socket.emit('close')
+        })
+        socket.write = (bytes) => {
+          socket.originalWrite(bytes)
+          if (hold !== 'Get')
+            Promise.resolve().then(() => socket.emit('data', get71Response(0, reply)))
+          return true
+        }
+        if (hold !== 'connect') onConnect()
+        return socket
+      })
+      const readiness = { clientId: 'fixture', brokers, observations, dial }
+      const work = jest.fn()
+      const run = () =>
+        withTelemetryResource(admin, config, work, {
+          signal: controller.signal,
+          readiness,
+        })
+      const checkCleanup = () => {
+        expect(admin.incrementalAlterConfigs).toHaveBeenCalledTimes(2)
+        for (const socket of sockets) {
+          expect(socket.destroy).toHaveBeenCalledTimes(1)
+          expect(socket.listenerCount('close')).toBe(0)
+          expect(socket.listenerCount('data')).toBe(0)
+        }
+        expect(jest.getTimerCount()).toBe(0)
+      }
+      return { admin, controller, sockets, readiness, work, run, checkCleanup }
+    }
+
+    test('retries only the stale first broker with a fresh Get after readback', async () => {
+      const { admin, sockets, readiness, work, run, checkCleanup } = setup({
+        replies: [{ interval: 300000, metrics: [] }],
+      })
+      admin.listConfigResources
+        .mockResolvedValueOnce({ resources: [] })
+        .mockResolvedValueOnce({ resources: [] })
+      const pending = run()
+      await jest.advanceTimersByTimeAsync(49)
+      expect(sockets).toHaveLength(0)
+      await jest.advanceTimersByTimeAsync(50)
+      expect(sockets).toHaveLength(3)
+      expect(work).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      await pending
+      expect(work).toHaveBeenCalledTimes(1)
+      expect(admin.describeConfigs).toHaveBeenCalledTimes(2)
+      expect(readiness.dial.mock.calls.map(([endpoint]) => endpoint)).toEqual(
+        [19092, 19095, 19098, 19092].map((port) => ({ host: 'localhost', port, family: 4 }))
+      )
+      const get = frame(i16(71), i16(0), i32(0), text16('fixture'), TAGS, Buffer.alloc(16), TAGS)
+      for (const socket of sockets) expect(socket.written).toEqual([get])
+      expect(readiness.observations).toMatchObject([
+        {
+          nodeId: 1,
+          attempts: 2,
+          ready: true,
+          first: { requestedMetrics: [], pushIntervalMs: 300000, write: { at: 50 } },
+          last: {
+            clientInstanceId: ID,
+            requestedMetrics: ['org.apache.kafka.'],
+            pushIntervalMs: 1000,
+            response: { at: 100, utc: expect.any(String) },
+          },
+        },
+        { nodeId: 2, attempts: 1, ready: true },
+        { nodeId: 3, attempts: 1, ready: true },
+      ])
+      checkCleanup()
+    })
+
+    test('waits for each socket close before the next Get or work', async () => {
+      const { sockets, work, run, checkCleanup } = setup({ hold: 'close' })
+      const pending = run()
+      for (let index = 0; index < brokers.length; index++) {
+        await jest.advanceTimersByTimeAsync(0)
+        expect(work).not.toHaveBeenCalled()
+        expect(sockets).toHaveLength(index + 1)
+        expect(sockets[index].destroyed).toBe(true)
+        sockets[index].emit('close')
+      }
+      await pending
+      expect(work).toHaveBeenCalledTimes(1)
+      checkCleanup()
+    })
+
+    test('refuses incomplete broker coverage before dialing', async () => {
+      const { readiness, work, run, checkCleanup } = setup()
+      readiness.brokers = [brokers[0], brokers[1], brokers[1]]
+      await expect(run()).rejects.toThrow('endpoint for node 3')
+      expect(readiness.dial).not.toHaveBeenCalled()
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('keeps a broker refusal first when deletion also fails', async () => {
+      const { admin, sockets, readiness, work, run, checkCleanup } = setup({
+        replies: [{ error: 35 }],
+      })
+      const deletion = new Error('deletion failed')
+      admin.incrementalAlterConfigs
+        .mockImplementationOnce(admin.incrementalAlterConfigs.getMockImplementation())
+        .mockRejectedValueOnce(deletion)
+      const error = await run().catch((e) => e)
+      expect(error.errors[0]).toMatchObject({ type: 'UNSUPPORTED_VERSION' })
+      expect(error.errors[1]).toBe(deletion)
+      expect(readiness.observations[0].last).toMatchObject({ errorCode: 35 })
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('rejects an unassigned instance ID without retrying', async () => {
+      const { sockets, work, run, checkCleanup } = setup({
+        replies: [{ id: '00000000-0000-0000-0000-000000000000' }],
+      })
+      await expect(run()).rejects.toThrow('Invalid initial telemetry subscription')
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('records a connection error and stops before any Get', async () => {
+      const { sockets, readiness, work, run, checkCleanup } = setup({ hold: 'connect' })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(0)
+      sockets[0].emit('error', new Error('connection refused'))
+      expect((await pending).message).toContain('connection refused')
+      expect(readiness.observations[0]).toMatchObject({
+        nodeId: 1,
+        attempts: 1,
+        last: { failed: { at: 0 }, error: expect.stringContaining('connection refused') },
+      })
+      expect(sockets).toHaveLength(1)
+      expect(sockets[0].written).toEqual([])
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('shares the readback deadline and reports incorrect intervals and prefixes', async () => {
+      const { admin, sockets, work, run, checkCleanup } = setup({
+        replies: [{ interval: 1001 }, { metrics: ['org.apache.kafka.', 'extra.'] }],
+      })
+      const ready = await admin.describeConfigs()
+      admin.describeConfigs.mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve(ready), 2975))
+      )
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(2999)
+      expect(sockets).toHaveLength(3)
+      expect(admin.incrementalAlterConfigs).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      const error = await pending
+      expect(error.message).toContain('3000 ms')
+      expect(error.message).toContain('"nodeId":1')
+      expect(error.message).toContain('"pushIntervalMs":1001')
+      expect(error.message).toContain('"nodeId":2')
+      expect(error.message).toContain('extra.')
+      expect(error.message).not.toContain('"nodeId":3')
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('drops a late Get reply after the deadline closes its socket', async () => {
+      const { sockets, readiness, work, run, checkCleanup } = setup({ hold: 'Get' })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(3000)
+      expect((await pending).message).toContain('3000 ms')
+      sockets[0].emit('data', get71Response(0))
+      await jest.advanceTimersByTimeAsync(100)
+      expect(readiness.observations[0].ready).toBe(false)
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test.each(['connect', 'Get'])('cancels a pending %s and releases the socket', async (hold) => {
+      const { controller, sockets, work, run, checkCleanup } = setup({ hold })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(sockets[0].written).toHaveLength(hold === 'connect' ? 0 : 1)
+      controller.abort(new Error('cancelled'))
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await pending).toBe(controller.signal.reason)
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+  })
   test('waits for a stale broker listing to observe the acknowledged deletion', async () => {
     const admin = fixture()
     admin.listConfigResources
@@ -548,13 +755,16 @@ const apiVersionsResponse = (correlation, ranges) =>
     ...ranges.flatMap(([key, low, high]) => [i16(key), i16(low), i16(high)]),
     i32(0)
   )
-const get71Response = (correlation, { interval = 1000, metrics = ['org.apache.kafka.'] } = {}) =>
+const get71Response = (
+  correlation,
+  { interval = 1000, metrics = ['org.apache.kafka.'], error = 0, id = ID } = {}
+) =>
   frame(
     i32(correlation),
     TAGS,
     i32(0),
-    i16(0),
-    uuidBytes(ID),
+    i16(error),
+    uuidBytes(id),
     i32(7),
     uvar(2),
     i8(0),

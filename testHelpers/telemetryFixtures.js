@@ -259,21 +259,147 @@ const checkedResource = (answer, name) => {
 }
 
 /**
+ * Sends one initial Get on a disposable connection outside the scenario's observed streams.
+ * The response decoder maps an all-zero UUID to null. Never reuse an assigned identity.
+ * @param {object} node endpoint and bounded observations for this broker
+ * @param {AbortSignal} scope current readback check
+ * @param {function():number} remaining milliseconds left in the readback
+ * @param {Function} dial IPv4 transport
+ * @returns {Promise<object>} one successful subscription
+ */
+const probeSubscription = async (node, scope, remaining, dial = net.connect) => {
+  const Connection = require('../src/network/connection')
+  const { createLogger, LEVELS } = require('../src/loggers')
+  const get = require('../src/protocol/requests/getTelemetrySubscriptions').protocol({ version: 0 })
+  const stamp = () => ({ at: globalThis.performance.now(), utc: new Date().toISOString() })
+  const guard = () => {
+    scope.throwIfAborted()
+    remaining()
+  }
+  scope.throwIfAborted()
+  const timeout = remaining()
+  const { host, port, clientId } = node
+  const sample = { start: stamp() }
+  node.attempts++
+  node.first ??= sample
+  node.last = sample
+  let closed
+  const connection = new Connection({
+    host,
+    port,
+    clientId,
+    logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
+    connectionTimeout: timeout,
+    requestTimeout: timeout,
+    socketFactory: ({ onConnect }) => {
+      const socket = dial({ host, port, family: 4 }, onConnect)
+      closed = new Promise((resolve) => socket.once('close', resolve))
+      return socket
+    },
+  })
+  let closing
+  const close = () => {
+    closing ??= connection.disconnect({ drainTimeout: 0 }).then(() => closed)
+  }
+  scope.addEventListener('abort', close, { once: true })
+  let failure
+  try {
+    await connection.connect({ preDialGuard: guard })
+    guard()
+    const answer = await connection.send({
+      ...get({ clientInstanceId: null }),
+      guard,
+      onWrite: () => {
+        sample.write = stamp()
+      },
+      onDecoded: ({ errorCode, clientInstanceId, requestedMetrics, pushIntervalMs }) => {
+        Object.assign(sample, {
+          response: stamp(),
+          errorCode,
+          clientInstanceId,
+          requestedMetrics: requestedMetrics.slice(0, 3),
+          metricCount: requestedMetrics.length,
+          pushIntervalMs,
+        })
+      },
+    })
+    guard()
+    if (!answer.clientInstanceId || answer.pushIntervalMs <= 0 || answer.telemetryMaxBytes <= 0)
+      throw new Error('Invalid initial telemetry subscription')
+    return answer
+  } catch (error) {
+    failure = scope.aborted ? scope.reason : error
+    sample.failed = stamp()
+    sample.error = String(failure?.message ?? failure).slice(0, 200)
+    throw failure
+  } finally {
+    scope.removeEventListener('abort', close)
+    close()
+    await closing.catch((error) => {
+      if (sample.failed)
+        throw new AggregateError([failure, error], 'Subscription probe cleanup failed')
+      throw error
+    })
+  }
+}
+
+/**
+ * Checks each configured broker until it serves the exact single-prefix selection.
+ * @param {object} readiness matching client ID, asserted topology and scenario evidence
+ * @param {object} entries expected resource values
+ * @param {function():number} remaining shared readback budget
+ * @returns {function(AbortSignal):Promise<boolean>} poll step for pending brokers only
+ */
+const subscriptionCheck = ({ brokers, clientId, observations, dial }, entries, remaining) => {
+  const nodes = NODES.map((id) => {
+    const nodeId = Number(id)
+    const broker = brokers.find((b) => b.nodeId === nodeId)
+    if (
+      brokers.length !== NODES.length ||
+      broker?.host !== 'localhost' ||
+      ENDPOINTS.configured[broker.port] !== id
+    )
+      throw new Error(`Missing configured telemetry endpoint for node ${id}`)
+    return { nodeId, host: broker.host, port: broker.port, clientId, attempts: 0, ready: false }
+  })
+  observations.push(...nodes)
+  return async (scope) => {
+    for (const node of nodes) {
+      if (node.ready) continue
+      const answer = await probeSubscription(node, scope, remaining, dial)
+      scope.throwIfAborted()
+      remaining()
+      node.ready =
+        answer.pushIntervalMs === Number(entries['interval.ms']) &&
+        answer.requestedMetrics.length === 1 &&
+        answer.requestedMetrics[0] === entries.metrics
+    }
+    return nodes.every((node) => node.ready)
+  }
+}
+
+/**
  * Waits for a created CLIENT_METRICS resource's values and listing to converge together.
  * API errors fail immediately; only successful but stale readbacks are retried.
  * @param {object} admin connected, telemetry-disabled fixture admin
  * @param {{type:number,name:string}} resource newly created resource
  * @param {Object<string,string>} entries exact expected configuration values
  * @param {AbortSignal} signal enclosing scenario scope
+ * @param {object} [readiness] optional serving broker check within the same deadline
  * @returns {Promise<object>} successful resource readback within three seconds
  * @throws {Error} API failure, cancellation or deadline with the last observed mismatches
  */
-const readCreatedTelemetryResource = async (admin, resource, entries, signal) => {
+const readCreatedTelemetryResource = async (admin, resource, entries, signal, readiness) => {
   const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
   const names = Object.keys(entries)
   const label = 'Client metrics resource readback'
-  const deadline = performance.now() + 3000
-  const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()))
+  const deadline = globalThis.performance.now() + 3000
+  const timeout = () => {
+    const ms = Math.ceil(deadline - globalThis.performance.now())
+    if (readiness && ms <= 0) throw new Error(`${label} did not settle within 3000 ms`)
+    return Math.max(1, ms)
+  }
+  let checkSubscriptions
   let read
   let actual
   let listing
@@ -293,6 +419,7 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
       signal,
       3000,
       async (scope) => {
+        if (checkSubscriptions) return checkSubscriptions(scope)
         read = checkedResource(
           await admin.describeConfigs({
             timeout: timeout(),
@@ -304,12 +431,23 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
         scope.throwIfAborted()
         listing = await admin.listConfigResources({ resourceTypes: [16], timeout: timeout() })
         scope.throwIfAborted()
-        return differences().length === 0
+        if (differences().length) return false
+        if (!readiness) return true
+        checkSubscriptions = subscriptionCheck(readiness, entries, timeout)
+        return checkSubscriptions(scope)
       },
       { delayMs: 50, label }
     )
   } catch (error) {
     if (signal.aborted || error?.message !== `${label} did not settle within 3000 ms`) throw error
+    if (checkSubscriptions) {
+      const pending = readiness.observations
+        .filter((node) => !node.ready)
+        .map(({ nodeId, port, attempts, last }) => ({ nodeId, port, attempts, last }))
+      throw new Error(`${error.message}; pending subscriptions=${JSON.stringify(pending)}`, {
+        cause: error,
+      })
+    }
     throw new Error(
       `${error.message}; ${differences().join('; ')}; ` +
         `last config=${JSON.stringify(actual)}; last listing=${JSON.stringify(listing?.resources)}`,
@@ -327,7 +465,14 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
  * @param {object} admin completed configuration-resource admin API
  * @param {{name:string,entries:Object<string,string>}} config exact resource values
  * @param {function():Promise<void>} work lazy body after successful readback
- * @param {{now?:function():number,signal?:AbortSignal}} [options] receipt clock and creation scope
+ * @param {object} [options] resource ownership options
+ * @param {function():number} [options.now] receipt clock
+ * @param {AbortSignal} [options.signal] creation scope
+ * @param {object} [options.readiness] require all configured brokers to serve the resource
+ * @param {object[]} options.readiness.brokers checked cluster topology
+ * @param {string} options.readiness.clientId matching client ID for disposable Gets
+ * @param {object[]} options.readiness.observations receives per-broker results even on failure
+ * @param {Function} [options.readiness.dial] transport for broker-free checks
  * @returns {Promise<object>} readback and verified deletion receipt, after work completes
  * @throws {Error|AggregateError} setup, work or cleanup failure
  */
@@ -335,7 +480,7 @@ const withTelemetryResource = async (
   admin,
   { name, entries },
   work,
-  { now = () => performance.now(), signal } = {}
+  { now = () => performance.now(), signal, readiness } = {}
 ) => {
   const { NEVER } = require('../src/producer/__tests__/fixtures/bounded')
   signal ||= NEVER
@@ -365,7 +510,13 @@ const withTelemetryResource = async (
   let failed = false
   try {
     checkedResource(await alter(0, entries), name)
-    receipt.readback = await readCreatedTelemetryResource(admin, resource, entries, signal)
+    receipt.readback = await readCreatedTelemetryResource(
+      admin,
+      resource,
+      entries,
+      signal,
+      readiness
+    )
     signal.throwIfAborted()
     receipt.createdAt = now()
     await work()
