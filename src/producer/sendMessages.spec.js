@@ -6,15 +6,21 @@ const {
   KafkaJSConnectionError,
   KafkaJSError,
   KafkaJSInvalidFrameError,
+  KafkaJSInvariantViolation,
   KafkaJSMetadataNotLoaded,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSRequestTimeoutError,
+  KafkaJSTransactionAbortableError,
 } = require('../errors')
 const { partitionResults } = require('../protocol/requests/produce/partitionResults')
 const retry = require('../retry')
 const Cluster = require('../cluster')
 const createSendMessages = require('./sendMessages')
+const createEosManager = require('./eosManager')
+const { ABORTABLE_ERROR } = require('./eosManager/transactionStates')
+const { createFakeCluster } = require('./__tests__/fixtures/fakeCluster')
+const { deferred, watch } = require('./__tests__/fixtures/bufferHarness')
 
 /**
  * A broker's answer to a non-idempotent Produce request: every partition it carried succeeds, at
@@ -898,5 +904,118 @@ describe('Producer > sendMessages', () => {
         message: 'Producing to a partition without metadata',
       })
     })
+  })
+})
+
+describe('Producer > sendMessages > transactional batches', () => {
+  const topic = 'topic-name'
+  let cluster, manager, sender
+
+  beforeEach(async () => {
+    jest.useFakeTimers({ now: 1000, doNotFake: ['nextTick', 'setImmediate'] })
+    const logger = newLogger()
+    const options = { retries: 1, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
+    cluster = createFakeCluster()
+    manager = createEosManager({
+      logger,
+      cluster,
+      transactional: true,
+      transactionalId: 'tx-a',
+      retry: options,
+    })
+    await manager.initProducerId()
+    await manager.beginTransaction()
+    sender = createSendMessages({
+      logger,
+      cluster,
+      eosManager: manager,
+      idempotence: { isEnabled: () => true },
+      retrier: retry(options),
+      retry: options,
+      deliveryTimeout: 1000,
+      partitioner: () => 0,
+      getConnectionStatus: () => 'connected',
+    })
+  })
+
+  afterEach(async () => {
+    try {
+      sender?.forceClose()
+      await jest.advanceTimersByTimeAsync(0)
+    } finally {
+      try {
+        manager?.releaseCoordinators()
+      } finally {
+        jest.useRealTimers()
+      }
+    }
+  })
+
+  const send = (batch, acks = -1) =>
+    sender.sendPartitioned({
+      acks,
+      timeout: 1000,
+      compression: 0,
+      batches: [{ topic, partition: 0, messages: [{ value: 'one' }], ...batch }],
+    })
+
+  test('refusing acks 0 retires the batch before registering its partition', async () => {
+    const retire = jest.fn()
+    const sent = watch(send({ retire }, 0))
+    await jest.advanceTimersByTimeAsync(0)
+    expect(sent.state).toBe('rejected')
+    expect(sent.value).toBeInstanceOf(KafkaJSInvariantViolation)
+    expect(retire).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.addPartitionsToTxn).not.toHaveBeenCalled()
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+  })
+
+  test('expiry at hand-off makes the transaction abortable without a write', async () => {
+    const sent = watch(send({ createdAt: 0 }))
+    expect(manager.stateManager.state()).toBe(ABORTABLE_ERROR)
+    await jest.advanceTimersByTimeAsync(0)
+    expect(sent).toMatchObject({
+      state: 'rejected',
+      value: { name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' },
+    })
+    expect(manager.stateManager.state()).toBe(ABORTABLE_ERROR)
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+  })
+
+  test('aborting an unwritten retry keeps the sequence spent by the first write', async () => {
+    const resume = deferred()
+    let retryRefusal
+    cluster.broker.produce
+      .mockImplementationOnce(async ({ guard }) => {
+        const refusal = guard(100)
+        if (refusal) throw refusal
+        throw new KafkaJSRequestTimeoutError('timed out')
+      })
+      .mockImplementationOnce(async (request) => {
+        await resume.promise
+        retryRefusal = request.guard(100)
+        if (retryRefusal) throw retryRefusal
+        return okResults(request)
+      })
+
+    const sent = watch(send({}))
+    try {
+      await jest.advanceTimersByTimeAsync(20)
+      expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+      expect(sent.state).toBe('pending')
+      const aborted = new KafkaJSTransactionAbortableError('transaction aborted')
+      const spent = sender.abortUnwritten(aborted)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(sent.state).toBe('rejected')
+      expect(sent.value).toBe(aborted)
+      expect(spent).toMatchObject([{ topic, partition: 0, firstSequence: 0 }])
+      expect(manager.getSequence(topic, 0)).toBe(1)
+    } finally {
+      resume.resolve()
+    }
+    await jest.advanceTimersByTimeAsync(0)
+    expect(retryRefusal).toBeInstanceOf(Error)
+    expect(manager.getSequence(topic, 0)).toBe(1)
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
   })
 })
