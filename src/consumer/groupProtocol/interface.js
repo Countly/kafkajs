@@ -11,6 +11,7 @@ const {
   KafkaJSDeliveryTimeout,
   KafkaJSCommitFailedError,
   KafkaJSNumberOfRetriesExceeded,
+  nonRetriableOver,
 } = require('../../errors')
 const createRetry = require('../../retry')
 
@@ -405,9 +406,7 @@ class ConsumerOperation {
           error.retriable === false ||
           ['RangeError', 'ReferenceError', 'SyntaxError', 'TypeError'].includes(error.name)
         ) {
-          throw new KafkaJSNonRetriableError(error, {
-            cause: error.cause || error,
-          })
+          throw nonRetriableOver(error)
         }
         if (retryCount >= configs.retries) {
           throw new KafkaJSNumberOfRetriesExceeded(error, {

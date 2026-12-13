@@ -20,6 +20,7 @@ const { newLogger } = require('testHelpers')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
 const HELD_MS = 1500
+const GROUP_AUTHORIZATION_FAILED = 30
 const HEARTBEAT_INTERVAL_MS = 50
 const EPISODE_TIMEOUT_MS = 25000
 
@@ -791,6 +792,17 @@ describe.each(['classic', 'consumer'])(
       let stopped = false
       const stopping = held.consumer.stop().then(() => (stopped = true))
 
+      // A lookup that lost its connection is retried; the retry is refused, so the lookup fails.
+      held.rig.cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: -1,
+          host: '',
+          port: -1,
+          errorCode: GROUP_AUTHORIZATION_FAILED,
+          errorMessage: null,
+        })),
+      }))
       held.fail(new Error('The scripted lookup failed'))
       const error = await outside
       await stopping
@@ -831,6 +843,41 @@ describe.each(['classic', 'consumer'])(
       const [commit, ...others] = held.rig.frames('OffsetCommit')
       expect(others).toEqual([])
       expect(commit.answeredOrder).toBeGreaterThan(commit.order)
+    })
+
+    test('an outside commit admitted before a graceful stop is looked up again and resolves when its lookup loses its connection once', async () => {
+      const entered = gate()
+      const proceed = gate()
+      held = await HeldLookup.open(
+        protocol,
+        {},
+        {
+          delivered: 0,
+          run: {
+            eachMessage: async () => {
+              entered.resolve()
+              await proceed.promise
+            },
+          },
+        },
+        entered.promise
+      )
+      const outside = settle(held.consumer.commitOffsets(COMMIT))
+      await until(() => held.joined() >= 1, 'the commit joining the held lookup')
+      let stopped = false
+      const stopping = held.consumer.stop().then(() => (stopped = true))
+
+      held.fail(new Error('The scripted lookup lost its connection'))
+      const outcome = await outside
+      proceed.resolve()
+      await stopping
+
+      expect(outcome).toBe('committed')
+      expect(held.lookupsBeforeLastCommit()).toBeGreaterThan(1)
+      const [commit, ...others] = held.rig.frames('OffsetCommit')
+      expect(others).toEqual([])
+      expect(commit.answeredOrder).toBeGreaterThan(commit.order)
+      expect(stopped).toBe(true)
     })
 
     test('an outside commit whose answer ends the membership during a graceful stop keeps that error, not the stopping one', async () => {

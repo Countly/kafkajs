@@ -38,10 +38,14 @@ const GroupOwnership = require('../groupOwnership')
 const {
   KafkaJSError,
   KafkaJSConnectionError,
+  KafkaJSGroupCoordinatorNotFound,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSPartialMessageError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
+const { exchangeAuthority } = require('../lookupRefusals')
 const syncGroupV5 = require('../../protocol/requests/syncGroup/v5/request')
 const syncGroupV5Wire = require('../../../testHelpers/wire/syncGroupV5')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -1277,6 +1281,100 @@ describe('Consumer > classic group protocol > the idle heartbeat probe', () => {
     expect(await joinedOutcome).toBe(failure)
     expect(coordinator.heartbeat).toHaveBeenCalledTimes(1)
     expect(protocol.heartbeatIdle(Infinity)).toBe(true)
+  })
+
+  it('reports an accepted heartbeat once, applied, under the membership it was sent under, and nothing for a call that sends nothing or is refused', async () => {
+    const onAccepted = jest.fn()
+    const { protocol } = joinedProtocol()
+    protocol.ownership = new GroupOwnership()
+
+    await protocol.heartbeat({ interval: INTERVAL, onAccepted })
+    expect(onAccepted).not.toHaveBeenCalled()
+    now += INTERVAL
+    await protocol.heartbeat({ interval: INTERVAL, onAccepted })
+    expect(onAccepted.mock.calls).toEqual([[exchangeAuthority(protocol), true]])
+
+    const refused = joinedProtocol(async () => {
+      throw createErrorFromCode(27)
+    })
+    now += INTERVAL
+    await expect(refused.protocol.heartbeat({ interval: INTERVAL, onAccepted })).rejects.toThrow()
+    expect(onAccepted).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([
+    ['its membership was replaced', (protocol) => (protocol.membershipRevision += 1)],
+    ['a JoinGroup changed its generation alone', (protocol) => (protocol.generationId = 2)],
+    ['an install renewed its ownership alone', (protocol) => protocol.ownership.renew()],
+  ])(
+    'reports a success answered after %s as not applied, under the membership it was sent under',
+    async (_, replace) => {
+      let answer
+      const onAccepted = jest.fn()
+      const { protocol, coordinator } = joinedProtocol(
+        () => new Promise((resolve) => (answer = resolve))
+      )
+      protocol.ownership = new GroupOwnership()
+      const sentUnder = exchangeAuthority(protocol)
+
+      now += INTERVAL
+      const call = protocol.heartbeat({ interval: INTERVAL, onAccepted })
+      for (let i = 0; i < 20 && coordinator.heartbeat.mock.calls.length === 0; i++) {
+        await Promise.resolve()
+      }
+      replace(protocol)
+      answer()
+      await call
+
+      expect(coordinator.heartbeat).toHaveBeenCalledTimes(1)
+      expect(onAccepted.mock.calls).toEqual([[sentUnder, false]])
+    }
+  )
+
+  describe('whose coordinator lookup ended', () => {
+    const ended = (outcome) =>
+      markLookupOutcome(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+          cause: createErrorFromCode(30),
+        }),
+        outcome
+      )
+
+    it('tells onRefused once, under the membership it was sent under, when a broker refused the lookup', async () => {
+      const onRefused = jest.fn()
+      const refused = ended(LOOKUP_OUTCOMES.REFUSED)
+      const { protocol } = joinedProtocol(async () => {
+        throw refused
+      })
+      protocol.ownership = new GroupOwnership()
+      const sentUnder = exchangeAuthority(protocol)
+
+      now += INTERVAL
+      await expect(protocol.heartbeat({ interval: INTERVAL, onRefused })).rejects.toBe(refused)
+
+      expect(onRefused.mock.calls).toEqual([[refused, sentUnder, false]])
+    })
+
+    it.each([
+      ['a lookup that spent its retries', LOOKUP_OUTCOMES.UNAVAILABLE, () => {}],
+      [
+        'a refusal that ended inside a JoinGroup window',
+        LOOKUP_OUTCOMES.REFUSED,
+        (protocol) => (protocol.heartbeatSuspension = {}),
+      ],
+    ])('tells onRefused nothing for %s', async (_, outcome, prepare) => {
+      const onRefused = jest.fn()
+      const failure = ended(outcome)
+      const { protocol } = joinedProtocol(async () => {
+        prepare(protocol)
+        throw failure
+      })
+
+      now += INTERVAL
+      await expect(protocol.heartbeat({ interval: INTERVAL, onRefused })).rejects.toBe(failure)
+
+      expect(onRefused).not.toHaveBeenCalled()
+    })
   })
 
   it('leaves the consumer-protocol member out: its group is never idle, so every call reaches it', () => {

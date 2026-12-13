@@ -308,13 +308,12 @@ const TELEMETRY = Object.freeze({
   peakBytes: 160 * 1024 * 1024,
   controlRssDriftBytes: 2 * 1024 * 1024,
   controlRetainedDriftBytes: 262144,
-  noiseLoadPerCpu: 1.0,
   noiseFreeBytes: 268435456,
   noisePressure: 5,
 })
 
 /** The long-window shadow candidate's limits, derived from `TELEMETRY` without changing it. */
-const TELEMETRY_LONG = LongWindow.limitsOf({ ...TELEMETRY, noiseLoadPerCpu: 0.75 })
+const TELEMETRY_LONG = LongWindow.limitsOf(TELEMETRY)
 
 /** The limits and profiles this process runs the telemetry churn with: the candidate's only when selected. */
 const ACTIVE_TELEMETRY = LongWindow.selected() ? TELEMETRY_LONG : TELEMETRY
@@ -399,6 +398,8 @@ class TelemetryResourceVerdict {
       'cleanup budget'
     )
     fail(samples.length >= TELEMETRY.minSamples, 'post-GC sample count')
+    // One missed grid time can still leave enough samples and span, so any skip fails.
+    fail(!sampler?.skipped?.length, 'sampler skipped a reading')
     fail(!sampler?.readFailures?.length, 'sampler read failure')
     fail(
       Number.isFinite(measurementMs) && measurementMs >= TELEMETRY.measureMs,
@@ -714,8 +715,7 @@ class TelemetryResourceVerdict {
       fail(known, `host context ${name}`)
       if (
         known &&
-        (host.load1 / host.cpus > ACTIVE_TELEMETRY.noiseLoadPerCpu ||
-          host.freeBytes < TELEMETRY.noiseFreeBytes ||
+        (host.freeBytes < TELEMETRY.noiseFreeBytes ||
           (host.pressure?.available && host.pressure.someAvg10 > TELEMETRY.noisePressure))
       )
         inconclusive.push(`host noise ${name}`)

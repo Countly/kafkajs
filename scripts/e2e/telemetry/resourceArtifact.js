@@ -217,8 +217,11 @@ const LIMITS = Object.freeze({
   engineWindow: 2097152,
 })
 
-/** What a host may look like at the start of a run before its numbers stop meaning anything. */
-const NOISE = Object.freeze({ loadPerCpu: 0.75, minFreeBytes: 268435456, memoryPressureAvg10: 5 })
+/**
+ * What a host may look like before its memory numbers stop meaning anything. Load is recorded but
+ * not judged: the arm runs a fixed catalogue, so a busy CPU slows it without changing its bytes.
+ */
+const NOISE = Object.freeze({ minFreeBytes: 268435456, memoryPressureAvg10: 5 })
 
 /** The absolute peak source the Linux lane selects before any work. */
 const PEAK_SOURCE = Object.freeze({ name: 'proc-self-status-vmhwm', units: 'bytes' })
@@ -525,7 +528,6 @@ const completeContext = (context) =>
  */
 const noiseOf = (context) => {
   const noisy = []
-  if (context.load[0] / context.cpus > NOISE.loadPerCpu) noisy.push('host load was high')
   if (context.freeBytes < NOISE.minFreeBytes) noisy.push('free memory was low')
   if (context.psi && context.psi.memorySomeAvg10 > NOISE.memoryPressureAvg10)
     noisy.push('memory pressure was high')
