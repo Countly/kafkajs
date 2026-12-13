@@ -34,10 +34,6 @@ concurrency:
   group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}
   cancel-in-progress: true
 env:
-  # Temporary: while coverage-frozen misses its thresholds, it passes when no file and no threshold
-  # key has more uncovered items than its base commit and no changed src/ line is uncovered. Remove
-  # this line in the change that makes the thresholds pass.
-  COVERAGE_RATCHET_UNTIL_GREEN: '1'
   # The broker release of every check that sets no kafkaVersion; the Read check step exports it as KAFKA_VERSION.
   DEFAULT_KAFKA_VERSION: 4.4.0
   # Ubuntu 24.04 (docker.io/library/ubuntu index digest, read from the registry 2026-11-05). The KDC
