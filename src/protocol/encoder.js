@@ -15,7 +15,7 @@ const UNSIGNED_INT64_MAX_NUMBER = 0xffffffffffffff80n
 const UUID_SIZE = 16
 const UUID_STRING = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
 const NO_UUID = Buffer.alloc(UUID_SIZE)
-/** At most how many uuid strings `uuidBytesOf` remembers; it forgets them all when full. */
+/** The next distinct valid uuid after this many entries clears the cache. */
 const UUID_CACHE_LIMIT = 4096
 /** @type {Map<string, Buffer>} the bytes of each remembered uuid string, never written to */
 const uuidBytes = new Map()
@@ -29,9 +29,15 @@ const uuidBytes = new Map()
 const uuidBytesOf = (value) => {
   let raw = uuidBytes.get(value)
   if (raw === undefined && UUID_STRING.test(value)) {
+    // A pooled view could keep a whole allocation pool alive for each cached uuid.
+    raw = Buffer.alloc(UUID_SIZE)
+    const written = raw.write(value.replace(/-/g, ''), 0, UUID_SIZE, 'hex')
+    if (written !== UUID_SIZE) return undefined
+
+    // Copy the validated ASCII text so a substring cannot keep its parent string alive.
+    const key = Buffer.from(value, 'ascii').toString('ascii')
     if (uuidBytes.size >= UUID_CACHE_LIMIT) uuidBytes.clear()
-    raw = Buffer.from(value.replace(/-/g, ''), 'hex')
-    uuidBytes.set(value, raw)
+    uuidBytes.set(key, raw)
   }
   return raw
 }

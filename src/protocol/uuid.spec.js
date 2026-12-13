@@ -49,20 +49,35 @@ describe('Protocol > uuid', () => {
     // The encoder's bound on remembered uuid strings.
     const CACHE_LIMIT = 4096
     const uuidOf = (n) => `0000${n.toString(16).padStart(4, '0')}-aaaa-4bbb-8ccc-dddddddddddd`
-    const hexParses = (write) => {
-      const from = jest.spyOn(Buffer, 'from')
+    const sourceOf = (id, EncoderClass = Encoder) => {
+      const encoder = new EncoderClass()
+      const write = jest.spyOn(encoder, 'writeBufferInternal')
       try {
-        write()
-        return from.mock.calls.filter(([, encoding]) => encoding === 'hex').length
+        encoder.writeUuid(id)
+        return write.mock.calls[0][0]
       } finally {
-        from.mockRestore()
+        write.mockRestore()
       }
     }
 
     test('are parsed once for a uuid written by many requests', () => {
       const id = uuidOf(0xfff0)
-      expect(hexParses(() => [1, 2, 3].forEach(() => new Encoder().writeUuid(id)))).toBe(1)
+      const first = sourceOf(id)
+      expect(first.length).toBe(16)
+      expect(first.buffer.byteLength).toBe(16)
+      expect(sourceOf(id)).toBe(first)
       expect(new Encoder().writeUuid(id).buffer.toString('hex')).toBe(id.replace(/-/g, ''))
+    })
+
+    test('are reused by exact text when the first string is a substring', () => {
+      const id = uuidOf(0xfff1)
+      const parent = 'x'.repeat(65536) + id
+      const first = sourceOf(parent.slice(-id.length))
+      const upper = sourceOf(id.toUpperCase())
+      expect(upper.buffer).not.toBe(first.buffer)
+      expect(upper).toEqual(first)
+      expect(sourceOf(id)).toBe(first)
+      expect(sourceOf(id.toUpperCase())).toBe(upper)
     })
 
     test('are not changed by a change to a buffer they were written into', () => {
@@ -75,9 +90,22 @@ describe('Protocol > uuid', () => {
     })
 
     test('are forgotten once more distinct uuids than the bound were written', () => {
-      expect(hexParses(() => new Encoder().writeUuid(uuidOf(0)))).toBeLessThanOrEqual(1)
-      for (let n = 1; n <= CACHE_LIMIT; n++) new Encoder().writeUuid(uuidOf(n))
-      expect(hexParses(() => new Encoder().writeUuid(uuidOf(0)))).toBe(1)
+      // Start with an empty cache so earlier writes cannot shift the eviction boundary.
+      jest.isolateModules(() => {
+        const FreshEncoder = require('./encoder')
+        const source = (n) => sourceOf(uuidOf(n), FreshEncoder)
+        const first = source(0)
+        for (let n = 1; n < CACHE_LIMIT - 1; n++) new FreshEncoder().writeUuid(uuidOf(n))
+        const last = source(CACHE_LIMIT - 1)
+        expect(() => new FreshEncoder().writeUuid('invalid')).toThrow(/uuid/)
+        expect(source(0)).toBe(first)
+        expect(source(CACHE_LIMIT - 1)).toBe(last)
+
+        const next = source(CACHE_LIMIT)
+        expect(source(0)).not.toBe(first)
+        expect(source(CACHE_LIMIT - 1)).not.toBe(last)
+        expect(source(CACHE_LIMIT)).toBe(next)
+      })
     })
   })
 
