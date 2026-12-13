@@ -376,6 +376,43 @@ The `compare-*` rows run the same workload through the public API of the fork an
 | partitioner (keyless records) | `UniformStickyPartitioner`, adaptive | `DefaultPartitioner` (round robin) | `DefaultPartitioner` |
 | `acks`, compression | -1, none | -1, none | the row's |
 
+**Comparing producer CPU costs.** The latency rows report process CPU time per awaited send
+(`cpuMicrosPerSend`) and main-thread CPU time per send (`mainThreadCpuMicrosPerSend`).
+The throughput rows report main-thread CPU time per message (`mainThreadCpuMicrosPerMessage`).
+The measurements exclude warm-up. On Node versions without `process.threadCpuUsage`, the
+report explains why main-thread measurements are unavailable.
+
+Select these rows by name in the benchmark workflow. They do not affect the CI verdict.
+
+| Row | Workload | Measurement |
+|---|---|---|
+| `paired-produce-cpu` | Await each single-message send | Main-thread CPU per send |
+| `paired-produce-cpu-planted` | Run the base build with `--busy-micros-per-send 5` to add 5 µs of work per send | Sensitivity of the per-send comparison |
+| `paired-produce-throughput-cpu` | Send batches of 500 keyed Buffer records with two headers each | Main-thread CPU per message |
+
+Each round runs the build from `base_ref` (the integration branch by default) twice,
+as `fork@base` and `fork@base-aa`, and runs the candidate once. The candidate is the
+workflow branch (`fork`) or the modified base workload (`fork@base-planted`) for the
+planted control. If the base build cannot be packed, the paired rows report errors
+and other rows still run.
+
+Each comparison uses 13 rounds regardless of `--runs`. The report excludes the first
+round from the verdict. In the next 12 rounds each of the six possible orders occurs
+twice. This balances each build's position in the schedule. Performance can still
+drift during the run.
+
+For each measured round, the control difference `a` is the second base arm's value
+(`fork@base-aa`) minus the first arm's value (`fork@base`), regardless of run order.
+The candidate difference `d` is the candidate value minus the mean of the two base
+values. The report uses the upper middle value for an even number of observations.
+
+A change is shown only if all 12 measured rounds complete, the relevant measurements
+and window checks are valid, at least 11 differences have the sign of the median
+`d`, and `abs(median(d))` exceeds `median(abs(a))`. The table also reports the
+largest absolute control difference. Other metrics provide context. A result of
+`not shown` leaves the size and direction of a possible change unresolved.
+The planted control tests sensitivity for single sends only.
+
 `compare-produce-throughput-same`, `compare-consume-throughput-same`, `compare-consume-throughput-1k` and `compare-consume-throughput-1k-same` also take a CPU profile per arm (`node --cpu-prof`) in one extra run after the five, which is not in the medians; the profiles are in the `bench-ordinary` artifact under `bench-raw/<row>/<arm>-cpu-profile/`. With both arms, the compare rows that run without being named are currently planned at about 215 minutes of the `bench` job's 300-minute limit, and the twenty-one named-only rows at about 155 more (together about 370, which with the job's setup would not fit); these are planning figures from the cost model, with the diagnostic runs counted, and not a measurement of setup time. The plan comes from the cost model in `scripts/benchmarks/adapters/clientCompare.js` (`plannedSeconds`, with its per-run overhead and per-record and per-byte costs), fitted to an earlier run of the `bench` job on a GitHub-hosted runner with Kafka 4.4.0 and Node 24, the job's settings. That earlier run took 92 minutes for the compare rows it had then; the previous model, with a 15-second overhead per run and corpus rates taken from a 200,000-record run, had planned those rows at 206 minutes.
 
 The `stickyBalance-healthy` and `stickyBalance-slow-broker` rows compare round robin, uniform sticky and adaptive sticky partitioning, each with an A/A copy of its reference: 24 rounds on a healthy cluster (A/A limit 3 % of p99), and 9 with one broker's answers delayed 300 ms after the warm-up (A/A limit 10 %). The slow-broker row offers 120 000 sends in 6 s and drains until every send settles, at most 130 s. Every offered send ends delivered, rejected or unsettled. `rejected` counts every rejection; `refused` is the part of it that the full buffer refused (`KafkaJSBufferExhaustedError`, never partitioned), so other rejections are `rejected` minus `refused`. Whatever a row's status, its details show a table of each arm's delivered, rejected, refused and unsettled sends; on an invalid row these are observed counts, not validated measurements. A run is valid only when the partitioner ran once per send the buffer admitted, nothing is left unsettled, and both the slow broker and the others answered Produce requests. The `partitioner calls = admitted records` control reads that send accounting run by run on its own, so a run that is invalid only for its timing, such as an offer tick more than 50 ms late, fails `every observation valid` and not the accounting control.
