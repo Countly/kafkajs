@@ -326,7 +326,7 @@ const OWNED = Object.freeze(Object.create(null))
  * @param {*} source
  * @returns {object} a copy of the source's own enumerable fields, on `OWNED`
  */
-const ownedObject = (source) => Object.assign(Object.create(OWNED), source)
+const ownedObject = (source) => ({ __proto__: OWNED, ...source })
 
 /** The largest length a list in a send may have: the largest array length. */
 const MAX_LIST_LENGTH = 0xffffffff
