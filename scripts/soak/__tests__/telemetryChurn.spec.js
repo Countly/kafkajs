@@ -326,6 +326,90 @@ describe('telemetry profile', () => {
     expect(messages.map((m) => m.type)).toEqual(['hello', 'stage-failed'])
   })
 
+  test('answers in-flight and cleanup decodes for failed workers and cancelled peers', async () => {
+    const { processes, say } = rig()
+    const decodeRaw = jest.fn(async () => ({ parse: 'ok' }))
+    const decoder = new DecoderCoordinator({ make: () => ({ decodeRaw }) })
+    const churn = new TelemetryChurn({ processes, decoder })
+    const admin = processes.start('admin')
+    const peer = processes.start('producer')
+    const request = { type: 'decode', id: 1, rawB64: 'YQ==' }
+    say('admin', { type: 'hello' })
+    say('producer', { type: 'hello' })
+    say('admin', request)
+    say('admin', { type: 'stage-failed', message: 'no owed Push' })
+    const primary = admin.error
+    peer.aborted = true
+    say('producer', { type: 'stage-failed', message: 'cancelled' })
+    say('admin', { ...request, id: 2 })
+    say('producer', request)
+    say('producer', { ...request, id: 2, rawB64: Buffer.alloc(4097).toString('base64') })
+    await turn()
+    const reply = { type: 'decoded', id: 1, body: { parse: 'ok' } }
+    expect(admin.child.send).toHaveBeenCalledWith(reply)
+    expect(admin.child.send).toHaveBeenCalledWith({ ...reply, id: 2 })
+    expect(peer.child.send).toHaveBeenCalledWith(reply)
+    expect(peer.child.send).toHaveBeenCalledWith({
+      type: 'decoded',
+      id: 2,
+      error: 'Decoder input is outside its bound',
+    })
+    expect(decodeRaw).toHaveBeenCalledTimes(3)
+    expect(decodeRaw).toHaveBeenCalledWith(Buffer.from('a'), { budgetMs: 6000 })
+    expect(() => processes.send('admin', { type: 'stage' })).toThrow('gone')
+    expect(churn.cause).toBe(primary)
+    await expect(processes.message('admin', 'result', 500)).rejects.toBe(primary)
+    expect(admin.messages.map((m) => m.type)).toEqual(['hello', 'stage-failed'])
+  })
+
+  test('rejects cleanup decodes outside the handshake and IPC bounds', () => {
+    const onDecode = jest.fn()
+    const { processes, say } = rig({ onDecode, messageBytes: 256, totalBytes: 600 })
+    const request = { type: 'decode', id: 1, rawB64: 'YQ==' }
+    const admin = processes.start('admin')
+    say('admin', request)
+    expect(admin.child.send.mock.calls[0][0]).toEqual({
+      type: 'decoded',
+      id: 1,
+      error: 'a message before hello',
+    })
+    const peer = processes.start('consumer')
+    say('consumer', { type: 'hello' })
+    say('consumer', { type: 'stage-failed', message: 'cancelled' })
+    const primary = peer.error
+    say('consumer', { ...request, token: 'wrong' })
+    say('consumer', { ...request, id: 2, rawB64: 'x'.repeat(300) })
+    expect(peer.bytes).toBeLessThan(processes.totalBytes)
+    say('consumer', { ...request, id: 3 })
+    expect(peer.bytes).toBeGreaterThan(processes.totalBytes)
+    expect(peer.child.send.mock.calls.map(([m]) => m)).toEqual([
+      { type: 'decoded', id: 1, error: 'a substituted handshake or message' },
+      { type: 'decoded', id: 2, error: 'IPC overflow' },
+      { type: 'decoded', id: 3, error: 'IPC overflow' },
+    ])
+    expect(peer.error).toBe(primary)
+
+    const previous = process.env.TELEMETRY_LONG_WINDOW
+    try {
+      process.env.TELEMETRY_LONG_WINDOW = '1'
+      const rejected = processes.start('producer')
+      say('producer', { type: 'hello', execArgv: ['--expose-gc'] })
+      const flagsError = rejected.error
+      expect(flagsError.message).toContain('missing long-window worker flags')
+      say('producer', request)
+      expect(rejected.error).toBe(flagsError)
+      expect(rejected.child.send.mock.calls[0][0]).toEqual({
+        type: 'decoded',
+        id: 1,
+        error: 'a message before hello',
+      })
+    } finally {
+      if (previous === undefined) delete process.env.TELEMETRY_LONG_WINDOW
+      else process.env.TELEMETRY_LONG_WINDOW = previous
+    }
+    expect(onDecode).not.toHaveBeenCalled()
+  })
+
   test('releases every subscription batch between lifecycle windows', () => {
     for (let measureMs = 60000; measureMs <= 300000; measureMs += 10000) {
       const schedule = new TelemetrySchedule({ warmupMs: 60000, measureMs })
@@ -2894,6 +2978,129 @@ describe('telemetry profile worker', () => {
     ])
   })
 
+  test('saves bounded wire timing at the owed Push timeout and after close', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'owed-push-'))
+    try {
+      let now = 0
+      const records = [getRecord(1, 3)]
+      records[0].response.requestedMetrics = []
+      const observer = observerOf(records)
+      observer.directory = path.join(directory, 'observer')
+      const current = { id: 'admin-lc-2', observer }
+      const { worker, segments, ordinary } = make({
+        kind: 'admin',
+        current,
+        tap: { restore: jest.fn() },
+      })
+      worker.clock = { now: () => now }
+      worker.sleep = async (ms) => {
+        now += ms
+      }
+      worker.owed.add('retire')
+      worker.claims.retirements.push({ tick: 3, segment: current.id, get: 'r1' })
+      const command = { tick: 3, index: 3, selection: 'org.apache.kafka.' }
+      await worker.fenceConfirmation(command)
+      records.push(getRecord(2, 3), coreRecord(3, 30))
+      for (let i = 4; i < 24; i++)
+        records.push({
+          ...pushRecord(i, 6),
+          subscriptionId: 7,
+          response: { errorCode: 89, responseAt: i * 10 + 1 },
+        })
+      const pending = { ...pushRecord(24, 6), subscriptionId: 7, response: null, raw: 'private' }
+      records.push(pending)
+      now = 300
+      const failure = await worker.confirm(command).catch((error) => error)
+      expect(failure.message).toBe('admin: no owed current Push within 5000 ms')
+      const read = (phase) =>
+        JSON.parse(fs.readFileSync(path.join(directory, `admin-lc-2-push-${phase}.json`), 'utf8'))
+      const timeout = read('timeout')
+      expect(timeout).toMatchObject({
+        diagnostic: true,
+        scope: 'shadow',
+        acceptanceEligible: false,
+        kind: 'admin',
+        segment: current.id,
+        phase: 'timeout',
+        origin: performance.timeOrigin,
+        tick: 3,
+        owedBy: ['retire'],
+        owedGet: 'r1',
+        selectionGet: 'r2',
+        poll: { startedAt: 300, deadline: 5300, lastLookupAt: 5350 },
+        omitted: 5,
+      })
+      expect(timeout.wire).toHaveLength(18)
+      expect(timeout.wire[0]).toMatchObject({ requestKey: 'r1', requestedMetrics: [] })
+      expect(timeout.wire[1]).toMatchObject({
+        requestKey: 'r2',
+        socketId: 3,
+        responseAt: 25,
+        responseUuid: U,
+        responseSubscriptionId: 7,
+        requestedMetrics: ['org.apache.kafka.'],
+        pushIntervalMs: 1000,
+      })
+      expect(timeout.wire.at(-2)).toMatchObject({ requestKey: 'r23', errorCode: 89 })
+      expect(timeout.wire.at(-1)).toEqual({
+        requestKey: 'r24',
+        apiKey: 72,
+        socketId: 6,
+        uuid: U,
+        subscriptionId: 7,
+        metricsBytes: 10,
+        terminating: false,
+        writeAt: 240,
+        responseAt: null,
+        errorCode: null,
+      })
+      worker.sampler = { endSampling: jest.fn() }
+      ordinary.stop = jest.fn()
+      worker.registry.restore = jest.fn()
+      segments.close = async () => {
+        now = 5400
+        pending.response = { responseAt: now, errorCode: 0 }
+      }
+      const decodeError = new Error('decoder unavailable')
+      observer.decodeAccepted.mockImplementation(async () => {
+        expect(read('closed').wire.at(-1)).toMatchObject({
+          requestKey: 'r24',
+          responseAt: 5400,
+          errorCode: 0,
+        })
+        throw decodeError
+      })
+      const errors = [failure]
+      await worker.cleanup(errors)
+      expect(errors).toEqual([failure, decodeError])
+      expect(read('timeout')).toEqual(timeout)
+      expect(worker.claims.proofs).toEqual([])
+      expect(worker.claims.transitions).toEqual([])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('skips snapshots on success and keeps the timeout if a write fails', async () => {
+    const { worker, to } = make()
+    const write = jest.spyOn(worker, 'writePushTimeout')
+    worker.owed.add('reopen')
+    to.observer.records.push({ ...pushRecord(2, 3), subscriptionId: 7 })
+    await expect(worker.proveOwed(1)).resolves.toMatchObject({ push: 'r2' })
+    expect(write).not.toHaveBeenCalled()
+    expect(worker.pushTimeout).toBeUndefined()
+    to.observer.records.pop()
+    worker.owed.add('reopen')
+    const disk = new Error('disk full')
+    write.mockImplementation(() => {
+      throw disk
+    })
+    await expect(worker.proveOwed(2)).rejects.toMatchObject({
+      message: 'producer: no owed current Push within 5000 ms',
+      cause: disk,
+    })
+  })
+
   test('accepts a matching Get written between readback and confirmation delivery', async () => {
     const records = [getRecord(1, 3)]
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
@@ -3169,6 +3376,9 @@ describe('telemetry profile worker', () => {
     const bad = process.askDecode(Buffer.from('cd'))
     handlers.message({ type: 'decoded', id: 2, error: 'boom' })
     await expect(bad).rejects.toThrow('boom')
+    const empty = process.askDecode(Buffer.from('ef'))
+    handlers.message({ type: 'decoded', id: 3, error: '' })
+    await expect(empty).rejects.toThrow()
     for (let i = 0; i < 16; i++) process.askDecode(Buffer.from('x')).catch(() => {})
     await expect(process.askDecode(Buffer.from('y'))).rejects.toThrow('Too many decode requests')
     handlers.unhandledRejection()

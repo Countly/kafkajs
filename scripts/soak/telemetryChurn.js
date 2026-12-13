@@ -2625,7 +2625,7 @@ class TelemetryProcesses {
     now = () => performance.now(),
     args = [],
     onFailure = () => {},
-    onDecode = () => {},
+    onDecode = null,
     messageBytes = MESSAGE_BYTES,
     totalBytes = TOTAL_BYTES,
   }) {
@@ -2728,7 +2728,11 @@ class TelemetryProcesses {
   receive(kind, message) {
     const worker = this.workers.get(kind)
     if (!worker) return
-    const bad = (why) => this.fail(worker, new Error(`Telemetry worker ${kind}: ${why}`))
+    const bad = (why) => {
+      this.fail(worker, new Error(`Telemetry worker ${kind}: ${why}`))
+      if (message?.type === 'decode' && Number.isSafeInteger(message.id) && worker.child.connected)
+        worker.child.send({ type: 'decoded', id: message.id, error: why }, () => {})
+    }
     if (typeof message !== 'object' || message === null) return bad('a non-object message')
     if (!MESSAGE_TYPES.worker.includes(message.type)) return bad(`unknown message ${message.type}`)
     if (message.kind !== kind || message.token !== worker.token)
@@ -2740,7 +2744,8 @@ class TelemetryProcesses {
     worker.counts.set(message.type, seen)
     if (MESSAGE_TYPES.once.includes(message.type) && seen > 1)
       return bad(`a duplicate ${message.type}`)
-    if (message.type !== 'hello' && !worker.counts.has('hello'))
+    // A rejected hello may have been counted before its flags were checked.
+    if (message.type !== 'hello' && worker.messages[0]?.type !== 'hello')
       return bad('a message before hello')
     worker.lastMessage = {
       type: message.type,
@@ -2760,7 +2765,8 @@ class TelemetryProcesses {
       return bad(`missing long-window worker flags ${LONG_WINDOW.v8Flags.join(' ')}`)
     if (message.type === 'receipt') worker.receiptAt = this.now()
     if (message.type === 'decode') {
-      if (!worker.error) this.onDecode(kind, message)
+      if (!this.onDecode) return bad('no decoder available')
+      this.onDecode(kind, message)
       return
     }
     worker.messages.push({ ...message, parentAt: this.now() })
@@ -2808,7 +2814,14 @@ class TelemetryProcesses {
    */
   send(kind, message) {
     const worker = this.workers.get(kind)
-    if (!worker || worker.exit || worker.error) throw new Error(`Telemetry worker ${kind} is gone`)
+    // A failed worker still needs decode replies to seal its terminal segment.
+    if (
+      !worker ||
+      worker.exit ||
+      !worker.child.connected ||
+      (worker.error && message.type !== 'decoded')
+    )
+      throw new Error(`Telemetry worker ${kind} is gone`)
     worker.child.send(message)
   }
 
@@ -3039,15 +3052,27 @@ class TelemetryWorker {
    * Polls a lookup until it returns a truthy value.
    * @param {string} label what is awaited @param {number} ms bound @param {function():*} lookup
    * @param {function():string} [why] which condition still fails, appended to the timeout message
+   * @param {function(object):void} [onTimeout] records the poll times before cleanup starts
    * @returns {Promise<*>} the truthy result @throws {Error} when the bound passes first
    */
-  async find(label, ms, lookup, why) {
-    const deadline = this.clock.now() + ms
+  async find(label, ms, lookup, why, onTimeout) {
+    const startedAt = this.clock.now()
+    const deadline = startedAt + ms
     for (;;) {
       const found = lookup()
       if (found) return found
-      if (this.clock.now() > deadline)
-        throw new Error(`${this.kind}: no ${label} within ${ms} ms${why ? `: ${why()}` : ''}`)
+      const lastLookupAt = this.clock.now()
+      if (lastLookupAt > deadline) {
+        const error = new Error(
+          `${this.kind}: no ${label} within ${ms} ms${why ? `: ${why()}` : ''}`
+        )
+        try {
+          onTimeout?.({ startedAt, deadline, lastLookupAt })
+        } catch (cause) {
+          error.cause = cause
+        }
+        throw error
+      }
       await this.sleep(50)
     }
   }
@@ -3425,7 +3450,7 @@ class TelemetryWorker {
       replacement,
       proof: null,
     }
-    claim.proof = await this.proveOwed(command.tick)
+    claim.proof = await this.proveOwed(command.tick, get.requestKey)
     this.claims.transitions.push(claim)
     return claim
   }
@@ -3434,10 +3459,11 @@ class TelemetryWorker {
    * Proves every pending lifecycle or retirement obligation by subscription: the first Push under
    * the subscription in force after the replacement Get of the latest obligation (`owedGet`), on
    * whatever socket telemetry keeps, the one it moves to after Metadata included.
-   * @param {number} tick schedule row @returns {Promise<object|null>} current Push proof, if owed
+   * @param {number} tick schedule row @param {string|null} [selectionGet] confirmation Get key
+   * @returns {Promise<object|null>} current Push proof, if owed
    * @throws {Error} when the segment has no replacement Get or no proving Push in time
    */
-  async proveOwed(tick) {
+  async proveOwed(tick, selectionGet = null) {
     const segment = this.segments.current()
     if (!this.owed.size) return null
     const current = TelemetryProofs.owedGet(
@@ -3447,11 +3473,26 @@ class TelemetryWorker {
       segment.id
     )
     if (!current) throw new Error(`${this.kind}: the segment has no replacement Get`)
-    const push = await this.find('owed current Push', TICK_PROOF_MS, () =>
-      TelemetryProofs.provingPush(
-        segment.observer.readTranscript({ after: current.index - 1 }),
-        current
-      )
+    const push = await this.find(
+      'owed current Push',
+      TICK_PROOF_MS,
+      () =>
+        TelemetryProofs.provingPush(
+          segment.observer.readTranscript({ after: current.index - 1 }),
+          current
+        ),
+      undefined,
+      (poll) => {
+        this.pushTimeout = {
+          tick,
+          owedBy: [...this.owed],
+          owedGet: current.requestKey,
+          selectionGet,
+          after: current.index - 1,
+          poll,
+        }
+        this.writePushTimeout(segment, 'timeout')
+      }
     )
     const proof = {
       get: current.requestKey,
@@ -3466,6 +3507,58 @@ class TelemetryWorker {
     })
     this.owed.clear()
     return proof
+  }
+
+  /**
+   * Keeps both Gets and at most 16 other telemetry requests outside the disposable observer
+   * directory, even if a segment cannot be sealed.
+   * @param {object} segment the failed segment @param {'timeout'|'closed'} phase snapshot point
+   * @returns {void}
+   */
+  writePushTimeout(segment, phase) {
+    const { observer } = segment
+    const { owedGet, selectionGet, after } = this.pushTimeout
+    const requests = observer
+      .readTranscript({ after })
+      .filter((r) => r.type === 'request' && (r.apiKey === 71 || r.apiKey === 72))
+    const gets = requests.filter((r) => r.requestKey === owedGet || r.requestKey === selectionGet)
+    const tail = requests.filter((r) => !gets.includes(r)).slice(-16)
+    const wire = [...gets, ...tail]
+      .sort((a, b) => a.index - b.index)
+      .map((r) => ({
+        requestKey: r.requestKey,
+        apiKey: r.apiKey,
+        socketId: r.socketId,
+        node: r.node,
+        writeAt: r.writeAt,
+        size: r.size,
+        uuid: r.uuid,
+        subscriptionId: r.subscriptionId,
+        metricsBytes: r.metricsBytes,
+        terminating: r.terminating,
+        responseAt: r.response?.responseAt ?? null,
+        errorCode: r.response?.errorCode ?? null,
+        responseUuid: r.response?.uuid,
+        responseSubscriptionId: r.response?.subscriptionId,
+        pushIntervalMs: r.response?.pushIntervalMs,
+        metricCount: r.response?.requestedMetrics?.length,
+        requestedMetrics: r.response?.requestedMetrics?.slice(0, 2).map((s) => s.slice(0, 64)),
+      }))
+    const snapshot = {
+      diagnostic: true,
+      scope: 'shadow',
+      acceptanceEligible: false,
+      kind: this.kind,
+      segment: segment.id,
+      phase,
+      origin: performance.timeOrigin,
+      at: this.clock.now(),
+      ...this.pushTimeout,
+      omitted: requests.length - wire.length,
+      wire,
+    }
+    const file = path.join(path.dirname(observer.directory), `${segment.id}-push-${phase}.json`)
+    fs.writeFileSync(file, JSON.stringify(snapshot), { flag: 'wx', mode: 0o600 })
   }
 
   /**
@@ -3603,6 +3696,7 @@ class TelemetryWorker {
         () => {}
       )
       await closing
+      if (this.pushTimeout) this.writePushTimeout(last, 'closed')
     })
     await attempt(async () => {
       await this.sealing?.promise
@@ -4763,7 +4857,7 @@ class TelemetryWorkerProcess {
         const pending = this.pending.get(message.id)
         this.pending.delete(message.id)
         if (!pending) return
-        if (message.error) pending.reject(new Error(message.error))
+        if (message.error !== undefined) pending.reject(new Error(message.error))
         else pending.resolve(message.body)
       } else this.inbox.push(message)
     })
