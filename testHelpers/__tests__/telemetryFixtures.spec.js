@@ -4572,14 +4572,15 @@ describe('broker throttle evidence', () => {
       response: { responseAt, errorCode, ...fields.response },
     })
     return {
+      sockets: [{ id: 1, kind: 'telemetry', node: '1', closedAt: 3805 }],
       records: [
         request(72, 1000, 1002, code),
         request(71, 1003, 1004, 0, {
-          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000 },
+          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000, requestedMetrics: [''] },
         }),
         request(72, 1800, 1802, 89, { subscriptionId: 2 }),
         request(71, 2802, 2803, 0, {
-          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000 },
+          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000, requestedMetrics: [''] },
         }),
         request(72, 3803, 3804, 0, { subscriptionId: 2 }),
       ],

@@ -968,6 +968,9 @@ const isRefreshThrottle = (transcript, request) => {
     !prior.terminating &&
     [117, 76].includes(prior.response?.errorCode) &&
     refreshGetOf(telemetry, prior, interval) === get &&
+    // An empty selection schedules another Get. It never earns a jittered Push.
+    Array.isArray(get.response.requestedMetrics) &&
+    get.response.requestedMetrics.length > 0 &&
     [prior, get].every((r) => r.socketId === request.socketId && r.node === request.node) &&
     prior.uuid === request.uuid &&
     request.subscriptionId === get.response.subscriptionId &&
@@ -988,7 +991,7 @@ const isRefreshThrottle = (transcript, request) => {
       request.response.responseAt,
       next.writeAt,
       next.response.responseAt,
-      transcript.sockets.find((s) => s.id === request.socketId)?.closedAt
+      transcript.sockets?.find((s) => s.id === request.socketId)?.closedAt
     )
   )
 }

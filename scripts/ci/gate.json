@@ -29615,6 +29615,8 @@
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh derives the boundary batch, final readback and worker clock range from the archive",
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh accepts the archived stale Get, 117, recovery and 89, and reports them",
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh reports no throttle when the recovery is followed by an accepted Push",
+        "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh accepts polling after the recovery Get installs an empty selection",
+        "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh refuses a throttled Push after the recovery Get installs an empty selection",
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh excuses only the refresh Pushes from the lifecycle correction budget",
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh keeps every 117 outside churn segments undeclared",
         "scripts/soak/__tests__/telemetryChurn.spec.js \u203a telemetry churn stale-broker 117 refresh refuses a stale Get answered after the 117",

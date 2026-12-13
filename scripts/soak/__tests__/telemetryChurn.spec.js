@@ -4473,6 +4473,27 @@ describe('telemetry churn stale-broker 117 refresh', () => {
     expect(staleRefreshes).toEqual([expect.objectContaining({ push: 'r39', throttle: null })])
   })
 
+  const emptyRefresh = (pushed) =>
+    verify(
+      (t) => {
+        key(t, 'r40').response.requestedMetrics = []
+        key(t, 'r55').response.requestedMetrics = []
+        const keep = pushed ? [16, 39, 40, 44, 55] : [16, 39, 40, 55]
+        t.records = t.records.filter((r) => r.type === 'connect' || keep.includes(r.index))
+      },
+      (r) => ({ ...r, batch: ['com.example.', ''], proofPush: null })
+    )
+
+  test('accepts polling after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(false)().staleRefreshes).toEqual([
+      expect.objectContaining({ push: 'r39', throttle: null }),
+    ])
+  })
+
+  test('refuses a throttled Push after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(true)).toThrow(`Unqualified broker throttle for r44 of ${ID}`)
+  })
+
   test('excuses only the refresh Pushes from the lifecycle correction budget', () => {
     const names = ['shareConsumer-lc-3', ID]
     const transcripts = { [names[0]]: { records: [], cancellations: [] }, [ID]: real() }
