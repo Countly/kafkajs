@@ -26,7 +26,7 @@ const runPack = (version, fail = '') => {
     fs.writeFileSync(path.join(dir, file), `#!/bin/bash\n${body}\n`, { mode: 0o755 })
   writeScript(
     'bin/npm',
-    'if [[ "$PWD" = */otel ]]; then file=otel.tgz; else file=main.tgz; fi\ntouch "$4/$file"\necho "$file"'
+    'if [[ "$PWD" = */otel ]]; then file=otel.tgz; else file=main.tgz; fi\necho archive > "$4/$file"\necho "$file"'
   )
   writeScript('bin/git', 'echo abc123')
   for (const name of ['packSmoke', 'assertCleanOtelTarball', 'otelPackSmoke']) {
@@ -43,6 +43,7 @@ const runPack = (version, fail = '') => {
       PATH: `${path.join(dir, 'bin')}${path.delimiter}${process.env.PATH}`,
       RUNNER_TEMP: path.join(dir, 'temp'),
       GITHUB_OUTPUT: output,
+      GITHUB_SHA: fail === 'checkout' ? 'def456' : 'abc123',
     },
   })
   return { dir, result, output: fs.readFileSync(output, 'utf8') }
@@ -56,21 +57,21 @@ describe('CI candidate artifact', () => {
     expect(steps.indexOf(check)).toBeLessThan(steps.indexOf(upload))
     expect(check.if).toBe("steps.pack.outputs.candidate == 'true'")
     expect(upload.if).toBe(check.if)
-    expect(check.run).toBe('test -f "$MAIN" && test -f "$RECEIPT"')
+    expect(check.run).toBe('test -s "$MAIN" && test -s "$RECEIPT"')
     expect(check.env).toEqual({
       MAIN: expr('steps.pack.outputs.main'),
       RECEIPT: expr('steps.pack.outputs.receipt'),
     })
-    expect(upload.uses).toBe(
-      'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9'
-    )
+    expect(upload.uses).toBe('actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9')
     expect(upload.with).toEqual({
       name: 'release-candidate',
       path: `${expr('steps.pack.outputs.main')}\n${expr('steps.pack.outputs.receipt')}\n`,
       'if-no-files-found': 'error',
     })
-    expect(steps.filter((step) => step.uses?.startsWith('actions/upload-artifact@'))).toHaveLength(1)
-    expect((pack.run.match(/npm pack/g) || [])).toHaveLength(2)
+    expect(steps.filter((step) => step.uses?.startsWith('actions/upload-artifact@'))).toHaveLength(
+      1
+    )
+    expect(pack.run.match(/npm pack/g) || []).toHaveLength(2)
     expect(pack.run).toContain('./scripts/packSmoke.sh "$main"')
     expect(pack.run).toContain('./scripts/otelPackSmoke.sh "$otel" "$main"')
     expect(pack.run).toContain('main_sri="$(./scripts/sri.sh "$main")"')
@@ -97,7 +98,7 @@ describe('CI candidate artifact', () => {
     }
   )
 
-  test.each(['packSmoke', 'assertCleanOtelTarball', 'otelPackSmoke'])(
+  test.each(['packSmoke', 'assertCleanOtelTarball', 'otelPackSmoke', 'checkout'])(
     'does not select a candidate when %s fails',
     (failure) => {
       const { result, output } = runPack('3.0.0-rc.0', failure)

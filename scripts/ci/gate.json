@@ -25224,6 +25224,7 @@
         "scripts/ci/__tests__/candidateWorkflow.spec.js \u203a CI candidate artifact does not select a candidate when packSmoke fails",
         "scripts/ci/__tests__/candidateWorkflow.spec.js \u203a CI candidate artifact does not select a candidate when assertCleanOtelTarball fails",
         "scripts/ci/__tests__/candidateWorkflow.spec.js \u203a CI candidate artifact does not select a candidate when otelPackSmoke fails",
+        "scripts/ci/__tests__/candidateWorkflow.spec.js \u203a CI candidate artifact does not select a candidate when checkout fails",
         "scripts/ci/__tests__/releaseWorkflow.spec.js \u203a release.yml triggers only on pushed v* tags",
         "scripts/ci/__tests__/releaseWorkflow.spec.js \u203a release.yml declares nothing at the top level but its name, trigger and jobs",
         "scripts/ci/__tests__/releaseWorkflow.spec.js \u203a release.yml has no top-level permissions and each job has exactly its permissions",

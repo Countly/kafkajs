@@ -93,8 +93,10 @@ jobs:
           echo "otel: $otel_sri"
           version="$(jq -er '.version' package.json)"
           if [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-rc\.[0-9]+$ ]]; then
+            commit="$(git rev-parse --verify HEAD)"
+            test "$commit" = "$GITHUB_SHA"
             receipt="$dir/integrity.txt"
-            printf 'archive: %s\nsri: %s\ncommit: %s\n' "$(basename "$main")" "$main_sri" "$(git rev-parse HEAD)" > "$receipt"
+            printf 'archive: %s\nsri: %s\ncommit: %s\n' "${main##*/}" "$main_sri" "$commit" > "$receipt"
             echo "main=$main" >> "$GITHUB_OUTPUT"
             echo "receipt=$receipt" >> "$GITHUB_OUTPUT"
             echo "candidate=true" >> "$GITHUB_OUTPUT"
@@ -104,7 +106,7 @@ jobs:
         env:
           MAIN: ${{ steps.pack.outputs.main }}
           RECEIPT: ${{ steps.pack.outputs.receipt }}
-        run: test -f "$MAIN" && test -f "$RECEIPT"
+        run: test -s "$MAIN" && test -s "$RECEIPT"
       - name: Upload checked candidate
         if: steps.pack.outputs.candidate == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
