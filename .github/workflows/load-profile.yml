@@ -126,7 +126,7 @@ jobs:
       - name: Upload the artifact
         if: always()
         timeout-minutes: 4
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: load-profile-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/load-profile/

@@ -198,7 +198,7 @@ jobs:
         if: always() && startsWith(matrix.group, 'share')
         run: docker compose -f "$COMPOSE_FILE" down --remove-orphans
       - if: always() && (startsWith(matrix.group, 'share') || matrix.group == 'others')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-${{ matrix.group }}-${{ matrix.kafka }}-node${{ matrix.node }}
           path: .tmp/e2e/

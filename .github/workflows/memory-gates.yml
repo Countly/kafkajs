@@ -172,7 +172,7 @@ jobs:
         id: evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-soak-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/e2e/
@@ -251,7 +251,7 @@ jobs:
           node scripts/evidence/shareSoakAcceptance.js --contract .tmp/download/contract.json --archive .tmp/download --provenance "$RUNNER_TEMP/share-soak-provenance.json" > .tmp/recheck/result.json
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-soak-recheck-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/recheck/
@@ -320,7 +320,7 @@ jobs:
       - name: Upload resource and calibration evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: resources-node${{ matrix.node }}
           path: .tmp/telemetry-resources/
@@ -359,7 +359,7 @@ jobs:
       - name: Archive complete or partial diagnostic evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: active-owner-census-node${{ matrix.node }}-${{ matrix.variant }}
           path: .tmp/active-census/
@@ -396,7 +396,7 @@ jobs:
       - name: Upload warm-up witness evidence
         if: always()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: warmup-witnesses-node${{ matrix.node }}
           path: .tmp/warmup-witnesses/
@@ -434,7 +434,7 @@ jobs:
       - name: Upload journal control evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: journal-controls-${{ matrix.group.name }}-node${{ matrix.node }}
           path: .tmp/journal-controls/
@@ -489,7 +489,7 @@ jobs:
       - name: Upload retained diagnostic evidence
         if: always()
         timeout-minutes: 5
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: retained-diagnostic-node24
           path: .tmp/retained-diagnostic/
@@ -590,7 +590,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-telemetry-soak-${{ matrix.kafka }}-node${{ matrix.node }}
           path: |
@@ -680,7 +680,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-telemetry-seeded-node${{ matrix.node }}
           path: |
@@ -774,7 +774,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: live-owner-census-${{ matrix.kafka }}-node${{ matrix.node }}-${{ matrix.variant }}
           path: |
@@ -865,7 +865,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-peak-${{ matrix.kafka }}-node${{ matrix.node }}-${{ matrix.arm }}
           path: |
@@ -973,7 +973,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-long-window-node${{ matrix.node }}-${{ matrix.kafka }}-${{ matrix.arm }}-r${{ matrix.replicate }}
           path: |
@@ -1038,7 +1038,7 @@ jobs:
           timeout -k 5s 150s node node_modules/jest/bin/jest.js --runInBand --ci --detectOpenHandles --reporters=./testHelpers/quietReporter.js --runTestsByPath scripts/e2e/telemetry/__tests__/memoryVerdicts.spec.js testHelpers/__tests__/telemetryFixtures.spec.js --json --outputFile=.tmp/telemetry-verdict-controls/results.json
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-verdict-controls-node24
           path: .tmp/telemetry-verdict-controls/
