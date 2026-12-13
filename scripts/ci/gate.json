@@ -25415,6 +25415,8 @@
         "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report statuses, evidence and adapters the accounting control fails for one run whose admitted record was never partitioned, inside the range",
         "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry an interleaving adapter alternates the arms run by run and stops only the arm that failed",
         "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry a paired entry runs its base and A/A arms from the base-branch prefix in 13 rounds of fixed arm orders, whatever the adapter runs, and adds the judged deltas",
+        "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry paired verdicts reject short, missing and malformed measured windows in every arm",
+        "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry paired verdicts reject arm errors and preserve unrelated valid metrics",
         "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry a planted paired entry runs every arm from the base-branch prefix and adds its candidate arguments to the candidate runs only",
         "scripts/benchmarks/__tests__/report.spec.js \u203a Benchmarks > report runEntry an entry with base-branch arms and no base-branch prefix is one error row and runs nothing",
         "scripts/benchmarks/__tests__/clientCompare.spec.js \u203a Benchmarks > clientCompare runWorkload produce-latency takes the CPU of the measured window only, and the thread CPU only where the Node has it",

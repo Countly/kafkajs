@@ -314,6 +314,98 @@ describe('Benchmarks > report', () => {
       ])
     })
 
+    test('paired verdicts reject short, missing and malformed measured windows in every arm', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+        metrics: [
+          { key: 'a', unit: 'us' },
+          { key: 'b', unit: 'ms' },
+        ],
+        paired: {
+          base: 'fork@base',
+          control: 'fork@base-aa',
+          candidate: 'fork',
+          judged: 'a',
+          metrics: ['a', 'b'],
+        },
+      })
+      // Each position in the warm-up is a different arm; later runs remain valid.
+      for (const call of [1, 2, 3]) {
+        for (const elapsedMs of [29999, undefined, null, '30000']) {
+          const { spawn } = stub((args, n) =>
+            json({
+              ...identityOf(args),
+              a: valueAfter(args, '--client') === forkDir ? 90 : 100,
+              b: 100,
+              elapsedMs: n === call ? elapsedMs : 30000,
+            })
+          )
+          const { rows, details } = runEntry(entry, options(spawn))
+          const deltas = rows.filter(({ metric }) => metric.endsWith('Delta'))
+          expect(deltas).toHaveLength(4)
+          expect(
+            deltas.every(
+              ({ status, reason }) =>
+                status === 'inconclusive' && reason.includes('measured window')
+            )
+          ).toBe(true)
+          expect(details.at(-1).status).toBe('inconclusive')
+          expect(details.at(-1).table.rows.every((row) => row[9].includes('measured window'))).toBe(
+            true
+          )
+        }
+      }
+    })
+
+    test('paired verdicts reject arm errors and preserve unrelated valid metrics', () => {
+      const entry = compared({
+        adapter: 'clientCompare',
+        arms: ['fork@base', 'fork', 'fork@base-aa'],
+        metrics: [
+          { key: 'a', unit: 'us' },
+          { key: 'b', unit: 'ms' },
+        ],
+        paired: {
+          base: 'fork@base',
+          control: 'fork@base-aa',
+          candidate: 'fork',
+          judged: 'a',
+          metrics: ['a', 'b'],
+        },
+      })
+      for (const fault of ['override', 'metric', 'malformed', 'incomplete']) {
+        const { spawn } = stub((args, n) => {
+          if (n === 4 && fault === 'malformed') return { status: 0, stdout: 'not json', stderr: '' }
+          if (n === 4 && fault === 'incomplete') return { status: 1, stdout: '', stderr: 'failed' }
+          return json({
+            ...identityOf(args),
+            a: n === 4 && fault === 'metric' ? null : 100,
+            b: 100,
+            elapsedMs: 30000,
+            ...(n === 4 && fault === 'override' ? { settings: { overrides: { linger: 1 } } } : {}),
+          })
+        })
+        const { rows, details } = runEntry(entry, options(spawn))
+        const a = rows.filter(({ metric }) => metric === 'aDelta')
+        const b = rows.filter(({ metric }) => metric === 'bDelta')
+        expect(a).toHaveLength(2)
+        expect(b).toHaveLength(2)
+        expect(
+          a.every(
+            ({ status, median, reason }) => status === 'error' && median === undefined && reason
+          )
+        ).toBe(true)
+        expect(b.every(({ status }) => status === (fault === 'metric' ? 'valid' : 'error'))).toBe(
+          true
+        )
+        expect(details.at(-1).status).toBe('error')
+        expect(details.at(-1).table.rows[0][9]).not.toMatch(/^(shown|not shown)/)
+        if (fault === 'metric') expect(details.at(-1).table.rows[1][9]).toBe('info')
+        else expect(details.at(-1).table.rows[1][9]).not.toMatch(/^(shown|not shown|info)$/)
+      }
+    })
+
     test('a planted paired entry runs every arm from the base-branch prefix and adds its candidate arguments to the candidate runs only', () => {
       const entry = compared({
         adapter: 'clientCompare',
