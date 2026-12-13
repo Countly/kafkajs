@@ -1,7 +1,7 @@
 const {
   KafkaJSDeliveryTimeout,
-  KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
+  nonRetriableOver,
 } = require('../errors')
 
 /** One producer retry operation, with a cancellable attempt and backoff timer. */
@@ -84,8 +84,7 @@ class FencedRetry {
         (value) => this.finish(null, value),
         (error) => {
           if (this.done) return
-          if (!this.isRetriable(error))
-            return this.finish(new KafkaJSNonRetriableError(error, { cause: error.cause || error }))
+          if (!this.isRetriable(error)) return this.finish(nonRetriableOver(error))
           if (retryCount >= this.configs.retries)
             return this.finish(
               new KafkaJSNumberOfRetriesExceeded(error, {

@@ -3,8 +3,7 @@
  * (the A/A control) and a candidate, run in `ROUNDS` rounds of one run each. Round 1 is a warm-up,
  * reported and never judged; the `JUDGED_ROUNDS` after it run the six orders of the three arms
  * twice, in the fixed order `ORDERS` then the same orders backwards, so every arm runs in every
- * position equally often and a position effect splits the candidate's signs instead of making
- * one. Per judged round `i`:
+ * position equally often, limiting simple position effects. Per judged round `i`:
  *
  *   a_i = control_i - base_i                       (A/A delta)
  *   d_i = candidate_i - (base_i + control_i) / 2   (candidate delta)
@@ -85,12 +84,14 @@ const judge = (aa, change) => {
  *   candidate: string, judged: string, metrics: string[] } }} entry
  * @param {Map<string, import('./report').Outcome>} outcomes by arm
  * @param {(output: object, key: string) => number|undefined} pick reads one metric of an output
+ * @param {Map<string, { rows: import('./report').Row[], detail?: import('./report').Detail }>} [armResults]
+ *   adapter results by arm, including metric rows and arm-wide controls
  * @returns {{ rows: import('./report').Row[], detail: import('./report').Detail }} per metric one
  *   row of the judged A/A deltas and one of the judged candidate deltas (metric `<key>Delta`),
  *   `inconclusive` with fewer than `JUDGED_ROUNDS` judged rounds and `error` when an arm has no
  *   run or a run lacks the metric; and a table of every round's deltas and the verdict
  */
-const pairedDeltas = (entry, outcomes, pick) => {
+const pairedDeltas = (entry, outcomes, pick, armResults) => {
   const { base, control, candidate, judged, metrics } = entry.paired
   const outputsOf = (arm) => outcomes.get(arm)?.outputs ?? []
   // An arm stops at its first failed run, so its first outputs are rounds 1, 2, ...
@@ -107,15 +108,39 @@ const pairedDeltas = (entry, outcomes, pick) => {
         .map((output) => pick(output, key))
     const [b, a, c] = [base, control, candidate].map(valuesOf)
     const missing = [base, control, candidate].find((arm) => valuesOf(arm).includes(undefined))
+    const invalid =
+      armResults &&
+      [base, control, candidate]
+        .map((arm) => {
+          const result = armResults.get(arm)
+          const row = result?.rows.find((item) => item.metric === key)
+          const controlFailure = result?.detail?.controls?.find((item) => !item.passed)
+          if (!result || !row) {
+            return { status: 'error', reason: `${arm} has no ${key} result` }
+          }
+          if (row.status === 'error' || !['valid', 'inconclusive'].includes(row.status)) {
+            return { status: 'error', reason: `${arm}: ${row.reason ?? `invalid ${key} status`}` }
+          }
+          if (controlFailure || row.status === 'inconclusive') {
+            return {
+              status: 'inconclusive',
+              reason: `${arm}: ${row.reason ?? controlFailure?.detail ?? 'control failed'}`,
+            }
+          }
+          return undefined
+        })
+        .filter(Boolean)
+    const armFailure = invalid?.find((item) => item.status === 'error') ?? invalid?.[0]
     const reason =
       judgedRounds === 0
         ? 'no judged round completed'
         : missing !== undefined
           ? `a run of ${missing} lacks ${key}`
-          : judgedRounds < JUDGED_ROUNDS
-            ? `${judgedRounds} of ${JUDGED_ROUNDS} judged rounds completed`
-            : undefined
-    const failed = judgedRounds === 0 || missing !== undefined
+          : (armFailure?.reason ??
+            (judgedRounds < JUDGED_ROUNDS
+              ? `${judgedRounds} of ${JUDGED_ROUNDS} judged rounds completed`
+              : undefined))
+    const failed = judgedRounds === 0 || missing !== undefined || armFailure?.status === 'error'
     const aa = a.map((value, i) => value - b[i])
     const change = c.map((value, i) => value - (b[i] + a[i]) / 2)
     const series = [

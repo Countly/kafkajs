@@ -451,7 +451,10 @@ const runEntry = (entry, options) => {
       return { rows: [entryRow(entry, 'error', `the ${arm} rows failed: ${error.message}`)] }
     }
   })
-  if (entry.paired) results.push(pairedDeltas(entry, outcomes, pick))
+  if (entry.paired) {
+    const armResults = new Map(entry.arms.map((arm, i) => [arm, results[i]]))
+    results.push(pairedDeltas(entry, outcomes, pick, armResults))
+  }
   const rows = results.flatMap((result) => result.rows).map(finalize)
   addRatios(rows)
   const raw = `bench-raw/${entry.name}/`
