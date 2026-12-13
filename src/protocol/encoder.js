@@ -14,6 +14,33 @@ const UNSIGNED_INT64_MAX_NUMBER = 0xffffffffffffff80n
 
 const UUID_SIZE = 16
 const UUID_STRING = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i
+const NO_UUID = Buffer.alloc(UUID_SIZE)
+/** The next distinct valid uuid after this many entries clears the cache. */
+const UUID_CACHE_LIMIT = 4096
+/** @type {Map<string, Buffer>} the bytes of each remembered uuid string, never written to */
+const uuidBytes = new Map()
+
+/**
+ * The 16 raw bytes of a canonical uuid string, parsed once and remembered, so a topic id that every
+ * request carries is not parsed again for each request.
+ * @param {string} value
+ * @returns {Buffer|undefined} undefined when the string is not a canonical uuid
+ */
+const uuidBytesOf = (value) => {
+  let raw = uuidBytes.get(value)
+  if (raw === undefined && UUID_STRING.test(value)) {
+    // A pooled view could keep a whole allocation pool alive for each cached uuid.
+    raw = Buffer.alloc(UUID_SIZE)
+    const written = raw.write(value.replace(/-/g, ''), 0, UUID_SIZE, 'hex')
+    if (written !== UUID_SIZE) return undefined
+
+    // Copy the validated ASCII text so a substring cannot keep its parent string alive.
+    const key = Buffer.from(value, 'ascii').toString('ascii')
+    if (uuidBytes.size >= UUID_CACHE_LIMIT) uuidBytes.clear()
+    uuidBytes.set(key, raw)
+  }
+  return raw
+}
 
 module.exports = class Encoder {
   static encodeZigZag(value) {
@@ -497,7 +524,9 @@ module.exports = class Encoder {
     let raw
 
     if (value == null) {
-      raw = Buffer.alloc(UUID_SIZE)
+      raw = NO_UUID
+    } else if (typeof value === 'string') {
+      raw = uuidBytesOf(value)
     } else if (Buffer.isBuffer(value)) {
       raw = value
     } else if (UUID_STRING.test(value)) {
