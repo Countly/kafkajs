@@ -326,7 +326,7 @@ const OWNED = Object.freeze(Object.create(null))
  * @param {*} source
  * @returns {object} a copy of the source's own enumerable fields, on `OWNED`
  */
-const ownedObject = (source) => ({ __proto__: OWNED, ...source })
+const ownedObject = (source) => Object.assign(Object.create(OWNED), source)
 
 /** The largest length a list in a send may have: the largest array length. */
 const MAX_LIST_LENGTH = 0xffffffff
@@ -435,17 +435,21 @@ const ownedList = (list, own, refusal, Type = Array) => {
 const same = (value) => value
 
 /**
- * A copy of a record's headers, each own key read once: an array value is copied too, as
- * `ownedList` copies it, without calling its methods. Each Buffer is put in the copy as it is.
- * @param {*} headers
+ * Copies the record's headers onto `OWNED`, then copies array values with `ownedList`.
+ * Only `batchRecord` reuses the keys. At capture, noting a key or value Buffer can
+ * expose the record to an inherited index setter before the second header walk.
+ * @param {object} record the producer's copy, whose `headers` are replaced
  * @param {string} topic
  * @param {number} index the record's index in its list
- * @returns {object} on `OWNED`
+ * @returns {string[]|undefined} the copy's enumerable string keys, absent for nullish headers
  * @throws {KafkaJSNonRetriableError} for a header-value array whose length is not a list length
  */
-const ownedHeaders = (headers, topic, index) => {
-  const copy = ownedObject(headers)
-  for (const name of Object.keys(copy)) {
+const ownHeaders = (record, topic, index) => {
+  if (record.headers == null) return undefined
+  const copy = ownedObject(record.headers)
+  const names = Object.keys(copy)
+  for (let i = 0; i < names.length; i++) {
+    const name = names[i]
     const header = copy[name]
     if (Array.isArray(header)) {
       copy[name] = ownedList(
@@ -457,17 +461,20 @@ const ownedHeaders = (headers, topic, index) => {
       )
     }
   }
-  return copy
+  record.headers = copy
+  return names
 }
 
 /**
- * Notes each Buffer of a header copy made by `ownedHeaders` in `buffers`.
+ * Notes each Buffer of a header copy made by `ownHeaders` in `buffers`.
  * @param {object} headers
  * @param {{ note(container: object, key: string|number): void }} buffers
+ * @param {string[]} [names] the copy's enumerable string keys while it remains private
  * @returns {void}
  */
-const noteHeaders = (headers, buffers) => {
-  for (const name of Object.keys(headers)) {
+const noteHeaders = (headers, buffers, names = Object.keys(headers)) => {
+  for (let j = 0; j < names.length; j++) {
+    const name = names[j]
     const header = headers[name]
     if (!Array.isArray(header)) {
       buffers.note(headers, name)
@@ -566,9 +573,7 @@ const ownedRecord = (message, places, topic, index) => {
   }
 
   const record = ownedFields(message)
-  if (record.headers != null) {
-    record.headers = ownedHeaders(record.headers, topic, index)
-  }
+  ownHeaders(record, topic, index)
   if (record.timestamp != null) {
     ownTimestamp(record)
   }
@@ -610,7 +615,7 @@ const KEEP_BUFFERS = {
 /**
  * A record as its batch carries it, read once into plain data before any batch changes: its key,
  * value, headers and timestamp are each read exactly once, its other own enumerable fields are
- * kept, its headers are copied as `ownedHeaders` copies them, and an object timestamp is captured
+ * kept, its headers are copied by `ownHeaders`, and an object timestamp is captured
  * once as an exact decimal string (`ownTimestamp`). Each Buffer goes through `buffers`: the
  * records of a `CapturedSend` keep the views `Accumulator.snapshot` made, so their extent survives
  * a transient shrink, and no code of the caller's can replace one (a custom partitioner works on
@@ -631,9 +636,7 @@ const KEEP_BUFFERS = {
  */
 const batchRecord = (message, buffers, topic, index) => {
   const record = ownedFields(message)
-  if (record.headers != null) {
-    record.headers = ownedHeaders(record.headers, topic, index)
-  }
+  const names = ownHeaders(record, topic, index)
   if (record.timestamp !== undefined) {
     copyCustomTimestamp(message, record)
     if (record.timestamp !== null) {
@@ -646,7 +649,7 @@ const batchRecord = (message, buffers, topic, index) => {
   buffers.note(record, 'key')
   buffers.note(record, 'value')
   if (record.headers != null) {
-    noteHeaders(record.headers, buffers)
+    noteHeaders(record.headers, buffers, names)
   }
   return record
 }
