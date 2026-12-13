@@ -21,6 +21,8 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSSASLAuthenticationError,
   KafkaJSTimeout,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
 } = require('../../errors')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -874,14 +876,15 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(refusalLease.binding).toBeNull()
     refusalLease.release()
 
-    // 3. Malformed / unusable answer cannot publish a binding.
+    // 3. Malformed / unusable answer cannot publish a binding. It is retriable, so the lookup
+    //    spends its retries on it and ends unavailable.
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
       coordinatorEntry({ key: coordinatorKeys[0], nodeId: -1, host: '', port: 0, errorCode: 0 })
     )
     const malformedLease = cluster.acquireCoordinatorLease({ key: 'group-malformed' })
-    await expect(cluster.resolveCoordinator(malformedLease)).rejects.toBeInstanceOf(
-      KafkaJSGroupCoordinatorNotFound
-    )
+    const malformedError = await cluster.resolveCoordinator(malformedLease).catch((e) => e)
+    expect(malformedError).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(lookupOutcomeOf(malformedError)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
     expect(malformedLease.binding).toBeNull()
     malformedLease.release()
 
@@ -2226,8 +2229,11 @@ describe('Cluster > CoordinatorRegistry', () => {
     const failedChallenger = cluster.resolveCoordinator(leaseFailChal, { force: true })
     mockPeerOrder = (items) => items
 
-    // Challenger fails unwritten on both peers; winner2 stays eligible as writtenAttempt.
-    await expect(failedChallenger).rejects.toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    // Challenger fails unwritten on both peers, one with a lost connection, so it spends its
+    // retries on that connection; winner2 stays eligible as writtenAttempt.
+    const challengerError = await failedChallenger.catch((e) => e)
+    expect(challengerError).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+    expect(challengerError.cause).toBeInstanceOf(KafkaJSConnectionError)
     expect(leaseFailChal.slot.writtenAttempt).toBe(writtenAttempt2)
 
     const findsBeforeNormal2 = scripted
@@ -2967,7 +2973,8 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(binding.port).toBe(9092)
     recoveryLease.release()
 
-    // Part C: non-transport failures during seed acquisition propagate unchanged without Metadata recovery.
+    // Part C: a non-transport failure during seed acquisition (a rejected login) decides the lookup
+    // as refused, with that failure as its cause, and runs no Metadata recovery.
     const authCluster = createTestCluster({
       scripted,
       brokers: ['127.0.0.1:9092'],
@@ -2982,7 +2989,9 @@ describe('Cluster > CoordinatorRegistry', () => {
 
     const authLease = authCluster.acquireCoordinatorLease({ key: GROUP_G })
     const authErr = await authCluster.resolveCoordinator(authLease).catch((e) => e)
-    expect(authErr).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(authErr).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(authErr.cause).toBeInstanceOf(KafkaJSSASLAuthenticationError)
+    expect(lookupOutcomeOf(authErr)).toBe(LOOKUP_OUTCOMES.REFUSED)
     expect(refreshSpy).not.toHaveBeenCalled()
     authLease.release()
   })
@@ -3437,7 +3446,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     await refreshP
     expect(jest.getTimerCount()).toBe(0)
 
-    // 1) Inner GROUP_COORDINATOR_NOT_AVAILABLE backoff: releasing one of two leases preserves the
+    // 1) GROUP_COORDINATOR_NOT_AVAILABLE backoff: releasing one of two leases preserves the
     //    scheduled retry; releasing the last lease cancels the timer immediately before 60s expires.
     const lease1 = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const lease2 = cluster.acquireCoordinatorLease({ key: GROUP_G })
@@ -3462,7 +3471,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     expect(slot1.activeAttempts.size).toBe(0)
     expect(cluster.coordinatorRegistry.slots.size).toBe(0)
 
-    // 2) Superseded attempt asleep in inner backoff clears its timer immediately and follows winner.
+    // 2) Superseded attempt asleep in its backoff clears its timer immediately and follows winner.
     const leaseSup = cluster.acquireCoordinatorLease({ key: GROUP_G })
     const resolveOld = cluster.resolveCoordinator(leaseSup)
     await jest.advanceTimersByTimeAsync(10)
@@ -3584,6 +3593,65 @@ describe('Cluster > CoordinatorRegistry', () => {
     await jest.advanceTimersByTimeAsync(120000)
     expect(findCoordinatorCalls()).toBe(1)
     expect(releaseInWindow).toHaveBeenCalledTimes(1)
+  })
+
+  describe("a plain failure of the only broker's FindCoordinator", () => {
+    const failure = new Error('unexpected probe failure')
+
+    /**
+     * Resolves the coordinator of one group on a one-broker cluster whose probe `fail` scripts.
+     * @param {(probe: jest.SpyInstance) => void} fail
+     * @returns {Promise<{ outcome: *, probe: jest.SpyInstance }>}
+     */
+    const lookUpOnOneBroker = async (fail) => {
+      const scripted = new ScriptedCluster({
+        schedule: new Schedule(),
+        nodes: [{ id: 1, host: '127.0.0.1', port: 9092 }],
+      })
+      scripted.answer('Metadata', () => ({
+        brokers: [{ nodeId: 1, host: '127.0.0.1', port: 9092, rack: null }],
+        controllerId: 1,
+        topics: [],
+        errorCode: 0,
+      }))
+      scripted.answer('FindCoordinator', ({ coordinatorKeys }) =>
+        coordinatorEntry({ key: coordinatorKeys[0], nodeId: 1, port: 9092 })
+      )
+      const cluster = createTestCluster({
+        scripted,
+        brokers: ['127.0.0.1:9092'],
+        retry: { retries: 2, initialRetryTime: 1, maxRetryTime: 2 },
+      })
+      clusters.push(cluster)
+      await cluster.connect()
+      await cluster.refreshMetadata()
+
+      const probe = jest.spyOn(await cluster.findBroker({ nodeId: '1' }), 'findGroupCoordinator')
+      fail(probe)
+      const lease = cluster.acquireCoordinatorLease({ key: GROUP_G })
+      const outcome = await cluster.resolveCoordinator(lease).catch((e) => e)
+      lease.release()
+      return { outcome, probe }
+    }
+
+    test('is transient: the lookup asks again and takes the next answer', async () => {
+      const { outcome, probe } = await lookUpOnOneBroker((spy) =>
+        spy.mockRejectedValueOnce(failure)
+      )
+
+      expect(outcome).not.toBeInstanceOf(Error)
+      expect(outcome.port).toBe(9092)
+      expect(probe).toHaveBeenCalledTimes(2)
+    })
+
+    test('is transient: a lookup that meets it on every try spends its retries and ends unavailable, never with it raw', async () => {
+      const { outcome, probe } = await lookUpOnOneBroker((spy) => spy.mockRejectedValue(failure))
+
+      expect(outcome).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
+      expect(outcome.cause).toBe(failure)
+      expect(lookupOutcomeOf(outcome)).toBe(LOOKUP_OUTCOMES.UNAVAILABLE)
+      expect(probe).toHaveBeenCalledTimes(3)
+    })
   })
 
   test('releasing the last discovery lease during a held seed dial preserves shared setup for a waiting ordinary caller without recording endpoint failure backoff', async () => {
