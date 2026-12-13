@@ -1,6 +1,7 @@
 const SASLAuthenticator = require('./index')
 const { failureCause, failureDetail, trustedError } = require('./failure')
 const ConnectionPool = require('../../network/connectionPool')
+const { ConnectionSetupPolicy, NodeSetupStates } = require('../../network/connectionSetup')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { NETWORK_AUTHENTICATION_FAILURE } = require('../../network/instrumentationEvents')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -165,23 +166,25 @@ describe('Broker > SASLAuthenticator > authentication failure diagnostics', () =
     expect(failing.connect).not.toHaveBeenCalled()
   })
 
-  it('keeps blacking out a broker after the pool that recorded the failure is destroyed and a new pool is built sharing the same blackout map', async () => {
-    pool = createPool({ authenticationTimeout: 5000 })
+  it('keeps blacking out a broker after the pool that recorded the failure is destroyed and a new pool is built sharing the same setup state', async () => {
+    // Mirrors BrokerPool#buildConnectionPool: the owner's state goes into every pool it builds.
+    const sharedStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+    pool = createPool({ authenticationTimeout: 5000, setupStates: sharedStates })
     pool.recordAuthenticationFailure('Invalid username or password')
 
-    // Mirrors what BrokerPool#buildConnectionPool injects into a rebuilt ConnectionPool.
-    const sharedBlackout = pool.authenticationBlackout
+    pool.retire()
     await pool.destroy()
 
     const rebuiltPool = new ConnectionPool({
       ...connectionOpts(),
       sasl: { mechanism: 'plain', username: 'test', password: 'wrong-password' },
       authenticationTimeout: 5000,
-      authenticationBlackout: sharedBlackout,
+      setupStates: sharedStates,
     })
 
     await expect(rebuiltPool.getConnection()).rejects.toThrow(KafkaJSSASLAuthenticationError)
     await rebuiltPool.destroy()
+    sharedStates.clear()
   })
 
   it('the AUTHENTICATION_FAILURE event reaches the public consumer/producer/admin surface via the same wrap/unwrap as REQUEST', () => {

@@ -24,6 +24,13 @@ const {
   isFatalMembership,
   CONSUMER_PROTOCOL_UNSUPPORTED,
   COORDINATOR_LOAD_IN_PROGRESS_CODE,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  endedLookupOf,
+  lookupOutcomeOf,
+  spentLookup,
+  spentBudgetOf,
+  nonRetriableOver,
   ...errors
 } = require('./src/errors')
 const { LEVELS } = require('./src/loggers')

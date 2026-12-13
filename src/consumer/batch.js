@@ -21,6 +21,7 @@ module.exports = class Batch {
   #nextBatchLeaderEpoch
   #advances
   #deferred
+  #admission
 
   /**
    * @param {string} topic
@@ -30,8 +31,11 @@ module.exports = class Batch {
    *   leader epoch) let a batch with no record at or after `fetchedOffset` move the position to the
    *   end of that record batch. Its `deferred` (the response's decompression budget ended the block)
    *   keeps a batch with no such record from resolving any offset
+   * @param {{admitted: boolean}} [admission] the position validation entry the Fetch was built
+   *   under (`ConsumerGroup#admissionEntry`); absent for a batch built outside a fetch
    */
-  constructor(topic, fetchedOffset, partitionData) {
+  constructor(topic, fetchedOffset, partitionData, admission) {
+    this.#admission = admission
     this.fetchedOffset = fetchedOffset
     const longFetchedOffset = Long.fromValue(this.fetchedOffset)
     const { abortedTransactions, messages } = partitionData
@@ -72,6 +76,19 @@ module.exports = class Batch {
       this.messagesWithinOffset.length === 0 &&
       Long.fromValue(this.#nextBatchOffset).compare(longFetchedOffset) > 0
     this.#deferred = partitionData.deferred === true
+  }
+
+  /**
+   * The admission of a batch's data: the position validation entry its Fetch was built under,
+   * whose `admitted` field turns false for good once the partition's leader or leader epoch
+   * changes or its position is validated again. Kept off the batch's own properties, so the
+   * `eachBatch` payload does not show it.
+   * @param {object} batch
+   * @returns {{admitted: boolean}|undefined} the entry; `undefined` for a batch built outside a
+   *   fetch, or an object that is not a `Batch`
+   */
+  static admissionOf(batch) {
+    return #admission in batch ? batch.#admission : undefined
   }
 
   /**

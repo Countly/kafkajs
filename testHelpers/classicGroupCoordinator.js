@@ -1,8 +1,8 @@
 const Broker = require('../src/broker')
 const Connection = require('../src/network/connection')
+const ConnectionPool = require('../src/network/connectionPool')
 const { KafkaJSConnectionClosedError } = require('../src/errors')
 const apiKeys = require('../src/protocol/requests/apiKeys')
-const { lookup } = require('../src/protocol/requests')
 const { responseHeaderVersion } = require('../src/protocol/headers')
 const {
   createLogger,
@@ -11,6 +11,7 @@ const {
 const LoggerConsole = require('../src/loggers/console')
 const { createFakeSocketFactory, respondWithFrame, readRequestHeader } = require('./fakeSocket')
 const setupPool = require('./setupPool')
+const pinVersions = require('./pinVersions')
 const joinGroupV8 = require('./wire/joinGroupV8')
 const syncGroupV5 = require('./wire/syncGroupV5')
 const heartbeatV4 = require('./wire/heartbeatV4')
@@ -329,11 +330,12 @@ class ClassicGroupCoordinator {
         return connection
       },
       getConnectionByRequest: async () => pool.getConnection(),
-      send: async (protocolRequest, _connection, options) => {
-        const established = await pool.getConnection()
-        const guard = options?.guard
-        return established.send(guard ? { ...protocolRequest, guard } : protocolRequest)
-      },
+      throwIfRetired: () => {},
+      // The production send, so the guard, write hook, owner and revalidation `Broker` passes
+      // beside the request are composed with the request's own, as on a real pool.
+      // A supplied connection is dropped so a closed double still refuses via `getConnection`.
+      send: (protocolRequest, _connection, ...rest) =>
+        ConnectionPool.prototype.send.apply(pool, [protocolRequest, null, ...rest]),
       setVersions: () => {},
       destroy: async () => connection.disconnect({ drainTimeout: 0 }),
     }
@@ -344,8 +346,7 @@ class ClassicGroupCoordinator {
       ])
     )
     const broker = new Broker({ connectionPool: setupPool(pool), logger, nodeId: 0, versions })
-    broker.lookupRequest = lookup(versions)
-    broker.versionsGeneration = pool.generation
+    pinVersions(broker, versions)
     const handle = { broker, id, close: () => pool.destroy() }
     this.connections.push(handle)
     return handle

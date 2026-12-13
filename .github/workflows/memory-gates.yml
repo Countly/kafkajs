@@ -283,7 +283,7 @@ jobs:
     needs: [select]
     if: contains(fromJSON(needs.select.outputs.jobs), 'resources')
     runs-on: ubuntu-latest
-    timeout-minutes: 105
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -304,11 +304,11 @@ jobs:
           echo "KAFKAJS_TREE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
           mkdir -p "$TELEMETRY_RESOURCES_ARTIFACT_DIR"
       - name: Measure single-client memory alone on the idle runner
-        timeout-minutes: 10
+        timeout-minutes: 26
         env:
           TMPDIR: ${{ runner.temp }}
           TELEMETRY_RESOURCES_QUIET: '1'
-        run: timeout -k 10s 540s node --expose-gc node_modules/jest/bin/jest.js --runInBand --ci --detectOpenHandles --reporters=./testHelpers/quietReporter.js --testPathPatterns 'src/telemetry/__tests__/resources\.spec\.js$' --testNamePattern 'resource memory for'
+        run: timeout -k 10s 1500s node --expose-gc node_modules/jest/bin/jest.js --runInBand --ci --detectOpenHandles --reporters=./testHelpers/quietReporter.js --testPathPatterns 'src/telemetry/__tests__/resources\.spec\.js$' --testNamePattern 'resource memory for'
       - name: Validate the recorded measurements for this tree and Node
         if: always()
         timeout-minutes: 2

@@ -797,7 +797,7 @@ describe('final soak scheduled work', () => {
       s.command = async () => ({ reply: { ok: true }, error: null })
       const records = []
       s.emit = async (record) => records.push(record)
-      await s.outage(outageStep, ['p01'])
+      await s.outage({ ...outageStep, deadline: 520000 }, ['p01'])
       const states = records.filter((r) => r.kind === 'broker-state')
       expect(states.map((r) => [r.event, r.pid, r.downMs, r.processAt])).toEqual([
         ['down', 0, 2000, 502600],
@@ -858,6 +858,61 @@ describe('final soak scheduled work', () => {
     } finally {
       remove()
     }
+  })
+
+  /**
+   * An outage whose cluster samples after the broker start follow `script` (member ids, or an error
+   * to throw), then stay at `rest`. Before the start every sample is the stale `[1, 2, 3]`.
+   * @returns {Promise<number>} the sample after the start that the `ready` record took
+   */
+  const regain = async (script, rest = [1, 2, 3]) => {
+    const { s, remove } = supervisor()
+    try {
+      s.clock = jumpClock(0)
+      let started = false
+      let calls = 0
+      let readyAt = null
+      s.docker = async (args) => {
+        if (args[1] === 'start') started = true
+        if (args[0] === 'inspect') return started ? '4242' : '0'
+        return 'container-1'
+      }
+      s.admin = {
+        describeCluster: async () => {
+          if (!started) return { brokers }
+          const next = calls < script.length ? script[calls] : rest
+          calls++
+          if (next instanceof Error) throw next
+          return { brokers: next.map((nodeId) => ({ nodeId })) }
+        },
+        fetchTopicMetadata: async () => ({ topics: partitions([1, 2, 3]) }),
+      }
+      s.send = async () => []
+      s.command = async () => ({ reply: { ok: true }, error: null })
+      s.emit = async (record) => {
+        if (record.kind === 'broker-state' && record.event === 'ready') readyAt = calls
+      }
+      await s.outage(outageStep, ['p01'])
+      return readyAt
+    } finally {
+      remove()
+    }
+  }
+
+  test('a stale registration seen before the restarted broker is back does not count as regained, and the broker counts once it shows on three samples in a row', async () => {
+    const lost = new Error('no broker answered')
+    await expect(regain([[1, 2, 3], [2, 3], lost, [1, 2, 3], [1, 2, 3], [1, 2, 3]])).resolves.toBe(
+      7
+    )
+  })
+
+  test('a failed cluster sample neither counts as one nor breaks the samples in a row', async () => {
+    const lost = new Error('no broker answered')
+    await expect(regain([[1, 2, 3], [1, 2, 3], lost, [1, 2, 3]])).resolves.toBe(5)
+  })
+
+  test('a cluster that never lists the restarted broker again by the deadline fails the outage', async () => {
+    await expect(regain([], [2, 3])).rejects.toThrow(/did not regain three brokers/)
   })
 
   test('an outage whose container cannot tell its stop and start instants records them as unknown', async () => {

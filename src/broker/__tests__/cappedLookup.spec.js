@@ -1,5 +1,7 @@
 const setupPool = require('../../../testHelpers/setupPool')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const Broker = require('../index')
+const ConnectionPool = require('../../network/connectionPool')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { requests, lookup, selectVersion } = require('../../protocol/requests')
 const { newLogger } = require('testHelpers')
@@ -51,8 +53,7 @@ const createBroker = (brokerVersions = versions) => {
     logger: newLogger(),
     versions: brokerVersions,
   })
-  broker.lookupRequest = lookup(brokerVersions)
-  broker.versionsGeneration = 0
+  if (brokerVersions) pinVersions(broker, brokerVersions)
   return broker
 }
 
@@ -141,8 +142,7 @@ describe('Broker > capped lookup and negotiated version', () => {
     // however many versions the codec implements - including after a later task extends Fetch
     // toward v18.
     test('answers null before the broker has negotiated anything', () => {
-      const broker = createBroker()
-      broker.versions = null
+      const broker = createBroker(null)
 
       // Documented as total: a caller reads null as "not available here" and degrades.
       expect(broker.negotiatedVersion(apiKeys.Fetch, requests.Fetch)).toBeNull()
@@ -204,9 +204,7 @@ describe('Broker > capped lookup and negotiated version', () => {
       )
 
       // A different table, as a re-negotiation would produce.
-      broker.versions = { [apiKeys.Fetch]: { minVersion: 4, maxVersion: 11 } }
-      broker.lookupRequest = lookup(broker.versions)
-      broker.versionsGeneration = 0
+      pinVersions(broker, { [apiKeys.Fetch]: { minVersion: 4, maxVersion: 11 } })
 
       const rebuilt = broker.lookupRequestWithMax(apiKeys.Fetch, wideFetchLikeDefinition, 12)
       expect(rebuilt).not.toBe(capped)
@@ -226,6 +224,16 @@ describe('Broker > capped lookup and negotiated version', () => {
      */
     const createRecordingBroker = (versions) => {
       const sentVersions = {}
+      const connection = {
+        isConnected: () => true,
+        failIfNotConnected: () => {},
+        send: async (protocolRequest) => {
+          sentVersions[protocolRequest.request.apiKey] = protocolRequest.request.apiVersion
+          // Nothing decodes here: the assertion is about the version that was selected, and a real
+          // response would need a version-specific fixture per case.
+          return { responses: [], topics: [] }
+        },
+      }
       const connectionPool = {
         host: '127.0.0.1',
         port: 9092,
@@ -236,13 +244,10 @@ describe('Broker > capped lookup and negotiated version', () => {
         isAuthenticated: () => true,
         setVersions: () => {},
         destroy: async () => {},
-        getConnectionByRequest: async () => ({ isConnected: () => true }),
-        send: async (protocolRequest) => {
-          sentVersions[protocolRequest.request.apiKey] = protocolRequest.request.apiVersion
-          // Nothing decodes here: the assertion is about the version that was selected, and a real
-          // response would need a version-specific fixture per case.
-          return { responses: [], topics: [] }
-        },
+        throwIfRetired: () => {},
+        getConnectionByRequest: async () => connection,
+        // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+        send: async (...args) => ConnectionPool.prototype.send.apply(connectionPool, args),
       }
 
       const broker = new Broker({
@@ -250,8 +255,7 @@ describe('Broker > capped lookup and negotiated version', () => {
         logger: newLogger(),
         versions,
       })
-      broker.lookupRequest = lookup(versions)
-      broker.versionsGeneration = 0
+      pinVersions(broker, versions)
       return { broker, sentVersions }
     }
 

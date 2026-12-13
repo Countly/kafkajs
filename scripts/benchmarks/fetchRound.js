@@ -81,6 +81,8 @@ class FetchRoundDriver {
       // A topic without an id is never fetched.
       topicId: () => '01020304-0506-0708-090a-0b0c0d0e0f10',
       leaderEpoch: () => -1,
+      // Routing never changes in the driver: no partition's fetch admission is revoked.
+      onPartitionRouted: () => () => {},
       refreshMetadataIfNecessary: async () => {},
       refreshMetadata: async () => {},
       findTopicPartitionMetadata: () => metadata,

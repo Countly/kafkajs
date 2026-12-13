@@ -13,7 +13,7 @@
  */
 
 /**
- * @typedef {'offset-out-of-range'|'stale-metadata'|'skip'|'skip-and-forget-epoch'|'throw'} PartitionFetchAction
+ * @typedef {'offset-out-of-range'|'stale-metadata'|'skip-and-forget-epoch'|'throw'} PartitionFetchAction
  */
 
 /** @type {Map<number, PartitionFetchAction>} */
@@ -26,7 +26,7 @@ const PARTITION_ACTIONS = new Map([
   [56, 'stale-metadata'], // KAFKA_STORAGE_ERROR
   [74, 'stale-metadata'], // FENCED_LEADER_EPOCH - the client is behind
   [75, 'skip-and-forget-epoch'], // UNKNOWN_LEADER_EPOCH - the client is ahead
-  [78, 'skip'], // OFFSET_NOT_AVAILABLE - not yet committed on this replica (KIP-392)
+  [78, 'stale-metadata'], // OFFSET_NOT_AVAILABLE - the replica lags (KIP-392); ask the leader
   [100, 'stale-metadata'], // UNKNOWN_TOPIC_ID
   [103, 'stale-metadata'], // INCONSISTENT_TOPIC_ID
   [106, 'stale-metadata'], // FETCH_SESSION_TOPIC_ID_ERROR - defensive; see TOP_LEVEL_ACTIONS

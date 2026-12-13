@@ -40,7 +40,7 @@ const buildDecode = (options) => {
   const decodePartition = async (decoder, answer) => {
     const partition = decoder.readInt32()
     answer.expansion.partition = partition
-    return {
+    return await decodeMessages(decoder, answer, {
       partition,
       errorCode: decoder.readInt16(),
       highWatermark: decoder.readInt64().toString(),
@@ -48,8 +48,7 @@ const buildDecode = (options) => {
       lastStartOffset: decoder.readInt64().toString(),
       abortedTransactions: decoder.readArray(decodeAbortedTransactions),
       preferredReadReplica: decoder.readInt32(),
-      ...(await decodeMessages(decoder, answer)),
-    }
+    })
   }
 
   const decodeResponse = async (decoder, answer) => {

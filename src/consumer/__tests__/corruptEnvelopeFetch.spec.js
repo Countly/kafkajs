@@ -1010,7 +1010,10 @@ describe.each(['magic', 'decompression'])(
             'the records read again after the reset'
           )
         })
-        await halt.until(() => halt.commits(0).length > commits, 'a commit after the reset')
+        // Position validation commits nothing, and a commit compares offsets, not epochs: reading
+        // again up to the committed offset leaves nothing to commit. A record after it does.
+        await halt.append(0, 3)
+        await halt.until(() => halt.commits(0).includes('4'), 'a commit after the reset')
         await halt.laterRounds(1)
 
         expect(halt.halts).toHaveLength(0)

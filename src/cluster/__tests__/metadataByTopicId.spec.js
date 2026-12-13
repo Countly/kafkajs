@@ -3,6 +3,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const Decoder = require('../../protocol/decoder')
 const Encoder = require('../../protocol/encoder')
 const { createCluster, newLogger } = require('testHelpers')
+const { publishHint } = require('../../../testHelpers/leaderHint')
 
 const TOPIC_ID = '01020304-0506-0708-090a-0b0c0d0e0f10'
 const SECOND_TOPIC_ID = '21222324-2526-2728-292a-2b2c2d2e2f30'
@@ -296,15 +297,18 @@ describe('Cluster > refreshMetadataForTopicIds', () => {
       const routed = routedMetadata()
       cluster.brokerPool.metadata = routed
       cluster.metadataCache.update(routed)
+      cluster.brokerPool.publishOrdinary(
+        [0, 1].map((nodeId) => ({ nodeId, host: `node${nodeId}`, port: 9092, rack: null }))
+      )
     })
 
     const hint = () =>
-      cluster.metadataCache.applyLeaderHint(ROUTED_TOPIC, 0, { leaderId: 1, leaderEpoch: 4 })
+      publishHint(cluster, { topic: ROUTED_TOPIC, partition: 0, leaderId: 1, leaderEpoch: 4 }) === 1
 
     test('a leader hint on another topic still reaches the objects the routes read', async () => {
       // Putting a response nothing routes through `MetadataCache#update` would bump the generation
       // and release the write-through reference of every topic the response did not carry - after
-      // which `applyLeaderHint` still answers true but writes where nothing reads.
+      // which an accepted hint writes where nothing reads.
       await cluster.refreshMetadataForTopicIds([TOPIC_ID])
 
       expect(hint()).toBe(true)

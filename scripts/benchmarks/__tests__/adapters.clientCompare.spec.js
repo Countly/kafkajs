@@ -97,6 +97,8 @@ describe('Benchmark report clientCompare adapter', () => {
         'compare-produce-throughput-12p': ['produce-throughput', '200', 'none', '12', 'defaults'],
         'compare-produce-throughput-100k': produce('102400'),
         'compare-produce-throughput-1m': produce('1000000'),
+        'compare-produce-throughput-100k-tls': produce('102400'),
+        'compare-produce-throughput-1m-tls': produce('1000000'),
         'compare-produce-throughput-15k': produce('15360'),
         'compare-produce-throughput-17k': produce('17408'),
         'compare-produce-throughput-12p-keyed': produce('200', 'none', '12'),
@@ -193,6 +195,8 @@ describe('Benchmark report clientCompare adapter', () => {
         'compare-produce-throughput-12p': {},
         'compare-produce-throughput-100k': { '--batch': '8' },
         'compare-produce-throughput-1m': { '--batch': '1' },
+        'compare-produce-throughput-100k-tls': { '--batch': '8' },
+        'compare-produce-throughput-1m-tls': { '--batch': '1' },
         'compare-produce-throughput-15k': { '--batch': '32' },
         'compare-produce-throughput-17k': { '--batch': '32' },
         'compare-produce-throughput-12p-keyed': { '--keys': 'index' },
@@ -397,6 +401,8 @@ describe('Benchmark report clientCompare adapter', () => {
       expect(compareRows.filter((row) => row.namedOnly).map(({ name }) => name)).toEqual([
         'compare-produce-throughput-100k',
         'compare-produce-throughput-1m',
+        'compare-produce-throughput-100k-tls',
+        'compare-produce-throughput-1m-tls',
         'compare-produce-throughput-15k',
         'compare-produce-throughput-17k',
         'compare-produce-throughput-12p-keyed',
@@ -586,7 +592,7 @@ describe('Benchmark report clientCompare adapter', () => {
         rows.reduce((sum, row) => sum + adapter.plannedSeconds(row), 0) / 60
       const limit = workflow.jobs.bench['timeout-minutes']
 
-      expect(Math.round(minutesOf(compareRows.filter((row) => row.namedOnly)))).toBe(155)
+      expect(Math.round(minutesOf(compareRows.filter((row) => row.namedOnly)))).toBe(170)
       expect(minutesOf(compareRows.filter((row) => row.namedOnly)) + 20).toBeLessThanOrEqual(limit)
       expect(minutesOf(compareRows) + 20).toBeGreaterThan(limit)
     })

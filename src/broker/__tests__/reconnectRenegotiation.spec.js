@@ -18,15 +18,15 @@ describe('Broker > reconnect re-negotiation', () => {
   test('re-runs ApiVersions after a reconnect and keeps working', async () => {
     await broker.connect()
     const firstVersions = broker.versions
-    const firstGeneration = broker.versionsGeneration
+    const firstGeneration = broker.slotTables[0].generation
 
     expect(firstVersions[18].maxVersion).toBeGreaterThanOrEqual(4)
 
     await broker.disconnect()
     await broker.connect()
 
-    expect(broker.versionsGeneration).toBeGreaterThan(firstGeneration)
-    expect(broker.versionsGeneration).toEqual(broker.connectionPool.generation)
+    expect(broker.slotTables[0].generation).toBeGreaterThan(firstGeneration)
+    expect(broker.slotTables[0].generation).toEqual(broker.connectionPool.generationAt(0))
     expect(broker.versions[18]).toEqual(firstVersions[18])
 
     const metadata = await retryProtocol('LEADER_NOT_AVAILABLE', async () => broker.metadata([]))

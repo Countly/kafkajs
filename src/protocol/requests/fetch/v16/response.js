@@ -37,7 +37,7 @@ const decodeNodeEndpoints = (tags) => {
  *
  * Identical to v15 apart from one addition: `NodeEndpoints` (tag 0) on the response body, hinting
  * at the host/port of a leader named in a partition's `CurrentLeader` when this client's metadata
- * is stale. Decoding the hint is the wire half only; applying it is `Cluster#applyLeaderHint`'s
+ * is stale. Decoding the hint is the wire half only; publishing it is `Cluster#publishLeaderHints`'s
  * job. Builds its own decoder pair — rather than re-exporting v15's — because v15's decode already
  * discards the response's tag map before returning, so there is nowhere to read tag 0 from.
  * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client

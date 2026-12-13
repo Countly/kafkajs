@@ -24,26 +24,31 @@ const isLegacy = (buffer, offset) => {
 }
 
 const INT64_MAX = 9223372036854775807n
-const NO_PROGRESS = {}
 
 /**
- * Where a partition's position goes after the last complete batch, from its header alone.
+ * Sets where a partition's position goes after the last complete batch, from its header alone.
+ * Once per records block: a safe-integer offset is added as a number, and only an offset outside
+ * ±2^53 takes the exact BigInt path, which gives the same string.
+ * @param {object} into the result to set `nextBatchOffset` and `nextBatchLeaderEpoch` on
  * @param {{ firstOffset: string, lastOffsetDelta: number, partitionLeaderEpoch: number }} [last] the
  *   last complete batch decoded
- * @returns {{ nextBatchOffset?: string, nextBatchLeaderEpoch?: number }} the offset after that batch
- *   and its leader epoch; empty without a batch, for a negative `lastOffsetDelta`, and when the
- *   offset would not fit a signed 64-bit integer. The epoch is absent when the batch has none
+ * @returns {void} sets nothing without a batch, for a negative `lastOffsetDelta`, and when the
+ *   offset would not fit a signed 64-bit integer; sets no epoch when the batch has none
  */
-const nextBatchOf = (last) => {
-  if (last === undefined || last.lastOffsetDelta < 0) return NO_PROGRESS
+const setNextBatch = (into, last) => {
+  if (last === undefined || last.lastOffsetDelta < 0) return
 
-  const next = BigInt(last.firstOffset) + BigInt(last.lastOffsetDelta) + 1n
-  if (next > INT64_MAX) return NO_PROGRESS
+  const first = Number(last.firstOffset)
+  const sum = first + last.lastOffsetDelta + 1
+  if (Number.isSafeInteger(first) && Number.isSafeInteger(sum)) {
+    into.nextBatchOffset = String(sum)
+  } else {
+    const next = BigInt(last.firstOffset) + BigInt(last.lastOffsetDelta) + 1n
+    if (next > INT64_MAX) return
+    into.nextBatchOffset = next.toString()
+  }
 
-  const nextBatchOffset = next.toString()
-  return last.partitionLeaderEpoch >= 0
-    ? { nextBatchOffset, nextBatchLeaderEpoch: last.partitionLeaderEpoch }
-    : { nextBatchOffset }
+  if (last.partitionLeaderEpoch >= 0) into.nextBatchLeaderEpoch = last.partitionLeaderEpoch
 }
 
 /**
@@ -72,6 +77,8 @@ const nextBatchOf = (last) => {
  *        CRC check and the partial-tail tolerance are shared.
  * @param {boolean} [options.keepRest=false] return `rest` with a deferred result; only a caller
  *        that decodes the rest later sets it, so no other result holds a view of the frame
+ * @param {object} [into={}] the object the result's properties are set on, in the order below, and
+ *        which is returned: a codec passes the partition it is decoding, so nothing is copied
  * @returns {Promise<{ messages: object[], nextBatchOffset?: string, nextBatchLeaderEpoch?: number,
  *          deferred?: true, rest?: Buffer,
  *          corruption?: { reason: string, offset: string, error: KafkaJSCorruptRecordError } }>}
@@ -80,25 +87,25 @@ const nextBatchOf = (last) => {
  *          the block, not a copy), which {@link decodeRecordsBlock} decodes later;
  *          `nextBatchOffset` and `nextBatchLeaderEpoch`, the offset after the
  *          last complete magic 2 batch and its leader epoch, which a batch emptied by compaction
- *          still carries (see {@link nextBatchOf}); and `corruption` naming the first corrupt
+ *          still carries (see {@link setNextBatch}); and `corruption` naming the first corrupt
  *          complete batch or legacy message when there was one. Each property is absent
- *          otherwise, so a codec can spread the result into a partition without changing its
- *          shape. A legacy set never carries `nextBatchOffset`, and its marker's error has no
+ *          otherwise. A legacy set never carries `nextBatchOffset`, and its marker's error has no
  *          `nextOffset`
  * @throws {KafkaJSPartialMessageError} when the records block claims more bytes than the answer
  *         holds, so a malformed answer is not read as an empty fetch. A null, zero or negative
  *         length still means no records, as in the Java client. This is the block's own length: a
  *         batch cut inside a correctly sized block is still tolerated, as above
  */
-const decodeMessages = async (decoder, options = {}) => {
+const decodeMessages = async (decoder, options = {}, into = {}) => {
   const messagesSize = options.compact ? decoder.readUVarInt() - 1 : decoder.readInt32()
 
   if (messagesSize <= 0) {
-    return { messages: [] }
+    into.messages = []
+    return into
   }
 
   decoder.ensureReadable(messagesSize, 'FetchResponse.Records')
-  return decodeRecordsBlock(decoder.readBytes(messagesSize), options)
+  return decodeRecordsBlock(decoder.readBytes(messagesSize), options, into)
 }
 
 /**
@@ -106,16 +113,21 @@ const decodeMessages = async (decoder, options = {}) => {
  * {@link decodeMessages}; the `rest` a budget cut returned is such a block.
  * @param {Buffer} messagesBuffer the block's bytes, not empty
  * @param {object} options the {@link decodeMessages} options; `compact` is not read
+ * @param {object} [into={}] as for {@link decodeMessages}
  * @returns {Promise<object>} what {@link decodeMessages} returns
  */
-const decodeRecordsBlock = async (messagesBuffer, options) => {
+const decodeRecordsBlock = async (messagesBuffer, options, into = {}) => {
   const messagesDecoder = new Decoder(messagesBuffer)
 
   if (isLegacy(messagesBuffer, 0)) {
-    return MessageSetDecoder(messagesDecoder, messagesBuffer.length, options)
+    return Object.assign(
+      into,
+      await MessageSetDecoder(messagesDecoder, messagesBuffer.length, options)
+    )
   }
 
   const messages = []
+  into.messages = messages
   let last
 
   while (messagesDecoder.canReadBytes(1) && !isLegacy(messagesBuffer, messagesDecoder.offset)) {
@@ -136,27 +148,24 @@ const decodeRecordsBlock = async (messagesBuffer, options) => {
       }
 
       if (e instanceof ExpansionBudgetExhausted) {
-        return {
-          messages,
-          ...nextBatchOf(last),
-          deferred: true,
-          ...(options.keepRest && { rest: messagesBuffer.subarray(start) }),
-        }
+        setNextBatch(into, last)
+        into.deferred = true
+        if (options.keepRest) into.rest = messagesBuffer.subarray(start)
+        return into
       }
 
       if (e instanceof KafkaJSCorruptRecordError) {
-        return {
-          messages,
-          ...nextBatchOf(last),
-          corruption: { reason: e.reason, offset: e.offset, error: e },
-        }
+        setNextBatch(into, last)
+        into.corruption = { reason: e.reason, offset: e.offset, error: e }
+        return into
       }
 
       throw e
     }
   }
 
-  return { messages, ...nextBatchOf(last) }
+  setNextBatch(into, last)
+  return into
 }
 
 module.exports = decodeMessages

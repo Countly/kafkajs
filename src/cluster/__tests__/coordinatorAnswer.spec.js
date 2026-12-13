@@ -99,13 +99,13 @@ describe('Cluster > a coordinator lookup answered with a coordinator no broker w
     expect(asked()).toEqual([1, 1])
   })
 
-  test('a seed broker that answers for another key ends the lookup as not found, with that refusal as the last error', async () => {
+  test('a seed broker that answers for another key ends the lookup with that retriable answer error, so its caller asks again', async () => {
     const cluster = createCluster([{ key: 'group-B', ...OTHER_NODE }], { seedOnly: true })
 
     const error = await lookUp(cluster)
 
-    expect(error).toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
-    expect(error.lastError).toMatchObject({
+    expect(error).not.toBeInstanceOf(KafkaJSGroupCoordinatorNotFound)
+    expect(error).toMatchObject({
       name: 'KafkaJSError',
       retriable: true,
       message: expect.stringMatching(/^FindCoordinator response is for key .*group-A/),
@@ -174,7 +174,6 @@ describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
       return held.then(() => found(coordinator))
     })
     const pool = cluster.brokerPool
-    const applyNodeEndpoints = jest.spyOn(pool, 'applyNodeEndpoints')
     const findBroker = jest.spyOn(pool, 'findBroker')
     const fence = new Generation()
     const closed = new Error('lifecycle closed')
@@ -186,7 +185,6 @@ describe('Cluster > findGroupCoordinator under a lifecycle fence', () => {
     release()
 
     expect(await outcome).toBe(closed)
-    expect(applyNodeEndpoints).not.toHaveBeenCalled()
     expect(pool.hasNode(elsewhere.nodeId)).toBe(false)
     expect(findBroker).toHaveBeenCalledTimes(askedNodes)
   })

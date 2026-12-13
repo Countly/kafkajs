@@ -53,29 +53,26 @@ const decodeAbortedTransactions = (decoder) => {
  */
 const decodePartition = async (decoder, answer) => {
   const partition = decoder.readInt32()
-  const errorCode = decoder.readInt16()
-  const highWatermark = decoder.readInt64().toString()
-  const lastStableOffset = decoder.readInt64().toString()
-  const lastStartOffset = decoder.readInt64().toString()
-  const abortedTransactions = decoder.readUVarIntArray(decodeAbortedTransactions) || []
-  const preferredReadReplica = decoder.readInt32()
-  answer.expansion.partition = partition
-  const records = await decodeMessages(decoder, answer)
-  const tags = decoder.readTaggedFields()
-
-  return {
+  // The tags follow the records on the wire but precede them in the decoded shape: hold their keys.
+  const value = {
     partition,
-    errorCode,
-    highWatermark,
-    lastStableOffset,
-    lastStartOffset,
-    abortedTransactions,
-    preferredReadReplica,
-    divergingEpoch: decodeDivergingEpoch(tags),
-    currentLeader: decodeCurrentLeader(tags),
-    snapshotId: decodeSnapshotId(tags),
-    ...records,
+    errorCode: decoder.readInt16(),
+    highWatermark: decoder.readInt64().toString(),
+    lastStableOffset: decoder.readInt64().toString(),
+    lastStartOffset: decoder.readInt64().toString(),
+    abortedTransactions: decoder.readUVarIntArray(decodeAbortedTransactions) || [],
+    preferredReadReplica: decoder.readInt32(),
+    divergingEpoch: null,
+    currentLeader: null,
+    snapshotId: null,
   }
+  answer.expansion.partition = partition
+  await decodeMessages(decoder, answer, value)
+  const tags = decoder.readTaggedFields()
+  value.divergingEpoch = decodeDivergingEpoch(tags)
+  value.currentLeader = decodeCurrentLeader(tags)
+  value.snapshotId = decodeSnapshotId(tags)
+  return value
 }
 
 /**

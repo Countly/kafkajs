@@ -31,6 +31,7 @@ const { attachFailureSource } = require('./failureSource')
 const {
   ADMIN_MUTATION,
   ON_WRITE,
+  ON_QUEUED,
   OWNER,
   ON_DECODED,
   UNCHECKED_ROWS,
@@ -244,7 +245,11 @@ const PRIVATE = {
   IDENTITY: Symbol('private:Broker:apiVersionsIdentity'),
   RECOVER: Symbol('private:Broker:recoverFromApiVersions'),
   CAPPED_LOOKUPS: Symbol('private:Broker:cappedLookups'),
+  SLOT_LOOKUP: Symbol('private:Broker:slotLookup'),
 }
+
+/** Acquires a socket as it is: the Broker sets each socket up itself before it writes. */
+const NO_DIAL = Object.freeze({ dial: false })
 
 /** @type {import("../protocol/requests").Lookup} */
 const notInitializedLookup = () => {
@@ -329,6 +334,8 @@ module.exports = class Broker {
    *   private observer of a `REBOOTSTRAP_REQUIRED` answer to this broker's ApiVersions request,
    *   awaited before the error is thrown; it must not reject. `guard` is the lifecycle check the
    *   failed `connect()` was called with, so recovery can stop when that lifecycle closes
+   * @param {{ enter: () => void, leave: () => void }|null} [options.metadataHold=null] private
+   *   counter of this broker's Metadata requests: entered when one is queued, left when it settles
    */
   constructor({
     connectionPool,
@@ -342,9 +349,11 @@ module.exports = class Broker {
     metadataClusterCheck = true,
     metadataRecoveryStrategy = 'rebootstrap',
     onApiVersionsFailure = null,
+    metadataHold = null,
   }) {
     this.connectionPool = connectionPool
     this.onReady = onReady
+    this.metadataHold = metadataHold
 
     /**
      * Whether this broker was replaced (`retire()`). It never goes back: a pool offered later is
@@ -373,13 +382,15 @@ module.exports = class Broker {
     this.finalizedFeaturesEpoch = -1
 
     /**
-     * The `connectionPool.generation` the cached `versions` were learned at, or `null` before
-     * the first negotiation. Versions handed in by `BrokerPool` are a hint only — KIP-35 rule 7
-     * makes them valid per connection — so `connect()` re-negotiates whenever this doesn't match
-     * the pool's current generation, and applies the fresh table to both pooled sockets.
-     * @type {number|null}
+     * Per pool slot, the table that slot negotiated on its own socket and the slot generation
+     * (`connectionPool.generationAt`) it was learned at. KIP-35 makes versions valid per
+     * connection, so a slot whose socket was (re)established since is negotiated again before it
+     * carries a request; versions handed in by `BrokerPool` are a hint only. Empty before the
+     * first negotiation and after the pool is replaced.
+     * @type {Array<{ generation: number, versions: import("../../types").ApiVersions,
+     *   lookup: import("../protocol/requests").Lookup }|undefined>}
      */
-    this.versionsGeneration = null
+    this.slotTables = []
     this.authenticationTimeout = authenticationTimeout
     this.allowAutoTopicCreation = allowAutoTopicCreation
     this.metadataIdentity = metadataIdentity
@@ -406,15 +417,27 @@ module.exports = class Broker {
 
     this.lookupRequest = notInitializedLookup
     this[PRIVATE.CAPPED_LOOKUPS] = new Map()
+
+    /**
+     * The `lookupRequest` installed by the first negotiation: builds each request from the table
+     * of the slot it is sent on (`tableFor`). A slot that has not negotiated on this pool yet
+     * builds from `versions`, a hint `SEND_REQUEST` checks against the slot's own table once that
+     * slot is set up, before anything is written.
+     * @type {import("../protocol/requests").Lookup}
+     */
+    this[PRIVATE.SLOT_LOOKUP] = (apiKey, definition) => {
+      const table = this.tableFor(apiKey)
+      return table ? table.lookup(apiKey, definition) : lookup(this.versions)(apiKey, definition)
+    }
   }
 
   /**
    * Swaps in a whole new connection pool (e.g. after `ILLEGAL_SASL_STATE`, which the old pool
    * can't recover from). The replacement is numbered on from the generation of the pool it
    * replaces, so a `(broker, generation)` pair never repeats while the broker lives and a failure
-   * of the old pool cannot be mistaken for one of the new. It must be unconnected. Resetting
-   * `versionsGeneration` here, rather than leaving that to the caller, guarantees the next
-   * `connect()` always re-negotiates against the replacement pool.
+   * of the old pool cannot be mistaken for one of the new. It must be unconnected. Dropping the
+   * slot tables here, rather than leaving that to the caller, guarantees each slot of the
+   * replacement pool negotiates on its own socket before it carries a request.
    *
    * A retired broker stays retired: the pool offered is retired and closed in the background,
    * having opened nothing, and the broker keeps its own. This does not throw, so a caller that
@@ -438,58 +461,136 @@ module.exports = class Broker {
     for (const connection of this.connectionPool.pool) {
       connection.authenticationTimeout = this.authenticationTimeout
     }
-    this.versionsGeneration = null
+    this.slotTables = []
     this[PRIVATE.CAPPED_LOOKUPS].clear()
     return true
   }
 
   /**
-   * A broker is only "connected" once it can actually serve a request: the pool's socket(s) are
-   * up, authenticated where required, **and** at least one ApiVersions negotiation has completed
-   * so `lookupRequest` is no longer the placeholder that throws. Without the last condition, a
-   * caller outside `connect()`'s lock (`BrokerPool#connectBroker`'s own `isConnected()` check,
-   * most notably) could see a freshly-connected-but-not-yet-negotiated socket as ready, skip
-   * calling `connect()` altogether, and crash the first real request on "Broker not connected".
-   * A later reconnect that leaves a *stale but still valid* table in place while re-negotiating
-   * does not fail this check — `lookupRequest` is only ever the placeholder before the first
-   * negotiation ever completes, never again afterwards.
+   * A broker is only "connected" once it can actually serve a request: one of its pool's sockets
+   * is up, authenticated where required, **and** has negotiated ApiVersions on itself since it was
+   * last (re)established (KIP-35 rule 7: a table learned over another or a superseded socket is
+   * not valid for this one). A request for a slot that is not ready yet sets that slot up first,
+   * so one ready socket is enough to serve every request. Without the negotiation term, a caller
+   * outside `connect()`'s lock (`BrokerPool#connectBroker`'s own check, most notably) could see a
+   * freshly connected socket as ready, skip `connect()`, and crash the first real request on
+   * "Broker not connected".
    *
    * This tightens `isConnected()`'s public meaning: it used to report only socket-level
    * connectivity, so a `Broker` handed to user code (e.g. via `Cluster#findBroker`) could see
    * `true` before this broker was actually able to serve a request. The only direction this can
-   * change an answer is false-"connected" becoming a correct `false`; a broker this previously
-   * reported connected for is unaffected.
-   *
-   * It also requires the negotiated table to belong to the *current* connection generation. The
-   * pool re-establishes a socket on its own — most importantly the Fetch socket, which is pool
-   * index 1 — without going through `connect()`, and a version table learned over a superseded
-   * socket is not valid for the new one (KIP-35 rule 7). Reporting `false` sends every existing
-   * readiness gate back through `connect()`, which re-negotiates and re-applies the table to both
-   * pooled sockets. As with the negotiation term above, the only answer this can change is a
-   * false "connected" becoming a correct `false`.
+   * change an answer is false-"connected" becoming a correct `false`.
    *
    * @public
+   * @param {object} [options]
+   * @param {number} [options.apiKey] asks about the one slot this API's requests use instead
    * @returns {boolean}
    */
-  isConnected() {
-    const connected = this.connectionPool.sasl
-      ? this.connectionPool.isConnected() && this.connectionPool.isAuthenticated()
-      : this.connectionPool.isConnected()
+  isConnected(options) {
+    const pool = this.connectionPool
+    if (options?.apiKey !== undefined)
+      return this.slotReady(pool, pool.connectionIndexFor(options.apiKey))
+    for (let index = 0; index < pool.pool.length; index += 1) {
+      if (this.slotReady(pool, index)) return true
+    }
+    return false
+  }
+
+  /**
+   * Whether one slot can carry a request now: its socket is up, authenticated where required,
+   * and negotiated on itself.
+   * @private
+   * @param {import("../network/connectionPool")} pool
+   * @param {number} index slot index
+   * @returns {boolean}
+   */
+  slotReady(pool, index) {
+    const connection = pool.pool[index]
     return (
-      connected &&
-      this.lookupRequest !== notInitializedLookup &&
-      this.versionsGeneration === this.connectionPool.generation
+      connection.isConnected() &&
+      (!pool.sasl || connection.isAuthenticated()) &&
+      this.slotNegotiated(pool, index)
     )
   }
 
   /**
-   * Establishes the connection pool and negotiates API versions.
+   * Whether one slot's current socket negotiated the table recorded for it. Connected or not is
+   * not asked: a socket the pool re-established since has a new generation, so it is false.
+   * @private
+   * @param {import("../network/connectionPool")} pool
+   * @param {number} index slot index
+   * @returns {boolean}
+   */
+  slotNegotiated(pool, index) {
+    const table = this.slotTables[index]
+    return table !== undefined && table.generation === pool.generationAt(index)
+  }
+
+  /**
+   * Records the table one slot negotiated on its own socket. It also becomes the broker's
+   * `versions` and finalized features (the latest negotiation on any slot), and from the first
+   * one on `lookupRequest` builds each request from its own slot's table (`tableFor`).
+   * @internal
+   * @param {number} index slot index
+   * @param {number} generation the slot generation (`connectionPool.generationAt`) it was learned at
+   * @param {import("../../types").ApiVersions} versions
+   * @param {ReturnType<typeof toFinalizedFeatures>} [features] none finalized when omitted
+   * @returns {void}
+   */
+  recordSlotVersions(
+    index,
+    generation,
+    versions,
+    { finalizedFeatures, finalizedFeaturesEpoch } = toFinalizedFeatures({})
+  ) {
+    this.slotTables[index] = { generation, versions, lookup: lookup(versions) }
+    this.versions = versions
+    this.finalizedFeatures = finalizedFeatures
+    this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
+    this.lookupRequest = this[PRIVATE.SLOT_LOOKUP]
+    this[PRIVATE.CAPPED_LOOKUPS].clear()
+  }
+
+  /**
+   * The table the slot of `apiKey` negotiated last on this pool. Its socket may have been
+   * re-established since; the send path then negotiates that slot again and checks the request
+   * against the new table before it writes (see `SEND_REQUEST`).
+   * @private
+   * @param {number} apiKey
+   * @returns {{ generation: number, versions: import("../../types").ApiVersions,
+   *   lookup: import("../protocol/requests").Lookup }|null} null while that slot has not
+   *   negotiated on this pool
+   */
+  tableFor(apiKey) {
+    const tables = this.slotTables
+    if (!tables?.length) return null
+    return tables[this.connectionPool.connectionIndexFor(apiKey)] ?? null
+  }
+
+  /**
+   * The version ranges requests for `apiKey` are chosen from: its slot's table (see `tableFor`),
+   * else `versions`, the latest negotiation on any slot or the hint the broker was built with.
+   * @internal
+   * @param {number} apiKey
+   * @returns {import("../../types").ApiVersions|null}
+   */
+  versionsFor(apiKey) {
+    return this.tableFor(apiKey)?.versions ?? this.versions
+  }
+
+  /**
+   * Sets up one socket of the pool: dials it, negotiates API versions on it and authenticates it,
+   * all within one setup budget, the way the Java client readies each connection.
    *
-   * ApiVersions is re-run whenever this broker's connection pool has been (re)established since
-   * the last negotiation — either of its two pooled sockets being new counts (KIP-35 rule 7),
-   * since version information is only valid for the connection it was learned on. The resulting
-   * table is shared by both pooled sockets. The same negotiation also retains the broker's
-   * finalized features (`finalizedFeatures`, `finalizedFeaturesEpoch`).
+   * Only the slot a request needs is opened. With `apiKey`, that is the slot this API's requests
+   * use; without, nothing happens while any slot is ready (`isConnected()`), else the first slot,
+   * which carries every request but Fetch, ShareFetch and ShareAcknowledge. So a broker that only
+   * leads partitions a consumer fetches from holds one socket.
+   *
+   * ApiVersions is re-run on a slot whenever its socket was (re)established since that slot last
+   * negotiated (KIP-35 rule 7: version information is valid only for the connection it was learned
+   * on), and the table is used for that slot's requests only. The same negotiation also retains
+   * the broker's finalized features (`finalizedFeatures`, `finalizedFeaturesEpoch`).
    *
    * An established, negotiated connection reauthenticates under the SASL cap without starting
    * another physical setup budget or changing the node's setup failure state. A replaced pool
@@ -500,16 +601,17 @@ module.exports = class Broker {
    * @param {(frameLength?: number) => Error|null} [options.guard] a producer's private check of its
    *   lifecycle, asked before the lock, the connection, the negotiation and the authentication, and
    *   after each: an error it returns is thrown, so a closed producer goes no further
+   * @param {number} [options.apiKey] sets up the slot this API's requests use
    * @returns {Promise}
    * @throws {KafkaJSConnectionError} when this broker was retired
    * @throws {KafkaJSConnectionClosedError} when its pool was replaced while connecting
    * @throws {Error} the error the guard returned
    */
-  async connect({ guard, preDialGuard, preDialCancel } = {}) {
+  async connect({ guard, preDialGuard, preDialCancel, apiKey } = {}) {
     const operation = currentDeadline()
     if (operation)
       return operation.wait(() =>
-        sharedSetup(() => this.connect({ guard, preDialGuard, preDialCancel }))
+        sharedSetup(() => this.connect({ guard, preDialGuard, preDialCancel, apiKey }))
       )
     this.throwIfRetired()
     this.throwIfRefused(guard)
@@ -519,23 +621,21 @@ module.exports = class Broker {
       this.throwIfRetired()
       this.throwIfRefused(guard)
       this.throwIfRefused(preDialGuard)
-      if (this.isConnected()) {
+      if (this.isConnected(apiKey === undefined ? undefined : { apiKey })) {
         return
       }
 
       const pool = this.connectionPool
+      const index = apiKey === undefined ? 0 : pool.connectionIndexFor(apiKey)
+      const connection = pool.pool[index]
       const blackout = pool.authenticationBlackoutEntry()
-      if (
-        blackout &&
-        (!pool.pool[0].isConnected() || (pool.sasl && !pool.pool[0].isAuthenticated()))
-      ) {
-        await pool.getConnection()
+      if (blackout && (!connection.isConnected() || (pool.sasl && !connection.isAuthenticated()))) {
+        await pool.getConnection(index)
       }
-      const connection = pool.pool[0]
       if (
         connection.isConnected() &&
         !connection.setupAttempt &&
-        this.versionsGeneration === pool.generation
+        this.slotNegotiated(pool, index)
       ) {
         const generation = pool.generation
         try {
@@ -566,28 +666,25 @@ module.exports = class Broker {
         })
         originalPool()
 
-        // Read once: this is the generation the negotiated table below is learned at, not
-        // whatever the pool happens to report after the round trip (a concurrent socket coming
-        // up mid-negotiation must not be attributed to this table).
-        const generation = this.connectionPool.generation
-        setupGeneration = generation
-        if (this.versionsGeneration !== generation) {
+        // Read once, right after the dial: the socket the table below is learned on.
+        const generation = pool.generationAt(index)
+        setupGeneration = pool.generation
+        if (!this.slotNegotiated(pool, index)) {
           const response = await attempt.guard(
             this[PRIVATE.NEGOTIATE](() => attempt.refusal() || (guard && guard()), connection),
             { phase: 'ApiVersions' }
           )
           originalPool()
-          const { finalizedFeatures, finalizedFeaturesEpoch } = toFinalizedFeatures(response)
-          this.versions = toVersionMap(response)
-          this.finalizedFeatures = finalizedFeatures
-          this.finalizedFeaturesEpoch = finalizedFeaturesEpoch
-          this.versionsGeneration = generation
+          this.recordSlotVersions(
+            index,
+            generation,
+            toVersionMap(response),
+            toFinalizedFeatures(response)
+          )
         }
 
         this.throwIfRetired()
-        this.connectionPool.setVersions(this.versions)
-        this.lookupRequest = lookup(this.versions)
-        this[PRIVATE.CAPPED_LOOKUPS].clear()
+        connection.setVersions(this.slotTables[index].versions)
 
         await connection.authenticate({ attempt })
         originalPool()
@@ -656,7 +753,7 @@ module.exports = class Broker {
    * @throws {KafkaJSConnectionError} when this broker was retired, whichever pool is attached
    */
   throwIfRetired() {
-    if (this.retired) {
+    if (this.retired && !this.connectionPool.retired) {
       this.connectionPool.retire()
     }
 
@@ -759,13 +856,14 @@ module.exports = class Broker {
    *   before it has been connected, when nothing has been negotiated yet
    */
   negotiatedVersion(apiKey, definition, maxVersions) {
+    const versions = this.versionsFor(apiKey)
     // Null until the first successful connect(), and `selectVersion` would dereference it.
-    if (this.versions == null) {
+    if (versions == null) {
       return null
     }
 
     try {
-      return selectVersion(this.versions, apiKey, definition, maxVersions)
+      return selectVersion(versions, apiKey, definition, maxVersions)
     } catch (e) {
       if (e.name === 'KafkaJSServerDoesNotSupportApiKey') {
         return null
@@ -781,9 +879,10 @@ module.exports = class Broker {
    * A capped builder is memoised per `(apiKey, maxVersion)` because the cap is a hot-path
    * decision — a fetch keyed by name capped at v12, a produce held at v11 or
    * v12 by its transaction version — and rebuilding the selector per request would allocate on
-   * it. The map holds one entry per cap a caller uses, a handful per `Broker` instance. It is
-   * cleared wherever `lookupRequest` or `versionsGeneration` is assigned, so it can never outlive
-   * the version table it was derived from.
+   * it. The map holds one entry per cap a caller uses, a handful per `Broker` instance. An API's
+   * key selects its slot, so one entry has one table (`tableFor`); the map is cleared whenever a
+   * slot records a table or the pool is replaced, so it can never outlive the table it was derived
+   * from.
    *
    * @internal
    * @param {number} apiKey
@@ -807,7 +906,7 @@ module.exports = class Broker {
       return memoised
     }
 
-    const built = lookup(this.versions, { [apiKey]: maxVersion })(apiKey, definition)
+    const built = lookup(this.versionsFor(apiKey), { [apiKey]: maxVersion })(apiKey, definition)
     this[PRIVATE.CAPPED_LOOKUPS].set(key, built)
     return built
   }
@@ -918,30 +1017,35 @@ module.exports = class Broker {
    * @param {boolean} [options.retainTopicErrors=false] keeps every topic and partition error in
    *   data for the caller to judge, topics first (see the Metadata `checkPartitions`); only a
    *   top-level error throws
+   * @param {() => (() => void)|void} [options[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   immediately before the request is written to the socket
    * @returns {Promise<object>} decoded response; no cache installation
    * @throws {Error} original transport/auth/parse failure or guard refusal
    */
   async metadata(topics = [], options = {}) {
-    const {
-      guard,
-      lenient = false,
-      allowLeaderless = false,
-      retainTopicErrors = false,
-      includeTopicAuthorizedOperations = false,
-      includeClusterAuthorizedOperations = false,
-      allowAutoTopicCreation = this.allowAutoTopicCreation,
-    } = options
-    this.throwIfRefused(guard)
-    const cap =
-      includeClusterAuthorizedOperations &&
-      this.negotiatedVersion(apiKeys.Metadata, requests.Metadata, { [apiKeys.Metadata]: 10 }) !==
-        null
-        ? 10
-        : undefined
-    const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
-    const shuffledTopics = shuffle(topics)
-    return await this[PRIVATE.SEND_REQUEST](
-      metadata({
+    // Counted from the call to the settlement, on every exit, so telemetry waits for the answer.
+    const hold = this.metadataHold
+    hold?.enter()
+    try {
+      const {
+        guard,
+        lenient = false,
+        allowLeaderless = false,
+        retainTopicErrors = false,
+        includeTopicAuthorizedOperations = false,
+        includeClusterAuthorizedOperations = false,
+        allowAutoTopicCreation = this.allowAutoTopicCreation,
+      } = options
+      this.throwIfRefused(guard)
+      const cap =
+        includeClusterAuthorizedOperations &&
+        this.negotiatedVersion(apiKeys.Metadata, requests.Metadata, { [apiKeys.Metadata]: 10 }) !==
+          null
+          ? 10
+          : undefined
+      const metadata = this.lookupRequestWithMax(apiKeys.Metadata, requests.Metadata, cap)
+      const shuffledTopics = shuffle(topics)
+      const protocolRequest = metadata({
         topics: shuffledTopics,
         allowAutoTopicCreation,
         lenient,
@@ -949,9 +1053,12 @@ module.exports = class Broker {
         retainTopicErrors,
         includeTopicAuthorizedOperations,
         includeClusterAuthorizedOperations,
-      }),
-      guard
-    )
+      })
+      if (options[ON_WRITE]) protocolRequest.onWrite = options[ON_WRITE]
+      return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
+    } finally {
+      hold?.leave()
+    }
   }
 
   /**
@@ -1049,6 +1156,10 @@ module.exports = class Broker {
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check;
    *   the complete encoded frame length is supplied only at transmission
    * @param {*} [request[OWNER]] internal attempt or binding identity for pending revocation
+   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   synchronously, at the physical write, after the final guard
+   * @param {() => void} [request[ON_QUEUED]] internal (`./privateOptions`): called once,
+   *   synchronously, when the request takes its place in its connection's write order
    * @param {boolean} [request.perPartitionResults=false] resolve every partition's outcome, a
    *   failing one included, instead of throwing the first failing partition's error. With
    *   `acks: 0` the broker sends no response, so the call resolves `undefined` either way. An
@@ -1080,6 +1191,8 @@ module.exports = class Broker {
     perPartitionResults = false,
     guard,
     [OWNER]: owner,
+    [ON_WRITE]: onWrite,
+    [ON_QUEUED]: onQueued,
   }) {
     this.throwIfRefused(guard)
     // The ceiling is permanent, not scaffolding: `Broker` is a public type and
@@ -1107,7 +1220,9 @@ module.exports = class Broker {
           })
 
     if (ceiling === TRANSACTION_V2_PRODUCE_VERSION && version < TRANSACTION_V2_PRODUCE_VERSION) {
-      const { minVersion, maxVersion: offeredMax } = this.versions[apiKeys.Produce]
+      const { minVersion, maxVersion: offeredMax } = this.versionsFor(apiKeys.Produce)[
+        apiKeys.Produce
+      ]
       const offers = `Broker ${this.brokerAddress} offers Produce v${minVersion}-v${offeredMax}`
       throw new KafkaJSServerDoesNotSupportApiKey(
         offeredMax < TRANSACTION_V2_PRODUCE_VERSION
@@ -1143,6 +1258,8 @@ module.exports = class Broker {
       producerEpoch,
     })
     if (owner != null) protocolRequest.owner = owner
+    if (onWrite) protocolRequest.onWrite = onWrite
+    if (onQueued) protocolRequest.onQueued = onQueued
     // The request lives until its answer arrives; its records are not needed after the encoding.
     const { encode } = protocolRequest.request
     protocolRequest.request.encode = async () => {
@@ -1230,6 +1347,8 @@ module.exports = class Broker {
    *   partitions removed from the session; a `topicId` is the one recorded when they were added
    * @param {(frameLength?: number) => Error|null} [request.guard] private pre-write check of the
    *   consumer's fetch round; an error it returns rejects this one request before it is written
+   * @param {() => void} [request[ON_WRITE]] internal (`./privateOptions`): called once,
+   *   synchronously, at the physical write, after the final guard
    * @returns {Promise<object>} `{ responses: [{ topicName, partitions }] }` at every version. An
    *   id this request did not ask for (a broker bug) comes back as `topicName: null` with its
    *   `topicId` intact; deciding what to do about that belongs to the caller, which is why nothing
@@ -1260,6 +1379,7 @@ module.exports = class Broker {
     sessionEpoch = -1,
     forgottenTopics = [],
     guard,
+    [ON_WRITE]: onWrite,
   }) {
     this.throwIfRefused(guard)
     // Ids are what v13+ is keyed by, so a request without them cannot be sent above v12. A caller
@@ -1316,6 +1436,7 @@ module.exports = class Broker {
       maxDecompressedBatchBytes,
       expansionTurn,
     })
+    if (onWrite) built.onWrite = onWrite
 
     const response = await this[PRIVATE.SEND_REQUEST](built, guard)
 
@@ -1429,10 +1550,12 @@ module.exports = class Broker {
    *   bytes, and for each decoded part of the answer across its compressed batches.
    * @param {object} [options] Private send context, never serialized.
    * @param {(frameLength?: number) => Error|null} [options.guard] The caller's pre-write refusal.
+   * @param {() => void} [options.onWrite] Called once, synchronously, at the physical write, after
+   *   the final guard.
    * @returns {Promise<object>} The decoded response, with acquired ranges, hints and endpoints intact.
    * @throws {Error} The guard's refusal, an unsupported version, or an encoding or transport failure.
    */
-  async shareFetch(request, { guard } = {}) {
+  async shareFetch(request, { guard, onWrite } = {}) {
     this.throwIfRefused(guard)
     const { checkCrcs = true, maxDecompressedBatchBytes, ...fields } = request
     const build = this.lookupRequest(apiKeys.ShareFetch, requests.ShareFetch)
@@ -1440,6 +1563,7 @@ module.exports = class Broker {
     const response = built.response
     const decodeOptions = { checkCrcs, maxDecompressedBatchBytes }
     built.response = { ...response, decode: (bytes) => response.decode(bytes, decodeOptions) }
+    if (onWrite) built.onWrite = onWrite
     return await this[PRIVATE.SEND_REQUEST](built, guard)
   }
 
@@ -2147,7 +2271,7 @@ module.exports = class Broker {
       (requireStable && apiVersion < 7) ||
       (topics == null && groups === undefined && apiVersion < 2)
     ) {
-      const range = this.versions[apiKeys.OffsetFetch]
+      const range = this.versionsFor(apiKeys.OffsetFetch)[apiKeys.OffsetFetch]
       throw new KafkaJSServerDoesNotSupportApiKey(
         `OffsetFetch client v1-v10; broker supports v${range.minVersion}-v${range.maxVersion}; groups require v8-v9 and stable reads require v7+; all-topic reads require v2+`,
         { apiKey: apiKeys.OffsetFetch, apiName: 'OffsetFetch' }
@@ -2201,7 +2325,7 @@ module.exports = class Broker {
    * @throws {Error} transport, deadline or unsupported broker range
    */
   async offsetDelete({ groupId, topics }) {
-    const range = this.versions?.[apiKeys.OffsetDelete]
+    const range = this.versionsFor(apiKeys.OffsetDelete)?.[apiKeys.OffsetDelete]
     if (!range || range.minVersion > 0 || range.maxVersion < 0) {
       const offered = range ? `v${range.minVersion}-v${range.maxVersion}` : 'absent'
       throw new KafkaJSServerDoesNotSupportApiKey(
@@ -2451,7 +2575,7 @@ module.exports = class Broker {
   transactionRequest(apiKey, definition, required = 0, option) {
     const version = this.negotiatedVersion(apiKey, definition)
     if (version === null || version < required) {
-      const offered = this.versions?.[apiKey]
+      const offered = this.versionsFor(apiKey)?.[apiKey]
       const name = Object.keys(apiKeys).find((name) => apiKeys[name] === apiKey)
       throw new KafkaJSServerDoesNotSupportApiKey(
         `${name}${option ? ` option ${option}` : ''} needs v${required} or newer; client implements v${definition.versions[0]}-v${definition.versions.at(-1)}; broker offers ${offered ? `v${offered.minVersion ?? 0}-v${offered.maxVersion}` : 'no range'}`,
@@ -2495,7 +2619,7 @@ module.exports = class Broker {
   clusterRequest(apiKey, definition, required = 0, option = 'operation') {
     const version = this.negotiatedVersion(apiKey, definition)
     if (version === null || version < required) {
-      const offered = this.versions?.[apiKey]
+      const offered = this.versionsFor(apiKey)?.[apiKey]
       const apiName = Object.keys(apiKeys).find((n) => apiKeys[n] === apiKey)
       const implemented = definition.versions.map(Number)
       throw new KafkaJSServerDoesNotSupportApiKey(
@@ -3064,7 +3188,7 @@ module.exports = class Broker {
       maximum === undefined ? undefined : { [apiKey]: maximum }
     )
     if (v !== null && v >= minimum) return
-    const range = this.versions?.[apiKey]
+    const range = this.versionsFor(apiKey)?.[apiKey]
     const versions = definition.versions.map(Number)
     const apiName = Object.keys(apiKeys).find((name) => apiKeys[name] === apiKey)
     throw new KafkaJSServerDoesNotSupportApiKey(
@@ -3257,6 +3381,7 @@ module.exports = class Broker {
     connection.failIfNotConnected(attempt)
     const build = this.lookupRequest(apiKey, definition)
     const protocol = build(payload)
+    this.assertVersionSupportedAfterNegotiation(protocol)
     return connection.send({
       ...protocol,
       guard: captured,
@@ -3268,17 +3393,22 @@ module.exports = class Broker {
   }
 
   /**
-   * Refuses a pre-built request unwritten when renegotiation produced a version table that does
-   * not advertise the request's `{ apiKey, apiVersion }`.
+   * Refuses a pre-built request unwritten when the table its slot negotiated (or, before that
+   * slot negotiates, `versions`) does not advertise the request's `{ apiKey, apiVersion }`.
    * @private
    * @param {{ request: { apiKey: number, apiVersion?: number } }} protocolRequest
+   * @param {import("../../types").ApiVersions|null} [versions] the table to check against, when
+   *   the caller already holds it
    * @returns {void}
-   * @throws {KafkaJSError} retriable, so the caller can rebuild against the renegotiated table
+   * @throws {KafkaJSError} retriable, so the caller can rebuild against the negotiated table
    */
-  assertVersionSupportedAfterNegotiation(protocolRequest) {
+  assertVersionSupportedAfterNegotiation(
+    protocolRequest,
+    versions = this.versionsFor(protocolRequest.request.apiKey)
+  ) {
     const { apiKey, apiVersion } = protocolRequest.request
-    if (typeof apiVersion !== 'number' || !this.versions) return
-    const range = this.versions[apiKey]
+    if (typeof apiVersion !== 'number' || !versions) return
+    const range = versions[apiKey]
     const minVersion = range?.minVersion == null ? 0 : range.minVersion
     if (
       !range ||
@@ -3287,7 +3417,7 @@ module.exports = class Broker {
       apiVersion > range.maxVersion
     ) {
       throw new KafkaJSError(
-        `Renegotiated API versions for ${this.connectionPool.brokerAddress} no longer support API key ${apiKey} v${apiVersion}`,
+        `The negotiated API versions for ${this.connectionPool.brokerAddress} do not support API key ${apiKey} v${apiVersion}`,
         { retriable: true }
       )
     }
@@ -3296,26 +3426,34 @@ module.exports = class Broker {
   /**
    * Dispatches one built request over the pool.
    *
-   * The connection is obtained **before** dispatching so a socket the pool has just
-   * re-established is visible here: if its generation no longer matches the table this broker
-   * negotiated, `connect()` runs first. The check is skipped for `ApiVersions`, which *is* the
-   * negotiation request and would otherwise re-enter `connect()`'s non-reentrant lock.
+   * The request's slot must be ready first: when its socket is down, or was re-established since
+   * that slot negotiated, that slot alone is set up (dial, ApiVersions on that socket, SASL) before
+   * anything is written: by `connect({ apiKey })`, or by the coordinator's `ensureReady` for a
+   * request scoped to a coordinator transport. The other slot is never opened for it.
    *
-   * The selected connection is acquired again if negotiation let it close. Only then is the
-   * generation captured and the request handed to the pool's established-send path, which has no
-   * await or reconnect before Connection#send. ApiVersions uses the same acquisition and snapshot
-   * without re-entering the negotiation lock. A late reconnect leaves the negotiated table stale
-   * so the next request negotiates again; this already-built request keeps its chosen version.
+   * The connection is then acquired without dialling. A socket that closed or was re-dialled
+   * between its setup and its acquisition is set up once more; if it is still not up and
+   * negotiated after that second setup, the request is refused unwritten with a retriable
+   * `KafkaJSConnectionClosedError` (the pool's other socket is left alone). So a request is never
+   * written on a socket that did not negotiate.
+   *
+   * A request is built before it gets here, from its slot's table or, for a slot not negotiated on
+   * this pool yet, from `versions`. Right before it is written, its version is checked against the
+   * table of the socket it goes out on, whatever that table was built from: a version the socket
+   * does not advertise is refused unwritten and retriable, so the caller's retrier builds it again
+   * from the socket's own table. A version the socket does advertise is written as built.
+   *
+   * Only then is the generation captured and the request handed to the pool's established-send
+   * path, which has no await or reconnect before Connection#send. `ApiVersions` *is* the
+   * negotiation request, so it skips the slot setup (it would re-enter `connect()`'s non-reentrant
+   * lock) and is acquired with a plain dial. Per request on a ready slot this costs one slot
+   * lookup, two generation comparisons and two integer range comparisons, with no allocation.
    *
    * The request is bound to the pool it started on: every acquisition and the send go through that
    * one pool, and after each await the pool is checked to still be the broker's. If it was
    * replaced meanwhile, the request is refused before any write with a retriable
    * `KafkaJSConnectionClosedError`, so a connection of the old pool is never sent through the
    * new one, and its failure is attributed to the old pool.
-   *
-   * It never re-versions a request that has already been built: the caller chose its version
-   * before the socket was re-established, and the honest outcome for the rare case where that
-   * version is no longer supported is the broker's own `UNSUPPORTED_VERSION`, exactly as before.
    *
    * A failure notes on the error which broker sent the request and the pool generation it went out
    * on (`attachFailureSource`), so the code that drops a failed broker from a table can tell a
@@ -3357,44 +3495,52 @@ module.exports = class Broker {
     }
     const pool = this.connectionPool
     let generation = pool.generation
+    let unready = null
     try {
+      const { apiKey } = protocolRequest.request
       let connection
-      if (scopedAuthority?.ensureReady && protocolRequest.request.apiKey !== apiKeys.ApiVersions) {
-        const index = pool.connectionIndexFor(protocolRequest.request.apiKey)
-        connection = pool.pool[index]
-        if (!connection.isConnected() || this.versionsGeneration !== pool.generation) {
-          this.throwIfRefused(guard)
-          await scopedAuthority.ensureReady()
-          this.throwIfReplaced(pool)
-          currentDeadline()?.check()
-          this.assertVersionSupportedAfterNegotiation(protocolRequest)
-          connection = pool.pool[index]
-        }
-        pool.throwIfRetired()
-        pool.throwIfAuthenticationBlackedOut(connection)
-      } else {
+      if (apiKey === apiKeys.ApiVersions) {
         connection = await (guard
           ? pool.getConnectionByRequest(protocolRequest, { guard })
           : pool.getConnectionByRequest(protocolRequest))
         this.throwIfReplaced(pool)
         currentDeadline()?.check()
-
-        if (
-          protocolRequest.request.apiKey !== apiKeys.ApiVersions &&
-          this.versionsGeneration !== pool.generation
-        ) {
-          await (setupGuard ? this.connect({ guard: setupGuard }) : this.connect())
-          this.throwIfReplaced(pool)
-          currentDeadline()?.check()
+      } else {
+        const index = pool.connectionIndexFor(apiKey)
+        const ensureReady = scopedAuthority?.ensureReady
+        // A second pass only when the socket closed or was re-dialled between setup and acquisition.
+        for (let pass = 0; ; pass += 1) {
+          if (pass === 2) {
+            throw (unready = new KafkaJSConnectionClosedError(
+              'The connection closed again after it was set up for the request',
+              { host: pool.host, port: pool.port }
+            ))
+          }
+          if (!pool.pool[index].isConnected() || !this.slotNegotiated(pool, index)) {
+            if (ensureReady) {
+              this.throwIfRefused(guard)
+              await ensureReady()
+            } else {
+              await this.connect(setupGuard ? { apiKey, guard: setupGuard } : { apiKey })
+            }
+            this.throwIfReplaced(pool)
+            currentDeadline()?.check()
+          }
+          if (ensureReady) {
+            connection = pool.pool[index]
+            pool.throwIfRetired()
+            pool.throwIfAuthenticationBlackedOut(connection)
+          } else {
+            connection = await pool.getConnectionByRequest(protocolRequest, NO_DIAL)
+            this.throwIfReplaced(pool)
+            currentDeadline()?.check()
+          }
+          if (connection.isConnected() && this.slotNegotiated(pool, index)) break
         }
-
-        if (!connection.isConnected()) {
-          await (guard
-            ? pool.getConnectionByRequest(protocolRequest, { guard })
-            : pool.getConnectionByRequest(protocolRequest))
-          this.throwIfReplaced(pool)
-          currentDeadline()?.check()
-        }
+        this.assertVersionSupportedAfterNegotiation(
+          protocolRequest,
+          this.slotTables[index].versions
+        )
       }
 
       this.throwIfRefused(guard)
@@ -3419,7 +3565,7 @@ module.exports = class Broker {
     } catch (e) {
       currentDeadline()?.check()
       attachFailureSource(e, { broker: this, generation })
-      if (protocolRequest.request.apiKey !== apiKeys.ShareGroupHeartbeat)
+      if (protocolRequest.request.apiKey !== apiKeys.ShareGroupHeartbeat && e !== unready)
         this.retireSibling(e, generation, pool)
 
       throw latch ? latch.failed(e) : e

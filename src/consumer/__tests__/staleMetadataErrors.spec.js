@@ -17,6 +17,7 @@ const buildGroup = () => {
     refreshMetadataIfNecessary: async () => {},
     committedOffsets: () => ({}),
     findTopicPartitionMetadata: () => [],
+    onPartitionRouted: () => () => {},
   }
 
   const consumerGroup = new ConsumerGroup({

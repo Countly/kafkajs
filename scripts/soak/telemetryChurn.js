@@ -28,7 +28,9 @@ const {
   TelemetryWireObserver,
   OBSERVER_LIMITS,
   checkedResource,
+  judgeListedTelemetry,
   readExports,
+  readMetadata,
 } = require('../../testHelpers/telemetryFixtures')
 const { pollUntil } = require('../../src/producer/__tests__/fixtures/bounded')
 const { setShareGroupConfigs, resetShareGroupConfigs } = require('../../testHelpers/shareFixtures')
@@ -90,6 +92,8 @@ const KILL_JOIN_MS = 5000
  */
 const RESULT_RESERVE_MS = 50000
 const STAGE_MS = Object.freeze({ lifecycle: 12000, retire: 8000, confirm: 10000 })
+/** Kept back from a stage budget for the command and its reply to cross the process boundary. */
+const STAGE_RESERVE_MS = 500
 const DECODER_SLOTS = 4
 const DECODE_BUDGET_MS = 6000
 const MESSAGE_BYTES = 8 * 1024 * 1024
@@ -102,12 +106,15 @@ const INITIAL_SELECTION = SUBSCRIPTIONS[2]
 const CUSTOM_PREFIX = SUBSCRIPTIONS[0]
 const PUSH_INTERVAL_MS = 1000
 const TICK_PROOF_MS = 5000
+const LISTED_MS = 4000
 const MIB = 1048576
 const ROOT = path.resolve(__dirname, '../..')
 /** Native compression rows one worker journals: one per Push of a 360 s run at 1 s, with room. */
 const NATIVE_ROWS = 1024
 /** Engine code readings one worker journals: every settled reading of a run, with room. */
 const ENGINE_ROWS = 64
+/** Reserved bytes per engine code row: a phase name and four sizes, with room. */
+const ENGINE_ROW_BYTES = 80
 /** Five-minute telemetry worker flags, also reused by live-flags journal controls. */
 const WORKER_FLAGS = Object.freeze([
   '--expose-gc',
@@ -169,7 +176,7 @@ const journalLimits = (
  * The exact bytes a worker of `kind` allocates and fills before its disabled control, derived only
  * from the journal limits: ordinary work (two 16-byte id ledgers, 32-byte handler rows with their
  * completeness bitmap, 256-byte receipts, 16-byte producer slots), the native journal (2,048-byte
- * rows) with its pending windows (256 bytes), the memory samples, the engine code journal (64-byte
+ * rows) with its pending windows (256 bytes), the memory samples, the engine code journal (80-byte
  * rows), the long-window heap space journal when the limits name one and, for the share consumer,
  * both share archives with their label slots. `nativeRows`, `engineRows` and `heapSpaceRows` of the
  * limits replace the defaults of the existing lane. The sizes mirror
@@ -186,7 +193,7 @@ const declaredJournalBytes = (kind, limits) => {
     2 * storage.receipts * 256 +
     storage.batches * 16
   const native = (limits?.nativeRows ?? NATIVE_ROWS) * (2048 + 256)
-  const engine = (limits?.engineRows ?? ENGINE_ROWS) * 64
+  const engine = (limits?.engineRows ?? ENGINE_ROWS) * ENGINE_ROW_BYTES
   const heapSpaces = (limits?.heapSpaceRows ?? 0) * LONG_WINDOW.heapSpaceRowBytes
   const share =
     kind === 'shareConsumer'
@@ -221,6 +228,7 @@ const MESSAGE_TYPES = Object.freeze({
     'confirm-fenced',
     'decode',
     'result',
+    'stage-failed',
     'failure',
     'receipt',
     'unhandled',
@@ -318,6 +326,32 @@ const within = async (work, ms, label) => {
 }
 
 /**
+ * Names an error together with the errors inside it, so a failure record shows the first real
+ * cause of an `AggregateError` and not only its headline. Failure paths only.
+ * @param {*} error the thrown value
+ * @returns {string} the error's message, which is all a plain error gives, then `Name: message` of
+ *   each nested `errors` entry and `cause` in order, joined by `; `; nesting is cut at depth 4,
+ *   nested entries at 16 and each nested message at 1024 characters
+ */
+const describeError = (error) => {
+  const parts = [String(error?.message ?? error)]
+  const visit = (value, depth) => {
+    if (depth > 4) return
+    const inner = [...(Array.isArray(value?.errors) ? value.errors : [])]
+    if (value?.cause != null) inner.push(value.cause)
+    for (const entry of inner) {
+      if (parts.length >= 16) return
+      parts.push(
+        `${entry?.name ?? typeof entry}: ${String(entry?.message ?? entry).slice(0, 1024)}`
+      )
+      visit(entry, depth + 1)
+    }
+  }
+  visit(error, 1)
+  return parts.join('; ')
+}
+
+/**
  * Reads the kernel's lifetime peak resident size of this executable image.
  * @returns {number|null} bytes, or null where the source does not exist or cannot be parsed
  */
@@ -369,15 +403,20 @@ const settledReading = async (phase, { gc, pause, now, collections = () => 0, en
 }
 
 /**
- * The V8 code and bytecode bytes beside every reading of one worker, kept as fixed scalar rows. It
- * is shadow evidence of the code-accounting question and never enters a verdict. Its storage is
- * reserved before the first control reading and held to the end; an overflow throws and nothing is
+ * The V8 code, bytecode and external script source bytes beside every reading of one worker, kept
+ * as fixed scalar rows. It is shadow evidence and never enters the resource verdict; the long
+ * window reads its bytecode and script source for its source guard. Its storage is reserved
+ * before the first control reading and held to the end; an overflow throws and nothing is
  * truncated or overwritten.
  */
 class EngineCodeJournal {
   /** @param {{capacity?:number}} [options] the most readings one worker takes */
   constructor({ capacity = ENGINE_ROWS } = {}) {
-    this.rows = new FixedJournal({ name: 'engine code', capacity, bytes: capacity * 64 })
+    this.rows = new FixedJournal({
+      name: 'engine code',
+      capacity,
+      bytes: capacity * ENGINE_ROW_BYTES,
+    })
   }
 
   /**
@@ -388,7 +427,13 @@ class EngineCodeJournal {
    */
   record({ phase, at }) {
     const code = v8.getHeapCodeStatistics()
-    this.rows.push([phase, at, code.code_and_metadata_size, code.bytecode_and_metadata_size])
+    this.rows.push([
+      phase,
+      at,
+      code.code_and_metadata_size,
+      code.bytecode_and_metadata_size,
+      code.external_script_source_size,
+    ])
   }
 
   /** @returns {object} fixed storage and append cursor, never the rows */
@@ -396,24 +441,27 @@ class EngineCodeJournal {
     return this.rows.journalState()
   }
 
-  /** @returns {Array<{phase:string, at:number, code:number, bytecode:number}>} rows, after the run */
+  /**
+   * @returns {Array<{phase:string, at:number, code:number, bytecode:number, scripts:number}>} rows,
+   *   after the run
+   */
   values() {
-    return this.rows.values().map(([phase, at, code, bytecode]) => ({ phase, at, code, bytecode }))
+    return this.rows
+      .values()
+      .map(([phase, at, code, bytecode, scripts]) => ({ phase, at, code, bytecode, scripts }))
   }
 
   /**
-   * Reports the raw, code and data series of a run beside its acceptance verdict, never into it.
-   * Code is `code_and_metadata_size + bytecode_and_metadata_size`; data is raw minus code, in bytes.
+   * Reports the raw and code series of a run beside its acceptance verdict, never into it. Code is
+   * `code_and_metadata_size + bytecode_and_metadata_size`. Data is not derived here: it needs the
+   * heap spaces, which only the long window records (`ShadowReport`).
    * @param {Array<{minutes:number, raw:number, code:number}>} points the settled readings in order
    * @returns {object} per series the least-squares slope per minute and the first-to-last change,
    *   or `complete: false` when fewer than two readings or two distinct times exist; it never throws
    */
   static shadow(points) {
     const report = { scope: 'shadow', acceptance: false, readings: points.length }
-    if (
-      points.length < 2 ||
-      points.some((p) => ![p.minutes, p.raw, p.code, p.raw - p.code].every(Number.isFinite))
-    )
+    if (points.length < 2 || points.some((p) => ![p.minutes, p.raw, p.code].every(Number.isFinite)))
       return { ...report, complete: false }
     const series = (pick) => {
       const values = points.map((p) => [p.minutes, pick(p)])
@@ -428,7 +476,6 @@ class EngineCodeJournal {
         complete: true,
         raw: series((p) => p.raw),
         code: series((p) => p.code),
-        data: series((p) => p.raw - p.code),
       }
     } catch (error) {
       return { ...report, complete: false, error: error.message }
@@ -440,27 +487,28 @@ class EngineCodeJournal {
    * Reading indices name the full journal; sample indices name the original verdict input array.
    * Both clocks must match exactly: absolute memory `at` and phase-relative `completedAtMs`.
    * @param {object[]} samples original `{completedAtMs, snapshot.memory}` samples in order
-   * @param {object} engine version 1 archive with `readingCount`, `readings` and `samples` references
-   * @returns {object[]} joined sample identity, both clocks, raw retained bytes, code and bytecode
+   * @param {object} engine version 2 archive with `readingCount`, `readings` and `samples` references
+   * @returns {object[]} joined sample identity, both clocks, raw retained bytes, code, bytecode and
+   *   external script source
    * @throws {Error} for missing, duplicate, reordered, mismatched or non-finite facts
    */
   static join(samples, engine) {
     if (
-      engine?.version !== 1 ||
+      engine?.version !== 2 ||
       !Array.isArray(samples) ||
       !Array.isArray(engine.readings) ||
       !Array.isArray(engine.samples) ||
       engine.readings.length !== engine.readingCount ||
       engine.samples.length !== samples.length
     )
-      throw new Error('Engine journal join needs complete version 1 arrays')
+      throw new Error('Engine journal join needs complete version 2 arrays')
     let previousAt = -Infinity
     for (const [index, row] of engine.readings.entries()) {
       if (
         row?.readingIndex !== index ||
         typeof row.phase !== 'string' ||
         row.phase.length === 0 ||
-        ![row.at, row.code, row.bytecode].every(Number.isFinite) ||
+        ![row.at, row.code, row.bytecode, row.scripts].every(Number.isFinite) ||
         row.at <= previousAt
       )
         throw new Error(`Engine journal has an invalid or reordered reading ${index}`)
@@ -496,6 +544,7 @@ class EngineCodeJournal {
         raw: memory.retainedBytes,
         code: reading.code,
         bytecode: reading.bytecode,
+        scripts: reading.scripts,
       }
     })
   }
@@ -512,7 +561,7 @@ class EngineCodeJournal {
     const readings = this.values().map((row, readingIndex) => ({ readingIndex, ...row }))
     const byTime = new Map(readings.map((row) => [row.at, row.readingIndex]))
     const engine = {
-      version: 1,
+      version: 2,
       readingCount: this.journalState().length,
       readings,
       samples: samples.map((sample, sampleIndex) => ({
@@ -954,38 +1003,88 @@ class TelemetryProofs {
   }
 
   /**
+   * Judges the subscription a Push was sent under. The client keeps its instance ID and
+   * subscription when telemetry moves to another socket (KIP-714), so the Get in force is found by
+   * time, on any socket of the segment, not on the Push's own socket. A terminating Push carries
+   * the subscription `close()` captured, so it is judged at its close's start: a Get answered
+   * between then and the final's write was abandoned by the close.
    * @param {object[]} records one segment's transcript records
    * @param {object} push a Push of those records
-   * @returns {object|undefined} the last successful Get on the Push's own socket before it was written
+   * @param {{at:number}} [closure] the segment's public close, required for a terminating Push
+   * @returns {{get: object}|{violation: string}} the Get in force when the Push was written (when
+   *   its close began, for a final), when it returned the Push's UUID and the same integer
+   *   subscription ID, else which condition failed
    */
-  static governing(records, push) {
-    return records
-      .filter(
-        (r) =>
-          r.type === 'request' &&
-          r.apiKey === 71 &&
-          r.socketId === push.socketId &&
-          r.response?.errorCode === 0 &&
-          r.response.responseAt <= push.writeAt
-      )
-      .at(-1)
+  static subscriptionOf(records, push, closure) {
+    if (push.terminating && !Number.isFinite(closure?.at))
+      return { violation: 'a terminating Push is judged without its close' }
+    const get = TelemetryProofs.inForce(records, push.terminating ? closure.at : push.writeAt)
+    if (!get) return { violation: 'no subscription in force' }
+    if (get.response.uuid !== push.uuid)
+      return { violation: 'the subscription in force belongs to another instance ID' }
+    if (!Number.isInteger(push.subscriptionId) || !Number.isInteger(get.response.subscriptionId))
+      return { violation: 'the Push or the Get in force has no integer subscription ID' }
+    if (get.response.subscriptionId !== push.subscriptionId)
+      return { violation: 'the Push carries another subscription ID than the one in force' }
+    return { get }
   }
 
   /**
+   * @param {object[]} records one segment's transcript records
+   * @param {object} push a Push of those records
+   * @returns {object|undefined} the Get whose subscription the Push was sent under (see
+   *   `subscriptionOf`), whatever socket either is on
+   */
+  static governing(records, push) {
+    return TelemetryProofs.subscriptionOf(records, push).get
+  }
+
+  /**
+   * The Get in force is chosen by answer time, not write order: across sockets the last written
+   * Get need not be the last answered one.
    * @param {object[]} records one segment's transcript records @param {number} at monotonic time
-   * @returns {object|undefined} the Get whose selection is in force then: the last successful Get
-   *   answered at or before that time
+   * @returns {object|undefined} the successful Get with the latest answer at or before that time;
+   *   on equal answer times the later record
    */
   static inForce(records, at) {
-    return records
-      .filter(
-        (r) =>
-          r.type === 'request' &&
-          r.apiKey === 71 &&
-          r.response?.errorCode === 0 &&
-          r.response.responseAt <= at
-      )
-      .at(-1)
+    let best
+    for (const r of records) {
+      if (r.type !== 'request' || r.apiKey !== 71 || r.response?.errorCode !== 0) continue
+      const answered = r.response.responseAt
+      if (!(answered <= at)) continue
+      const latest = best?.response.responseAt
+      if (!best || answered > latest || (answered === latest && r.index > best.index)) best = r
+    }
+    return best
+  }
+
+  /**
+   * The client holds one telemetry request at a time, so a Get or Push written while another is
+   * unanswered is a defect, and `inForce` relies on its absence. A cancelled request is settled at
+   * its cancellation's start, when the exchange was abandoned. A terminating Push is exempt: close
+   * abandons the running request and may write the final beside it.
+   * @param {{records:object[], cancellations?:object[]}} transcript one segment's transcript
+   * @returns {string|null} names the first request written while another was unanswered, else null
+   */
+  static overlap({ records, cancellations = [] }) {
+    const abandonedAt = new Map(cancellations.map((c) => [c.requestKey, c.at]))
+    const requests = records
+      .filter((r) => r.type === 'request' && (r.apiKey === 71 || r.apiKey === 72))
+      .sort((a, b) => a.writeAt - b.writeAt || a.index - b.index)
+    let holder = null
+    let until = -Infinity
+    for (const r of requests) {
+      if (r.writeAt < until && !r.terminating)
+        return `${r.requestKey} was written while ${holder.requestKey} was unanswered`
+      const settled = r.response
+        ? r.response.responseAt
+        : Math.max(r.writeAt, abandonedAt.get(r.requestKey) ?? Infinity)
+      if (settled > until) {
+        holder = r
+        until = settled
+      }
+    }
+    return null
   }
 
   /**
@@ -1002,21 +1101,44 @@ class TelemetryProofs {
   }
 
   /**
-   * The first accepted nonempty nonterminating Push on the socket of a replacement Get, written
-   * strictly after that Get's response, later in request order, under a successful subscription of
-   * the same client.
+   * The first accepted nonempty nonterminating Push after a replacement Get: written strictly after
+   * that Get's response, later in request order, by the same client and under the subscription in
+   * force (`governing`). The Push may be on another socket than the Get: telemetry keeps its
+   * subscription when it moves to a listed broker after the first Metadata answer.
    * @param {object[]} records one segment's transcript records
    * @param {object} get the replacement Get @returns {object|undefined} the proving Push
    */
   static provingPush(records, get) {
     return TelemetryProofs.accepted(records).find(
       (push) =>
-        push.socketId === get.socketId &&
         push.index > get.index &&
         push.writeAt > get.response.responseAt &&
         push.uuid === get.response.uuid &&
-        TelemetryProofs.governing(records, push)?.response.uuid === push.uuid
+        TelemetryProofs.governing(records, push) !== undefined
     )
+  }
+
+  /**
+   * The replacement Get an owed current-Push proof hangs on: the recovery Get of a retirement in
+   * this segment, else the segment's first successful Get (a reopen's replacement Get).
+   * @param {object[]} records one segment's transcript records @param {string} uuid assigned UUID
+   * @param {{segment:string, get:string}|null} retirement the retirement owed with the proof
+   * @param {string} segment the proof's segment ID
+   * @returns {object|undefined} that Get
+   */
+  static owedGet(records, uuid, retirement, segment) {
+    const gets = TelemetryProofs.gets(records, uuid)
+    if (retirement?.segment !== segment) return gets[0]
+    return gets.find((g) => g.requestKey === retirement.get)
+  }
+
+  /**
+   * The retirement an owed proof hangs on, one rule for the worker and the verifier.
+   * @param {{tick:number}[]} retirements retirement claims @param {number} tick the proving tick
+   * @returns {object|null} that tick's retirement, if any
+   */
+  static retirementOf(retirements, tick) {
+    return retirements.find((r) => r.tick === tick) ?? null
   }
 
   /**
@@ -1036,12 +1158,13 @@ class TelemetryProofs {
 
   /**
    * The declared proof selection: a pure function of one segment's transcript. It names the first
-   * accepted nonempty Push of every telemetry socket that had a successful Get, the first accepted
-   * Push governed by each successful custom-prefix Get, and the segment's accepted nonempty final,
-   * the terminal segment's included. Every other accepted Push keeps its bytes, response, node,
-   * subscription and sink join but is not fully decoded.
+   * accepted nonempty Push of every telemetry socket, the socket telemetry moved to included, the
+   * first accepted Push governed by each successful custom-prefix Get, and the segment's accepted
+   * nonempty final, the terminal segment's included. Every other accepted Push keeps its bytes,
+   * response, node, subscription and sink join but is not fully decoded.
    * @param {object[]} records one segment's transcript records
    * @returns {string[]} the request keys to decode, sorted
+   * @throws {Error} for an accepted Push without a matching subscription in force
    */
   static selection(records) {
     const keys = new Set()
@@ -1049,15 +1172,14 @@ class TelemetryProofs {
     const seenSockets = new Set()
     const seenCustom = new Set()
     for (const push of pushes) {
-      const get = TelemetryProofs.governing(records, push)
-      if (!get) continue
+      const { get, violation } = TelemetryProofs.subscriptionOf(records, push)
+      if (!get) throw new Error(`The accepted Push ${push.requestKey}: ${violation}`)
       if (!seenSockets.has(push.socketId)) {
         seenSockets.add(push.socketId)
         keys.add(push.requestKey)
       }
       if (
         get.response.requestedMetrics.some((p) => p.startsWith(CUSTOM_PREFIX)) &&
-        push.subscriptionId === get.response.subscriptionId &&
         !seenCustom.has(get.requestKey)
       ) {
         seenCustom.add(get.requestKey)
@@ -1990,12 +2112,14 @@ class OrdinaryWork {
 
   /**
    * Stops admission, joins the loop and, for a consuming kind, waits until the whole corpus was
-   * handled before confirming the last commit.
-   * @param {number} ms how long the consumer may take to finish the corpus
+   * handled before confirming the last commit. A successful run lets the producer offer the whole
+   * corpus first; a failed run stops the producer's loop at once instead of waiting out its slots.
+   * @param {{failed?: boolean}} [options] whether the run already failed
    * @returns {Promise<void>} @throws {Error} the first ordinary failure, or an incomplete corpus
    */
-  async stop(ms = 40000) {
-    if (this.loop && this.kind === 'producer') await this.loop
+  async stop({ failed = false } = {}) {
+    const ms = failed ? 1 : 40000
+    if (this.loop && this.kind === 'producer' && !failed) await this.loop
     this.running = false
     if (this.loop) await this.loop
     if (this.failures.length) throw this.failures[0]
@@ -2633,14 +2757,14 @@ class TelemetryProcesses {
       (!Array.isArray(message.execArgv) ||
         !LONG_WINDOW.v8Flags.every((flag) => message.execArgv.includes(flag)))
     )
-      return bad('missing long-window worker flag --no-flush-bytecode')
+      return bad(`missing long-window worker flags ${LONG_WINDOW.v8Flags.join(' ')}`)
     if (message.type === 'receipt') worker.receiptAt = this.now()
     if (message.type === 'decode') {
       if (!worker.error) this.onDecode(kind, message)
       return
     }
     worker.messages.push({ ...message, parentAt: this.now() })
-    if (message.type === 'failure')
+    if (message.type === 'failure' || message.type === 'stage-failed')
       this.fail(worker, new Error(`Telemetry worker ${kind} failed: ${message.message}`))
     if (message.type === 'unhandled')
       this.fail(worker, new Error(`Telemetry worker ${kind} had an unhandled rejection`))
@@ -2708,7 +2832,7 @@ class TelemetryProcesses {
       stdoutTail: worker.stdout,
       lastMessage: worker.lastMessage,
       messages: Object.fromEntries(worker.counts),
-      error: worker.error && { name: worker.error.name, message: worker.error.message },
+      error: worker.error && { name: worker.error.name, message: describeError(worker.error) },
       disconnectedAt: worker.disconnectedAt,
       exitedAt: worker.exitedAt,
       unhandled: worker.messages.filter((m) => m.type === 'unhandled').length,
@@ -2914,14 +3038,16 @@ class TelemetryWorker {
   /**
    * Polls a lookup until it returns a truthy value.
    * @param {string} label what is awaited @param {number} ms bound @param {function():*} lookup
+   * @param {function():string} [why] which condition still fails, appended to the timeout message
    * @returns {Promise<*>} the truthy result @throws {Error} when the bound passes first
    */
-  async find(label, ms, lookup) {
+  async find(label, ms, lookup, why) {
     const deadline = this.clock.now() + ms
     for (;;) {
       const found = lookup()
       if (found) return found
-      if (this.clock.now() > deadline) throw new Error(`${this.kind}: no ${label} within ${ms} ms`)
+      if (this.clock.now() > deadline)
+        throw new Error(`${this.kind}: no ${label} within ${ms} ms${why ? `: ${why()}` : ''}`)
       await this.sleep(50)
     }
   }
@@ -3100,29 +3226,69 @@ class TelemetryWorker {
   }
 
   /**
+   * Waits until telemetry runs on the socket it keeps after this lifecycle read Metadata, so a
+   * fault never lands on a bootstrap-address socket telemetry is about to leave. A lifecycle that
+   * has read no Metadata first sends one core request: `connect()` reads none and a closed
+   * lifecycle drops the metadata cache, so the first core request of a reopened producer or admin
+   * reads it. A failed wait names the condition that still failed.
+   * @param {object} segment the selected segment
+   * @param {function():number} left milliseconds left in the caller's stage budget
+   * @returns {Promise<object>} the one open telemetry socket record
+   * @throws {Error} a failed or late core request, or no established stream within `LISTED_MS` or
+   *   the stage budget
+   */
+  async establish(segment, left) {
+    if (!readMetadata(segment.observer.readTranscript()))
+      await within(
+        () => this.target(() => this.ordinary.core(this.coreN++)),
+        left(),
+        `The ${this.kind} core request before the telemetry wait`
+      )
+    const judge = () =>
+      judgeListedTelemetry(
+        segment.observer.readTranscript(),
+        this.tap.telemetry().filter((r) => r.segment === segment.id),
+        this.uuid
+      )
+    return this.find(
+      'telemetry stream on a listed broker',
+      Math.min(LISTED_MS, left()),
+      () => judge().socket,
+      () => judge().waiting
+    )
+  }
+
+  /**
    * Faults the one captured telemetry socket while ordinary work continues, and proves the
-   * replacement Get on a new socket of the same lifecycle.
+   * replacement Get on a new socket of the same lifecycle. The fault is armed only on an
+   * established listed stream (`establish`). Every inner wait shares the stage budget
+   * `STAGE_MS.retire`, so a slow run fails with the inner error that names its step before the
+   * parent gives up on the stage.
    * @param {{tick:number}} command the stage command
    * @returns {Promise<object>} the facts of the stage
-   * @throws {Error} without an open telemetry socket, a failed core operation or no replacement Get
+   * @throws {Error} without an established telemetry socket, a failed core operation or no
+   *   replacement Get
    */
   async retire(command) {
+    const deadline = this.clock.now() + STAGE_MS.retire - STAGE_RESERVE_MS
+    const left = () => Math.max(0, deadline - this.clock.now())
     const segment = this.segments.current()
+    await this.establish(segment, left)
     const after = segment.observer.checkpoint()
     const fault = this.tap.retire()
     const working = this.target(() => this.ordinary.core(this.coreN++)).then(
       () => ({ status: 'fulfilled' }),
       (reason) => ({ status: 'rejected', reason })
     )
-    const faultedAt = await within(fault.hit, 8000, `The ${this.kind} telemetry fault`)
-    const coreResult = await working
+    const faultedAt = await within(fault.hit, left(), `The ${this.kind} telemetry fault`)
+    const coreResult = await within(working, left(), `The ${this.kind} core request`)
     if (coreResult.status === 'rejected') throw coreResult.reason
-    const core = await this.find('core request beside the fault', 8000, () =>
+    const core = await this.find('core request beside the fault', left(), () =>
       segment.observer
         .normalRequests({ after })
         .find((r) => r.writeAt >= fault.declaredAt && r.response?.responseAt !== undefined)
     )
-    const get = await this.find('replacement Get after the retirement', 12000, () =>
+    const get = await this.find('replacement Get after the retirement', left(), () =>
       TelemetryProofs.gets(segment.observer.readTranscript({ after }), this.uuid).find(
         (r) => r.socketId !== fault.ordinal
       )
@@ -3265,21 +3431,22 @@ class TelemetryWorker {
   }
 
   /**
-   * Proves every pending lifecycle or retirement obligation on the current socket.
+   * Proves every pending lifecycle or retirement obligation by subscription: the first Push under
+   * the subscription in force after the replacement Get of the latest obligation (`owedGet`), on
+   * whatever socket telemetry keeps, the one it moves to after Metadata included.
    * @param {number} tick schedule row @returns {Promise<object|null>} current Push proof, if owed
-   * @throws {Error} when the current socket has no successful Get or normal Push
+   * @throws {Error} when the segment has no replacement Get or no proving Push in time
    */
   async proveOwed(tick) {
     const segment = this.segments.current()
     if (!this.owed.size) return null
-    const open = this.tap.telemetry()
-    if (open.length !== 1 || open[0].segment !== segment.id)
-      throw new Error(`${this.kind}: expected one open telemetry socket for the owed proof`)
-    const records = () => segment.observer.readTranscript({ after: 0 })
-    const current = TelemetryProofs.gets(records(), this.uuid)
-      .filter((g) => g.socketId === open[0].ordinal)
-      .at(0)
-    if (!current) throw new Error(`${this.kind}: the current socket has no replacement Get`)
+    const current = TelemetryProofs.owedGet(
+      segment.observer.readTranscript({ after: 0 }),
+      this.uuid,
+      this.owed.has('retire') ? TelemetryProofs.retirementOf(this.claims.retirements, tick) : null,
+      segment.id
+    )
+    if (!current) throw new Error(`${this.kind}: the segment has no replacement Get`)
     const push = await this.find('owed current Push', TICK_PROOF_MS, () =>
       TelemetryProofs.provingPush(
         segment.observer.readTranscript({ after: current.index - 1 }),
@@ -3287,7 +3454,6 @@ class TelemetryWorker {
       )
     )
     const proof = {
-      socketId: open[0].ordinal,
       get: current.requestKey,
       push: push.requestKey,
       owedBy: [...this.owed],
@@ -3344,7 +3510,8 @@ class TelemetryWorker {
   /**
    * Runs the warm-up and measurement under the supervising Soak, then the cleanup. The sampler is
    * stopped and joined at the measurement boundary, before any cleanup await; after a failure no
-   * later stage runs, and every owned release is still attempted.
+   * later stage runs, the failure is sent to the parent as `stage-failed` before cleanup, and
+   * every owned release is still attempted.
    * @param {number} ms the fixed warm-up plus measurement
    * @returns {Promise<void>} after cleanup; a failure keeps the primary and every cleanup error
    * @throws {Error|AggregateError} the first workload failure with the cleanup failures
@@ -3372,6 +3539,16 @@ class TelemetryWorker {
       }
     } catch (error) {
       errors.push(error)
+      // The parent hears the real failure now, even if cleanup outlives its watchdog.
+      try {
+        this.send({
+          type: 'stage-failed',
+          name: error?.name ?? typeof error,
+          message: describeError(error).slice(0, 2048),
+        })
+      } catch (sendError) {
+        errors.push(sendError)
+      }
     }
     await this.cleanup(errors)
     if (errors.length === 1) throw errors[0]
@@ -3400,7 +3577,7 @@ class TelemetryWorker {
     await attempt(() => this.sampler.endSampling())
     const cleanupAt = this.clock.now()
     // A failed run cannot finish a corpus whose parent has already stopped producing it.
-    await attempt(() => this.target(() => this.ordinary.stop(errors.length ? 1 : undefined)))
+    await attempt(() => this.target(() => this.ordinary.stop({ failed: errors.length > 0 })))
     await attempt(() => this.registry.restore())
     const last = this.segments.current()
     await attempt(async () => {
@@ -3444,7 +3621,7 @@ class TelemetryWorker {
   async abort() {
     const errors = []
     for (const work of [
-      () => this.ordinary.stop(1),
+      () => this.ordinary.stop({ failed: true }),
       () => this.client.disconnect(),
       () => this.sampler?.endSampling(),
       () => this.tap.restore(),
@@ -4310,8 +4487,8 @@ class TelemetryChurn {
    */
   judge(results, shutdown, timeline, schedule) {
     const { warmupMs, measureMs, cleanupMs: cleanupBound, caseMs } = this.limits
-    const violations = this.failed ? [String(this.cause?.message ?? this.cause)] : []
-    violations.push(...shutdown.errors.map((error) => String(error?.message ?? error)))
+    const violations = this.failed ? [describeError(this.cause)] : []
+    violations.push(...shutdown.errors.map(describeError))
     const workers = []
     for (const kind of KINDS) {
       const messages = this.processes.workers.get(kind)?.messages ?? []
@@ -4446,7 +4623,8 @@ class TelemetryChurn {
 
   /**
    * The evidence a worker published before it failed without a result: its raw progress rows, its
-   * sealed segment receipts, its failure facts and its exit, nothing summarised away.
+   * sealed segment receipts, its failure facts (or, when it was killed during cleanup, the stage
+   * failure it sent first) and its exit, nothing summarised away.
    * @param {string} kind the worker @param {object[]} messages its received messages
    * @param {object|null} exit its joined exit facts
    * @returns {{kind:string, facts:object|null, sealed:object[], rows:object[], failures:object[],
@@ -4455,12 +4633,13 @@ class TelemetryChurn {
   partial(kind, messages, exit) {
     const progress = messages.filter((m) => m.type === 'progress')
     const failure = messages.find((m) => m.type === 'failure')
+    const early = messages.find((m) => m.type === 'stage-failed')
     return {
       kind,
       facts: failure?.facts ?? null,
       sealed: failure?.facts?.sealed ?? progress.filter((m) => m.sealed).map((m) => m.sealed),
       rows: progress.filter((m) => m.row).map((m) => m.row),
-      failures: failure?.failures ?? [],
+      failures: failure?.failures ?? (early ? [{ name: early.name, message: early.message }] : []),
       ...(failure?.shadow && { shadow: failure.shadow }),
       exit,
     }
@@ -4870,8 +5049,8 @@ class TelemetryWorkerProcess {
           await new Promise((resolve) => setImmediate(resolve))
           await new Promise((resolve) => setImmediate(resolve))
           const reading = readMemory('settled', () => this.clock.now())
+          await heapSpaces?.record(reading, memory.collections)
           engine.record(reading)
-          heapSpaces?.record(reading, memory.collections)
           return {
             ...snapshot,
             memory: snapshot.memory && {
@@ -5006,12 +5185,9 @@ class TelemetryWorkerProcess {
           native: { journal: journal.summary(), sampler: sampler.summary() },
           failures: causes.map((cause) => ({
             name: cause?.name ?? typeof cause,
-            message: String(cause?.message ?? cause).slice(0, 2048),
+            message: describeError(cause).slice(0, 2048),
           })),
-          message: causes
-            .map((c) => String(c?.message ?? c))
-            .join('; ')
-            .slice(0, 2048),
+          message: causes.map(describeError).join('; ').slice(0, 2048),
         },
         { flush: true }
       )
@@ -5071,6 +5247,7 @@ module.exports = {
   checkLog,
   compactRuns,
   controlManifest,
+  describeError,
   runCatalogue,
   hostContext,
   indexOf,

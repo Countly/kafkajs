@@ -384,6 +384,7 @@ describe('Consumer > ConsumerGroup > the stable-offset wait wiring', () => {
       cluster: {
         committedOffsets: () => ({}),
         findTopicPartitionMetadata: () => [{ partitionId: 0 }],
+        onPartitionRouted: () => () => {},
       },
       groupId: GROUP_ID,
       topics: [TOPIC],

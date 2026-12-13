@@ -106,7 +106,7 @@ const AREAS = [
       'src/consumer/offsetManager/index.js': {
         commitWithOwnership: ['src/consumer/__tests__/lostMeansNoCommit.spec.js'],
         holdResetRefusals: ['src/consumer/__tests__/offsetResetHalt.spec.js'],
-        reposition: ['src/consumer/__tests__/logTruncation.spec.js'],
+        resetLocally: ['src/consumer/__tests__/logTruncation.spec.js'],
         seek: [`${OFFSET_TESTS}/groupInstanceId.spec.js`],
         resetByDuration: [`${OFFSET_TESTS}/resetSchedules.spec.js`],
         commitAndClear: [`${OFFSET_TESTS}/resetSchedules.spec.js`],

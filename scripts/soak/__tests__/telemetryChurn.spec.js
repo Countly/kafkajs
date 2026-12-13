@@ -26,6 +26,7 @@ const {
   WORKER_TOKEN,
   compactRuns,
   controlManifest,
+  describeError,
   labelOf,
   logInputs,
   recordId,
@@ -56,6 +57,7 @@ const {
   verifyChurnStages,
   verifyChurnStream,
   verifyChurnTransition,
+  verifyChurnWorker,
   verifyDecoderMemory,
 } = require('../../e2e/telemetry/evidence')
 
@@ -304,6 +306,21 @@ describe('telemetry profile', () => {
     await expect(failing.processes.message('producer', 'result', 500)).rejects.toThrow(
       'Telemetry worker producer failed: boom'
     )
+  })
+
+  test('fails a stage wait at once on the stage failure a worker sends before its cleanup', async () => {
+    const early = rig()
+    early.processes.start('producer')
+    early.say('producer', { type: 'hello' })
+    early.say('producer', { type: 'stage-failed', name: 'Error', message: 'no owed Push' })
+    await expect(early.processes.message('producer', 'stage-done', 500)).rejects.toThrow(
+      'Telemetry worker producer failed: no owed Push'
+    )
+    const messages = early.processes.workers.get('producer').messages
+    expect(early.processes.workers.get('producer').error.message).toBe(
+      'Telemetry worker producer failed: no owed Push'
+    )
+    expect(messages.map((m) => m.type)).toEqual(['hello', 'stage-failed'])
   })
 
   test('releases every subscription batch between lifecycle windows', () => {
@@ -787,12 +804,15 @@ describe('telemetry wire proofs', () => {
     ).toEqual(['r2'])
   })
 
-  test('proves a replacement only with a later accepted nonempty Push on the same socket', () => {
+  test('proves a replacement only with a later accepted nonempty Push under its subscription', () => {
     const records = [get(1), push(2)]
     expect(TelemetryProofs.provingPush(records, records[0]).requestKey).toBe('r2')
+    const moved = [get(1), push(2, { socketId: 2 })]
+    expect(TelemetryProofs.provingPush(moved, moved[0]).requestKey).toBe('r2')
     const rejected = [
       ['a Push at the Get response time', push(2, { writeAt: 15 })],
-      ['a Push on another socket', push(2, { socketId: 2 })],
+      ['a Push under another subscription ID', push(2, { subscriptionId: 9 })],
+      ['a moved Push under another subscription ID', push(2, { socketId: 2, subscriptionId: 9 })],
       ['a final', push(2, { terminating: true })],
       ['an empty Push', push(2, { metricsBytes: 0 })],
       ['a rejected Push', push(2, { response: { errorCode: 42, responseAt: 25 } })],
@@ -840,6 +860,154 @@ describe('telemetry wire proofs', () => {
     ]
     expect(TelemetryProofs.selection(records)).toEqual(['r2', 'r5', 'r8', 'r9'])
     expect(TelemetryProofs.selection([get(1)])).toEqual([])
+  })
+
+  test('judges a Push by the subscription in force on any socket, not by a Get on its own socket', () => {
+    const moved = push(3, { socketId: 4 })
+    expect(TelemetryProofs.subscriptionOf([get(1), push(2), moved], moved).get.requestKey).toBe(
+      'r1'
+    )
+    const custom = get(4, {
+      response: { ...get(4).response, requestedMetrics: ['com.example.'], subscriptionId: 8 },
+    })
+    const later = push(5, { socketId: 4, subscriptionId: 8 })
+    expect(TelemetryProofs.governing([get(1), moved, custom, later], later)).toBe(custom)
+    const violation = (records, p) => TelemetryProofs.subscriptionOf(records, p).violation
+    expect(violation([push(2)], push(2))).toBe('no subscription in force')
+    expect(violation([get(1), push(1, { writeAt: 14 })], push(1, { writeAt: 14 }))).toBe(
+      'no subscription in force'
+    )
+    expect(violation([get(1)], push(2, { socketId: 4, subscriptionId: 9 }))).toBe(
+      'the Push carries another subscription ID than the one in force'
+    )
+    const foreign = get(1, { response: { ...get(1).response, uuid: 'other' } })
+    expect(violation([foreign], push(2))).toBe(
+      'the subscription in force belongs to another instance ID'
+    )
+    const missing = 'the Push or the Get in force has no integer subscription ID'
+    expect(violation([get(1)], push(2, { subscriptionId: undefined }))).toBe(missing)
+    const unset = get(1, { response: { ...get(1).response, subscriptionId: undefined } })
+    expect(violation([unset], push(2, { subscriptionId: undefined }))).toBe(missing)
+  })
+
+  test('refuses a stale subscription ID after a newer Get on another socket', () => {
+    const newer = get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } })
+    const stale = push(3, { socketId: 1, subscriptionId: 7 })
+    const records = [get(1), newer, stale]
+    expect(TelemetryProofs.subscriptionOf(records, stale)).toEqual({
+      violation: 'the Push carries another subscription ID than the one in force',
+    })
+    expect(TelemetryProofs.provingPush(records, records[0])).toBeUndefined()
+  })
+
+  test('takes the Get answered last as in force, not the Get written last', () => {
+    const a = get(1, {
+      writeAt: 10,
+      response: { ...get(1).response, requestedMetrics: [], subscriptionId: 7, responseAt: 50 },
+    })
+    const b = get(2, {
+      socketId: 4,
+      writeAt: 20,
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+    })
+    const p = push(3, { socketId: 4, subscriptionId: 8, writeAt: 60 })
+    expect(TelemetryProofs.inForce([a, b, p], 60)).toBe(a)
+    expect(TelemetryProofs.inForce([a, b, p], 45)).toBe(b)
+    expect(TelemetryProofs.subscriptionOf([a, b, p], p).violation).toBe(
+      'the Push carries another subscription ID than the one in force'
+    )
+    const tied = get(3, { response: { ...get(3).response, responseAt: 50 } })
+    expect(TelemetryProofs.inForce([a, b, tied], 50)).toBe(tied)
+    expect(TelemetryProofs.overlap({ records: [a, b, p] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+  })
+
+  describe('a final judged by the subscription its close captured', () => {
+    const closure = { at: 30 }
+    const abandoned = get(2, {
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 35 },
+    })
+    const final = (subscriptionId) => push(4, { terminating: true, subscriptionId, writeAt: 40 })
+
+    test('accepts the captured ID when a Get pending at close is answered before the final', () => {
+      const [captured, f] = [get(1), final(7)]
+      expect(TelemetryProofs.subscriptionOf([captured, abandoned, f], f, closure).get).toBe(
+        captured
+      )
+    })
+
+    test('refuses a final labelled with the abandoned Get ID', () => {
+      const f = final(8)
+      expect(TelemetryProofs.subscriptionOf([get(1), abandoned, f], f, closure)).toEqual({
+        violation: 'the Push carries another subscription ID than the one in force',
+      })
+    })
+
+    test('refuses to judge a final without its close', () => {
+      const f = final(7)
+      expect(TelemetryProofs.subscriptionOf([get(1), f], f)).toEqual({
+        violation: 'a terminating Push is judged without its close',
+      })
+    })
+  })
+
+  test('finds a telemetry request written while another is unanswered', () => {
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2), get(3)] })).toBeNull()
+    expect(
+      TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 15 }), get(3)] })
+    ).toBeNull()
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 14 })] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+    const unanswered = push(2, { response: undefined })
+    expect(TelemetryProofs.overlap({ records: [unanswered, get(3)] })).toBe(
+      'r3 was written while r2 was unanswered'
+    )
+    const cancelled = {
+      records: [unanswered, get(3)],
+      cancellations: [{ requestKey: 'r2', at: 25 }],
+    }
+    expect(TelemetryProofs.overlap(cancelled)).toBeNull()
+    cancelled.cancellations[0].at = 31
+    expect(TelemetryProofs.overlap(cancelled)).toBe('r3 was written while r2 was unanswered')
+    const final = push(3, { terminating: true, writeAt: 12 })
+    expect(TelemetryProofs.overlap({ records: [get(1), final] })).toBeNull()
+  })
+
+  test('hangs an owed proof on the retirement of the proving tick only', () => {
+    const retirements = [
+      { tick: 3, get: 'r1' },
+      { tick: 6, get: 'r2' },
+    ]
+    expect(TelemetryProofs.retirementOf(retirements, 3)).toBe(retirements[0])
+    expect(TelemetryProofs.retirementOf(retirements, 6)).toBe(retirements[1])
+    expect(TelemetryProofs.retirementOf(retirements, 9)).toBeNull()
+  })
+
+  test('declares the first Push of a socket telemetry moved to and refuses an ungoverned Push', () => {
+    expect(TelemetryProofs.selection([get(1), push(2), push(3, { socketId: 4 })])).toEqual([
+      'r2',
+      'r3',
+    ])
+    expect(() => TelemetryProofs.selection([push(2)])).toThrow(
+      'The accepted Push r2: no subscription in force'
+    )
+    expect(() => TelemetryProofs.selection([get(1), push(2, { subscriptionId: 9 })])).toThrow(
+      'The accepted Push r2: the Push carries another subscription ID than the one in force'
+    )
+  })
+
+  test('hangs an owed proof on the retirement Get of its segment, else the first Get', () => {
+    const records = [get(1), get(2, { socketId: 2 }), get(3, { socketId: 3 })]
+    expect(TelemetryProofs.owedGet(records, U, null, 's').requestKey).toBe('r1')
+    expect(TelemetryProofs.owedGet(records, U, { segment: 's', get: 'r2' }, 's').requestKey).toBe(
+      'r2'
+    )
+    expect(TelemetryProofs.owedGet(records, U, { segment: 'o', get: 'r2' }, 's').requestKey).toBe(
+      'r1'
+    )
+    expect(TelemetryProofs.owedGet(records, U, { segment: 's', get: 'r9' }, 's')).toBeUndefined()
   })
 
   test('selects the terminal segment final like every other accepted final', () => {
@@ -1682,6 +1850,31 @@ describe('telemetry profile ordinary work', () => {
     expect(work.ids().late).toHaveLength(3)
   })
 
+  test('a failed run stops the producer loop at once instead of waiting out its slots', async () => {
+    let now = 0
+    const send = jest.fn(async () => [])
+    const work = new OrdinaryWork({
+      kind: 'producer',
+      client: { send },
+      stem: STEM,
+      topic: 't',
+      ctl: 'c',
+      clock: { now: () => now },
+      sleep: async (ms) => {
+        now += ms
+        await new Promise(setImmediate)
+      },
+      slots: [0, 300000, 600000],
+    })
+    work.running = true
+    work.corpus()
+    await until(() => send.mock.calls.length === 1)
+    await work.stop({ failed: true })
+    expect(work.running).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(now).toBeLessThan(1000)
+  })
+
   test('sends core work to the control topic and describes the cluster for an admin', async () => {
     const send = jest.fn(async () => [])
     const producer = new OrdinaryWork({
@@ -2415,29 +2608,58 @@ describe('telemetry profile worker', () => {
     await expect(worker.reopen({ tick: 5 })).rejects.toThrow('no replacement Get within 15000 ms')
   })
 
+  const metadataRecord = (index, responseAt) => ({
+    type: 'request',
+    apiKey: 3,
+    index,
+    requestKey: `r${index}`,
+    socketId: 1,
+    normal: true,
+    writeAt: responseAt - 1,
+    response: { errorCode: 0, responseAt },
+  })
+  const connectRecord = (index, socketId, at) => ({ type: 'connect', index, socketId, at })
+  const pushRecord = (index, socketId) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response: { errorCode: 0, responseAt: index * 10 + 1 },
+  })
+  const coreRecord = (index, writeAt) => ({
+    type: 'request',
+    apiKey: 0,
+    index,
+    requestKey: `r${index}`,
+    socketId: 2,
+    normal: true,
+    writeAt,
+    response: { errorCode: 0, responseAt: writeAt + 2 },
+  })
+  /** A lifecycle that read Metadata and then had an accepted Push on telemetry socket 3. */
+  const listedRecords = () => [metadataRecord(1, 5), connectRecord(2, 3, 6), pushRecord(3, 3)]
+
   test('faults one telemetry socket beside ordinary work and proves the recovery Get', async () => {
-    const records = []
+    const records = listedRecords()
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
     const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
-    const tap = { retire: jest.fn(() => fault), telemetry: () => [] }
+    const tap = {
+      retire: jest.fn(() => fault),
+      telemetry: () => [{ segment: current.id, ordinal: 3 }],
+    }
     let slept = 0
     const { worker, ordinary } = make({
       current,
       tap,
       sleep: async () => {
         slept += 1
-        if (slept === 1)
-          records.push({
-            type: 'request',
-            apiKey: 1,
-            index: 1,
-            requestKey: 'r1',
-            socketId: 2,
-            normal: true,
-            writeAt: 12,
-            response: { errorCode: 0, responseAt: 14 },
-          })
-        if (slept === 2) records.push(getRecord(2, 4, { writeAt: 40 }))
+        if (slept === 1) records.push(coreRecord(4, 12))
+        if (slept === 2) records.push(getRecord(5, 4, { writeAt: 40 }))
       },
     })
     const claim = await worker.retire({ tick: 3 })
@@ -2448,16 +2670,88 @@ describe('telemetry profile worker', () => {
       faulted: 3,
       declaredAt: 10,
       faultedAt: 15,
-      core: 'r1',
-      get: 'r2',
+      core: 'r4',
+      get: 'r5',
     })
     expect(worker.owed.has('retire')).toBe(true)
+  })
+
+  test('arms the fault of an idle lifecycle only after a core request moved telemetry to a listed broker', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    let open = [{ segment: current.id, ordinal: 2 }]
+    const log = []
+    const tap = {
+      retire: jest.fn(() => {
+        log.push(['retire', open.map((r) => r.ordinal)])
+        return { segment: current.id, ordinal: 4, declaredAt: 60, hit: Promise.resolve(65) }
+      }),
+      telemetry: () => open,
+    }
+    const steps = [
+      () => {
+        open = []
+        records.push(connectRecord(4, 4, 31))
+      },
+      () => (open = [{ segment: current.id, ordinal: 4 }]),
+      () => records.push(pushRecord(5, 4)),
+      () => records.push(coreRecord(6, 61)),
+      () => records.push(getRecord(7, 5, { writeAt: 70 })),
+    ]
+    const { worker, ordinary } = make({
+      current,
+      tap,
+      sleep: async () => steps.shift()?.(),
+    })
+    ordinary.core.mockImplementation(async () => {
+      log.push(['core'])
+      if (!records.some((r) => r.apiKey === 3)) records.push(metadataRecord(3, 30))
+    })
+    const claim = await worker.retire({ tick: 0 })
+    expect(log).toEqual([['core'], ['retire', [4]], ['core']])
+    expect(claim).toMatchObject({ tick: 0, faulted: 4, core: 'r6', get: 'r7' })
+  })
+
+  test('never arms a fault on a bootstrap-address socket telemetry has not left', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2), metadataRecord(3, 25)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: the one open telemetry socket (2) has no accepted Get or Push'
+    )
+    expect(ordinary.core).not.toHaveBeenCalled()
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('says that no Metadata was read when a core request of an idle lifecycle read none', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: no Metadata answer has been read'
+    )
+    expect(ordinary.core).toHaveBeenCalledTimes(1)
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('fits every wait of the retire stage inside its budget, so the inner step names the failure', async () => {
+    const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
+    const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
+    const tap = { retire: () => fault, telemetry: () => [{ segment: current.id, ordinal: 3 }] }
+    const { worker } = make({ current, tap })
+    let now = 0
+    worker.clock = { now: () => (now += 2000) }
+    const error = await worker.retire({ tick: 3 }).catch((e) => e)
+    expect(error.message).toMatch(/^producer: no core request beside the fault within \d+ ms$/)
+    expect(Number(/within (\d+) ms/.exec(error.message)[1])).toBeLessThan(8000)
   })
 
   test.each([new Error('core failed'), undefined, null, false, 0])(
     'preserves the exact core rejection %p beside a retirement',
     async (reason) => {
-      const current = { id: 'producer-lc-2', observer: observerOf([]) }
+      const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
       const tap = {
         retire: () => ({
           segment: current.id,
@@ -2465,13 +2759,85 @@ describe('telemetry profile worker', () => {
           declaredAt: 10,
           hit: Promise.resolve(15),
         }),
+        telemetry: () => [{ segment: current.id, ordinal: 3 }],
       }
       const { worker, ordinary } = make({ current, tap })
       ordinary.core.mockRejectedValueOnce(reason)
       await expect(worker.retire({ tick: 3 })).rejects.toBe(reason)
+      expect(ordinary.core).toHaveBeenCalledTimes(1)
       expect(worker.claims.retirements).toEqual([])
     }
   )
+
+  describe('owed proof after telemetry moved to a listed broker', () => {
+    const pushRecord = (index, socketId, over = {}) => ({
+      type: 'request',
+      apiKey: 72,
+      index,
+      requestKey: `r${index}`,
+      socketId,
+      uuid: U,
+      subscriptionId: 7,
+      terminating: false,
+      metricsBytes: 10,
+      writeAt: index * 10,
+      response: { errorCode: 0, responseAt: index * 10 + 5 },
+      ...over,
+    })
+    const moved = (push) => {
+      const current = { id: 'producer-lc-2', observer: observerOf([getRecord(1, 2), push]) }
+      const { worker } = make({
+        current,
+        tap: {
+          telemetry: () => [
+            { segment: current.id, ordinal: 2 },
+            { segment: current.id, ordinal: 6 },
+          ],
+        },
+      })
+      worker.owed.add('reopen')
+      return worker
+    }
+
+    test('proves the reopen by subscription on the moved socket, with two sockets still open', async () => {
+      const worker = moved(pushRecord(2, 6))
+      await expect(worker.proveOwed(2)).resolves.toEqual({
+        get: 'r1',
+        push: 'r2',
+        owedBy: ['reopen'],
+      })
+      expect(worker.owed.size).toBe(0)
+    })
+
+    test('refuses a moved Push under another subscription ID', async () => {
+      const worker = moved(pushRecord(2, 6, { subscriptionId: 9 }))
+      await expect(worker.proveOwed(2)).rejects.toThrow('producer: no owed current Push within')
+    })
+  })
+
+  test('hangs a retire proof on the proving tick retirement, not on the latest one', async () => {
+    const custom = getRecord(3, 1, {
+      response: { ...getRecord(3, 1).response, subscriptionId: 8 },
+    })
+    const records = [
+      getRecord(1, 1),
+      { ...pushRecord(2, 1), subscriptionId: 7 },
+      custom,
+      { ...pushRecord(4, 1), subscriptionId: 8 },
+    ]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const { worker } = make({ current })
+    worker.claims.retirements = [
+      { tick: 3, segment: current.id, get: 'r1' },
+      { tick: 5, segment: current.id, get: 'r3' },
+    ]
+    worker.owed.add('retire')
+    await expect(worker.proveOwed(3)).resolves.toEqual({
+      get: 'r1',
+      push: 'r2',
+      owedBy: ['retire'],
+    })
+  })
 
   test('confirms the selection with a later Get and discharges the push owed on the current socket', async () => {
     const records = [getRecord(1, 3)]
@@ -2517,7 +2883,7 @@ describe('telemetry profile worker', () => {
       selection: 'com.example.',
       get: 'r2',
       subscriptionId: 8,
-      proof: { socketId: 3, get: 'r1', push: 'r3', owedBy: ['reopen'] },
+      proof: { get: 'r1', push: 'r3', owedBy: ['reopen'] },
     })
     expect(worker.owed.size).toBe(0)
     expect(worker.claims.proofs).toEqual([
@@ -2642,6 +3008,72 @@ describe('telemetry profile worker', () => {
     expect(worker.send).toHaveBeenCalledWith({ type: 'progress', sealed: { id: 'producer-lc-2' } })
   })
 
+  test('sends a stage failure to the parent before cleanup and still throws it', async () => {
+    const { worker } = make()
+    const order = []
+    const primary = new Error('no owed current Push within 5000 ms')
+    worker.sampler = { phaseStartedAt: 0 }
+    worker.begin = jest.fn(async () => {
+      throw primary
+    })
+    worker.send.mockImplementation((m) => order.push(m.type))
+    worker.cleanup = jest.fn(async () => order.push('cleanup'))
+    await expect(worker.work(360000)).rejects.toBe(primary)
+    expect(order).toEqual(['phase', 'stage-failed', 'cleanup'])
+    expect(worker.send).toHaveBeenCalledWith({
+      type: 'stage-failed',
+      name: 'Error',
+      message: expect.stringContaining('no owed current Push within 5000 ms'),
+    })
+  })
+
+  test('keeps the stage failure when the parent channel is gone, and still cleans up', async () => {
+    const { worker } = make()
+    const primary = new Error('stage')
+    const gone = new Error('channel closed')
+    worker.sampler = { phaseStartedAt: 0 }
+    worker.begin = jest.fn(async () => {
+      throw primary
+    })
+    worker.send.mockImplementation((m) => {
+      if (m.type === 'stage-failed') throw gone
+    })
+    worker.cleanup = jest.fn(async () => {})
+    const failed = await worker.work(360000).catch((error) => error)
+    expect(failed.errors).toEqual([primary, gone])
+    expect(worker.cleanup).toHaveBeenCalledTimes(1)
+  })
+
+  test('a failed producer cleanup does not wait out the corpus slots', async () => {
+    const { worker, segments } = make({ tap: { telemetry: () => [], restore: () => {} } })
+    let now = 0
+    const send = jest.fn(async () => [])
+    worker.ordinary = new OrdinaryWork({
+      kind: 'producer',
+      client: { send },
+      stem: STEM,
+      topic: 't',
+      ctl: 'c',
+      clock: { now: () => now },
+      sleep: async (ms) => {
+        now += ms
+        await new Promise(setImmediate)
+      },
+      slots: [0, 300000],
+    })
+    worker.ordinary.running = true
+    worker.ordinary.corpus()
+    worker.sampler = { endSampling: async () => {} }
+    worker.registry.restore = () => {}
+    segments.close = async () => {}
+    const primary = new Error('no owed current Push within 5000 ms')
+    const errors = [primary]
+    await worker.cleanup(errors)
+    expect(now).toBeLessThan(1000)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(errors).toEqual([primary])
+  })
+
   test.each(['consumer', 'shareConsumer'])(
     'joins a failed %s without waiting for the unproduced corpus',
     async (kind) => {
@@ -2741,6 +3173,38 @@ describe('telemetry profile worker', () => {
     await expect(
       new TelemetryWorkerProcess({ kind: 'admin', soak: {}, proc: {}, env }).run()
     ).rejects.toThrow('needs its parent channel')
+  })
+})
+
+describe('telemetry failure descriptions', () => {
+  test('names the inner errors and causes of a nested aggregate in order', () => {
+    const inner = new AggregateError(
+      [new Error('first real cause'), new TypeError('second')],
+      'Telemetry cleanup failed'
+    )
+    const outer = new AggregateError(
+      [inner, new Error('late', { cause: new RangeError('why late') })],
+      'Telemetry churn failed'
+    )
+    expect(describeError(outer)).toBe(
+      'Telemetry churn failed; AggregateError: Telemetry cleanup failed; Error: first real cause; ' +
+        'TypeError: second; Error: late; RangeError: why late'
+    )
+  })
+
+  test('gives a plain error its message alone and bounds the fan-out, the depth and a message', () => {
+    expect(describeError(new Error('boom'))).toBe('boom')
+    expect(describeError(undefined)).toBe('undefined')
+    const wide = new AggregateError(
+      Array.from({ length: 40 }, (_, i) => new Error(`e${i}`)),
+      'wide'
+    )
+    expect(describeError(wide).split('; ')).toHaveLength(16)
+    const long = new AggregateError([new Error('x'.repeat(5000))], 'long')
+    expect(describeError(long)).toBe(`long; Error: ${'x'.repeat(1024)}`)
+    const loop = new Error('loop')
+    loop.cause = loop
+    expect(describeError(loop).split('; ')).toHaveLength(5)
   })
 })
 
@@ -3436,7 +3900,7 @@ describe('telemetry churn verification of one worker', () => {
         after: 1,
         get: 'r2',
         subscriptionId: 8,
-        proof: { socketId: 3, get: 'r1', push: 'r3', owedBy: ['reopen'] },
+        proof: { get: 'r1', push: 'r3', owedBy: ['reopen'] },
       },
       tick: { actions: ['reopen', 'subscription'] },
       rotation: { selection: 'com.example.', readback: 'com.example.', setAt: 40, readbackAt: 45 },
@@ -3450,6 +3914,24 @@ describe('telemetry churn verification of one worker', () => {
 
     test('accepts a confirmed transition with its owed current Push', () => {
       expect(() => verifyChurnTransition(base())).not.toThrow()
+    })
+
+    test('accepts the owed proof on the socket telemetry moved to after Metadata', () => {
+      const input = base()
+      input.transcript.records[2].socketId = 6
+      expect(() => verifyChurnTransition(input)).not.toThrow()
+    })
+
+    test('hangs a retirement proof on the tick recovery Get', () => {
+      const input = base()
+      input.tick = { actions: ['retire', 'subscription'] }
+      input.claim.proof = { get: 'r2', push: 'r3', owedBy: ['retire'] }
+      input.retirement = { tick: 1, segment: 's', get: 'r2' }
+      expect(() => verifyChurnTransition(input)).not.toThrow()
+      input.claim.proof.get = 'r1'
+      expect(() => verifyChurnTransition(input)).toThrow(
+        'The proof Get is not the replacement Get of the latest obligation'
+      )
     })
 
     test.each([
@@ -3484,6 +3966,16 @@ describe('telemetry churn verification of one worker', () => {
         'a Push at the Get response time',
         (i) => (i.transcript.records[2].writeAt = 1),
         'No proving Push after the Get r1',
+      ],
+      [
+        'a moved Push under another subscription ID',
+        (i) => Object.assign(i.transcript.records[2], { socketId: 6, subscriptionId: 9 }),
+        'No proving Push after the Get r1',
+      ],
+      [
+        'a proof Get that is not the first Get of the reopened segment',
+        (i) => (i.claim.proof.get = 'r2'),
+        'The proof Get is not the replacement Get of the latest obligation',
       ],
       [
         'a proof under an empty selection',
@@ -3652,6 +4144,7 @@ describe('telemetry churn complete-stream accounting', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     writeAt: index * 10,
     response: { errorCode: 0, uuid: U, responseAt: index * 10 + 5 },
     ...over,
@@ -3661,6 +4154,7 @@ describe('telemetry churn complete-stream accounting', () => {
       response: {
         errorCode: 0,
         uuid: U,
+        subscriptionId: 7,
         requestedMetrics: ['org.apache.kafka.'],
         responseAt: index * 10 + 5,
       },
@@ -3840,6 +4334,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     response: {
       errorCode: 0,
       uuid: U,
+      subscriptionId: 7,
       requestedMetrics: ['org.apache.kafka.'],
       responseAt: index * 10 + 5,
     },
@@ -3852,6 +4347,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     terminating: false,
     metricsBytes: 10,
     writeAt: index * 10,
@@ -3880,6 +4376,10 @@ describe('telemetry churn lifecycle identity and correction', () => {
 
   test('allows the setup zero ID and one correction after a sent final', () => {
     expect(verify()).not.toThrow()
+  })
+
+  test('accepts a Push on the socket telemetry moved to under the subscription in force', () => {
+    expect(verify((t) => (t['producer-lc-2'].records[1].socketId = 4))).not.toThrow()
   })
 
   test.each([
@@ -3931,8 +4431,227 @@ describe('telemetry churn lifecycle identity and correction', () => {
       (t) => (t['producer-lc-2'].records[0].response.requestedMetrics = []),
       'A Push was accepted under an empty selection',
     ],
+    [
+      'a moved Push accepted under an empty selection',
+      (t) => {
+        t['producer-lc-2'].records[0].response.requestedMetrics = []
+        t['producer-lc-2'].records[1].socketId = 4
+      },
+      'A Push was accepted under an empty selection',
+    ],
+    [
+      'a Push with no subscription in force',
+      (t) => t['producer-lc-2'].records.shift(),
+      'A Push was accepted: no subscription in force',
+    ],
+    [
+      'a moved Push under another subscription ID',
+      (t) => {
+        t['producer-lc-2'].records[0].response.subscriptionId = 7
+        Object.assign(t['producer-lc-2'].records[1], { socketId: 4, subscriptionId: 8 })
+      },
+      'A Push was accepted: the Push carries another subscription ID than the one in force',
+    ],
+    [
+      'a stale subscription ID after a newer Get on another socket',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1),
+          get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } }),
+          push(3),
+        ]),
+      'A Push was accepted: the Push carries another subscription ID than the one in force',
+    ],
+    [
+      'a Push without a subscription ID',
+      (t) => (t['producer-lc-2'].records[1].subscriptionId = undefined),
+      'A Push was accepted: the Push or the Get in force has no integer subscription ID',
+    ],
+    [
+      'Gets answered out of order across sockets',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1, { response: { ...get(1).response, requestedMetrics: [], responseAt: 50 } }),
+          get(2, {
+            socketId: 4,
+            response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+          }),
+          push(6, { socketId: 4, subscriptionId: 8 }),
+        ]),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
+    [
+      'a Push written while a Get is unanswered',
+      (t) => (t['producer-lc-2'].records[1].writeAt = 12),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
   ])('refuses %s', (_name, change, message) => {
     expect(verify(change)).toThrow(message)
+  })
+
+  test('allows a final written beside the Push its close abandoned', () => {
+    const abandon = (t) => {
+      const records = t['producer-lc-1'].records
+      records[3].response = { errorCode: 0, responseAt: 47 }
+      records[4].writeAt = 41
+    }
+    expect(verify(abandon)).not.toThrow()
+    expect(
+      verify((t) => {
+        abandon(t)
+        t['producer-lc-1'].records[4].terminating = false
+      })
+    ).toThrow('Overlapping telemetry requests: r5 was written while r4 was unanswered')
+    const cancel = (t) => {
+      const lifecycle = t['producer-lc-1']
+      lifecycle.records[3].response = undefined
+      lifecycle.records[4].writeAt = 41
+      lifecycle.cancellations = [{ requestKey: 'r4', at: 41 }]
+    }
+    expect(verify(cancel)).not.toThrow()
+  })
+})
+
+describe('telemetry churn worker proof on a retire and subscription tick', () => {
+  const churnModule = require('../telemetryChurn')
+  const SELECTION = 'org.apache.kafka.'
+  const schedule = { perKind: 2, name: (kind, i) => `${kind}-lc-${i}` }
+  const tick = { number: 3, index: 0, actions: ['retire', 'subscription'] }
+
+  beforeEach(() => {
+    jest
+      .spyOn(churnModule, 'TelemetrySchedule')
+      .mockImplementation(() => ({ ticks: [tick], selection: () => SELECTION }))
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  const get = (index, socketId, subscriptionId) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    writeAt: index * 10,
+    response: {
+      errorCode: 0,
+      uuid: U,
+      subscriptionId,
+      pushIntervalMs: 1000,
+      requestedMetrics: [SELECTION],
+      responseAt: index * 10 + 5,
+    },
+  })
+  const push = (index, socketId, subscriptionId, response) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    subscriptionId,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response,
+  })
+  /**
+   * One worker: a setup lifecycle, then a lifecycle whose telemetry socket is faulted at tick 3 and
+   * whose recovery Get, on a new socket, is also the tick's selection Get. The owed proof hangs on
+   * that recovery Get, not on the lifecycle's first Get.
+   * @returns {object} `verifyChurnWorker` input
+   */
+  const input = () => {
+    const ok = (index) => ({ errorCode: 0, responseAt: index * 10 + 5 })
+    return {
+      kind: 'producer',
+      uuid: U,
+      schedule,
+      archive: {
+        rotations: [
+          {
+            tick: 3,
+            index: 0,
+            selection: SELECTION,
+            readback: SELECTION,
+            setAt: 50,
+            readbackAt: 51,
+          },
+        ],
+      },
+      transcripts: {
+        'producer-lc-0': { records: [get(1, 1, 7)] },
+        'producer-lc-1': {
+          records: [
+            get(1, 1, 7),
+            push(2, 1, 7, ok(2)),
+            push(4, 1, 7, undefined),
+            {
+              type: 'request',
+              apiKey: 3,
+              index: 5,
+              requestKey: 'r5',
+              socketId: 2,
+              writeAt: 50,
+              response: ok(5),
+            },
+            get(6, 3, 8),
+            push(7, 3, 8, ok(7)),
+          ],
+          sockets: [
+            { id: 1, kind: 'telemetry', closedAt: 45 },
+            { id: 2, kind: 'normal' },
+            { id: 3, kind: 'telemetry' },
+          ],
+          faults: [{ socketId: 1, at: 35 }],
+          cancellations: [
+            { requestKey: 'r4', socketId: 1, at: 35, end: 45, disposition: 'faulted-transport' },
+          ],
+        },
+      },
+      facts: {
+        journal: [{ seq: 1, type: 'select', from: 'producer-lc-0', to: 'producer-lc-1' }],
+        claims: {
+          setup: { segment: 'producer-lc-0', uuid: U, get: 'r1' },
+          initial: { segment: 'producer-lc-1', cachedUuid: U, get: 'r1', push: 'r2' },
+          reopens: [],
+          retirements: [
+            {
+              tick: 3,
+              segment: 'producer-lc-1',
+              faulted: 1,
+              core: 'r5',
+              get: 'r6',
+              declaredAt: 30,
+            },
+          ],
+          transitions: [
+            {
+              tick: 3,
+              index: 0,
+              selection: SELECTION,
+              segment: 'producer-lc-1',
+              receivedAt: 55,
+              releasedAt: 55,
+              after: 5,
+              get: 'r6',
+              subscriptionId: 8,
+              proof: { get: 'r6', push: 'r7', owedBy: ['retire'] },
+            },
+          ],
+          proofs: [{ tick: 3, segment: 'producer-lc-1', push: 'r7', owedBy: ['retire'] }],
+        },
+      },
+    }
+  }
+
+  test('hangs the proof on the tick retirement recovery Get, not on the first Get', () => {
+    expect(() => verifyChurnWorker(input())).not.toThrow()
+    const first = input()
+    first.facts.claims.transitions[0].proof.get = 'r1'
+    expect(() => verifyChurnWorker(first)).toThrow(
+      'The proof Get is not the replacement Get of the latest obligation'
+    )
   })
 })
 
@@ -4244,6 +4963,29 @@ describe('telemetry churn coordinated stage replay', () => {
 })
 
 describe('telemetry profile evidence after an expired bound', () => {
+  test('keeps the stage failure a killed worker sent before cleanup', () => {
+    const churn = new TelemetryChurn({
+      fixture: {},
+      processes: rig().processes,
+      decoder: {},
+      record: jest.fn(),
+      clock: { now: () => 0 },
+      limits: {},
+      verdict: jest.fn(),
+      brokers: [],
+      stem: STEM,
+      line: '4.3.1',
+      directory: '/evidence',
+      source: {},
+    })
+    const early = { type: 'stage-failed', name: 'Error', message: 'no owed Push' }
+    expect(churn.partial('producer', [early], null).failures).toEqual([
+      { name: 'Error', message: 'no owed Push' },
+    ])
+    const full = { type: 'failure', failures: [{ name: 'Error', message: 'full' }] }
+    expect(churn.partial('producer', [early, full], null).failures).toEqual(full.failures)
+  })
+
   test('keeps every received progress row, sealed receipt, failure fact and exit without a verdict', () => {
     const made = rig()
     const source = { churn: { file: 'c', sha256: 'a' }, driver: { file: 'd', sha256: 'b' } }

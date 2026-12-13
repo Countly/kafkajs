@@ -16,6 +16,7 @@ const RecordBatch = require('../protocol/recordBatch/v0')
 const Record = require('../protocol/recordBatch/record/v0')
 const Decoder = require('../protocol/decoder')
 const { readRequestHeader } = require('../../testHelpers/fakeSocket')
+const { publishHint } = require('../../testHelpers/leaderHint')
 const fs = require('fs')
 const path = require('path')
 const vm = require('vm')
@@ -1679,9 +1680,9 @@ it('R1§E:ackCallback', async () => {
     const sent = [...partial.h.frames(78, 79)]
     expect(routing.mock.contexts).toHaveLength(1)
     const [cluster] = routing.mock.contexts
-    await expect(
-      cluster.applyLeaderHint({ topic: 'orders', partition: 0, leaderId: 1, leaderEpoch: 2 })
-    ).resolves.toBe(true)
+    expect(
+      publishHint(cluster, { topic: 'orders', partition: 0, leaderId: 1, leaderEpoch: 2 })
+    ).toBe(1)
     expect(cluster.cachedLeader('orders', 0)).toBe(1)
     await reach(() => partial.acks.length === 2, 'the lost acquisition remainder')
     expect(outcomes(partial.acks)).toEqual([

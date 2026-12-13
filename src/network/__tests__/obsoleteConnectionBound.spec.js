@@ -3,6 +3,18 @@ const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../
 const metadataRequest = require('../../protocol/requests/metadata/v13/request')
 const metadataResponse = require('../../protocol/requests/metadata/v13/response')
 
+/**
+ * A replaced pool refuses its unwritten request at once, before the drain bound.
+ * @param {{error?: Error}} answer the settled outcome of the request that was still queued
+ * @returns {void}
+ */
+const expectRefusedUnwritten = ({ error }) => {
+  expect(error).toBeInstanceOf(KafkaJSConnectionError)
+  expect(error).not.toBeInstanceOf(KafkaJSConnectionClosedError)
+  expect(error.message).toBe('This broker connection was replaced')
+  expect(error.retriable).toBe(true)
+}
+
 // Every case uses real Broker, ConnectionPool, Connection and RequestQueue objects.
 describe('Bounded obsolete connections', () => {
   it.each(['seed', 'rebootstrap', 'refresh', 'hint'])(
@@ -21,15 +33,15 @@ describe('Bounded obsolete connections', () => {
         await h.until(() => recovered)
         await recovering
         expect(socket.destroyed).toBe(false)
-        expect(queue.inflight.size + queue.pending.length).toBe(2)
+        expect(queue.inflight.size).toBe(1)
+        expect(queue.pending).toHaveLength(0)
+        expectRefusedUnwritten(await second)
         await jest.advanceTimersByTimeAsync(BOUND - 1)
         expect(socket.destroyed).toBe(false)
         await jest.advanceTimersByTimeAsync(1)
-        const answers = await Promise.all([first, second])
-        for (const answer of answers) {
-          expect(answer.error).toBeInstanceOf(KafkaJSConnectionClosedError)
-          expect(answer.error.retriable).toBe(true)
-        }
+        const answer = await first
+        expect(answer.error).toBeInstanceOf(KafkaJSConnectionClosedError)
+        expect(answer.error.retriable).toBe(true)
         expect(socket.destroyed).toBe(true)
         expect(connection.socket).toBeNull()
         expect(queue.inflight.size).toBe(0)
@@ -110,9 +122,9 @@ describe('Bounded obsolete connections', () => {
       await h.replace('hint', NODES[3])
       const current = h.cluster.brokerPool.brokers[1]
       expect(current).not.toBe(middle)
+      expectRefusedUnwritten(await second)
       await jest.advanceTimersByTimeAsync(BOUND)
       expect((await first).error).toBeInstanceOf(KafkaJSConnectionClosedError)
-      expect((await second).error).toBeInstanceOf(KafkaJSConnectionClosedError)
       release()
       expect((await encoding).error).toMatchObject({ retriable: true })
       expect(h.socket.writes).toHaveLength(writes)
@@ -137,9 +149,9 @@ describe('Bounded obsolete connections', () => {
       expect(current).not.toBe(h.old)
       expect(h.cluster.brokerPool.brokers[9]).toBeUndefined()
       expect(h.cluster.brokerPool.seedBroker).toBeUndefined()
+      expectRefusedUnwritten(await second)
       await jest.advanceTimersByTimeAsync(BOUND)
       expect((await first).error).toBeInstanceOf(KafkaJSConnectionClosedError)
-      expect((await second).error).toBeInstanceOf(KafkaJSConnectionClosedError)
       expect(h.connection.socket).toBeNull()
       const before = h.seam.sockets().length
       await expect(oldPool.getConnection()).rejects.toMatchObject({ retriable: true })

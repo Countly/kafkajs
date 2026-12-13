@@ -9,6 +9,7 @@ const Cluster = require('../src/cluster')
 const Broker = require('../src/broker')
 const waitFor = require('../src/utils/waitFor')
 const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
+const { warmUpTopic } = require('./topicWarmUp')
 const connectionBuilder = require('../src/cluster/connectionPoolBuilder')
 const ConnectionPool = require('../src/network/connectionPool')
 const defaultSocketFactory = require('../src/network/socketFactory')
@@ -402,7 +403,50 @@ const waitForTopicPropagation = async (topic, partitions, { signal, brokers } = 
   }
 }
 
-const createTopic = async ({ topic, partitions = 1, replicas = 1, config = [] }) => {
+/** The request timeout of the warm-up producer: the client default, stated so no test lowers it. */
+const WARM_UP_REQUEST_TIMEOUT_MS = 30000
+const WARM_UP_DISCONNECT_MS = 5000
+
+/**
+ * Warms up a topic just created through its own idempotent producer, closed afterwards.
+ * @param {string} topic
+ * @param {number} partitions
+ * @returns {Promise<{ durationMs: number }>} see `warmUpTopic`
+ * @throws {Error} what `warmUpTopic` throws
+ */
+const warmUpNewTopic = async (topic, partitions) => {
+  const producer = new Kafka({
+    clientId: 'testHelpers-warm-up',
+    brokers: [`${getHost()}:9092`],
+    requestTimeout: WARM_UP_REQUEST_TIMEOUT_MS,
+  }).producer({ idempotent: true })
+  try {
+    await producer.connect()
+    return await warmUpTopic(producer, topic, partitions)
+  } finally {
+    await producer.disconnect({ timeout: WARM_UP_DISCONNECT_MS })
+  }
+}
+
+/**
+ * Creates a topic and waits until every broker serves it.
+ * @param {object} options
+ * @param {string} options.topic
+ * @param {number} [options.partitions=1]
+ * @param {number} [options.replicas=1]
+ * @param {object[]} [options.config=[]] topic config entries
+ * @param {boolean} [options.warmUp=false] then write one warm-up record with acks -1 to every
+ *   partition (`warmUpTopic`), so a test's first acks -1 write does not wait on a follower's first
+ *   fetch; a read-back leaves those records out with `isWarmUp`. Only for a healthy cluster.
+ * @returns {Promise<{ durationMs: number }|undefined>} how long the warm-up took, when there was one
+ */
+const createTopic = async ({
+  topic,
+  partitions = 1,
+  replicas = 1,
+  config = [],
+  warmUp = false,
+}) => {
   const kafka = new Kafka({ clientId: 'testHelpers', brokers: [`${getHost()}:9092`] })
   const admin = kafka.admin()
 
@@ -424,7 +468,7 @@ const createTopic = async ({ topic, partitions = 1, replicas = 1, config = [] })
           ],
         })
         await waitForTopicPropagation(topic, partitions)
-        return
+        break
       } catch (e) {
         if (!TOPIC_NOT_READY_ERRORS.includes(e.type) || attempt >= CREATE_TOPIC_ATTEMPTS) {
           throw e
@@ -436,22 +480,27 @@ const createTopic = async ({ topic, partitions = 1, replicas = 1, config = [] })
   } finally {
     admin && (await admin.disconnect())
   }
+  return warmUp ? warmUpNewTopic(topic, partitions) : undefined
 }
 
 const addPartitions = async ({ topic, partitions }) => {
   const cmd = `TOPIC=${topic} PARTITIONS=${partitions} ./scripts/addPartitions.sh`
   const cluster = createCluster()
 
-  await cluster.connect()
-  await cluster.addTargetTopic(topic)
+  try {
+    await cluster.connect()
+    await cluster.addTargetTopic(topic)
 
-  execSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 10 * 1024 * 1024 })
+    execSync(cmd, { stdio: ['ignore', 'pipe', 'pipe'], maxBuffer: 10 * 1024 * 1024 })
 
-  waitFor(async () => {
-    await cluster.refreshMetadata()
-    const partitionMetadata = cluster.findTopicPartitionMetadata(topic)
-    return partitionMetadata.length === partitions
-  })
+    await waitFor(async () => {
+      await cluster.refreshMetadata()
+      const partitionMetadata = cluster.findTopicPartitionMetadata(topic)
+      return partitionMetadata.length === partitions
+    })
+  } finally {
+    await cluster.disconnect()
+  }
 }
 
 const flakyTest = (description, callback, testFn = test) =>
@@ -521,6 +570,7 @@ module.exports = {
   newLogger,
   retryProtocol,
   createTopic,
+  warmUpNewTopic,
   waitForTopicPropagation,
   disconnectPropagationBrokers,
   waitFor: testWaitFor,

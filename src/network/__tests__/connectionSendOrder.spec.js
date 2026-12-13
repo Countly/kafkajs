@@ -923,3 +923,130 @@ describe('Network > Connection > a membership frame built at its write', () => {
     await connection.disconnect()
   })
 })
+
+describe('Network > Connection > a full socket', () => {
+  beforeEach(() => {
+    SASLAuthenticator.mockReset()
+  })
+
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  /**
+   * Makes the newest socket answer every write as not taken until the returned function runs,
+   * which lets it take writes again and emits `'drain'`.
+   * @param {{ socket: import('events').EventEmitter }} state
+   * @returns {() => void}
+   */
+  const fill = (state) => {
+    const { socket } = state
+    const write = socket.write
+    let full = true
+    socket.write = (buffer) => {
+      write(buffer)
+      return !full
+    }
+    return () => {
+      full = false
+      socket.emit('drain')
+    }
+  }
+
+  /** The state of a promise, read without waiting for it. */
+  const watch = (promise) => {
+    const watched = { state: 'pending', value: undefined }
+    promise.then(
+      (value) => Object.assign(watched, { state: 'fulfilled', value }),
+      (value) => Object.assign(watched, { state: 'rejected', value })
+    )
+    return watched
+  }
+
+  /** A Metadata request that expects an answer. */
+  const answeredRequest = () => ({
+    request: {
+      apiKey: apiKeys.Metadata,
+      apiVersion: 1,
+      apiName: 'Metadata',
+      encode: async () => new Encoder().writeInt32(-1),
+    },
+    response: {
+      decode: async () => ({}),
+      parse: async (decoded) => decoded,
+    },
+  })
+
+  test('serial acks 0 sends wait while the socket is full', async () => {
+    const { connection, state } = await connectedConnection()
+    const drain = fill(state)
+
+    const first = watch(connection.send(produceRequest([0])))
+    await settle()
+    expect(state.writes).toHaveLength(1)
+    expect(first.state).toBe('pending')
+    const second = watch(connection.send(produceRequest([1])))
+    await settle()
+    expect(state.writes).toHaveLength(1)
+
+    drain()
+    await settle()
+    expect(state.writes.map((frame) => readRequestHeader(frame).correlationId)).toEqual([0, 1])
+    expect([first.state, second.state]).toEqual(['fulfilled', 'fulfilled'])
+    await connection.disconnect()
+  })
+
+  test('disconnect resolves once a waiting acks 0 request drains', async () => {
+    const { connection, state } = await connectedConnection()
+    const drain = fill(state)
+    const sent = watch(connection.send(produceRequest([0])))
+    await settle()
+
+    const closing = watch(connection.disconnect())
+    await settle()
+    expect(closing.state).toBe('pending')
+    drain()
+    await settle()
+
+    expect(closing).toEqual({ state: 'fulfilled', value: true })
+    expect(sent.state).toBe('fulfilled')
+  })
+
+  test('disconnect with drainTimeout 0 releases a request waiting for drain when request timeouts are off', async () => {
+    const { connection, state } = await connectedConnection({ enforceRequestTimeout: false })
+    const { socket } = state
+    fill(state)
+    const sent = watch(connection.send(produceRequest([0])))
+    await settle()
+
+    await expect(connection.disconnect({ drainTimeout: 0 })).resolves.toBe(true)
+    await settle()
+
+    expect(sent.state).not.toBe('pending')
+    expect(connection.requestQueue.isIdle()).toBe(true)
+    expect(socket.listenerCount('drain')).toEqual(0)
+  })
+
+  test('a reconnect after a timeout leaves no drain listener on the old socket', async () => {
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+    const { connection, state } = await connectedConnection({
+      enforceRequestTimeout: true,
+      requestTimeout: 100,
+    })
+    const old = state.socket
+    fill(state)
+    const sent = connection.send(answeredRequest()).catch((error) => error)
+    await settle()
+
+    await jest.advanceTimersByTimeAsync(250)
+    expect((await sent).name).toEqual('KafkaJSRequestTimeoutError')
+    expect(old.listenerCount('drain')).toEqual(0)
+
+    await connection.connect()
+    expect(state.socket).not.toBe(old)
+    await connection.send(produceRequest([1]))
+    expect(old.listenerCount('drain')).toEqual(0)
+    expect(state.socket.listenerCount('drain')).toEqual(0)
+    await connection.disconnect({ drainTimeout: 0 })
+  })
+})

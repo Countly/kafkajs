@@ -182,7 +182,7 @@ describe('delete offsets wire seam', () => {
 describe('offset deletion capabilities', () => {
   it('names the client and absent broker ranges before sending', async () => {
     const Broker = require('../../broker')
-    const target = { versions: {}, lookupRequest: jest.fn() }
+    const target = { versionsFor: () => ({}), lookupRequest: jest.fn() }
     await expect(
       Broker.prototype.offsetDelete.call(target, { groupId: 'g', topics: [] })
     ).rejects.toMatchObject({

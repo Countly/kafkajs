@@ -979,6 +979,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       // A topic without an id is never fetched.
       topicId: () => '01020304-0506-0708-090a-0b0c0d0e0f10',
       leaderEpoch: () => -1,
+      onPartitionRouted: () => () => {},
       getNodeIds: () => [0],
       findTopicPartitionMetadata: () => [0, 1].map((partitionId) => ({ partitionId, leader: 0 })),
       findBroker: jest.fn(async () => broker),

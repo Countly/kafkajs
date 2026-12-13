@@ -18,12 +18,17 @@ const {
   NativeResultFamily,
   SupplierFamily,
 } = require('./fixtures/cycleKit')
-const { MEMORY_FLAGS, hostContext } = require('../../../testHelpers/processMemory')
+const { MEMORY_FLAGS, TREND, hostContext } = require('../../../testHelpers/processMemory')
+const { splitCheckpoint } = require('../../../testHelpers/heapSpaces')
 const { A: SHARE_TOPIC_ID, B: OTHER_TOPIC_ID } = require('../../../testHelpers/shareHarness')
 const {
+  LIMITS,
+  MemoryArmJudge,
   MemoryOutput,
   SCHEMA,
+  codeReport,
   judgeMemoryArm,
+  trendReads,
 } = require('../../../scripts/e2e/telemetry/resourceArtifact')
 const {
   BOUNDED_LIMITS,
@@ -1259,145 +1264,15 @@ const supervise = (script, kind, extraEnv = {}) =>
   })
 
 /**
- * Records one measured arm where the resource job collects it, before any assertion runs.
- * @param {string} arm `public` or `collector` @param {string} kind public client kind
- * @param {object} run what `supervise` returned
- * @param {object} before host context before the child @param {object} after after it
- * @param {string|null} [control] the seeded control's name: its record is kept in `controls/`,
- *   never beside the acceptance artifacts the validator reads
- * @returns {object} the record that was judged, also written to the artifact directory when one
- *   is configured
- */
-const record = (arm, kind, run, before, after, control = null) => {
-  const { readings, failure, ...exit } = run
-  const artifact = {
-    schema: SCHEMA,
-    arm,
-    kind,
-    stamp: {
-      tree: process.env.KAFKAJS_TREE || 'unfrozen',
-      node: process.version,
-      platform: process.platform,
-      arch: process.arch,
-      runId: process.env.GITHUB_RUN_ID || 'local-resource-run',
-      at: new Date().toISOString(),
-    },
-    context: { before, after },
-    exit: { ...exit, failure },
-    readings,
-  }
-  const directory = process.env.TELEMETRY_RESOURCES_ARTIFACT_DIR
-  if (directory) {
-    const file = path.join(
-      directory,
-      control ? path.join('controls', `${control}-${kind}.json`) : `resources-${arm}-${kind}.json`
-    )
-    fs.mkdirSync(path.dirname(file), { recursive: true })
-    fs.writeFileSync(file, JSON.stringify(artifact))
-  }
-  return artifact
-}
-
-// Memory and RSS readings need a quiet host: the unit lane skips them and the dedicated resources
-// job, which runs this file alone with the variable set, owns them.
-const quiet = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test.each : test.skip.each
-quiet(KINDS)(
-  'single client resource memory for %s',
-  async (kind) => {
-    const before = hostContext()
-    const run = await supervise('publicMemoryChild.js', kind)
-    const judged = judgeMemoryArm(record('public', kind, run, before, hostContext()))
-    expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
-  },
-  120000
-)
-
-quiet(KINDS)(
-  'collector only resource memory for %s',
-  async (kind) => {
-    const before = hostContext()
-    const run = await supervise('resourceChild.js', kind)
-    const judged = judgeMemoryArm(record('collector', kind, run, before, hostContext()))
-    expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
-  },
-  120000
-)
-
-const quietOnce = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test : test.skip
-
-/** The seeded controls of D169: what each leaks, in bytes, and the reasons the judge must give. */
-const SEED_CLOSE_BYTES = 131072
-const SEED_MIN_TOTAL = 524288
-const SEED_WARMUP_BYTES = 1048577
-const CLOSED_CEILING = 'closed transient data bytes exceed 256 KiB'
-const FIRST_USE_BOUND = 'warm-up first-use data bytes exceed 1 MiB'
-const SEEDED = 'seeded control is not acceptance evidence'
-
-/**
- * Runs a public arm seeded with a leak through a product-reachable root, and judges it.
- * @param {'close'|'close-warmup'|'warmup-only'} mode which passes leak
- * @param {string} kind public client kind
- * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object}>} the
- *   verdict and the child's own account of what it leaked
- */
-const seeded = async (mode, kind) => {
-  const before = hostContext()
-  const run = await supervise('publicMemoryChild.js', kind, { RESOURCE_SEED: mode })
-  const artifact = record('public', kind, run, before, hostContext(), `seeded-${mode}`)
-  return { judged: judgeMemoryArm(artifact), readings: artifact.readings }
-}
-
-quiet(KINDS)(
-  'per-close seeded resource memory for %s',
-  async (kind) => {
-    const { judged, readings } = await seeded('close', kind)
-    expect(readings.manifest.seed).toMatchObject({ mode: 'close', closeBytes: SEED_CLOSE_BYTES })
-    expect(readings.seeds.warm).toBeNull()
-    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
-    expect(judged.verdict).toBe('fail')
-    expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
-  },
-  120000
-)
-
-quiet(KINDS)(
-  'per-close seeded through the warm-up resource memory for %s',
-  async (kind) => {
-    const { judged, readings } = await seeded('close-warmup', kind)
-    expect(readings.seeds.warm.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
-    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
-    expect(judged.verdict).toBe('fail')
-    expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(CLOSED_CEILING)
-  },
-  120000
-)
-
-quiet(KINDS)(
-  'warm-up only seeded resource memory for %s',
-  async (kind) => {
-    const { judged, readings } = await seeded('warmup-only', kind)
-    expect(readings.seeds.measured).toBeNull()
-    expect(readings.seeds.warm).toMatchObject({ bytes: SEED_WARMUP_BYTES })
-    expect(readings.seeds.warm.afterMatched).toBe(SEED_WARMUP_BYTES)
-    expect(judged.verdict).toBe('fail')
-    expect(judged.problems).toContain(SEEDED)
-    expect(judged.problems).toContain(FIRST_USE_BOUND)
-    expect(judged.problems).not.toContain(CLOSED_CEILING)
-  },
-  120000
-)
-
-/**
- * Runs the code-accounting child on this Node line.
+ * Runs one fixture child with exactly `MEMORY_FLAGS`, without coverage, and collects its output.
+ * @param {string} script fixture file name
  * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string}>}
  */
-const codeAccounting = () =>
+const plainChild = (script) =>
   new Promise((resolve) => {
     const env = { ...process.env }
     delete env.NODE_V8_COVERAGE
-    const file = path.join(__dirname, 'fixtures', 'codeAccountingChild.js')
+    const file = path.join(__dirname, 'fixtures', script)
     const child = spawn(process.execPath, [...MEMORY_FLAGS, file], {
       env,
       stdio: ['ignore', 'pipe', 'pipe'],
@@ -1413,24 +1288,286 @@ const codeAccounting = () =>
     })
   })
 
+let floorRun = null
+
+/**
+ * @returns {Promise<{exit: {code: number|null, signal: string|null, stderrBytes: number},
+ *   readings: object|null}>} this job's runtime floor (`runtimeFloorChild.js`), run once and
+ *   recorded with every arm; `readings` is null when its output is not one JSON line
+ */
+const runtimeFloor = () =>
+  (floorRun ??= plainChild('runtimeFloorChild.js').then(({ code, signal, stdout, stderr }) => {
+    const parsed = () => {
+      try {
+        return JSON.parse(stdout).floor ?? null
+      } catch {
+        return null
+      }
+    }
+    return { exit: { code, signal, stderrBytes: Buffer.byteLength(stderr) }, readings: parsed() }
+  }))
+
+/**
+ * Records one measured arm where the resource job collects it, before any assertion runs.
+ * @param {string} arm `public` or `collector` @param {string} kind public client kind
+ * @param {object} run what `supervise` returned
+ * @param {object} before host context before the child @param {object} after after it
+ * @param {string|null} [control] the seeded control's name: its record is kept in `controls/`,
+ *   never beside the acceptance artifacts the validator reads
+ * @returns {Promise<object>} the record that was judged, with the job's runtime floor, also
+ *   written to the artifact directory when one is configured
+ */
+const record = async (arm, kind, run, before, after, control = null) => {
+  const { readings, failure, ...exit } = run
+  const artifact = {
+    schema: SCHEMA,
+    arm,
+    kind,
+    stamp: {
+      tree: process.env.KAFKAJS_TREE || 'unfrozen',
+      node: process.version,
+      platform: process.platform,
+      arch: process.arch,
+      runId: process.env.GITHUB_RUN_ID || 'local-resource-run',
+      at: new Date().toISOString(),
+    },
+    context: { before, after },
+    exit: { ...exit, failure },
+    floor: await runtimeFloor(),
+    readings,
+  }
+  const directory = process.env.TELEMETRY_RESOURCES_ARTIFACT_DIR
+  if (directory) {
+    const target = path.join(
+      directory,
+      control ? path.join('controls', `${control}-${kind}.json`) : `resources-${arm}-${kind}.json`
+    )
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, JSON.stringify(artifact))
+  }
+  return artifact
+}
+
+// Memory and RSS readings need a quiet host: the unit lane skips them and the dedicated resources
+// job, which runs this file alone with the variable set, owns them.
+const quiet = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test.each : test.skip.each
+quiet(KINDS)(
+  'single client resource memory for %s',
+  async (kind) => {
+    const before = hostContext()
+    const run = await supervise('publicMemoryChild.js', kind)
+    const judged = judgeMemoryArm(await record('public', kind, run, before, hostContext()))
+    expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'collector only resource memory for %s',
+  async (kind) => {
+    const before = hostContext()
+    const run = await supervise('resourceChild.js', kind)
+    const judged = judgeMemoryArm(await record('collector', kind, run, before, hostContext()))
+    expect(judged).toMatchObject({ verdict: 'pass', problems: [] })
+  },
+  120000
+)
+
+// The census child does not judge the trend, so it prints none: the trend's ~8 KB pushed the
+// largest census output over the shared output bound.
+quiet(['shareConsumer'])(
+  'active census resource memory for %s prints no trend and stays well under the output bound',
+  async (kind) => {
+    const directory = fs.mkdtempSync(path.join(require('node:os').tmpdir(), 'active-census-'))
+    try {
+      const run = await supervise('publicMemoryChild.js', kind, {
+        ACTIVE_CENSUS_DIRECTORY: path.join(directory, kind),
+        ACTIVE_CENSUS_VARIANT: 'scalar',
+      })
+      expect(run).toMatchObject({ code: 0, signal: null, failure: null })
+      expect(run.readings).toMatchObject({ diagnostic: true, acceptanceEligible: false })
+      expect(run.readings).not.toHaveProperty('trend')
+      expect(run.stdoutBytes).toBeLessThan((LIMITS.outputBytes * 7) / 8)
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  },
+  120000
+)
+
+const quietOnce = process.env.TELEMETRY_RESOURCES_QUIET === '1' ? test : test.skip
+
+/** The seeded controls of D169: what each leaks, in bytes, and the reasons the judge must give. */
+const SEED_CLOSE_BYTES = 131072
+const SEED_MIN_TOTAL = 524288
+const SEED_WARMUP_BYTES = 1048577
+const SEED_ARRAY_BYTES = 300000
+const TREND_CEILING = 'data grows across lifecycles above the trend ceiling'
+const FIRST_USE_BOUND = 'warm-up first-use data bytes exceed 1 MiB'
+const SEEDED = 'seeded control is not acceptance evidence'
+const BYTECODE_GROWTH = 'enabled bytecode grew after its first lifecycle'
+const TREND_BYTECODE = 'trend bytecode grew after its first lifecycle'
+
+/**
+ * Runs a public arm seeded with a leak through a product-reachable root, and judges it.
+ * @param {'close'|'close-warmup'|'warmup-only'|'graph'|'array'|'function'|'tierup'|'young'} mode
+ *   what leaks, and in which passes (see `ProductSeed`)
+ * @param {string} kind public client kind
+ * @returns {Promise<{judged: {verdict: string, problems: string[]}, readings: object,
+ *   measured: object|null, code: object[]|null}>} the verdict, the child's own account of what it
+ *   leaked, and what the judge measured: its report numbers and code windows
+ */
+const seeded = async (mode, kind) => {
+  const before = hostContext()
+  const run = await supervise('publicMemoryChild.js', kind, { RESOURCE_SEED: mode })
+  const artifact = await record('public', kind, run, before, hostContext(), `seeded-${mode}`)
+  const judge = new MemoryArmJudge(artifact)
+  return {
+    judged: judge.evaluate(),
+    readings: artifact.readings,
+    measured: judge.measured,
+    code: codeReport(artifact),
+  }
+}
+
+quiet(KINDS)(
+  'per-close seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('close', kind)
+    expect(readings.manifest.seed).toMatchObject({ mode: 'close', closeBytes: SEED_CLOSE_BYTES })
+    expect(readings.seeds.warm).toBeNull()
+    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'per-close seeded through the warm-up resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('close-warmup', kind)
+    expect(readings.seeds.warm.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
+    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(SEED_MIN_TOTAL)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'warm-up only seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('warmup-only', kind)
+    expect(readings.seeds.measured).toBeNull()
+    expect(readings.seeds.warm).toMatchObject({ bytes: SEED_WARMUP_BYTES })
+    expect(readings.seeds.warm.afterMatched).toBe(SEED_WARMUP_BYTES)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(FIRST_USE_BOUND)
+    expect(judged.problems).not.toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'retained object graph seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('graph', kind)
+    expect(readings.seeds.warm).toBeNull()
+    expect(readings.seeds.measured.afterMatched).toBeGreaterThanOrEqual(TREND.lifecycles * 65536)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'a 300 KB array per close seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('array', kind)
+    expect(readings.seeds.measured.afterMatched).toBe(readings.seeds.measured.bytes)
+    expect(readings.seeds.measured.bytes).toBeGreaterThanOrEqual(
+      TREND.lifecycles * SEED_ARRAY_BYTES
+    )
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'fresh source compiled per close seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('function', kind)
+    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(TREND.lifecycles)
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(BYTECODE_GROWTH)
+    expect(judged.problems).toContain(TREND_BYTECODE)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'young objects kept just before each trend read seeded resource memory for %s',
+  async (kind) => {
+    const { judged, readings } = await seeded('young', kind)
+    expect(readings.seeds.measured).toMatchObject({ reads: TREND.lifecycles, bytes: 0 })
+    expect(judged.verdict).toBe('fail')
+    expect(judged.problems).toContain(SEEDED)
+    expect(judged.problems).toContain(TREND_CEILING)
+  },
+  120000
+)
+
+quiet(KINDS)(
+  'pure tier-up seeded resource memory for %s',
+  async (kind) => {
+    const { SEED } = require('./fixtures/memoryForeground')
+    const { judged, readings, measured, code } = await seeded('tierup', kind)
+    const engine = (reading) => splitCheckpoint(reading.gc.checkpoints.at(-1)).engine
+    const trendEngine = trendReads(readings.trend).map((point) => splitCheckpoint(point[0]).engine)
+    const hot = SEED.tierUpTrendPoint
+    expect(readings.seeds.measured).toMatchObject({ bytes: 0, reads: TREND.lifecycles })
+    expect(readings.seeds.measured.closes).toBeGreaterThanOrEqual(2)
+    expect(engine(readings.closed) - engine(readings.matched)).toBeGreaterThan(262144)
+    expect(code.map((window) => window.name)).toEqual(['control', 'enabled'])
+    expect(code[1].engineGrowth).toBeGreaterThan(262144)
+    // The second set turns hot between two trend points, so the trend's own data and code gates
+    // judge real tier-up: their pass is not vacuous.
+    expect(trendEngine[hot] - trendEngine[hot - 1]).toBeGreaterThan(262144)
+    expect(measured.trend.engineGrowth).toBeGreaterThan(262144)
+    expect(measured.trend.slope).toBeLessThanOrEqual(LIMITS.trendSlope)
+    expect(measured.trend.sourceGrowth).toBeLessThanOrEqual(LIMITS.sourceGrowth)
+    expect(judged.problems).toEqual([SEEDED])
+  },
+  120000
+)
+
 quietOnce(
   'code accounting resource memory for the V8 code counters',
   async () => {
-    const run = await codeAccounting()
+    const run = await plainChild('codeAccountingChild.js')
     expect({ code: run.code, signal: run.signal, stderr: run.stderr }).toEqual({
       code: 0,
       signal: null,
       stderr: '',
     })
     const { compile, heapArray, typedArray } = JSON.parse(run.stdout)
-    // Compiling and running functions moves the code counters, and they never account for more
-    // bytes than the heap grew by, so subtracting them cannot hide a leak.
-    expect(compile.code).toBeGreaterThanOrEqual(131072)
+    // Compiling fresh source moves bytecode, which the source guard sees; data does not fall.
+    expect(compile.source).toBeGreaterThanOrEqual(131072)
     expect(compile.data).toBeGreaterThanOrEqual(-65536)
-    // An array of at least 1 MiB moves the data bytes by at least 1 MiB and the code counters little.
+    // An array of at least 1 MiB moves the data bytes by at least 1 MiB, the engine spaces little
+    // and the source not at all.
     for (const step of [heapArray, typedArray]) {
       expect(step.data).toBeGreaterThanOrEqual(1048576)
-      expect(step.code).toBeLessThanOrEqual(262144)
+      expect(step.engine).toBeLessThanOrEqual(262144)
+      expect(step.source).toBeLessThanOrEqual(1024)
     }
   },
   120000

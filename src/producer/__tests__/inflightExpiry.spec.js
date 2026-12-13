@@ -735,7 +735,6 @@ describe('deadline owners during held recovery and expired hand-off', () => {
         deliveryTimeout: 1000,
       },
     })
-    cluster.applyLeaderHint = jest.fn(async () => true)
     const logger = newLogger()
     const retry = { retries: 10, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
     const eosManager = (factories.eos || require('../eosManager'))({
@@ -791,10 +790,10 @@ describe('deadline owners during held recovery and expired hand-off', () => {
   }
 
   it.each([false, true])(
-    'expires every queued delivery while a pass waits for a recovery hint, transactional %s',
+    'expires every queued delivery while a pass waits for a metadata refresh, transactional %s',
     async (transactional) => {
       const answer = gate()
-      const hint = gate()
+      const refresh = gate()
       const harness = await owner(transactional, async (request) => {
         const refusal = request.guard?.(100)
         if (refusal) throw refusal
@@ -802,16 +801,14 @@ describe('deadline owners during held recovery and expired hand-off', () => {
           await answer.promise
           return response(request)
         }
-        const result = response(request, 6)
-        result.topics[0].partitions[0].currentLeader = { leaderId: 1, leaderEpoch: 2 }
-        return result
+        return response(request, 6)
       })
-      harness.cluster.applyLeaderHint.mockImplementation(() => hint.promise)
+      harness.cluster.refreshMetadata.mockImplementation(() => refresh.promise)
       const written = harness.send(1)
       await jest.advanceTimersByTimeAsync(0)
       const retried = harness.send(0)
       await jest.advanceTimersByTimeAsync(0)
-      expect(harness.cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
       const queued = [harness.send(0), harness.send(1)]
       await jest.advanceTimersByTimeAsync(0)
       const writes = harness.cluster.broker.produce.mock.calls.length
@@ -829,7 +826,7 @@ describe('deadline owners during held recovery and expired hand-off', () => {
       expect(retried.error()).toBeDefined()
       if (transactional) expect(harness.manager.state()).toBe(ABORTABLE_ERROR)
       expect(jest.getTimerCount()).toBe(0)
-      hint.release()
+      refresh.release()
       answer.release()
       await jest.advanceTimersByTimeAsync(0)
       await Promise.all(pending)

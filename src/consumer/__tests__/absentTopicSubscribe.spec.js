@@ -32,6 +32,7 @@ const fakeCluster = (code) => ({
   disconnect: jest.fn(async () => {}),
   refreshMetadata: jest.fn(async () => {}),
   refreshMetadataIfNecessary: jest.fn(async () => {}),
+  onPartitionRouted: () => () => {},
   useConsumerMetadataScope: jest.fn(),
   releaseConsumerMetadataScope: jest.fn(),
   useBrokerRegex: jest.fn(),

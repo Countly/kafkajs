@@ -1,5 +1,5 @@
 const describeThrown = require('./describeThrown')
-const { KafkaJSProtocolError } = require('../errors')
+const { KafkaJSProtocolError, lookupOutcomeOf } = require('../errors')
 
 /**
  * Whether an error says the broker at an address could not be reached or did not speak the
@@ -106,14 +106,15 @@ const isIllegalSaslState = (error) => describeThrown(error, 'type') === 'ILLEGAL
 /**
  * Whether a failed coordinator lookup or setup may succeed when asked again: a retriable error (a
  * connection refused, reset or closed, a request timeout, ILLEGAL_SASL_STATE after the connection
- * was dropped) or a raw `ECONNREFUSED`. A discovery that spent its own retries
- * (`KafkaJSNumberOfRetriesExceeded`) or was refused (`KafkaJSGroupCoordinatorNotFound`) is not
- * retriable, so a caller's retrier never nests another budget.
+ * was dropped) or a raw `ECONNREFUSED` not marked non-retriable. A lookup that ended (any lookup
+ * outcome: spent, timed out or refused) is not, whatever code it copied, so a caller's retrier
+ * never nests another budget.
  * @param {*} error what the lookup threw
  * @returns {boolean}
  */
 const isRetriableSetupFailure = (error) =>
-  error?.retriable === true || error?.code === 'ECONNREFUSED'
+  lookupOutcomeOf(error) === null &&
+  (error?.retriable === true || (error?.code === 'ECONNREFUSED' && error?.retriable !== false))
 
 /**
  * The retriable error a setup reports for an ILLEGAL_SASL_STATE answer once it dropped the

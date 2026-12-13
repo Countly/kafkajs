@@ -11,10 +11,12 @@
  *          [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index]
  *          [--headers N] [--partitioner default|custom] [--value-type buffer|string]
  *          [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on]
- *          [--brokers host:port,...]
+ *          [--brokers host:port,...] [--tls on]
  * `--client` is an npm install prefix that holds `node_modules/<package>`. Defaults: 20000 messages
  * for `produce-latency`, 200000 for the others, 200 bytes per message, 3 partitions, no
  * compression, each package's own consumer defaults, the three brokers of docker-compose.yml.
+ * `--tls on` connects over TLS, trusting the test certificate authority, and defaults to those
+ * brokers' TLS listeners.
  * Shape flags of `produce-throughput`: `--batch N` puts N records in each send (500 by default);
  * `--unawaited N` instead issues N one-record sends without awaiting any, then awaits them all (it
  * excludes `--batch`), so a producer that batches sends over time joins them; `--concurrency N`
@@ -127,6 +129,7 @@ const DEFAULT_MESSAGES = {
   'consume-throughput': 200000,
 }
 const DEFAULT_BROKERS = 'localhost:9092,localhost:9095,localhost:9098'
+const DEFAULT_TLS_BROKERS = 'localhost:9093,localhost:9096,localhost:9099'
 const DEFAULT_SIZE = 200
 const DEFAULT_PARTITIONS = 3
 const COMPRESSIONS = ['none', 'lz4', 'gzip']
@@ -135,6 +138,7 @@ const VALUE_TYPES = ['buffer', 'string']
 const KEY_MODES = ['index']
 const PARTITIONERS = ['default', 'custom']
 const PROBE_MODES = ['on']
+const TLS_MODES = ['on']
 const IDEMPOTENT_MODES = ['true', 'false']
 /** The longest `linger` (ms) the fork's producer accepts: the longest timer delay. */
 const MAX_LINGER_MS = 2147483647
@@ -157,6 +161,15 @@ const CONSUME_TIMEOUT_MS = 300000
 const LEADER_WAIT_MS = 30000
 const LEADER_POLL_MS = 100
 const ROOT = path.resolve(__dirname, '..', '..')
+/**
+ * The TLS options of `--tls on`, as the test helpers connect to the brokers' TLS listeners.
+ * @returns {{ servername: string, rejectUnauthorized: boolean, ca: string[] }}
+ */
+const tlsOptions = () => ({
+  servername: 'localhost',
+  rejectUnauthorized: false,
+  ca: [fs.readFileSync(path.join(ROOT, 'testHelpers', 'certs', 'cert-signed'), 'utf-8')],
+})
 const FLAGS = [
   '--client',
   '--package',
@@ -179,6 +192,7 @@ const FLAGS = [
   '--fork-idempotent',
   '--probe',
   '--brokers',
+  '--tls',
 ]
 /** The workloads each optional flag applies to; the flag is a usage error on any other. */
 const APPLIES_TO = {
@@ -194,7 +208,7 @@ const APPLIES_TO = {
   '--probe': ['produce-throughput'],
 }
 const USAGE =
-  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...]'
+  'usage: node scripts/benchmarks/clientCompare.js --client <dir> --package <name> --workload <produce-latency|produce-throughput|consume-throughput> [--messages N] [--duration-ms N] [--size N] [--partitions N] [--compression none|lz4|gzip] [--settings defaults|same] [--passes N] [--batch N] [--unawaited N] [--keys index] [--headers N] [--partitioner default|custom] [--value-type buffer|string] [--concurrency N] [--fork-linger N] [--fork-idempotent true|false] [--probe on] [--brokers host:port,...] [--tls on]'
 
 /**
  * The one explicit consumer configuration of `--settings same`: kafkajs 2.2.4's defaults, with the
@@ -358,10 +372,10 @@ const nonNegative = (text, max) => {
  *   settings: 'defaults'|'same', passes: number, batch?: number, unawaited?: number,
  *   keys?: 'index', headers?: number, partitioner?: 'default'|'custom',
  *   valueType?: 'buffer'|'string', concurrency?: number, forkLinger?: number,
- *   forkIdempotent?: boolean, probe?: 'on', brokers: string[] }} the optional fields are
- *   `undefined` unless their flag was given
+ *   forkIdempotent?: boolean, probe?: 'on', brokers: string[], tls?: 'on' }} the optional fields
+ *   are `undefined` unless their flag was given
  * @throws {UsageError} for a missing, repeated or unknown flag, an unknown workload, compression,
- *   settings, key mode, partitioner, value type, idempotence or probe mode, a count that is not a
+ *   settings, key mode, partitioner, value type, idempotence, probe or TLS mode, a count that is not a
  *   safe positive integer (a linger that is not an integer from 0 to `MAX_LINGER_MS`, a
  *   `--concurrency` above `MAX_CONCURRENCY`),
  *   `--duration-ms` with `--messages`, a flag on a workload it does not apply to, `--batch` or
@@ -385,6 +399,7 @@ const parseArgs = (argv) => {
   const partitioner = flags['--partitioner']
   const probe = flags['--probe']
   const idempotent = flags['--fork-idempotent']
+  const tls = flags['--tls']
   const oneOf = (choices, value) => value === undefined || choices.includes(value)
   const known =
     WORKLOADS.includes(workload) &&
@@ -394,7 +409,8 @@ const parseArgs = (argv) => {
     oneOf(KEY_MODES, keys) &&
     oneOf(PARTITIONERS, partitioner) &&
     oneOf(IDEMPOTENT_MODES, idempotent) &&
-    oneOf(PROBE_MODES, probe)
+    oneOf(PROBE_MODES, probe) &&
+    oneOf(TLS_MODES, tls)
   if (!flags['--client'] || !flags['--package'] || !known) throw new UsageError(USAGE)
   const durationMs = positive(flags['--duration-ms']) ?? null
   const consume = workload === 'consume-throughput'
@@ -439,7 +455,8 @@ const parseArgs = (argv) => {
     forkLinger: nonNegative(flags['--fork-linger'], MAX_LINGER_MS),
     forkIdempotent: idempotent === undefined ? undefined : idempotent === 'true',
     probe,
-    brokers: (flags['--brokers'] ?? DEFAULT_BROKERS).split(','),
+    brokers: (flags['--brokers'] ?? (tls ? DEFAULT_TLS_BROKERS : DEFAULT_BROKERS)).split(','),
+    tls,
   }
 }
 
@@ -1513,9 +1530,9 @@ const RUNNERS = {
  *   compression?: 'none'|'lz4'|'gzip', settings?: 'defaults'|'same', passes?: number,
  *   batch?: number, unawaited?: number, concurrency?: number, keys?: 'index', headers?: number,
  *   partitioner?: 'default'|'custom', valueType?: 'buffer'|'string', forkLinger?: number,
- *   forkIdempotent?: boolean, probe?: 'on', brokers: string[] }} options `forkLinger` and
- *   `forkIdempotent` become the producer's `linger` and `idempotent` on the fork (client name
- *   `@countly/kafkajs`) only
+ *   forkIdempotent?: boolean, probe?: 'on', brokers: string[], tls?: 'on' }} options
+ *   `forkLinger` and `forkIdempotent` become the producer's `linger` and `idempotent` on the fork
+ *   (client name `@countly/kafkajs`) only; `tls` connects over TLS on both arms
  * @param {Partial<Timing>} [timing]
  * @returns {Promise<object>} the workload's metrics, with the consumer (consume) or producer
  *   (produce) `settings` in force (the fork's `forkLinger` and `forkIdempotent` as
@@ -1536,6 +1553,7 @@ const runWorkload = async (client, workload, options, timing = {}) => {
     clientId: `bench-compare-${workload}`,
     brokers: options.brokers,
     logLevel: logLevel.NOTHING,
+    ...(options.tls === 'on' && { ssl: tlsOptions() }),
   })
   const topic = `bench-compare-${workload}-${process.pid}-${Date.now()}`
   const target =

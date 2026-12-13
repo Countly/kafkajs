@@ -1,8 +1,9 @@
-const { requests, lookup } = require('../../protocol/requests')
+const { requests } = require('../../protocol/requests')
 const Cluster = require('../../cluster')
 const ConnectionPool = require('../connectionPool')
 const Broker = require('../../broker')
 const setupPool = require('../../../testHelpers/setupPool')
+const pinVersions = require('../../../testHelpers/pinVersions')
 const BrokerPool = require('../../cluster/brokerPool')
 const { failureSourceOf, attachFailureSource } = require('../../broker/failureSource')
 const {
@@ -21,7 +22,7 @@ const {
 const { createLogger, LEVELS } = require('../../loggers')
 const { connectionOpts, newLogger } = require('testHelpers')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
-const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const { TOPIC, TOPIC_ID } = require('../../consumer/__tests__/fixtures/fetchHarness')
 
 const NODES = [{ id: 0, host: 'node0', port: 9092 }]
 
@@ -246,9 +247,7 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
       send: jest.fn(async () => send(pool)),
     })
     const broker = new Broker({ connectionPool: pool, logger: newLogger() })
-    broker.versions = { 3: { minVersion: 0, maxVersion: 13 } }
-    broker.lookupRequest = lookup(broker.versions)
-    broker.versionsGeneration = 1
+    pinVersions(broker, { 3: { minVersion: 0, maxVersion: 13 } })
     return { broker, pool }
   }
 
@@ -644,9 +643,18 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
       [
         'during the version renegotiation',
         async ({ cluster, broker, old, replacement }) => {
+          // The pool dials the Fetch socket on its own: the Fetch negotiates on it before writing.
           await old.getConnection(1)
           const stalled = cluster.schedule.hold({ api: 'ApiVersions' })
-          const pending = settle(broker.metadata([]))
+          const pending = settle(
+            broker.fetch({
+              maxWaitTime: 100,
+              topics: [
+                { topic: TOPIC, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1024 }] },
+              ],
+              topicIds: new Map([[TOPIC, TOPIC_ID]]),
+            })
+          )
           await within(stalled.arrived(), 2000, 'the renegotiation')
           broker.replaceConnectionPool(replacement)
           const negotiating = settle(broker.connect())
@@ -656,8 +664,9 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
         },
         {
           outcome: 'refused',
+          api: 'Fetch',
           generation: 2,
-          written: [['ApiVersions', 'ApiVersions'], [], ['ApiVersions']],
+          written: [['ApiVersions'], ['ApiVersions'], ['ApiVersions']],
           destroyed: [false, false, false],
           replacementConnected: true,
         },
@@ -682,7 +691,7 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
         {
           outcome: 'refused',
           generation: 1,
-          written: [['ApiVersions'], [], ['ApiVersions']],
+          written: [['ApiVersions'], ['ApiVersions'], ['ApiVersions']],
           destroyed: [true, false, false],
           replacementConnected: true,
         },
@@ -1031,9 +1040,7 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
         throw closedError()
       })
       const broker = new Broker({ connectionPool: pool, logger })
-      broker.versions = { 3: { minVersion: 0, maxVersion: 13 } }
-      broker.lookupRequest = lookup(broker.versions)
-      broker.versionsGeneration = 1
+      pinVersions(broker, { 3: { minVersion: 0, maxVersion: 13 } })
       pool.destroy = jest.fn(() => Promise.reject(new Error('close failed')))
 
       const { error } = await settle(broker.metadata([]))
@@ -1049,11 +1056,11 @@ describe('Connection and Broker lifecycle on the scripted cluster', () => {
       const { broker, pool } = brokerOver(() => {
         throw closedError()
       })
-      broker.versionsGeneration = 0
+      broker.slotTables[0].generation = 0
       pool.generation = 1
       broker.connect = jest.fn(async () => {
         pool.generation = 2
-        broker.versionsGeneration = 2
+        broker.slotTables[0].generation = 2
       })
 
       await settle(broker.metadata([]))

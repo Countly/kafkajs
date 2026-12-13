@@ -84,6 +84,7 @@ describe('Instrumentation > where the events are emitted', () => {
       isConnected: () => true,
       addMultipleTargetTopics: async () => {},
       onTopicRecreated: () => () => {},
+      onPartitionRouted: () => () => {},
       offsetOperations: () => new OffsetOperations(),
       retry: {},
     })

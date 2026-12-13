@@ -12,7 +12,7 @@ module.exports = {
   // Only these trees hold specs; keeps stray local directories out of test discovery.
   roots: ['<rootDir>/src', '<rootDir>/scripts', '<rootDir>/testHelpers'],
   testPathIgnorePatterns: ['/node_modules/'],
-  testEnvironment: 'node',
+  testEnvironment: '<rootDir>/testHelpers/environment.js',
   testRegex: '(/__tests__/.*\\.spec\\.js|(\\.|/)spec)\\.jsx?$',
   watchman: false,
   coverageDirectory: 'coverage',

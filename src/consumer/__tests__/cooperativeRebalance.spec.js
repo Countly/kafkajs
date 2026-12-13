@@ -1523,6 +1523,30 @@ describe('Consumer > cooperative rebalance > commit before release', () => {
     expect(released).toEqual([1])
   })
 
+  // The join window refuses only `end` waits of a revoked handler; that holds because of this order.
+  it.each([
+    ['the pre-release commit', 'commitBeforeRelease', null],
+    ['the revoke listeners and their handler wait', 'releaseRevoked', {}],
+  ])('lets every call held until the release go before %s', async (_, step, rebalanceHooks) => {
+    const { group } = createGroup()
+    await group.applyRebalanceResult(
+      { assignment: { [TOPIC_A]: [0, 1] } },
+      { rebuildOffsets: true }
+    )
+    group.rebalanceHooks = rebalanceHooks
+    group.joinWindow.begin()
+    const held = group.joinWindow.wait({ until: 'release' })
+    const seen = []
+    group[step] = jest.fn(async () => {
+      seen.push({ phase: group.joinWindow.phase, held: group.joinWindow.waiters.size })
+    })
+
+    await applyCooperative(group, { [TOPIC_A]: [0] })
+
+    expect(seen).toEqual([{ phase: 'released', held: 0 }])
+    await expect(held).resolves.toEqual({ applied: true })
+  })
+
   it('sends it under the refreshed membership, not the previous snapshot', async () => {
     const { group } = createGroup()
     const offsetCommit = jest.fn(async () => {})
