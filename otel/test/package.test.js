@@ -34,7 +34,7 @@ describe('otel package manifest', () => {
   it('depends on the instrumentation base and the semantic conventions only', () => {
     assert.deepEqual(manifest.dependencies, {
       '@opentelemetry/instrumentation': '^0.223.0',
-      '@opentelemetry/semantic-conventions': '^1.30.0',
+      '@opentelemetry/semantic-conventions': '^1.45.0',
     })
   })
 
@@ -53,11 +53,11 @@ describe('otel package manifest', () => {
 
   it('lists the test dependencies the ported suite imports', () => {
     assert.deepEqual(manifest.devDependencies, {
-      '@opentelemetry/api': '^1.3.0',
-      '@opentelemetry/contrib-test-utils': '^0.70.0',
-      '@opentelemetry/core': '^2.9.0',
-      '@opentelemetry/sdk-metrics': '^2.9.0',
-      '@opentelemetry/sdk-trace': '^2.9.0',
+      '@opentelemetry/api': '^1.10.0',
+      '@opentelemetry/contrib-test-utils': '^0.73.1',
+      '@opentelemetry/core': '^3.1.2',
+      '@opentelemetry/sdk-metrics': '^3.1.2',
+      '@opentelemetry/sdk-trace': '^3.1.2',
     })
   })
 })
