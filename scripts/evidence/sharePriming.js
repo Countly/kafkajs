@@ -45,33 +45,57 @@ const OPERATION_APIS = {
   listTopics: 3,
 }
 
+/** @param {object[]} events Tap rows in recording order. @returns {boolean} Valid monotonic times. */
+const ordered = (events) =>
+  events.every(
+    (r, i) => Number.isSafeInteger(r.at) && r.at >= 0 && (!i || events[i - 1].at <= r.at)
+  )
+
+/**
+ * Both the workload and the quiet verifier await every subscribe and run. Check each call
+ * even when no Metadata request names it, so reassigning a request cannot hide a failure.
+ * @param {object[]} operations All public call observations in this scope.
+ * @param {Set<string>} invalid Operations with inconsistent histories.
+ * @returns {Map<number, object[]>} Unambiguous successful calls by ID.
+ */
+const successfulShareCalls = (operations, invalid) => {
+  const passed = new Map()
+  for (const [id, pair] of Map.groupBy(operations, (r) => r.id)) {
+    const call = pair.find((r) => r.role === 'share' && ['subscribe', 'run'].includes(r.name))
+    if (!call) continue
+    if (
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      pair.length === 2 &&
+      pair[0].status === 'started' &&
+      pair[1].status === 'passed' &&
+      pair.every((r) => r.role === 'share' && r.name === call.name) &&
+      ordered(pair)
+    )
+      passed.set(id, pair)
+    else invalid.add(call.name)
+  }
+  return passed
+}
+
 /**
  * The tap serializes these events as they happen, even when several share a millisecond.
  * Subscribe awaits its refresh. Run resolves at first join and can keep issuing requests.
  * @param {object} request Original share Metadata request.
  * @param {object} reply Matched reply.
- * @param {object[]} calls All operation rows under the referenced ID in this scope.
+ * @param {object[]|undefined} calls Successful pair under the referenced ID in this scope.
  * @param {Map<object, number>} order Original wire row positions.
  * @returns {boolean} Whether one successful invocation accounts for this exchange.
  */
 const successfulMetadataCall = (request, reply, calls, order) => {
-  const { operationId, operation, role } = request
-  if (!Number.isSafeInteger(operationId) || operationId <= 0 || calls?.length !== 2) return false
+  if (!calls || calls[0].name !== request.operation) return false
   const [start, end] = calls
-  if (
-    start.status !== 'started' ||
-    end.status !== 'passed' ||
-    calls.some((r) => r.role !== role || r.name !== operation)
-  )
-    return false
   const events = [start, request, reply, end].sort((a, b) => order.get(a) - order.get(b))
   return (
     events[0] === start &&
     order.get(request) < order.get(reply) &&
-    (operation === 'run' || events.at(-1) === end) &&
-    events.every(
-      (r, i) => Number.isSafeInteger(r.at) && r.at >= 0 && (!i || events[i - 1].at <= r.at)
-    )
+    (request.operation === 'run' || events.at(-1) === end) &&
+    ordered(events)
   )
 }
 
@@ -87,7 +111,8 @@ const verifyShareProtocol = (rows) => {
   const requests = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'request')
   const replies = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'response')
   const operations = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'operation')
-  const calls = Map.groupBy(operations, (r) => r.id)
+  const invalidCalls = new Set()
+  const calls = successfulShareCalls(operations, invalidCalls)
   const order = new Map()
   for (const [i, row] of rows.entries()) if (row.event === 'soak-wire') order.set(row, i)
   const inventory = new Map()
@@ -152,7 +177,7 @@ const verifyShareProtocol = (rows) => {
       ) {
         if (!reply) throw new Error(`unanswered share ${request.operation} Metadata`)
         if (!successfulMetadataCall(request, reply, calls.get(request.operationId), order))
-          problems.push(`protocol: share ${request.operation} Metadata lacks a successful call`)
+          invalidCalls.add(request.operation)
         try {
           checkShareMetadata(response.subarray(8), header.apiVersion)
         } catch (error) {
@@ -180,6 +205,7 @@ const verifyShareProtocol = (rows) => {
       problems.push(`protocol: ${error.message}`)
     }
   }
+  for (const name of invalidCalls) problems.push(`protocol: invalid share ${name} call history`)
   for (const reply of replies)
     if (!frames.has(`${reply.socket}:${reply.frame}`)) problems.push('protocol: orphan response')
   const observed = [...inventory.values()].sort((a, b) =>

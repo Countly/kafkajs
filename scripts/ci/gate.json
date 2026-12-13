@@ -24317,6 +24317,7 @@
         "scripts/soak/__tests__/sharePriming.spec.js \u203a fixed same-realm share priming accepts scored-only v12 run Metadata after first join and rejects a partition error",
         "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity rejects a later passed call for subscribe Metadata",
         "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity rejects a later passed call for run Metadata",
+        "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity rejects a failed run when its Metadata names an earlier successful run",
         "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity requires one consistent call pair for subscribe Metadata",
         "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity requires one consistent call pair for run Metadata",
         "scripts/soak/__tests__/sharePriming.spec.js \u203a recorded priming integrity requires subscribe Metadata to finish before the call passes",

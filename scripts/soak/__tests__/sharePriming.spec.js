@@ -837,7 +837,7 @@ describe('streamed share protocol evidence', () => {
     )
     operation.status = 'failed'
     expect(verifyShareProtocol(rows).problems).toContain(
-      `protocol: share ${name} Metadata lacks a successful call`
+      `protocol: invalid share ${name} call history`
     )
     operation.status = 'passed'
     replaceMetadata({ frame, response }, { Topics: [{ Name: 'control', ErrorCode: 3 }] })
@@ -957,7 +957,14 @@ describe('recorded priming integrity', () => {
   let accepted
   beforeAll(async () => {
     const recordingResult = await recording({
-      primeProtocol: { metadataCalls: [subscription, ['run', 3, 13, 'share'], subscription] },
+      primeProtocol: {
+        metadataCalls: [
+          subscription,
+          ['run', 76, 1, 'share'],
+          subscription,
+          ['run', 3, 13, 'share'],
+        ],
+      },
     })
     expect(recordingResult.problems).toEqual([])
     accepted = recordingResult.rows
@@ -976,18 +983,37 @@ describe('recorded priming integrity', () => {
     )
     expect(rows.indexOf(later)).toBeGreaterThan(rows.indexOf(response))
     expect(later.at).toBe(frame.at)
-    end.status = 'failed'
     frame.operationId = later.id
     expect(verifySharePriming(rows)).toEqual([
-      `priming: protocol: share ${name} Metadata lacks a successful call`,
+      `priming: protocol: invalid share ${name} call history`,
     ])
+  })
+
+  test('rejects a failed run when its Metadata names an earlier successful run', () => {
+    const rows = accepted.map((r) => ({ ...r }))
+    const { frame, start, end } = metadataExchange(rows, 'run')
+    const earlier = rows.find(
+      (r) =>
+        r.scope === 'priming' &&
+        r.kind === 'operation' &&
+        r.role === 'share' &&
+        r.name === 'run' &&
+        r.status === 'passed'
+    )
+    expect(rows.indexOf(earlier)).toBeLessThan(rows.indexOf(start))
+    frame.operationId = earlier.id
+    const failure = ['share.jsonl: priming: protocol: invalid share run call history']
+    expect(verifyRecording(rows.filter((r) => r !== end))).toEqual(failure)
+    expect(verifyRecording([...rows, { ...end, status: 'failed' }])).toEqual(failure)
+    end.status = 'failed'
+    expect(verifyRecording(rows)).toEqual(failure)
   })
 
   test.each(['subscribe', 'run'])('requires one consistent call pair for %s Metadata', (name) => {
     const { frame, start, end, response } = metadataExchange(accepted, name)
     const reject = (rows) =>
       expect(verifySharePriming(rows)).toEqual([
-        `priming: protocol: share ${name} Metadata lacks a successful call`,
+        `priming: protocol: invalid share ${name} call history`,
       ])
     const change = (row, fields) => accepted.map((r) => (r === row ? { ...r, ...fields } : r))
     reject(accepted.filter((r) => r !== start))
@@ -1011,7 +1037,7 @@ describe('recorded priming integrity', () => {
     expect(response.at).toBe(end.at)
     const rows = accepted.map((r) => (r === response ? end : r === end ? response : r))
     expect(verifySharePriming(rows)).toEqual([
-      'priming: protocol: share subscribe Metadata lacks a successful call',
+      'priming: protocol: invalid share subscribe call history',
     ])
   })
 
