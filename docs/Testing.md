@@ -376,7 +376,42 @@ The `compare-*` rows run the same workload through the public API of the fork an
 | partitioner (keyless records) | `UniformStickyPartitioner`, adaptive | `DefaultPartitioner` (round robin) | `DefaultPartitioner` |
 | `acks`, compression | -1, none | -1, none | the row's |
 
-The produce-latency rows also report CPU per send over the measured window: `cpuMicrosPerSend` (process user plus system time) and `mainThreadCpuMicrosPerSend` (the JavaScript thread only, from `process.threadCpuUsage`, left out with a note on a Node without it). An awaited single send spends its client time on the CPU, so these averages over some 30,000 sends move with a change to the send path without the broker and network jitter that the latency percentiles carry. The named-only `paired-produce-cpu` row compares two builds of the fork instead of the fork with 2.2.4: its arms are `fork@base` (the fork packed from the dispatch's `base_ref` branch, the integration branch by default), `fork` (the branch the workflow runs on) and `fork@base-aa` (the `base_ref` build again, as an A/A control). It runs 13 rounds of one run per arm, whatever `--runs` says: a warm-up round that is reported and never judged, then the six orders of the three arms twice in a fixed schedule, so every arm runs in every position four times which limits simple position effects but cannot rule out drift or interactions. Per judged round it takes the A/A delta `a` (`fork@base-aa` minus `fork@base`) and the candidate delta `d` (`fork` minus the mean of `fork@base` and `fork@base-aa`) of CPU per send and p50, reported as rows named `<metric>Delta` and as a table. One metric is judged, `mainThreadCpuMicrosPerSend`: a change is shown when at least 11 of the 12 `d` have the sign of their median, the absolute value of the median `d` is larger than the median `|a|`, and all 12 judged rounds completed (fewer give `inconclusive`). The other metrics are info. The table also prints the largest `|a|` as the worst round, so a noisy runner stays visible. The named-only `paired-produce-cpu-planted` row proves the counter can see a small change: its candidate arm, `fork@base-planted`, is the base build again with `--busy-micros-per-send 5`, which spins the JavaScript thread for 5 µs in every timed send. The produce-throughput rows also report `mainThreadCpuMicrosPerMessage`, and the named-only `paired-produce-throughput-cpu` row runs the same three arms and rounds over keyed sends of 500 Buffer records with two headers each, judging `mainThreadCpuMicrosPerMessage` by the same rule, for changes to how a send's records are copied. Nothing is gated: it is a report. If the base branch cannot be packed, the paired rows are error rows and the other rows run.
+**Comparing producer CPU costs.** The latency rows report process CPU time per awaited send
+(`cpuMicrosPerSend`) and main-thread CPU time per send (`mainThreadCpuMicrosPerSend`).
+The throughput rows report main-thread CPU time per message (`mainThreadCpuMicrosPerMessage`).
+The measurements exclude warm-up. On Node versions without `process.threadCpuUsage`, the
+report explains why main-thread measurements are unavailable.
+
+Select these rows by name in the benchmark workflow. They do not affect the CI verdict.
+
+| Row | Workload | Measurement |
+|---|---|---|
+| `paired-produce-cpu` | Await each single-message send | Main-thread CPU per send |
+| `paired-produce-cpu-planted` | Run the base build with `--busy-micros-per-send 5` to add 5 µs of work per send | Sensitivity of the per-send comparison |
+| `paired-produce-throughput-cpu` | Send batches of 500 keyed Buffer records with two headers each | Main-thread CPU per message |
+
+Each round runs the build from `base_ref` (the integration branch by default) twice,
+as `fork@base` and `fork@base-aa`, and runs the candidate once. The candidate is the
+workflow branch (`fork`) or the modified base workload (`fork@base-planted`) for the
+planted control. If the base build cannot be packed, the paired rows report errors
+and other rows still run.
+
+Each comparison uses 13 rounds regardless of `--runs`. The report excludes the first
+round from the verdict. In the next 12 rounds each of the six possible orders occurs
+twice. This balances each build's position in the schedule. Performance can still
+drift during the run.
+
+For each measured round, the control difference `a` is the second base arm's value
+(`fork@base-aa`) minus the first arm's value (`fork@base`), regardless of run order.
+The candidate difference `d` is the candidate value minus the mean of the two base
+values. The report uses the upper middle value for an even number of observations.
+
+A change is shown only if all 12 measured rounds complete, the relevant measurements
+and window checks are valid, at least 11 differences have the sign of the median
+`d`, and `abs(median(d))` exceeds `median(abs(a))`. The table also reports the
+largest absolute control difference. Other metrics provide context. A result of
+`not shown` leaves the size and direction of a possible change unresolved.
+The planted control tests sensitivity for single sends only.
 
 `compare-produce-throughput-same`, `compare-consume-throughput-same`, `compare-consume-throughput-1k` and `compare-consume-throughput-1k-same` also take a CPU profile per arm (`node --cpu-prof`) in one extra run after the five, which is not in the medians; the profiles are in the `bench-ordinary` artifact under `bench-raw/<row>/<arm>-cpu-profile/`. With both arms, the compare rows that run without being named are currently planned at about 215 minutes of the `bench` job's 300-minute limit, and the twenty-one named-only rows at about 155 more (together about 370, which with the job's setup would not fit); these are planning figures from the cost model, with the diagnostic runs counted, and not a measurement of setup time. The plan comes from the cost model in `scripts/benchmarks/adapters/clientCompare.js` (`plannedSeconds`, with its per-run overhead and per-record and per-byte costs), fitted to an earlier run of the `bench` job on a GitHub-hosted runner with Kafka 4.4.0 and Node 24, the job's settings. That earlier run took 92 minutes for the compare rows it had then; the previous model, with a 15-second overhead per run and corpus rates taken from a 200,000-record run, had planned those rows at 206 minutes.
 
