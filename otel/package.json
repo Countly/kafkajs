@@ -36,7 +36,7 @@
   "homepage": "https://github.com/Countly/kafkajs/tree/master/otel#readme",
   "dependencies": {
     "@opentelemetry/instrumentation": "^0.223.0",
-    "@opentelemetry/semantic-conventions": "^1.30.0"
+    "@opentelemetry/semantic-conventions": "^1.45.0"
   },
   "peerDependencies": {
     "@countly/kafkajs": ">=3.0.0-0 <4",
