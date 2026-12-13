@@ -917,6 +917,8 @@ describe('Benchmarks > clientCompare', () => {
         messagesPerSecond: 200000,
         measuredMessages: 1200,
         cpuMicrosPerMessage: 1500 / 1200,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerMessage: 900 / 1200,
         settings: { defaults: null },
         leaders: { 1: 3 },
       })
@@ -1086,6 +1088,8 @@ describe('Benchmarks > clientCompare', () => {
         measuredMessages: 150000,
         messagesPerSecond: 5000,
         cpuMicrosPerMessage: 1500 / 150000,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerMessage: 900 / 150000,
         settings: { defaults: null },
         leaders: { 1: 3 },
       })
@@ -1955,9 +1959,11 @@ describe('Benchmarks > clientCompare', () => {
         'cpuMicrosPerMessage',
         'elapsedMs',
         'leaders',
+        'mainThreadCpuMicrosPerMessage',
         'measuredMessages',
         'messagesPerSecond',
         'settings',
+        'threadCpuUsageSupported',
       ])
       expect(three.state.intervals).toEqual([])
       expect(three.state.allGcs).toEqual({ started: 0, stopped: 0, resulted: 0, closed: 0 })

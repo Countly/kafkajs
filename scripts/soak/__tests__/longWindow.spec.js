@@ -1273,7 +1273,7 @@ describe('long-window worker flags', () => {
           '--min-semi-space-size=1',
           '--max-semi-space-size=1',
         ])
-        expect(require('../soak').TELEMETRY_LONG.noiseLoadPerCpu).toBe(0.75)
+        expect(require('../soak').TELEMETRY_LONG).not.toHaveProperty('noiseLoadPerCpu')
         return spawned
       })
       expect(flags).toEqual(

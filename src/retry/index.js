@@ -3,7 +3,7 @@ const FencedRetry = require('./fenced')
 const { MAX_DELAY } = require('../producer/deadline')
 const {
   KafkaJSNumberOfRetriesExceeded,
-  KafkaJSNonRetriableError,
+  nonRetriableOver,
   KafkaJSDeliveryTimeout,
   KafkaJSInvalidConfigurationError,
 } = require('../errors')
@@ -147,7 +147,7 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
             scheduleRetry()
           }
         } else {
-          reject(new KafkaJSNonRetriableError(e, { cause: e?.cause || e }))
+          reject(nonRetriableOver(e))
         }
       })
   }
