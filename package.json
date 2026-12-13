@@ -192,7 +192,7 @@
     "test:group:telemetry-seeded-control": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --reporters=./testHelpers/quietReporter.js --testPathPatterns 'src/telemetry/__tests__/shutdownLive\\.spec\\.js' --testNamePattern '^telemetry seeded control$'"
   },
   "devDependencies": {
-    "@eslint/compat": "^1.4.1",
+    "@eslint/compat": "^2.1.1",
     "@eslint/js": "^9.39.5",
     "@types/jest": "^30",
     "@types/node": "^24",
