@@ -76,7 +76,29 @@ class TelemetryExportReader {
    * @returns {object[]} node/sequence-ordered records with canonical UUIDs
    * @throws {Error} on overflow, corruption, replaced sink or invalid cursor
    */
-  readExports({ uuid, after = {} } = {}) {
+  readExports(options = {}) {
+    return this.#readExports(options)
+  }
+
+  /**
+   * Returns the exact bytes read for each node, including any unfinished tail, only after
+   * validating every complete record. A node that has not exported yet has an empty buffer.
+   * @returns {{rows:object[],bytesByNode:Object<string,Buffer>}} unfiltered rows and source bytes
+   * @throws {Error} on overflow or corrupt evidence
+   */
+  readSnapshot() {
+    const bytesByNode = {}
+    const rows = this.#readExports({}, bytesByNode)
+    return { rows, bytesByNode }
+  }
+
+  /**
+   * @param {object} options per-node selection
+   * @param {Object<string,Buffer>} [bytesByNode] local to a single snapshot
+   * @returns {object[]} validated, selected records in node and sequence order
+   * @throws {Error} on overflow, corruption, replaced sink or invalid cursor
+   */
+  #readExports({ uuid, after = {} }, bytesByNode) {
     const wanted = uuid === undefined ? undefined : canonicalUuid(uuid)
     if (
       !after ||
@@ -98,14 +120,18 @@ class TelemetryExportReader {
       try {
         fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
       } catch (error) {
-        if (error.code === 'ENOENT' && !(after[node] > 0)) continue
+        if (error.code === 'ENOENT' && !(after[node] > 0)) {
+          if (bytesByNode) bytesByNode[node] = Buffer.alloc(0)
+          continue
+        }
         throw error
       }
       let rows
       try {
         const stat = fs.fstatSync(fd)
         if (!stat.isFile() || stat.size > this.fileBytes) throw new Error('Telemetry sink file cap')
-        rows = this.#readRows(fd, stat.size)
+        if (bytesByNode) bytesByNode[node] = Buffer.alloc(stat.size)
+        rows = this.#readRows(fd, stat.size, bytesByNode?.[node])
       } finally {
         fs.closeSync(fd)
       }
@@ -149,10 +175,11 @@ class TelemetryExportReader {
    * validation pass. No sink bytes, cursors or evidence are rewritten, cached or dropped.
    * @param {number} fd original no-follow file descriptor
    * @param {number} size bounded size captured before reading
+   * @param {Buffer} [snapshot] optional destination for the exact stat-sized prefix
    * @returns {object[]} complete source rows in their original file order
    * @throws {Error|SyntaxError} for a short read, overlong record or malformed complete JSON
    */
-  #readRows(fd, size) {
+  #readRows(fd, size, snapshot) {
     if (size === 0) return []
     const buffer = Buffer.alloc(2 * RECORD_CAP)
     const rows = []
@@ -161,6 +188,7 @@ class TelemetryExportReader {
       const length = Math.min(RECORD_CAP, size - position)
       if (fs.readSync(fd, buffer, kept, length, position) !== length)
         throw new Error('Telemetry sink changed during read')
+      if (snapshot) buffer.copy(snapshot, position, kept, kept + length)
       position += length
       const end = kept + length
       const bytes = buffer.subarray(0, end)
