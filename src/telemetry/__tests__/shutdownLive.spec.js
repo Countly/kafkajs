@@ -984,6 +984,7 @@ class ReopenCase {
         chunks: windows.chunks,
       },
     }
+    this.results.subscriptionReadiness = []
     await withTelemetryResource(
       aux,
       { name: this.stem, entries },
@@ -1005,7 +1006,14 @@ class ReopenCase {
         await this.blackhole()
         await this.finishAll()
       },
-      { signal: this.signal }
+      {
+        signal: this.signal,
+        readiness: {
+          brokers: cluster.brokers,
+          clientId: `${this.stem}-ready`,
+          observations: this.results.subscriptionReadiness,
+        },
+      }
     )
     this.results.seams = this.seamLinks()
     this.results.workMs = clock.now() - runStart
