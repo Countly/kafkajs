@@ -648,13 +648,18 @@ says so, `groupProtocol: 'consumer'`.
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
   checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count: an
   isolated decode-loop benchmark measured roughly +0.6µs on a 481B/10-record batch, +19µs on a
-  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs). Against
-  real end-to-end fetch latency — network round trip plus broker-side I/O — this is expected to
-  be a much smaller fraction, though that end-to-end number has not been measured. In exchange,
-  a corrupted batch is now caught instead of silently delivered: on a mismatch the partition halts
-  (see the item on halted partitions); the other partitions keep delivering. Pass `checkCrcs: false` on the
-  consumer (or on `Broker#fetch`) to restore the 2.2.4 behavior of delivering corrupt records
-  without checking them.
+  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs).
+
+  In the end-to-end benchmark on Node 24 and Kafka 4.4.0, the consumer used 4.02 µs of CPU
+  per 1 KB message with the defaults and 3.16 µs with settings matched to kafkajs 2.2.4.
+  The defaults delivered about 22% fewer messages per second. The CPU profile identified
+  CRC32C as the largest extra cost. The matched settings disabled CRC checks and also
+  changed the session timeout and the in-flight request limit. With those settings, the
+  consumer delivered about 11% more messages per second than kafkajs 2.2.4.
+
+  A checksum mismatch halts the affected partition (see the item on halted partitions).
+  Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
+  `Broker#fetch` restores the 2.2.4 behavior and can let corrupt records reach the application.
 
   The check covers old-format messages too (magic 0 and 1, the formats before Kafka 0.11). Each
   message's CRC-32 is checked before it is decoded. A compressed message is checked in full before
@@ -2347,6 +2352,24 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
+- **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
+  awaiting each single-message `send()` took about 65 µs longer at the median (14%) than
+  in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
+  more client CPU time per send. Profiling slowed both clients.
+
+  The producer copies records, preserves per-partition order, enforces a delivery deadline,
+  fences retries and handles the newer Produce response. For a batch of 500 records, the
+  synchronous part of `send()` took about 0.46 ms at the median in the profiled run.
+  Copying and sizing the records accounted for about 0.35 ms per call. The producer also
+  added them to the batch before returning. Callers can then reuse their buffers.
+
+  In the separate batched benchmark, throughput was about 24% higher than in kafkajs 2.2.4.
+  To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
+  keep several sends in flight when your application can do so.
+
+  The single-message workload also used more resident memory as V8 grew its young
+  generation. Resident memory leveled off after warm-up in the 30-second measurements.
+  Those short runs cannot rule out slower growth in a long-lived process.
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,
