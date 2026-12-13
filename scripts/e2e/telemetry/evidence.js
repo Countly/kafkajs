@@ -940,6 +940,10 @@ const refreshGetOf = (telemetry, push, intervalMs) => {
   return ok ? get : undefined
 }
 
+/** Each instant in the broker exchange must be observed, in order, on the same clock. */
+const orderedTimes = (...times) =>
+  times.every((at, i) => Number.isFinite(at) && (i === 0 || at >= times[i - 1]))
+
 /**
  * Qualifies Kafka's timestamp-preserving 117/76 refresh: validation advances the failed Push's
  * timestamp, but the immediate Get bypasses quota without updating its own timestamp. Its first
@@ -974,7 +978,18 @@ const isRefreshThrottle = (transcript, request) => {
     next.node === request.node &&
     next.uuid === request.uuid &&
     next.writeAt >= request.response.responseAt + interval &&
-    next.response?.errorCode === 0
+    next.response?.errorCode === 0 &&
+    orderedTimes(
+      prior.writeAt,
+      prior.response.responseAt,
+      get.writeAt,
+      get.response.responseAt,
+      request.writeAt,
+      request.response.responseAt,
+      next.writeAt,
+      next.response.responseAt,
+      transcript.sockets.find((s) => s.id === request.socketId)?.closedAt
+    )
   )
 }
 
@@ -1077,17 +1092,19 @@ const staleRefreshFault = (transcript, push, reopen) => {
     connects[0].node !== push.node
   )
     return 'the refresh does not join a telemetry socket and connect on a present node'
-  const times = [
-    reopen.calledAt,
-    connects[0].at,
-    stale.writeAt,
-    stale.response.responseAt,
-    push.writeAt,
-    push.response.responseAt,
-    recovery.writeAt,
-    recovery.response.responseAt,
-  ]
-  if (!times.every((at, i) => Number.isFinite(at) && (i === 0 || at >= times[i - 1])))
+  if (
+    !orderedTimes(
+      reopen.calledAt,
+      connects[0].at,
+      stale.writeAt,
+      stale.response.responseAt,
+      push.writeAt,
+      push.response.responseAt,
+      recovery.writeAt,
+      recovery.response.responseAt,
+      sockets[0].closedAt
+    )
+  )
     return 'the reconnect and refresh times are missing or out of order'
   if (!isInt32(recovery.response.subscriptionId))
     return 'the recovery Get carries no signed 32-bit subscription ID'

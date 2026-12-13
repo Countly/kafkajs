@@ -6544,9 +6544,39 @@ describe('telemetry churn archive replay', () => {
           made.transcripts['shareConsumer-lc-2'].records[0].node = '2'
         },
       ],
+      [
+        'a refresh after the socket closed',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 103
+        },
+      ],
     ])('refuses %s through the whole churn verifier', (_name, change) => {
       jest.spyOn(console, 'log').mockImplementation(() => {})
       expect(replay(change)).toThrow('Undeclared error 117 for r2 of shareConsumer-lc-2')
+    })
+
+    test.each([
+      [
+        'an 89 before its Push',
+        (made) => {
+          shareRecord(made, 'r4').writeAt = 2400
+        },
+      ],
+      [
+        'an answer before the Get following the 89',
+        (made) => {
+          shareRecord(made, 'r5').response.responseAt = 3120
+        },
+      ],
+      [
+        'a socket closed before the Get following the 89 answered',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 3121.2
+        },
+      ],
+    ])('refuses %s', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Unqualified broker throttle for r4 of shareConsumer-lc-2')
     })
 
     test('still counts a rejected Push outside the refresh against the correction budget', () => {
