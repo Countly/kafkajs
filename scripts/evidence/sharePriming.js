@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { isDeepStrictEqual } = require('node:util')
 const { readRequestHeader } = require('../../testHelpers/fakeSocket')
-const { produceCodecs } = require('../soak/shareProtocol')
+const { checkShareMetadata, produceCodecs } = require('../soak/shareProtocol')
 const { median, slope } = require('../soak/bounds')
 const { verifyShareQuietHeap } = require('./shareQuietHeap')
 const { ShareTimerObserver } = require('../soak/shareTimerObserver')
@@ -46,6 +46,36 @@ const OPERATION_APIS = {
 }
 
 /**
+ * The tap serializes these events as they happen, even when several share a millisecond.
+ * Subscribe awaits its refresh. Run resolves at first join and can keep issuing requests.
+ * @param {object} request Original share Metadata request.
+ * @param {object} reply Matched reply.
+ * @param {object[]} calls All operation rows under the referenced ID in this scope.
+ * @param {Map<object, number>} order Original wire row positions.
+ * @returns {boolean} Whether one successful invocation accounts for this exchange.
+ */
+const successfulMetadataCall = (request, reply, calls, order) => {
+  const { operationId, operation, role } = request
+  if (!Number.isSafeInteger(operationId) || operationId <= 0 || calls?.length !== 2) return false
+  const [start, end] = calls
+  if (
+    start.status !== 'started' ||
+    end.status !== 'passed' ||
+    calls.some((r) => r.role !== role || r.name !== operation)
+  )
+    return false
+  const events = [start, request, reply, end].sort((a, b) => order.get(a) - order.get(b))
+  return (
+    events[0] === start &&
+    order.get(request) < order.get(reply) &&
+    (operation === 'run' || events.at(-1) === end) &&
+    events.every(
+      (r, i) => Number.isSafeInteger(r.at) && r.at >= 0 && (!i || events[i - 1].at <= r.at)
+    )
+  )
+}
+
+/**
  * Reconstructs negotiated coverage from matched original bytes and public-call observations.
  * A response is an answered attempt, never a claim that negotiation succeeded. All attempts,
  * including ApiVersions fallbacks, remain in their original order on disk.
@@ -57,11 +87,9 @@ const verifyShareProtocol = (rows) => {
   const requests = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'request')
   const replies = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'response')
   const operations = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'operation')
-  const passedShareCalls = new Map(
-    operations
-      .filter((r) => r.role === 'share' && r.status === 'passed' && Number.isSafeInteger(r.id))
-      .map((r) => [r.id, r.name])
-  )
+  const calls = Map.groupBy(operations, (r) => r.id)
+  const order = new Map()
+  for (const [i, row] of rows.entries()) if (row.event === 'soak-wire') order.set(row, i)
   const inventory = new Map()
   const responseFrames = new Map()
   for (const reply of replies) {
@@ -93,8 +121,9 @@ const verifyShareProtocol = (rows) => {
       frames.add(key)
       const matched = responseFrames.get(key) ?? []
       if (matched.length > 1) throw new Error('duplicate response')
-      for (const reply of matched) {
-        const response = Buffer.from(reply.bytes, 'base64')
+      const [reply] = matched
+      const response = reply && Buffer.from(reply.bytes, 'base64')
+      if (reply) {
         if (
           response.length < 8 ||
           response.readInt32BE(0) !== response.length - 4 ||
@@ -121,13 +150,17 @@ const verifyShareProtocol = (rows) => {
         request.role === 'share' &&
         ['subscribe', 'run'].includes(request.operation)
       ) {
-        if (!matched.length) throw new Error(`unanswered share ${request.operation} Metadata`)
-        if (passedShareCalls.get(request.operationId) !== request.operation)
+        if (!reply) throw new Error(`unanswered share ${request.operation} Metadata`)
+        if (!successfulMetadataCall(request, reply, calls.get(request.operationId), order))
           problems.push(`protocol: share ${request.operation} Metadata lacks a successful call`)
+        try {
+          checkShareMetadata(response.subarray(8), header.apiVersion)
+        } catch (error) {
+          problems.push(`protocol: share ${request.operation} Metadata ${error.message}`)
+        }
       }
-      if (!matched.length) continue
-      const responseErrorCode =
-        header.apiKey === 18 ? Buffer.from(matched[0].bytes, 'base64').readInt16BE(8) : null
+      if (!reply) continue
+      const responseErrorCode = header.apiKey === 18 ? response.readInt16BE(8) : null
       const entry = {
         attempt:
           responseErrorCode === null
@@ -568,6 +601,7 @@ const verifySharePriming = (rows) => {
     if (
       manifest.length !== 1 ||
       manifest[0].sha256 !== protocol.sha256 ||
+      done.protocolSha256 !== protocol.sha256 ||
       !same(manifest[0].inventory, protocol.inventory)
     )
       problems.push(`${scope}: invalid observed protocol manifest`)
