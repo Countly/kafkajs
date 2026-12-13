@@ -1,6 +1,12 @@
 const createAdmin = require('../index')
 const { createErrorFromCode } = require('../../protocol/error')
-const { KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSDeliveryTimeout,
+  KafkaJSNonRetriableError,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+} = require('../../errors')
 const { newLogger } = require('testHelpers')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 
@@ -339,6 +345,51 @@ describe('Admin > removeMembersFromConsumerGroup', () => {
       expect(leaveGroup).not.toHaveBeenCalled()
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(RETRY.retries + 1)
     })
+
+    test.each([
+      [
+        'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+        () =>
+          markLookupOutcome(
+            new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+              retryCount: 5,
+              retryTime: 100,
+            }),
+            LOOKUP_OUTCOMES.UNAVAILABLE
+          ),
+      ],
+      [
+        'spent its retries on COORDINATOR_LOAD_IN_PROGRESS answers',
+        () =>
+          markLookupOutcome(
+            new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(14), {
+              retryCount: 5,
+              retryTime: 100,
+            }),
+            LOOKUP_OUTCOMES.UNAVAILABLE
+          ),
+      ],
+      [
+        'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+        () =>
+          markLookupOutcome(
+            new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+            LOOKUP_OUTCOMES.DEADLINE
+          ),
+      ],
+    ])(
+      'a coordinator lookup that %s rejects with that lookup, asked once and nothing sent',
+      async (_how, make) => {
+        const leaveGroup = jest.fn()
+        const { admin, cluster } = build({ leaveGroup })
+        const ended = make()
+        cluster.findGroupCoordinator.mockRejectedValue(ended)
+
+        await expect(admin.removeMembersFromConsumerGroup(request)).rejects.toBe(ended)
+        expect(leaveGroup).not.toHaveBeenCalled()
+        expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      }
+    )
 
     test.each([[30], [41]])(
       '%i, any other, rejects at once with the error itself',
