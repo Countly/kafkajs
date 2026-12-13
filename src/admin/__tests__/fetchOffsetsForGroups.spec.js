@@ -1,5 +1,14 @@
 const createAdmin = require('..')
-const { KafkaJSInvariantViolation, KafkaJSInvalidConfigurationError } = require('../../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSInvariantViolation,
+  KafkaJSInvalidConfigurationError,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+} = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
 const { withCoordinatorLeases } = require('../../../testHelpers/coordinatorLeases')
 const logger = { namespace: () => logger, debug() {}, info() {}, warn() {}, error() {} }
 const retry = { retries: 1, initialRetryTime: 1, factor: 0 }
@@ -531,6 +540,65 @@ describe('offset routing isolation', () => {
     expect(healthy.offsetFetch.mock.calls[0][0].groups.map((g) => g.groupId)).toEqual(['g0', 'g2'])
   })
 
+  it.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 1,
+            retryTime: 1,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'spent its retries on lost connections',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(new KafkaJSConnectionError('Connection lost'), {
+            retryCount: 1,
+            retryTime: 1,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(15) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])(
+    'keeps a group whose coordinator lookup %s as its own final row, asked once, beside a successful group',
+    async (_how, make) => {
+      const healthy = broker(0, 9)
+      const ended = make()
+      const cluster = withCoordinatorLeases({
+        findGroupCoordinator: jest.fn(async ({ groupId }) => {
+          if (groupId === 'g1') throw ended
+          return healthy
+        }),
+      })
+      const result = await createAdmin({ cluster, logger, retry }).fetchOffsetsForGroups({
+        groups: groups.slice(0, 2),
+      })
+
+      expect(result.map((g) => [g.groupId, g.errorCode])).toEqual([
+        ['g0', 0],
+        ['g1', -1],
+      ])
+      expect(result[1].error).toBe(ended)
+      expect(
+        cluster.findGroupCoordinator.mock.calls.filter(([g]) => g.groupId === 'g1')
+      ).toHaveLength(1)
+      expect(healthy.offsetFetch).toHaveBeenCalledTimes(1)
+      expect(healthy.offsetFetch.mock.calls[0][0].groups.map((g) => g.groupId)).toEqual(['g0'])
+    }
+  )
+
   it('retains completed cells when a replacement route fails beside an unstable peer', async () => {
     const first = broker(0, 9)
     const routeError = new Error('replacement route unavailable')
@@ -606,23 +674,25 @@ describe('offset routing isolation', () => {
  */
 const encodedBroker = (version) => {
   const Broker = require('../../broker')
-  const { lookup } = require('../../protocol/requests')
+  const pinVersions = require('../../../testHelpers/pinVersions')
   const bodies = []
   const versions = { 9: { minVersion: version, maxVersion: version } }
+  const connection = { isConnected: () => true, isAuthenticated: () => true }
   const pool = {
     host: 'fixture',
     port: 9092,
     generation: 0,
     sasl: null,
-    pool: [],
+    pool: [connection],
     connectionTimeout: 1000,
     authenticationTimeout: 1000,
     setupPolicy: { timeoutCeiling: 1000, waitCeiling: 1000 },
     isConnected: () => true,
     isAuthenticated: () => true,
-    setVersions() {},
+    connectionIndexFor: () => 0,
+    generationAt: () => 0,
     throwIfRetired() {},
-    getConnectionByRequest: () => ({ isConnected: () => true, isAuthenticated: () => true }),
+    getConnectionByRequest: () => connection,
     async send(protocol) {
       bodies.push({
         version: protocol.request.apiVersion,
@@ -632,8 +702,7 @@ const encodedBroker = (version) => {
     },
   }
   const coordinator = new Broker({ connectionPool: pool, logger, versions, nodeId: 0 })
-  coordinator.lookupRequest = lookup(versions)
-  coordinator.versionsGeneration = 0
+  pinVersions(coordinator, versions)
   return {
     coordinator,
     bodies,

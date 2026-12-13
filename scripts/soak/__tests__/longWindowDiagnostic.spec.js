@@ -4,6 +4,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { LongWindowDiagnostic } = require('../longWindowDiagnostic')
 const { LONG_WINDOW, ShadowReport, identityOf } = require('../longWindow')
+const { TELEMETRY } = require('../soak')
 
 const KINDS = ['producer', 'consumer', 'admin', 'shareConsumer']
 
@@ -21,6 +22,8 @@ const workerOf = (kind) => {
       snapshot: {
         memory: {
           at: at + 100,
+          heapUsed: 90000,
+          external: 10000,
           retainedBytes: 100000,
           gc: { admittedAt: at, completedAt: at + 100, observed: 2 },
         },
@@ -30,7 +33,7 @@ const workerOf = (kind) => {
   )
   return {
     kind,
-    execArgv: ['--expose-gc', '--no-flush-bytecode'],
+    execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
     input: {
       diagnostic: true,
       acceptanceEligible: false,
@@ -65,8 +68,19 @@ const workerOf = (kind) => {
           at: snapshot.memory.at,
           code: 1000,
           bytecode: 1000,
+          scripts: 0,
         })),
       },
+      heapSpaces: samples.map(({ snapshot }, i) => ({
+        at: snapshot.memory.at,
+        collections: i,
+        heapUsed: 90000,
+        heapUsedAfter: 90000,
+        spaces: [
+          ['old_space', 96000, 88000, 88000],
+          ['code_space', 4096, 2000, 2000],
+        ],
+      })),
     },
   }
 }
@@ -85,7 +99,7 @@ describe('long-window driver', () => {
       directory,
       arm,
       identity: identityOf({ arm, replicate: '1', tree: 'a'.repeat(40), env: {} }),
-      modules: { ShadowReport, LONG_WINDOW },
+      modules: { ShadowReport, LONG_WINDOW, TELEMETRY },
     })
 
   test('refuses to run outside diagnostic CI, for an unknown arm or with a stale switch', async () => {
@@ -223,6 +237,113 @@ describe('long-window driver', () => {
     }
   })
 
+  test('holds the natural exit to the telemetry exit bound after the disconnect receipt', () => {
+    const run = driver('unseeded')
+    const oracle = { ok: true, violations: [] }
+    const at = (afterDisconnectMs) => {
+      const worker = workerOf('producer')
+      worker.exit.afterDisconnectMs = afterDisconnectMs
+      return run.reportOf(worker, oracle)
+    }
+    expect(TELEMETRY.exitMs).toBe(10000)
+    expect(at(10000).complete).toBe(true)
+    expect(at(10001)).toMatchObject({
+      complete: false,
+      error: expect.stringContaining('the child did not exit naturally'),
+    })
+  })
+
+  describe('seed storage', () => {
+    const oracle = { ok: true, violations: [] }
+    const SAMPLES = workerOf('producer').input.samples.length
+    const seeds = {
+      seeded: {
+        mode: 'slope2x',
+        rateBytesPerMinute: 131072,
+        bytesPerInterval: 65536,
+        intervals: SAMPLES,
+        buffers: SAMPLES,
+        bytes: SAMPLES * 65536,
+      },
+      'warmup-seed': {
+        mode: 'warmup1p5mib',
+        rateBytesPerMinute: 0,
+        bytesPerInterval: 131072,
+        intervals: SAMPLES,
+        buffers: 12,
+        bytes: 12 * 131072,
+      },
+    }
+    const seededWorker = (arm, over = {}) => ({
+      ...workerOf('producer'),
+      seed: seeds[arm] && { ...seeds[arm], ...over },
+    })
+
+    test.each(['seeded', 'warmup-seed'])('accepts the exact %s storage', (arm) => {
+      expect(driver(arm).functionalViolations(seededWorker(arm), oracle)).toEqual([])
+    })
+
+    test.each([
+      [
+        'seeded',
+        'too few bytes',
+        { bytes: (SAMPLES - 1) * 65536 },
+        `seed retained ${(SAMPLES - 1) * 65536} bytes`,
+      ],
+      [
+        'seeded',
+        'half the bytes per interval',
+        { bytesPerInterval: 32768 },
+        'seed bytes per interval 32768 are not 65536',
+      ],
+      [
+        'seeded',
+        'a missed interval',
+        { intervals: SAMPLES - 1 },
+        `seed kept ${SAMPLES} buffers over ${SAMPLES - 1}`,
+      ],
+      ['seeded', 'a missed buffer', { buffers: SAMPLES - 1 }, `seed kept ${SAMPLES - 1} buffers`],
+      [
+        'seeded',
+        'the warm-up mode',
+        { mode: 'warmup1p5mib' },
+        'seed mode warmup1p5mib is not slope2x',
+      ],
+      [
+        'warmup-seed',
+        'a buffer past the warm-up',
+        { buffers: 13, bytes: 13 * 131072 },
+        'seed kept 13 buffers',
+      ],
+      [
+        'warmup-seed',
+        'the slope mode',
+        { mode: 'slope2x' },
+        'seed mode slope2x is not warmup1p5mib',
+      ],
+    ])('refuses a %s worker whose seed has %s', (arm, _name, over, message) => {
+      const run = driver(arm)
+      expect(run.functionalViolations(seededWorker(arm, over), oracle).join('; ')).toContain(
+        message
+      )
+      const report = run.reportOf(seededWorker(arm, over), oracle)
+      expect(report.complete).toBe(false)
+      expect(report.error).toContain(`functional failure: ${message}`)
+    })
+
+    test.each(['seeded', 'warmup-seed'])('refuses a %s worker without a seed', (arm) => {
+      expect(driver(arm).functionalViolations(workerOf('producer'), oracle)).toEqual([
+        `seed mode undefined is not ${seeds[arm].mode}`,
+      ])
+    })
+
+    test('refuses an unseeded worker that retained a seed', () => {
+      expect(driver('unseeded').functionalViolations(seededWorker('seeded'), oracle)).toEqual([
+        'an unseeded worker retained a seed',
+      ])
+    })
+  })
+
   test('rejects journal overflow, storage changes and cursor regression before reporting slopes', () => {
     for (const change of [
       (worker) => {
@@ -255,7 +376,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -284,7 +405,7 @@ describe('long-window driver', () => {
         processes: {},
         handshakes: KINDS.map((kind) => ({
           kind,
-          execArgv: ['--expose-gc', '--no-flush-bytecode'],
+          execArgv: ['--expose-gc', '--no-flush-bytecode', '--single-threaded'],
         })),
       },
     }
@@ -297,9 +418,12 @@ describe('long-window driver', () => {
     const read = (name) => JSON.parse(fs.readFileSync(path.join(directory, name), 'utf8'))
     for (const name of ['long-window.json', 'workers.json']) {
       const archived = read(name)
-      expect(archived.candidate).toMatchObject({ version: 2, v8Flags: ['--no-flush-bytecode'] })
+      expect(archived.candidate).toMatchObject({
+        version: LONG_WINDOW.version,
+        v8Flags: ['--no-flush-bytecode', '--single-threaded'],
+      })
       for (const worker of archived.workers)
-        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode'])
+        expect(worker.execArgv).toEqual(['--expose-gc', '--no-flush-bytecode', '--single-threaded'])
     }
     for (const kind of KINDS) {
       const handshake = result.archive.handshakes.find((row) => row.kind === kind)
@@ -308,14 +432,15 @@ describe('long-window driver', () => {
         [],
         ['--expose-gc'],
         ['--expose-gc', '--min-semi-space-size=1', '--max-semi-space-size=1'],
+        ['--expose-gc', '--no-flush-bytecode'],
       ]) {
         handshake.execArgv = execArgv
-        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)
+        await expect(run.execute()).rejects.toThrow(/no-flush-bytecode --single-threaded/)
         const worker = read('long-window.json').workers.find((row) => row.kind === kind)
         expect(worker.complete).toBe(false)
         expect(worker).not.toHaveProperty('wouldBe')
       }
-      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode']
+      handshake.execArgv = ['--expose-gc', '--no-flush-bytecode', '--single-threaded']
     }
     result.archive.handshakes.pop()
     await expect(run.execute()).rejects.toThrow(/no-flush-bytecode/)

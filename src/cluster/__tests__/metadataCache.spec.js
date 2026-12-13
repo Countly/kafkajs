@@ -50,6 +50,20 @@ const response = ({ topicId = ID_A, leader = 1, leaderEpoch = 5, brokers = [0, 1
 
 const partition0 = (metadata) => metadata.topicMetadata[0].partitionMetadata[0]
 
+/**
+ * Moves one partition as an accepted leader hint does: its target, then the write.
+ * @param {MetadataCache} cache
+ * @param {string} topic
+ * @param {number} partition
+ * @param {{ leaderId: number, leaderEpoch: number }} hint
+ * @returns {boolean} whether the cache took the hint
+ */
+const accept = (cache, topic, partition, { leaderId, leaderEpoch }) => {
+  const cached = cache.hintTarget(topic, partition, cache.topicId(topic) ?? null, leaderEpoch)
+  if (cached) cache.writeLeader(topic, partition, cached, leaderId, leaderEpoch)
+  return cached !== null
+}
+
 describe('Cluster > MetadataCache', () => {
   let cache
   let emitter
@@ -107,7 +121,7 @@ describe('Cluster > MetadataCache', () => {
 
     test('follows an accepted leader hint, and the refresh after it', () => {
       cache.update(response({ leader: 1, leaderEpoch: 5 }))
-      cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
       expect(cache.leader('test-topic', 0)).toEqual(2)
 
       cache.update(response({ leader: 3, leaderEpoch: 7 }))
@@ -176,6 +190,30 @@ describe('Cluster > MetadataCache', () => {
     expect(cache.topicId('test-topic')).toEqual(ID_A)
   })
 
+  test('a topic whose cached entry has no id accepts the epochs of the row that brings its id, so a recreated topic at a lower epoch installs its leader', () => {
+    cache.update(response({ topicId: NO_TOPIC_ID, leader: 1, leaderEpoch: 9 }))
+    const fresh = response({ topicId: ID_A, leader: 2, leaderEpoch: 0 })
+    cache.update(fresh)
+
+    expect(events).toEqual([])
+    expect(partition0(fresh).leader).toEqual(2)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(0)
+
+    cache.update(response({ topicId: ID_A, leader: 1, leaderEpoch: 0 }))
+    expect(cache.leader('test-topic', 0)).toEqual(1)
+  })
+
+  test('a by-ID write-through gives the same: the row that brings the id of an id-less entry installs its lower epoch and leader', () => {
+    cache.update(response({ topicId: NO_TOPIC_ID, leader: 1, leaderEpoch: 9 }))
+    cache.updateTopicsById(response({ topicId: ID_A, leader: 2, leaderEpoch: 0 }))
+
+    expect(events).toEqual([])
+    expect(cache.topicId('test-topic')).toEqual(ID_A)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(0)
+  })
+
   test('a topic-id change resets that topic epochs, so epoch 0 on the new incarnation is accepted', () => {
     cache.update(response({ topicId: ID_A, leader: 1, leaderEpoch: 9 }))
     const fresh = response({ topicId: ID_B, leader: 2, leaderEpoch: 0 })
@@ -199,15 +237,59 @@ describe('Cluster > MetadataCache', () => {
     expect(events).toEqual([]) // clear() forgets the id, so this is a first sighting, not a recreation
   })
 
-  test('a cached leader whose node id is absent from the fresh broker list is not re-written', () => {
+  test('a lower epoch is never installed: a cached leader the fresh broker list does not name keeps its epoch and becomes unknown', () => {
     cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
-    // node 7 is gone; the fresh response has a lower epoch, which would normally be re-written
+    // node 7 is gone and the fresh response is behind: the epoch stays, the leader is cleared
     const fresh = response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] })
     cache.update(fresh)
 
-    expect(partition0(fresh).leader).toEqual(2)
-    expect(partition0(fresh).leaderEpoch).toEqual(3)
-    expect(cache.leaderEpoch('test-topic', 0)).toEqual(3)
+    expect(partition0(fresh).leader).toEqual(-1)
+    expect(partition0(fresh).leaderEpoch).toEqual(9)
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+
+    const elected = response({ leader: 2, leaderEpoch: 9, brokers: [0, 1, 2] })
+    cache.update(elected)
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+  })
+
+  test('a scoped refresh that is behind on the epoch and does not name the cached leader clears the leader, keeps the epoch and tells routing', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    const told = jest.fn()
+    cache.onRoutingChange(told)
+
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] }))
+
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+    expect(told).toHaveBeenCalledTimes(1)
+  })
+
+  test('a by-ID write-through that left the leader unknown gives it back to the next image at the cached epoch', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [0, 1, 2] }))
+    expect(cache.leader('test-topic', 0)).toEqual(-1)
+
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 9, brokers: [0, 1, 2] }))
+    expect(cache.leader('test-topic', 0)).toEqual(2)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+  })
+
+  test('an image that names no broker leaves a defended leader alone, as it leaves the broker table alone', () => {
+    cache.update(response({ leader: 7, leaderEpoch: 9, brokers: [7] }))
+    const told = jest.fn()
+    cache.onRoutingChange(told)
+
+    const behind = response({ leader: 2, leaderEpoch: 3, brokers: [] })
+    cache.update(behind)
+    expect(partition0(behind).leader).toEqual(7)
+    expect(cache.leader('test-topic', 0)).toEqual(7)
+
+    told.mockClear()
+    cache.updateTopicsById(response({ leader: 2, leaderEpoch: 3, brokers: [] }))
+    expect(cache.leader('test-topic', 0)).toEqual(7)
+    expect(cache.leaderEpoch('test-topic', 0)).toEqual(9)
+    expect(told).not.toHaveBeenCalled()
   })
 
   test('an update carrying a lower epoch does not clobber the cached leader', () => {
@@ -302,46 +384,44 @@ describe('Cluster > MetadataCache', () => {
     expect(first.leaderEpoch).toEqual(6)
   })
 
-  describe('applyLeaderHint', () => {
-    test('accepts a higher epoch and writes through to the routing structure', () => {
+  describe('hintTarget and writeLeader', () => {
+    test('a higher epoch is a target, and the write reaches the routing structure', () => {
       const metadata = response({ leader: 1, leaderEpoch: 5 })
       cache.update(metadata)
 
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
       expect(cache.leaderEpoch('test-topic', 0)).toEqual(6)
       expect(partition0(metadata).leader).toEqual(2)
       expect(partition0(metadata).leaderEpoch).toEqual(6)
     })
 
-    test('rejects an equal or lower epoch and leaves routing untouched', () => {
+    test('an equal or lower epoch is no target and routing stays untouched', () => {
       const metadata = response({ leader: 1, leaderEpoch: 5 })
       cache.update(metadata)
 
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 5 })).toBe(false)
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 4 })).toBe(false)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 5 })).toBe(false)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 4 })).toBe(false)
       expect(partition0(metadata).leader).toEqual(1)
     })
 
-    test('accepts a hint for a partition whose epoch is unknown', () => {
+    test('a partition whose epoch is unknown is a target for any epoch', () => {
       const metadata = response({ leader: 1, leaderEpoch: -1 })
       cache.update(metadata)
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 0 })).toBe(true)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 0 })).toBe(true)
       expect(partition0(metadata).leader).toEqual(2)
     })
 
-    test('is a no-op for a topic or partition the cache has never seen', () => {
-      expect(cache.applyLeaderHint('nope', 0, { leaderId: 2, leaderEpoch: 1 })).toBe(false)
+    test('a topic or partition the cache has never seen is no target', () => {
+      cache.update(response())
+      expect(cache.hintTarget('nope', 0, null, 9)).toBeNull()
+      expect(cache.hintTarget('test-topic', 9, ID_A, 9)).toBeNull()
     })
 
-    test('ignores a hint whose leaderId is the CurrentLeader default sentinel (-1), regardless of epoch', () => {
-      // ProduceResponse's CurrentLeader defaults to { LeaderId: -1, LeaderEpoch: -1 } - a cached
-      // epoch of -1 would otherwise let this hint through, writing nodeId -1 into routing.
-      const metadata = response({ leader: 1, leaderEpoch: -1 })
-      cache.update(metadata)
-
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: -1, leaderEpoch: 5 })).toBe(false)
-      expect(partition0(metadata).leader).toEqual(1)
-      expect(cache.leaderEpoch('test-topic', 0)).toEqual(-1)
+    test('a topic id other than the cached one is no target', () => {
+      cache.update(response({ topicId: ID_A, leaderEpoch: 5 }))
+      expect(cache.hintTarget('test-topic', 0, ID_B, 9)).toBeNull()
+      expect(cache.hintTarget('test-topic', 0, null, 9)).toBeNull()
+      expect(cache.hintTarget('test-topic', 0, ID_A, 9)).not.toBeNull()
     })
 
     test('a hint accepted after a defended stale refresh still moves routing', () => {
@@ -350,13 +430,13 @@ describe('Cluster > MetadataCache', () => {
       // wholesale-replaced on every refresh, so a stale reference would make the next accepted
       // hint write into an object no reader holds - silently, with no throw and no log.
       cache.update(response({ leader: 1, leaderEpoch: 5 }))
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
 
       const stale = response({ leader: 1, leaderEpoch: 5 })
       cache.update(stale)
       expect(partition0(stale).leader).toEqual(2) // defended
 
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 3, leaderEpoch: 7 })).toBe(true)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 3, leaderEpoch: 7 })).toBe(true)
       expect(partition0(stale).leader).toEqual(3)
       expect(partition0(stale).leaderEpoch).toEqual(7)
     })
@@ -599,7 +679,7 @@ describe('Cluster > MetadataCache', () => {
       cache.update(response({ leader: 1, leaderEpoch: 5 }))
       cache.update(otherTopic({ topicId: ID_B }))
 
-      expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
       expect(cache.leaderEpoch('test-topic', 0)).toEqual(6)
 
       // The next refresh carrying the topic re-seats decoded, and routing catches up there.
@@ -743,7 +823,7 @@ describe('Cluster > MetadataCache', () => {
       owned.update(errorRow())
 
       expect(owned.topics.get('test-topic').partitions.get(0).decoded).toBeNull()
-      expect(owned.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+      expect(accept(owned, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
       expect(partition0(first)).toMatchObject({ leader: 1, leaderEpoch: 5 })
       expect(owned.topicId('test-topic')).toEqual(ID_A)
     })
@@ -860,6 +940,142 @@ describe('Cluster > MetadataCache', () => {
       expect(() => cache.forgetLeaderEpoch('test-topic', 0)).not.toThrow()
       expect(cache.forgetLeaderEpoch('test-topic', 0)).toBe(true)
       expect(cache.leaderEpoch('test-topic', 0)).toEqual(-1)
+    })
+  })
+
+  describe('onPartitionRouted', () => {
+    /** Subscribes and returns the calls received, as `[topic, partition]` pairs. */
+    const listen = () => {
+      const calls = []
+      cache.onPartitionRouted((topic, partition) => calls.push([topic, partition]))
+      return calls
+    }
+
+    test('reports a learned partition, an accepted bump, an accepted hint and a forgotten epoch, and nothing for a repeat, a stale refresh or a refused hint', () => {
+      const calls = listen()
+
+      cache.update(response({ leader: 1, leaderEpoch: 5 }))
+      cache.update(response({ leader: 1, leaderEpoch: 5 }))
+      cache.update(response({ leader: 2, leaderEpoch: 4 }))
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 5 })).toBe(false)
+      expect(calls).toEqual([['test-topic', 0]])
+
+      cache.update(response({ leader: 1, leaderEpoch: 6 }))
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 7 })).toBe(true)
+      expect(cache.forgetLeaderEpoch('test-topic', 0)).toBe(true)
+      expect(calls).toEqual([
+        ['test-topic', 0],
+        ['test-topic', 0],
+        ['test-topic', 0],
+        ['test-topic', 0],
+      ])
+    })
+
+    test('reports a defended partition whose leader a stale image no longer advertises', () => {
+      cache.update(response({ leader: 1, leaderEpoch: 5 }))
+      expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+      const calls = listen()
+
+      cache.update(response({ leader: 1, leaderEpoch: 5, brokers: [0, 1] }))
+
+      expect([cache.leader('test-topic', 0), cache.leaderEpoch('test-topic', 0)]).toEqual([-1, 6])
+      expect(calls).toEqual([['test-topic', 0]])
+    })
+
+    test('reports a whole topic when it is recreated, forgotten or pruned, and everything on clear', () => {
+      cache.update(response({ topicId: ID_A }))
+      const calls = listen()
+
+      cache.update(response({ topicId: ID_B }))
+      expect(calls).toEqual([
+        ['test-topic', undefined],
+        ['test-topic', 0],
+      ])
+
+      calls.length = 0
+      cache.forget('test-topic')
+      cache.update(response({ topicId: ID_B }))
+      cache.update({ brokers: [{ nodeId: 1 }], topicMetadata: [] }, { full: true })
+      cache.update(response({ topicId: ID_B }))
+      cache.clear()
+      expect(calls).toEqual([
+        ['test-topic', undefined],
+        ['test-topic', 0],
+        ['test-topic', undefined],
+        ['test-topic', 0],
+        [undefined, undefined],
+      ])
+    })
+
+    test('reports a by-ID write-through only when it changes the pair', () => {
+      cache.update(response({ leader: 1, leaderEpoch: 5 }))
+      const calls = listen()
+
+      cache.updateTopicsById(response({ leader: 1, leaderEpoch: 5 }))
+      expect(calls).toEqual([])
+      cache.updateTopicsById(response({ leader: 1, leaderEpoch: 6 }))
+      expect(calls).toEqual([['test-topic', 0]])
+    })
+
+    test('reports before the routing listeners of the same change run', () => {
+      cache.update(response({ leader: 1, leaderEpoch: 5 }))
+      const order = []
+      cache.onRoutingChange(() => order.push('routing'))
+      cache.onPartitionRouted(() => order.push('partition'))
+
+      cache.update(response({ leader: 2, leaderEpoch: 6 }))
+
+      expect(order).toEqual(['partition', 'routing'])
+    })
+
+    test('a listener that throws is skipped: the change applies and the next listener hears it', () => {
+      cache.onPartitionRouted(() => {
+        throw new Error('boom from a partition listener')
+      })
+      const calls = listen()
+
+      expect(() => cache.update(response({ leader: 1, leaderEpoch: 5 }))).not.toThrow()
+
+      expect(cache.leaderEpoch('test-topic', 0)).toEqual(5)
+      expect(calls).toEqual([['test-topic', 0]])
+    })
+
+    test('an unsubscribed listener hears nothing more', () => {
+      const calls = []
+      const unsubscribe = cache.onPartitionRouted((topic, partition) =>
+        calls.push([topic, partition])
+      )
+      unsubscribe()
+
+      cache.update(response())
+
+      expect(calls).toEqual([])
+      expect(cache.partitionListeners.size).toBe(0)
+    })
+
+    test('Cluster#onPartitionRouted hears every change of its own cache, and its unsubscribe ends that', () => {
+      const cluster = new Cluster({
+        logger: newLogger(),
+        brokers: ['localhost:9092'],
+        socketFactory: () => {},
+        retry: { retries: 0 },
+      })
+      const calls = []
+      const unsubscribe = cluster.onPartitionRouted((topic, partition) =>
+        calls.push([topic, partition])
+      )
+
+      cluster.metadataCache.update(response({ leader: 1, leaderEpoch: 5 }))
+      cluster.metadataCache.update(response({ leader: 1, leaderEpoch: 6 }))
+      expect(calls).toEqual([
+        ['test-topic', 0],
+        ['test-topic', 0],
+      ])
+
+      unsubscribe()
+      cluster.metadataCache.update(response({ leader: 1, leaderEpoch: 7 }))
+      expect(calls).toHaveLength(2)
+      expect(cluster.metadataCache.partitionListeners.size).toBe(0)
     })
   })
 
@@ -1044,15 +1260,14 @@ describe('Cluster > MetadataCache > routing change notifications', () => {
     expect(seen).toEqual([1])
   })
 
-  it('notifies for an accepted hint and stays silent for a rejected or unknown one', () => {
+  it('notifies a hint write only at its publication, once', () => {
     const { cache, listener } = build()
     cache.update(response({ leaderEpoch: 5 }))
     listener.mockClear()
-    expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 4 })).toBe(false)
-    expect(cache.applyLeaderHint('test-topic', 9, { leaderId: 2, leaderEpoch: 9 })).toBe(false)
-    expect(cache.applyLeaderHint('test-topic', 0, { leaderId: -1, leaderEpoch: 9 })).toBe(false)
+    expect(accept(cache, 'test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+    expect(accept(cache, 'test-topic', 0, { leaderId: 3, leaderEpoch: 7 })).toBe(true)
     expect(listener).not.toHaveBeenCalled()
-    expect(cache.applyLeaderHint('test-topic', 0, { leaderId: 2, leaderEpoch: 6 })).toBe(true)
+    cache.publishRoutingChange()
     expect(listener).toHaveBeenCalledTimes(1)
   })
 

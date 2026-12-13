@@ -60,7 +60,7 @@ const shareArchive = (root, recording, short) => {
       (f) => f.path === 'scripts/evidence/shareSoakAcceptance.js'
     ).sha256,
   }
-  const rows = recording.map((row) => ({
+  const stamp = (row) => ({
     at: '2026-11-10T00:00:00Z',
     tree: source.commit,
     node: contract.node,
@@ -70,7 +70,26 @@ const shareArchive = (root, recording, short) => {
     config: {},
     ...row,
     ci: { runId: contract.runId, attempt: contract.attempt, profile },
-  }))
+  })
+  const rows = recording.map(stamp)
+  if (short) {
+    // The short spec stamps its settle row after the completion, at the cleanup instant here.
+    const scored = rows.findLast((r) => r.event === 'case-complete')
+    rows.push(
+      stamp({
+        event: 'case-settled',
+        case: TITLE,
+        scenario: scored.scenario,
+        scope: scored.scope,
+        schema: scored.schema,
+        profile: scored.profile,
+        selector: scored.selector,
+        soakProfile: scored.soakProfile,
+        stem: scored.stem,
+        settledAt: scored.cleanup.completedAt,
+      })
+    )
+  }
   const done = rows.filter((r) => ['priming-complete', 'case-complete'].includes(r.event))
   const origin =
     Math.floor(done[0].cleanup.clock.completedAt - done[0].cleanup.clock.performanceAt) - 1000

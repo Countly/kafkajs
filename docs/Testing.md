@@ -195,7 +195,7 @@ the program's long-run evidence retain their separate owners.
 
 Most of the test suite talks to a real Kafka cluster. `npm test` runs `npm run lint`, `npm run compat:check` and `npm run protocol:check`, boots the cluster, runs everything, and tears the cluster down again — it's a convenient local shortcut, but it is not what CI runs.
 
-CI (`.github/workflows/ci.yml`) plans its integration matrix and runs eight kinds of test job. `lint` runs `npm run lint`, `npm run compat:check` and `npm run test:types`; `unit` runs `npm run test:unit` excluding `scripts/soak/__tests__/soak.spec.js` on Node 22, 24 and 26; `unit-soak` runs `npm run test:unit:soak` for that spec on the same Node versions in three independent case shards with a fifteen-minute job timeout; `unit-heavy` runs `npm run test:unit:heavy` (the two slow tooling specs, one at a time) on the same Node versions with a fifty-minute job timeout; `pack` runs `npm run test:pack`; `otel` runs `npm run test:otel` on Node 24; and `integration` starts a cluster per matrix row and calls `./scripts/testWithKafka.sh "npm run test:group:<name> -- --ci --maxWorkers=4"` directly, for the six groups (`broker`, `admin`, `producer`, `consumer`, `others`, `oauthbearer`) on Node 24 and for `broker` and `others` on Node 22 and 26, all against Kafka 4.4.0. Three share lanes run on Node 24 against Kafka 4.4.0: `share-base` on the base cluster (also the share capability, bounce and diagnostics-channel arms), `share` on `docker-compose.share.yml` (also the Java interop arms, which need a JDK and use the 4.4.0 Java client), and `share-limit` on `docker-compose.share-limit.yml`; they run their specs serially (no `--maxWorkers`), and each uploads its `.tmp/e2e` evidence as a workflow artifact. CI stamps share evidence with the checked-out commit, verifies only this run's JSONL against the observed broker before teardown, and runs shutdown separately without `--forceExit`, enforcing its 120000 ms process and 10000 ms post-cleanup exit bounds. The eighth job, `telemetry`, verifies retained jars offline and calls the shared telemetry workflow with the nine functional development rows and the non-memory `resources` job listed above. The existing exit workflow supplies the 72 required functional rows under its non-draft, master and manual-dispatch condition. The entire `telemetry-soak` churn lane runs in `Memory gates`, including its ordinary/share functional oracles, normal pushes, close-and-reopen proofs and per-worker memory verdicts; it is required before 3.0.0 and runs on a pull request only when its head and base match that workflow's `select` job. Each selected scenario verifies its complete transcript, raw payloads, independent decoder receipts and oracle sidecars before teardown, then uploads its ownership/removal receipt. Every accepted nonempty Push is decoded; only exact request-level close or fault cancellations excuse unanswered exchanges. Required owners, Java roles, ordinary arms and fault modes are fixed independently of the archive. The close-and-reopen archive is versioned and segmented (`segmented-1`): each public-client lifecycle is one sealed observer segment, and the catalogue is fixed by the schedule before any result is read: 21 lifecycles for each of the four kinds, one segment for each of the four zero-timeout arms and one for the admin blackhole arm, 89 in all. Every segment is packed into exactly two files, its complete transcript and a payload/proof bundle, and the observer, sink and archive bounds (64 sockets, 4096 records and 2 MiB per observer, 2 MiB per sink, 512 files and 16 MiB per archive) are unchanged; overflow fails and never omits evidence. A final archive without this format cannot satisfy the lane. Every JS export in the seven-client Java interoperability scenario must retain its common counter, every custom lifecycle window has exact metric/resource/point counts, and share evidence joins created-topic metadata, raw acquisitions, handlers and settlements by topic and offset. Configured share recovery requires a successful API 71 Get followed strictly by a nonempty, nonterminating accepted API 72 Push with its complete decode/sink join. Share acquisition ranges and lock origins require fetch-partition success; broker settlements require acknowledgement success, including capable base-fixture share work. Archive negative controls retain positive baselines, refreshed hashes and specific intended diagnostics. A listed strict seam is inventory until the same-candidate unit job supplies its execution receipt. `.github/workflows/weekly.yml` runs the six groups against Kafka 4.0.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 every Monday and on demand, each Kafka line but 4.1.2 on two of Node 22, 24 and 26, Kafka 4.4.0 on all three and Kafka 4.1.2 on Node 24 only; its matrix leaves out Node 26 with 4.0.2, Nodes 22 and 26 with 4.1.2, Node 22 with 4.2.2 and Node 24 with 4.3.2, which makes ten Kafka-by-Node cells and 60 jobs. Like `ci.yml`, it runs with a read-only repository token (`contents: read`). It has no Kafka version input, so every run is a full run. Its separate `audit` job runs `scripts/ci/audit.sh`, which fails on any high or critical advisory in the production dependencies of the root package and of `otel/`; it does not join the matrix, so it adds one job to the 60.
+CI (`.github/workflows/ci.yml`) plans its integration matrix and runs eight kinds of test job. `lint` runs `npm run lint`, `npm run compat:check` and `npm run test:types`; `unit` runs `npm run test:unit` excluding `scripts/soak/__tests__/soak.spec.js` on Node 22, 24 and 26; `unit-soak` runs `npm run test:unit:soak` for that spec on the same Node versions in three independent case shards with a fifteen-minute job timeout; `unit-heavy` runs `npm run test:unit:heavy` (the two slow tooling specs, one at a time) on the same Node versions with a fifty-minute job timeout; `pack` runs `npm run test:pack`; `otel` runs `npm run test:otel` on Node 24; and `integration` starts a cluster per matrix row and calls `./scripts/testWithKafka.sh "npm run test:group:<name> -- --ci --maxWorkers=4"` directly, for the six groups (`broker`, `admin`, `producer`, `consumer`, `others`, `oauthbearer`) on Node 24 and for `broker` and `others` on Node 22 and 26, all against Kafka 4.4.0. Three share lanes run on Node 24 against Kafka 4.4.0: `share-base` on the base cluster (also the share capability, bounce and diagnostics-channel arms), `share` on `docker-compose.share.yml` (also the Java interop arms, which need a JDK and use the 4.4.0 Java client), and `share-limit` on `docker-compose.share-limit.yml`; they run their specs serially (no `--maxWorkers`), and each uploads its `.tmp/e2e` evidence as a workflow artifact. CI stamps share evidence with the checked-out commit, verifies only this run's JSONL against the observed broker before teardown, and runs shutdown separately without `--forceExit`, enforcing its 120000 ms process and 10000 ms post-cleanup exit bounds (the short share soak's bound starts at the `case-settled` row its spec writes after its last assertion, so it times only teardown and process exit). The eighth job, `telemetry`, verifies retained jars offline and calls the shared telemetry workflow with the nine functional development rows and the non-memory `resources` job listed above. The existing exit workflow supplies the 72 required functional rows under its non-draft, master and manual-dispatch condition. The entire `telemetry-soak` churn lane runs in `Memory gates`, including its ordinary/share functional oracles, normal pushes, close-and-reopen proofs and per-worker memory verdicts; it is required before 3.0.0 and runs on a pull request only when its head and base match that workflow's `select` job. Each selected scenario verifies its complete transcript, raw payloads, independent decoder receipts and oracle sidecars before teardown, then uploads its ownership/removal receipt. Every accepted nonempty Push is decoded; only exact request-level close or fault cancellations excuse unanswered exchanges. Required owners, Java roles, ordinary arms and fault modes are fixed independently of the archive. The close-and-reopen archive is versioned and segmented (`segmented-1`): each public-client lifecycle is one sealed observer segment, and the catalogue is fixed by the schedule before any result is read: 21 lifecycles for each of the four kinds, one segment for each of the four zero-timeout arms and one for the admin blackhole arm, 89 in all. Every segment is packed into exactly two files, its complete transcript and a payload/proof bundle, and the observer, sink and archive bounds (64 sockets, 4096 records and 2 MiB per observer, 2 MiB per sink, 512 files and 16 MiB per archive) are unchanged; overflow fails and never omits evidence. A final archive without this format cannot satisfy the lane. Every JS export in the seven-client Java interoperability scenario must retain its common counter, every custom lifecycle window has exact metric/resource/point counts, and share evidence joins created-topic metadata, raw acquisitions, handlers and settlements by topic and offset. Configured share recovery requires a successful API 71 Get followed strictly by a nonempty, nonterminating accepted API 72 Push with its complete decode/sink join. Share acquisition ranges and lock origins require fetch-partition success; broker settlements require acknowledgement success, including capable base-fixture share work. Archive negative controls retain positive baselines, refreshed hashes and specific intended diagnostics. A listed strict seam is inventory until the same-candidate unit job supplies its execution receipt. `.github/workflows/weekly.yml` runs the six groups against Kafka 4.0.2, 4.1.2, 4.2.2, 4.3.2 and 4.4.0 every Monday and on demand, each Kafka line but 4.1.2 on two of Node 22, 24 and 26, Kafka 4.4.0 on all three and Kafka 4.1.2 on Node 24 only; its matrix leaves out Node 26 with 4.0.2, Nodes 22 and 26 with 4.1.2, Node 22 with 4.2.2 and Node 24 with 4.3.2, which makes ten Kafka-by-Node cells and 60 jobs. Like `ci.yml`, it runs with a read-only repository token (`contents: read`). It has no Kafka version input, so every run is a full run. Its separate `audit` job runs `scripts/ci/audit.sh`, which fails on any high or critical advisory in the production dependencies of the root package and of `otel/`; it does not join the matrix, so it adds one job to the 60.
 
 Share functional scenarios run in the CI workflow's `share-base`, `share` and `share-limit` integration rows. A merge requires both the CI workflow and the Exit gate to be green for the same commit; a green Exit gate alone does not establish share functional coverage. CI's manual `lanes` input selects comma-separated integration groups (for example, `share-base,admin`), including every broker/Node variant of each group; empty input, pushes and pull requests retain the full matrix.
 
@@ -376,6 +376,43 @@ The `compare-*` rows run the same workload through the public API of the fork an
 | partitioner (keyless records) | `UniformStickyPartitioner`, adaptive | `DefaultPartitioner` (round robin) | `DefaultPartitioner` |
 | `acks`, compression | -1, none | -1, none | the row's |
 
+**Comparing producer CPU costs.** The latency rows report process CPU time per awaited send
+(`cpuMicrosPerSend`) and main-thread CPU time per send (`mainThreadCpuMicrosPerSend`).
+The throughput rows report main-thread CPU time per message (`mainThreadCpuMicrosPerMessage`).
+The measurements exclude warm-up. On Node versions without `process.threadCpuUsage`, the
+report explains why main-thread measurements are unavailable.
+
+Select these rows by name in the benchmark workflow. They do not affect the CI verdict.
+
+| Row | Workload | Measurement |
+|---|---|---|
+| `paired-produce-cpu` | Await each single-message send | Main-thread CPU per send |
+| `paired-produce-cpu-planted` | Run the base build with `--busy-micros-per-send 5` to add 5 µs of work per send | Sensitivity of the per-send comparison |
+| `paired-produce-throughput-cpu` | Send batches of 500 keyed Buffer records with two headers each | Main-thread CPU per message |
+
+Each round runs the build from `base_ref` (the integration branch by default) twice,
+as `fork@base` and `fork@base-aa`, and runs the candidate once. The candidate is the
+workflow branch (`fork`) or the modified base workload (`fork@base-planted`) for the
+planted control. If the base build cannot be packed, the paired rows report errors
+and other rows still run.
+
+Each comparison uses 13 rounds regardless of `--runs`. The report excludes the first
+round from the verdict. In the next 12 rounds each of the six possible orders occurs
+twice. This balances each build's position in the schedule. Performance can still
+drift during the run.
+
+For each measured round, the control difference `a` is the second base arm's value
+(`fork@base-aa`) minus the first arm's value (`fork@base`), regardless of run order.
+The candidate difference `d` is the candidate value minus the mean of the two base
+values. The report uses the upper middle value for an even number of observations.
+
+A change is shown only if all 12 measured rounds complete, the relevant measurements
+and window checks are valid, at least 11 differences have the sign of the median
+`d`, and `abs(median(d))` exceeds `median(abs(a))`. The table also reports the
+largest absolute control difference. Other metrics provide context. A result of
+`not shown` leaves the size and direction of a possible change unresolved.
+The planted control tests sensitivity for single sends only.
+
 `compare-produce-throughput-same`, `compare-consume-throughput-same`, `compare-consume-throughput-1k` and `compare-consume-throughput-1k-same` also take a CPU profile per arm (`node --cpu-prof`) in one extra run after the five, which is not in the medians; the profiles are in the `bench-ordinary` artifact under `bench-raw/<row>/<arm>-cpu-profile/`. With both arms, the compare rows that run without being named are currently planned at about 215 minutes of the `bench` job's 300-minute limit, and the twenty-one named-only rows at about 155 more (together about 370, which with the job's setup would not fit); these are planning figures from the cost model, with the diagnostic runs counted, and not a measurement of setup time. The plan comes from the cost model in `scripts/benchmarks/adapters/clientCompare.js` (`plannedSeconds`, with its per-run overhead and per-record and per-byte costs), fitted to an earlier run of the `bench` job on a GitHub-hosted runner with Kafka 4.4.0 and Node 24, the job's settings. That earlier run took 92 minutes for the compare rows it had then; the previous model, with a 15-second overhead per run and corpus rates taken from a 200,000-record run, had planned those rows at 206 minutes.
 
 The `stickyBalance-healthy` and `stickyBalance-slow-broker` rows compare round robin, uniform sticky and adaptive sticky partitioning, each with an A/A copy of its reference: 24 rounds on a healthy cluster (A/A limit 3 % of p99), and 9 with one broker's answers delayed 300 ms after the warm-up (A/A limit 10 %). The slow-broker row offers 120 000 sends in 6 s and drains until every send settles, at most 130 s. Every offered send ends delivered, rejected or unsettled. `rejected` counts every rejection; `refused` is the part of it that the full buffer refused (`KafkaJSBufferExhaustedError`, never partitioned), so other rejections are `rejected` minus `refused`. Whatever a row's status, its details show a table of each arm's delivered, rejected, refused and unsettled sends; on an invalid row these are observed counts, not validated measurements. A run is valid only when the partitioner ran once per send the buffer admitted, nothing is left unsettled, and both the slow broker and the others answered Produce requests. The `partitioner calls = admitted records` control reads that send accounting run by run on its own, so a run that is invalid only for its timing, such as an offer tick more than 50 ms late, fails `every observation valid` and not the accounting control.
@@ -495,37 +532,79 @@ and settlement included) and of the sampled peak; the external peak is taken the
 
 | Gate | Limit |
 |---|---|
-| Control stability: C1 against C0 | RSS within 2 MiB, data within 256 KiB |
-| Setup and control absolute peak (through the control's release) | at most 96 MiB |
+| Control stability: C1 against C0 | RSS within 2 MiB |
+| Setup and control peak (through the control's release) above the job's runtime floor | at most the Node's allowance: 41 MiB on Node 22, 48 MiB on Node 24, 50 MiB on Node 26 |
 | Telemetry RSS peak above the control, P minus B | at most 64 MiB |
 | Whole-arm absolute peak P | at most 160 MiB |
 | External memory peak above the control | at most 64 MiB (`arrayBuffers` is inside external and is never added again) |
 | Heap plus external above the matched disconnected baseline | at most 8 MiB while active |
-| Data above the matched disconnected baseline once closed | at most 256 KiB |
 | First use | first use M − M0 ≤ 1 MiB in data |
-| Unseeded closed data | closed data below −256 KiB is recorded as facts, not inconclusive (a decrease is not a leak) |
+| Data trend over 40 lifecycles after the measured pass | Theil–Sen slope at most `LIMITS.trendSlope` bytes per lifecycle |
+
+Each resource job runs one runtime floor child (`runtimeFloorChild.js`): the same flags, the same
+memory probe and the control's settled readings, but no package. Every arm's record carries it. The
+setup gate judges the increment: the arm's setup peak minus the floor's own peak through the same
+phase. The floor moves with the runtime (Node patch, snapshot, allocator, runner image) and the arm
+moves with it, so the increment is what the package and the control add. A missing or unusable floor
+(another Node or flags, no peak source, a missing mark, an unclean exit) makes the arm inconclusive.
+
+The allowance (`SETUP_INCREMENT` in `resourceArtifact.js`) comes from data: per Node, the largest
+increment of every judged arm (unseeded and seeded) over 30 GitHub resource jobs, plus 5 MiB, rounded up
+to a whole MiB. 5 MiB is twice the widest increment range of one kind on any Node, rounded up. The
+largest increment differs by about 9 MB between Node 22 and Node 24/26, so the allowance is per Node.
+The entries were measured on Node 22.23.5, 24.22.3 and 26.13.1. A Node without an entry has no
+allowance, so its arms are inconclusive until it is measured the same way. Measure again (at least 30
+jobs) after a Node minor or V8 change, or when a job lands within 1 MiB of its entry.
 
 The matched baseline is a separate reading: the enabled client disconnected with its registered descriptors,
-its UUID and its counters retained. It is not the control. In schema 6, control stability and the closed
-ceiling judge Δdata = Δ(heapUsed + external) − Δ(V8 code_and_metadata_size + bytecode_and_metadata_size)
-at the same final settle checkpoint. Raw retained bytes and the engine readings remain recorded, and
-the validator recomputes data from them. Only V8 code and bytecode are excluded; RSS, external, peak
-and active-retention gates keep their original quantities, limits and settle protocol.
+its UUID and its counters retained. It is not the control. Data is the used size of V8's object spaces
+plus external memory (`testHelpers/heapSpaces.js` classifies every space; an unknown space or a space sum
+off `heapUsed` makes a reading invalid). Raw retained bytes and the engine readings remain recorded, and
+the validator recomputes data from them; RSS, external, peak and active-retention gates keep their
+original quantities, limits and settle protocol.
+
+Retention after M is judged as a trend, not by two settled readings. After the measured pass the same
+client (the collector arm: the same collector catalogue) runs 40 more lifecycles, and after each one
+the child takes a trend point: a collection, 100 ms, a collection, two turns, then three stable reads,
+each in the same tick as its own full collection. A point is the median data of its three reads; the
+gate is the Theil–Sen slope of the 40 points, the median of every pairwise slope, so neither one torn
+read nor a few outlying points move it. Bytecode and external script source may not rise more than
+1 KiB above the first point, and engine spaces (compiled code) not more than 2 MiB. The two-point
+figures (C1 − C0 data, closed − M data) stay in the summary, reported and never judged: one full
+collection can keep or free 16–45 KB of old space that the next one frees or keeps, so a single pair of
+readings cannot tell that from a leak.
+
+The trend has a resolution, not zero tolerance. The ceiling, `LIMITS.trendSlope`, is 7,168 bytes per
+lifecycle, so a leak of under about 7 KB per lifecycle (about 280 KB over the 40 lifecycles) passes: a
+listener or small closure kept per reconnect, or a map entry per broker connection, can stay under it.
+Unseeded slopes reach about 1.8 KB, so nothing much below 2–3 KB per lifecycle can be told from noise
+anyway. A PASS means "under about 7 KB per lifecycle", not "no leak": at 1 KB per reconnect and one
+reconnect every 10 s, a client would grow about 8.6 MB a day. Rate-based leaks of that size are for the
+long-window and soak lanes, which judge memory over time with real brokers. One retained step in the
+middle of the trend also moves the slope, by about the step divided by 36, so a single step of about
+258 KB fails it.
 
 Before the matched baseline M, one measured warm-up lifecycle runs the same kind, arm and catalogue,
 then closes and releases it. M0 records the old matched position before that lifecycle; the first-use
-bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds of 131,072 bytes per close
-(at least 512 KiB total), both after warm-up and also during warm-up, and a warm-up-only seed of
-1 MiB + 1. Each must fail its closed or first-use bound. Code-accounting controls distinguish
-compilation from retained arrays, and none of the 24 unseeded arms across those Node lines may exceed
-+256 KiB of closed data (a larger decrease is recorded as facts). A static sweep checks production source for dynamic code generation.
+bound measures M minus M0. CI on Node 22/24/26 runs product-root seeds that leak at every close
+after warm-up (and also during warm-up for one of them): a 131,072-byte Buffer, an object graph with a
+64 KiB Buffer, a 300 KB array, fresh source compiled per close, and young objects kept just before each
+trend point's reads; each must fail the trend or, for fresh source, the bytecode guard. A warm-up-only
+seed of 1 MiB + 1 must fail the first-use bound, and pure tier-up must pass; it builds two sets of
+functions after the control's release and before the warm-up, so their compilation stays out of the
+setup peak and their bytecode exists before any gated reading. One set turns hot in the measured pass,
+the other at the close after trend point 20, so the trend's data and code gates judge more than
+256 KiB of real tier-up growth between two of their points. Code-accounting controls
+distinguish compilation from retained arrays, and every unseeded arm across those Node lines must pass.
+A static sweep checks production source for dynamic code generation.
 
 Native work is journaled from the production codec calls (weak-issued job, input and result identities, byte lengths,
 distinct backing stores counted once, a reading at each submission and settlement, readings every 20 ms
 while work is pending, and per pending window its first and last reading time, reading count and peaks) and
 at most one job may be occupied at a time. Each window must span its job from submission to settlement, the
 next phase mark must cover each native reading, and the sampled peak must cover each window. An unstable or inflated control, a
-setup above 96 MiB, a missing exposed collection function, a missing or incoherent peak source, collections
+setup above the runtime floor by more than the Node's allowance (or a Node without one, or no usable
+floor), a missing exposed collection function, a missing or incoherent peak source, collections
 that were not observed or a noisy host make the result inconclusive and are never rescued by subtraction. A
 broken fact (a control that performed telemetry, a wrong phase, a replaced collection function, a decreasing
 peak, a missing codec, a failed exit) or an observed violation fails, and a failure outranks an
@@ -613,7 +692,24 @@ active Get/Push stream. Each batch's final Get carries and returns the same inst
 requested prefix list and a 1000 ms interval. A nonempty reopened lifecycle owes an accepted normal
 Push after its replacement Get on that socket. An empty selection keeps the resource and polls
 without a Push; it is never deleted into the 300 000 ms fallback. Error 42 remains the only permitted
-churn stream error; an undeclared 117 still fails verification. The in-lifecycle
+churn stream error, with one exception. The parent reads each change back from one broker, and every
+broker applies config changes on its own (Kafka 4.3.1 even updates the cache that answers the
+readback before the telemetry manager), so a reopened client's first Get can still meet a broker
+that answers a value set earlier in the same batch. Kafka then rejects the first Push with 117, and
+the client gets the new subscription at once, as the Java client does. The verifier accepts that one
+117 per reopened segment only when the segment's first three telemetry requests are that Get, the
+Push under its ID, and the recovery Get on the same socket, node and instance, each with a signed
+32-bit subscription ID. The Get must be written after the worker's release and at most 2 s after the
+parent's readback of the batch's final selection, measured on the parent's clock: the worker's write
+time plus the largest worker-to-parent clock offset the stage receipts, fences and epoch stamps
+allow. It must set the configured 1000 ms interval and answer a nonempty value set earlier in the
+batch, not the final one. The recovery Get is written after the 117 and within that interval,
+answers the final selection under a new ID and is the Get the confirmation proved; the 117 Push is
+never the proof. Kafka keeps the time of the rejected Push, so the next Push may get 89; that one 89
+is accepted only as the refresh throttle the stream rules already define, right after the recovery
+Get. The 117 and that 89 are the only rejected Pushes kept out of the one-correction (error 42)
+budget of the lifecycle check. The verifier prints the count of accepted refreshes, each with the
+largest possible delay after the readback. Every other 117 fails and names the failed condition. The in-lifecycle
 117 → Get → filtered Push path remains covered by `src/telemetry/__tests__/subscriptionLive.spec.js`.
 The frozen long-window method keeps its original subscription schedule, identity and readings; only
 the five-minute lane uses these disconnected batches.
@@ -645,8 +741,11 @@ handled prefix is accepted and the rest released.
 
 Five-minute workers use exactly
 `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`; the live-flags journal controls
-use the same flags for comparability. Resource children keep their eager-compilation flags, and
-long-window workers keep `--expose-gc --no-flush-bytecode`.
+use the same flags for comparability. Resource children keep their eager-compilation flags and run
+`--single-threaded` on every Node, which keeps resident size in step with the heap; their data trend
+does not need it. Long-window workers use
+`--expose-gc --no-flush-bytecode --single-threaded`. Each such process checks its own flags and
+takes no reading without them.
 
 Memory is judged per worker against its own telemetry-disabled control of the same kind in the same
 process. In this five-minute lane the control first runs its catalogue and idle window once before C0:
@@ -665,15 +764,17 @@ stays at most 160 MiB, and the external-memory peak at most
 image (`/proc/self/status`), read before any application module is loaded and at every phase boundary;
 the raw `maxRSS` is recorded beside it and never subtracted. A control whose resident size grows by more than
 2 MiB (a larger decrease is recorded as a fact) or whose retained heap drifts by more than 256 KiB, a setup above its allowance, a missing collection or peak
-capability, or a noisy host (one-minute load per CPU above 1.0, free memory below 256 MiB, memory
-pressure above 5) makes the measurement inconclusive, with the facts retained; a broken or contradicted
-fact fails. The resource verifier keeps its load-per-CPU threshold at 0.75.
+capability, or a noisy host (free memory below 256 MiB, memory pressure above 5) makes the
+measurement inconclusive, with the facts retained; a broken or contradicted fact fails. The one-minute
+load is recorded and required but never judged: it is mostly the job's own brokers and workers starting,
+and CPU starvation is judged directly, because a skipped sample time or a missed workload tick fails.
+The resource verifier treats load the same way.
 This five-minute lane judges at most 8 MiB active above the matched disconnected
 baseline and at least ten post-collection readings spanning at least 270 s inside a measurement of at
 least 300 s, each recorded with its real admission and completion time. The slope (at most 64 KiB per
 minute) and last minus first (at most 1 MiB) are judged by the long-window lane, and memory after close
 by the broker-free resource arms; the five-minute lane no longer judges a closed ceiling. These live retained gates still
-judge heap plus external; the schema 6 data gates and measured warm-up above apply to the broker-free
+judge heap plus external; the schema 10 data trend and measured warm-up above apply to the broker-free
 resource arms. Every live reading records V8 code bytes in shadow only, with raw, code and data slopes;
 the live acceptance quantities remain unchanged pending the controls and an explicit decision.
 
@@ -683,7 +784,17 @@ show the slope violation (also the endpoint violation whenever its measured valu
 Producer legacy unseeded is judged by paired slope and endpoint ordering above fixed on the same Node;
 admin legacy is recorded only. The separate live-flags control uses the live worker's exact flags and
 two-collection probe, fixed seeded/unseeded for all four kinds on Node 22/24/26. Its unseeded result
-is recorded only and its seed must show both violations. Legacy evidence is retained. See
+is recorded only and its seed must show both violations. Legacy evidence is retained.
+
+The positive control of the live slope bound is the long-window `seeded` arm: each of its producer,
+consumer, admin and share consumer workers retains twice the slope limit on every sample, and the
+long-window verdict requires its data slope to reach 96 KiB/min. The long-window driver also checks
+that each worker's seed retained exactly what its arm asks for (no seed when unseeded, one buffer per
+sample for `seeded`, the first twelve samples only for `warmup-seed`) and that every worker exits
+naturally within 10 s of its explicit-disconnect receipt. There is no five-minute seeded control: over
+five minutes a single bytecode-flush or heap step is as large as the whole seed, so its slope could
+not tell the seed from noise, and the five-minute verdict judges no slope. The live check that a seed
+adds no stray five-minute violation went with it. See
 [Telemetry churn journal storage](TelemetryJournals.md) for capacities, roles and the CI job split.
 
 The evidence verifier recomputes everything from the archive instead of trusting a boolean: the fixed
@@ -727,27 +838,27 @@ A test that fails and then passes on a rerun of the same commit is flaky. Fix it
 
 The Exit gate's `coverage-frozen` check runs the whole suite with coverage on its own cluster. `scripts/ci/coverageRatchet.js` decides it, not Jest's exit code alone: it passes when every test passed and Jest met the `coverageThreshold` floors in `jest.config.js`.
 
-| Event | What runs |
+| Event | Checks selected by the Exit gate |
 | --- | --- |
-| Ready pull request, push to `master` | Every gate check, coverage-frozen included |
-| Draft pull request that changes `src/`, `jest.config.js`, `testHelpers/` or a `*.spec.js` file | coverage-frozen alone |
+| Ready pull request | All checks, including `coverage-frozen` and full telemetry |
+| Push to `master` | All checks except `decoder-count-performance` |
+| Draft pull request that changes `src/`, `jest.config.js`, `testHelpers/` or a `*.spec.js` file | `coverage-frozen` alone |
 | Draft pull request that changes none of them | Nothing |
-| Push to the integration branch | coverage-frozen alone; these runs are the base measurements |
-| Manual dispatch | The checks named in `only` (all when empty) |
+| Push to the integration branch | `coverage-frozen` and `e2e-consumer-protocol-states` |
+| Manual dispatch with check IDs in `only` | The named checks and full telemetry |
+| Manual dispatch with `only` empty | All checks, except that the gate skips `decoder-count-performance` on tags, on `master` and the integration branch, and on branches without an open pull request |
+
+On pushes to `master` and the integration branch, `decoder-drift.yml` compares decoder performance with the release baseline in a separate workflow.
 
 Its evidence artifact, `gate-evidence-coverage-frozen`, is kept for 90 days and holds `coverage/coverage-ratchet.json`: the measured commit, whether its tests passed, the per-file counts and the verdict. Each commit pushed to the integration branch runs in its own concurrency group, so a later push never cancels a base measurement; a push to `master` still cancels the run of an older push.
 
-**Temporary ratchet.** While the floors are not met, the workflow sets `COVERAGE_RATCHET_UNTIL_GREEN`. A run that misses a floor then passes only when all of these hold:
+**Temporary ratchet.** The fallback is disabled. `.github/workflows/gate.yml` leaves `COVERAGE_RATCHET_UNTIL_GREEN` unset. Missing any coverage floor fails the check even if coverage improved against the base commit.
 
-- every test passed;
-- for each threshold key (`global` and each path key), no uncovered count of statements, branches, functions or lines is higher than in the coverage-frozen run on the base commit. Keys group files as Jest does: a file under a path key counts there and not in `global`. Counts are compared, not percentages, and both runs are grouped with the current `jest.config.js`;
-- no `src/` line the change adds or edits is an uncovered line of `coverage/lcov.info`.
+The former fallback required every test to pass, no increase in uncovered statements, branches, functions or lines against the base, and no uncovered new or edited `src/` line in `coverage/lcov.info`. It compared counts for each file and each threshold key (`global` and each path key) using the current `jest.config.js` for both runs. A file under a path key counted there and was excluded from `global`.
 
-The base commit is the merge base with the pull request's base branch (for a dispatch, the base branch of the branch's open pull request), or the parent commit when the run is on that branch itself. The newest coverage-frozen run of the gate on that commit whose tests all passed is the base; only a push run or a dispatch run on the base branch counts, so a pull request run never serves as a base. Without a base the check fails and names the commit to measure. A glob threshold key also fails the check, because only `global` and path keys are evaluated, and so does a `src/` diff header the check cannot read, because the changed lines of that file could not be checked. The job summary names the rule that decided (thresholds or ratchet) and lists every key's uncovered counts beside the base's. Remove the switch from `.github/workflows/gate.yml` in the change that makes the floors pass.
+The comparison used the merge base with the pull request's base branch (also for a dispatch on a branch with an open pull request), or the parent commit on the base branch itself. Only the newest push or dispatch run on the base branch for that commit with passing tests qualified. A missing base measurement, a glob threshold key or an unreadable `src/` diff header failed the comparison. A single extra uncovered item could fail it even when broker timing alone changed which branches the live suite exercised.
 
-The comparison has no slack: one more uncovered item than the base fails it. A few branches of the live suite are decided by broker timing, so a change that touches none of that code can fail on a single extra uncovered branch. Rerun the check once before investigating a rise of a single item.
-
-A release refuses while the switch is on: `scripts/release/verify.js` fails when the tagged `gate.yml` still sets it, and it needs the `gate.yml` push run's measurement of the tagged commit to show a pass decided by the thresholds, never by the ratchet (see `RELEASING.md`, rule 12).
+`scripts/release/verify.js` rejects a tagged `gate.yml` that sets the switch. The push run for the tagged commit must show that the coverage thresholds passed (see `RELEASING.md`, rule 12).
 
 ## Linting and types
 
@@ -759,6 +870,8 @@ A release refuses while the switch is on: `scripts/release/verify.js` fails when
 `npm run test:pack` packs the library with `npm pack`, fails if the tarball holds a spec file, a fixture, a type-test file or anything from `otel/`, installs the tarball into a throwaway directory, and runs an ESM/CJS interop smoke test plus a Node 16-module-resolution types check against it. This is the closest local equivalent to what a real consumer installing the package would get.
 
 ## OpenTelemetry package
+
+Use Node.js 22.15.0 or later for the OpenTelemetry tests and package smoke checks. The test SDKs require this version. The published instrumentation still supports Node.js 22.0.0 and later.
 
 `otel/` is a separate package, the OpenTelemetry instrumentation for this library, with its own `package.json`, lockfile and dependencies. `npm run test:otel` packs the library, installs the tarball into `otel/` the way a consumer would, and runs that package's own tests. It needs the npm registry and is not part of `npm test`.
 

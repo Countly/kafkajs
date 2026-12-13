@@ -8,7 +8,11 @@ const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
-const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
+const {
+  isConnectionFailure,
+  isConnectionLoss,
+  isRetriableSetupFailure,
+} = require('../network/connectionFailure')
 const createRetry = require('../retry')
 const CancellableDelays = require('../retry/cancellableDelays')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
@@ -22,11 +26,11 @@ const {
   KafkaJSRequestTimeoutError,
   KafkaJSMetadataNotLoaded,
   KafkaJSTopicMetadataNotLoaded,
-  KafkaJSGroupCoordinatorNotFound,
-  KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSNonRetriableError,
+  spentLookup,
 } = require('../errors')
+const LookupFailures = require('./lookupFailures')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { requests } = require('../protocol/requests')
@@ -267,6 +271,11 @@ module.exports = class Cluster {
     this.firstAddTopics = new Set()
     /** Counts the removals of targets, so an answer to an earlier declaration establishes nothing. */
     this.targetRevision = 0
+    /**
+     * Counts the additions of targets: a refresh never joins one that began before a target was
+     * added, since that one's request cannot name it.
+     */
+    this.targetAdditions = 0
     this.mutatingTargetTopics = new Lock({
       description: `updating target topics`,
       timeout: requestTimeout,
@@ -305,8 +314,8 @@ module.exports = class Cluster {
       metadataClusterCheck,
       metadataRecoveryRebootstrapTriggerMs,
       drainTimeout: requestTimeout,
+      requestTimeout,
       onRebootstrap: () => this.coordinatorRegistry?.reset(),
-      extraSetupEndpoints: () => this.coordinatorRegistry?.activeEndpoints() ?? [],
     })
     this.coordinatorRegistry = new CoordinatorRegistry({
       cluster: this,
@@ -325,7 +334,8 @@ module.exports = class Cluster {
     const fenceOf = ({ fence } = {}) => fence
     // Nor does a call join one started before the pool's last disconnect, which installs nothing.
     const disconnectsOf = () => this.brokerPool.disconnects
-    const recoveriesOf = () => this.brokerPool.recoveries
+    // A refresh asks for the targets as its work starts, so it never covers one added later.
+    const coverageOf = () => `${this.brokerPool.recoveries}/${this.targetAdditions}`
 
     this[PRIVATE.CONNECT] = shareMetadata(
       async ({ fence } = {}) => {
@@ -357,7 +367,7 @@ module.exports = class Cluster {
       },
       shareScopeOf,
       disconnectsOf,
-      recoveriesOf
+      coverageOf
     )
 
     this[PRIVATE.REFRESH_METADATA_IF_NECESSARY] = shareMetadata(
@@ -373,7 +383,7 @@ module.exports = class Cluster {
       },
       shareScopeOf,
       disconnectsOf,
-      recoveriesOf
+      coverageOf
     )
 
     this[PRIVATE.FIND_CONTROLLER_BROKER] = shareMetadata(async () => {
@@ -453,6 +463,11 @@ module.exports = class Cluster {
        *   any application connection; see `BrokerPool#telemetryCandidates`
        */
       candidates: () => source.telemetryCandidates(),
+      /**
+       * @param {object} candidate an advertisement `candidates` returned
+       * @returns {boolean} whether Metadata still advertises it; see `BrokerPool#telemetryAdvertised`
+       */
+      isAdvertised: (candidate) => source.telemetryAdvertised(candidate),
       /** @param {Function|null} listener private owner callback @returns {void} outside the calling scope */
       onCandidatesChanged: (listener) => {
         source.telemetryAdvertisementListener = listener ? () => sharedSetup(listener) : null
@@ -514,10 +529,10 @@ module.exports = class Cluster {
             await broker.connect({ guard })
             const refusal = guard()
             if (refusal) throw refusal
-            const paired = [71, 72].every(
-              (key) =>
-                broker.versions[key]?.minVersion <= 0 && broker.versions[key]?.maxVersion >= 0
-            )
+            const paired = [71, 72].every((key) => {
+              const range = broker.versionsFor(key)?.[key]
+              return range?.minVersion <= 0 && range?.maxVersion >= 0
+            })
             if (!paired)
               throw Object.assign(new KafkaJSConnectionError('Telemetry APIs unavailable'), {
                 code: 35,
@@ -919,10 +934,16 @@ module.exports = class Cluster {
       delay: (ms) => naps.delay(ms),
     }
     const discover = async () => {
+      const disconnects = this.brokerPool.disconnects
       await this.brokerPool.awaitBootstrapReady({ guard: refusal })
       return createRetry(this.retryOptions)(
         (bail, retryCount, retryTime) =>
-          this.brokerPool.discoverOnce(bail, { guard: refusal, retryCount, retryTime }),
+          this.brokerPool.discoverOnce(bail, {
+            guard: refusal,
+            retryCount,
+            retryTime,
+            disconnects,
+          }),
         scope
       )
     }
@@ -1040,6 +1061,7 @@ module.exports = class Cluster {
    *   budget is spent
    */
   async stageMetadata({ topics, guard }) {
+    const disconnects = this.brokerPool.disconnects
     await this.brokerPool.awaitBootstrapReady({ guard })
     return this.retrier(async (bail) => {
       const before = guard?.()
@@ -1049,7 +1071,7 @@ module.exports = class Cluster {
         // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
           Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
-          (await this.brokerPool.discoverOnce(bail, { guard }))
+          (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
         if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())
@@ -1098,6 +1120,7 @@ module.exports = class Cluster {
       fence?.check()
       checked(null)
       this.addingTopics = new Set(topics.filter((topic) => !this.targetTopics.has(topic)))
+      if (this.addingTopics.size > 0) this.targetAdditions++
       const hasChanged = this.addingTopics.size > 0 || !this.brokerPool.metadata
       const previousTopics = hasChanged ? new Set(this.targetTopics) : null
       for (const topic of topics) {
@@ -1164,6 +1187,7 @@ module.exports = class Cluster {
           this.firstAddTopics.add(name)
           added.push(name)
         }
+        if (added.length) this.targetAdditions++
       } finally {
         await this.mutatingTargetTopics.release()
       }
@@ -1403,6 +1427,7 @@ module.exports = class Cluster {
       }
       this.targetTopics = next
       this.targetRevision++
+      this.targetAdditions++
       publish?.()
       if (accepted) {
         const topicMetadata = accepted.topicMetadata.filter(({ topic }) => next.has(topic))
@@ -1453,12 +1478,16 @@ module.exports = class Cluster {
    * @param {string} options.nodeId
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: its
    *   close ends the connection attempts and the refresh a failure would start
+   * @param {number} [options.apiKey] private: readies only the connection this API's requests
+   *   use, so a broker used only for fetching opens no other socket
    * @returns {Promise<import("../../types").Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence }) {
+  async findBroker({ nodeId, fence, apiKey }) {
     try {
-      return await this.brokerPool.findBroker({ nodeId, fence })
+      return await this.brokerPool.findBroker(
+        apiKey === undefined ? { nodeId, fence } : { nodeId, fence, apiKey }
+      )
     } catch (e) {
       fence?.check()
       checked(null)
@@ -1629,6 +1658,19 @@ module.exports = class Cluster {
   }
 
   /**
+   * Subscribes to the routing of single partitions (`MetadataCache#onPartitionRouted`): the handler
+   * runs synchronously at the write, before the routing listeners of the same change, each time the
+   * cache accepts another leader or leader epoch for a partition or learns it; with no partition
+   * for a whole topic and with no arguments for everything. Internal: the consumer ends a
+   * partition's fetch admission there.
+   * @param {(topic?: string, partition?: number) => void} handler must only record
+   * @returns {() => void} idempotent unsubscribe
+   */
+  onPartitionRouted(handler) {
+    return this.metadataCache.onPartitionRouted(handler)
+  }
+
+  /**
    * Whether the broker table currently holds a node with this id. Used before trusting a leader
    * hint that carries no endpoint for the node it names.
    * @param {number|string} nodeId
@@ -1648,68 +1690,36 @@ module.exports = class Cluster {
   }
 
   /**
-   * Applies a leader hint a produce error carried (KIP-951): the broker that now owns the
-   * partition, and the endpoints of the nodes it named.
-   *
-   * The epoch check runs first, so a hint that does not advance the partition's leader epoch
-   * costs nothing (unless the partition itself is unknown to the cache - see below). The endpoint
-   * work runs **before** the cache write, because the cache write is synchronous and immediately
-   * visible to routing: writing it first would publish a node id for which no broker object
-   * exists yet, and a concurrent send would take the broker-not-found path and force a metadata
-   * refresh - the exact latency this hint exists to avoid. That ordering only closes the window
-   * when the hint actually carries an endpoint for `leaderId`; a hint with no `nodeEndpoints` (the
-   * broker believes the client already knows the node) can still publish a node id the broker
-   * table has never heard of, which takes the broker-not-found path regardless of ordering here.
-   *
-   * The pre-check mirrors `MetadataCache#applyLeaderHint`'s own **epoch** guard exactly (an
-   * unknown cached epoch, `-1`, never rejects) so it can only short-circuit a hint the cache would
-   * reject anyway, never one it would accept; the cache stays the single authority, since it also
-   * knows about topics and partitions this pre-check cannot see. A hint for a partition the cache
-   * does not know at all is one such case the pre-check cannot short-circuit: the epoch compares
-   * as advancing (nothing cached to compare against), so the endpoint work still runs, and only
-   * `MetadataCache#applyLeaderHint`'s own `!cached` branch rejects it afterwards.
-   *
-   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
-   * @public
-   * @param {object} hint
-   * @param {string} hint.topic
-   * @param {number} hint.partition
-   * @param {number} hint.leaderId
-   * @param {number} hint.leaderEpoch
-   * @param {{ nodeId: number, host: string, port: number, rack: string|null }[]} [hint.nodeEndpoints]
-   * @param {object} [options]
-   * @param {import('../producer/generation')} [options.fence] captured producer lifecycle; its
-   *   close prevents endpoint installation and a later cache update
-   * @returns {Promise<boolean>} `false` when the hint was rejected - a non-advancing epoch, a
-   *   `leaderId` of `-1` (no hint offered), or an unknown topic/partition - `true` when it was
-   *   applied
-   * @throws {Error} the lifecycle's close error
+   * Captures what the leader hints of a request's answer are judged against: the lifecycle and the
+   * broker table's revision. Called at the request's physical write.
+   * @returns {import('./brokerPool').HintWrite}
    */
-  async applyLeaderHint(
-    { topic, partition, leaderId, leaderEpoch, nodeEndpoints },
-    { fence } = {}
-  ) {
-    fence?.check()
-    checked(null)
-    // Mirrors MetadataCache#applyLeaderHint's own no-hint-offered guard, so this pre-check can
-    // never itself pay for the endpoint work below on the broker's `{ -1, -1 }` default.
-    if (leaderId === -1) {
-      return false
-    }
+  hintWrite() {
+    return this.brokerPool.hintWrite()
+  }
 
-    const cachedLeaderEpoch = this.metadataCache.leaderEpoch(topic, partition)
-
-    if (cachedLeaderEpoch > -1 && leaderEpoch <= cachedLeaderEpoch) {
-      return false
-    }
-
-    await this.brokerPool.applyNodeEndpoints(nodeEndpoints, ...fenceArgs(fence))
-    fence?.check()
-    checked(null)
-    return this.metadataCache.applyLeaderHint(topic, partition, {
-      leaderId,
-      leaderEpoch,
-    })
+  /**
+   * Commits the leader hints of one answer (KIP-951) as one synchronous publication: the partitions
+   * it accepts, the endpoints of their leaders and the routing they read become visible together,
+   * and the routing listeners are told once. See `BrokerPool#publishLeaderHints` for which hints it
+   * accepts.
+   * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-951%3A+Leader+discovery+optimisations+for+the+client
+   * @param {object} answer
+   * @param {Array<{ topic: string, partition: number, leaderId: number, leaderEpoch: number }>} answer.hints
+   * @param {Array<{ nodeId: number, host: string, port: number, rack?: string|null }>|null} [answer.nodeEndpoints]
+   * @param {object} request what the hinted request was written under
+   * @param {import('./brokerPool').HintWrite|null} request.write captured at its write; null when
+   *   it was never written, which publishes nothing
+   * @param {Map<string, string|null>} request.topicIds each topic's id when the request was handed
+   *   to the broker, null when unknown
+   * @param {{ closed: boolean }} [request.fence] the lifecycle of the caller that sent the request
+   *   (a producer's, a consumer's fetch authority, a share session's open); a closed one publishes
+   *   nothing
+   * @returns {number} how many partitions moved
+   */
+  publishLeaderHints({ hints, nodeEndpoints }, { write, topicIds, fence }) {
+    if (write === null || fence?.closed) return 0
+    return this.brokerPool.publishLeaderHints(hints, nodeEndpoints, { write, topicIds })
   }
 
   /**
@@ -1805,7 +1815,12 @@ module.exports = class Cluster {
             `The cluster disconnected while looking up the coordinator of "${groupId}"`
           )
         : null
-    return this.retryFor(fence)(async (bail) => {
+    let forwarded
+    const retried = this.retryFor(fence)(async (bailWith) => {
+      const bail = (error) => {
+        forwarded = error
+        return bailWith(error)
+      }
       const before = ended()
       if (before) return bail(before)
       const lease = registry.acquireLease({ coordinatorType, key: groupId })
@@ -1827,6 +1842,13 @@ module.exports = class Cluster {
       } finally {
         lease.release()
       }
+    })
+    // Only what this retrier spent is marked; a bailed error, and the lifecycle's own close error,
+    // keep their own outcome or none.
+    return retried.catch((error) => {
+      throw error === forwarded || (fence != null && error === fence.error)
+        ? error
+        : spentLookup(error)
     })
   }
 
@@ -1899,15 +1921,15 @@ module.exports = class Cluster {
    *   it closed, no broker is asked and no socket opens
    * @returns {Promise<Object>}
    * @throws {KafkaJSBrokerNotFound} when the seed broker's connection failed or timed out
-   * @throws {KafkaJSGroupCoordinatorNotFound} when no broker answered; its `lastError` is the
-   *   last failure a broker's FindCoordinator request ended with, and its `cause` the first
-   *   non-retriable error answer (an authorization refusal, for example), which also replaces a
-   *   later broker's connection failure
+   * @throws {Error} when no broker answered, as `LookupFailures#end` says: the last transient
+   *   failure (a lost connection, else COORDINATOR_NOT_AVAILABLE after its retries), or
+   *   `KafkaJSGroupCoordinatorNotFound` when a permanent failure (an error answer, a rejected
+   *   login, also on a broker's dial) decided the lookup; a dial whose connection retrier gave up
+   *   on a transient failure rejects with that retrier's error
    * @throws {Error} the lifecycle's close error
    */
   async findGroupCoordinatorMetadata({ groupId, coordinatorType, fence }) {
-    let lastError
-    let refusal
+    const failures = new LookupFailures()
     const findCoordinator = async ({ nodeId, broker }) => {
       return await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
         try {
@@ -1933,22 +1955,19 @@ module.exports = class Cluster {
             groupId,
             error: e,
           })
-          lastError = e
-          if (refusal === undefined && e instanceof KafkaJSProtocolError && e.retriable === false) {
-            refusal = e
-          }
+          const failure = failures.record(e, nodeId)
 
-          if (e.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
+          if (failure.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
             this.logger.debug('Group coordinator not available, retrying...', {
               nodeId,
               retryCount,
               retryTime,
             })
 
-            throw e
+            throw failure
           }
 
-          bail(e)
+          bail(failure)
         }
       })
     }
@@ -1958,11 +1977,19 @@ module.exports = class Cluster {
       brokerMetadata = await this.brokerPool
         .withBroker(findCoordinator, ...fenceArgs(fence))
         .catch((e) => {
-          if (refusal === undefined || !isConnectionFailure(e)) throw e
+          fence?.check()
+          checked(null)
+          failures.recordDial(e)
           return null
         })
     } else {
-      const broker = await this.brokerPool.findConnectedBroker(...fenceArgs(fence))
+      const broker = await this.brokerPool.findConnectedBroker(...fenceArgs(fence)).catch((e) => {
+        fence?.check()
+        checked(null)
+        if (isConnectionLoss(e)) throw e
+        failures.recordDial(e)
+        failures.end()
+      })
       brokerMetadata = await findCoordinator({
         nodeId: broker.nodeId,
         broker,
@@ -1981,12 +2008,7 @@ module.exports = class Cluster {
     if (brokerMetadata) {
       return brokerMetadata
     }
-
-    const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-      cause: refusal,
-    })
-    notFound.lastError = lastError
-    throw notFound
+    failures.end()
   }
 
   /**

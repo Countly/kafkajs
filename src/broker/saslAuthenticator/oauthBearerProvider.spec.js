@@ -486,7 +486,8 @@ describe('Broker > SASL Authenticator > OAUTHBEARER > provider failures', () => 
      * @param {object} pool
      * @returns {Promise<void>} settles however the pass ends
      */
-    const discoverOnce = (pool) => pool.discoverOnce(jest.fn()).catch(() => {})
+    const discoverOnce = (pool) =>
+      pool.discoverOnce(jest.fn(), { disconnects: pool.disconnects }).catch(() => {})
 
     test.each([
       ['a retriable provider error', new Error(SECRET)],

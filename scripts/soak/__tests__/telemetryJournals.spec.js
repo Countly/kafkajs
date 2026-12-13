@@ -614,16 +614,16 @@ describe('share journal packing', () => {
         journalState([ordinary, ...(ledger ? [ledger] : []), journal, sampler, samples, engine])
           .byteLength
       ).toBe(declared[kind])
-      expect(engine.journalState().byteLength).toBe(4096)
-      expect(engine.rows.storage.equals(Buffer.alloc(4096, 0xa5))).toBe(true)
+      expect(engine.journalState().byteLength).toBe(5120)
+      expect(engine.rows.storage.equals(Buffer.alloc(5120, 0xa5))).toBe(true)
       for (const archive of ledger ? [ledger.exchanges, ledger.settled] : [])
         expect(archive.storage.equals(Buffer.alloc(archive.byteLength, 0xa5))).toBe(true)
     }
     expect(declared).toEqual({
-      producer: 4074480,
-      consumer: 4074480,
-      admin: 4074480,
-      shareConsumer: 23192560,
+      producer: 4075504,
+      consumer: 4075504,
+      admin: 4075504,
+      shareConsumer: 23193584,
     })
   })
 })
@@ -925,8 +925,10 @@ describe('telemetry journal calibration children', () => {
       '--expose-gc',
       '--no-lazy',
       '--no-lazy-feedback-allocation',
+      '--no-flush-bytecode',
       '--min-semi-space-size=1',
       '--max-semi-space-size=1',
+      '--single-threaded',
     ])
     for (const { flags } of arms) expect(flags).toEqual(MEMORY_FLAGS)
     expect(arms.map((row) => row.rest)).toEqual([
@@ -968,25 +970,26 @@ describe('telemetry engine code shadow', () => {
   /** Makes each engine code reading deterministic, in call order. */
   const sizes = (...readings) => {
     const spy = jest.spyOn(v8, 'getHeapCodeStatistics')
-    for (const [code, bytecode] of readings)
+    for (const [code, bytecode, scripts = 300] of readings)
       spy.mockReturnValueOnce({
         code_and_metadata_size: code,
         bytecode_and_metadata_size: bytecode,
+        external_script_source_size: scripts,
       })
     return spy
   }
 
   test('journals code and bytecode sizes of every reading in fixed storage and fails an overflow', () => {
-    const spy = sizes([1000, 500], [1100, 500])
+    const spy = sizes([1000, 500, 300], [1100, 500, 301])
     try {
       const engine = new churn.EngineCodeJournal({ capacity: 2 })
       const before = engine.journalState()
-      engine.record({ phase: 'c0', at: 1.5 })
+      engine.record({ phase: 'control-released', at: 1.5 })
       engine.record({ phase: 'settled', at: 2.5 })
       expect(engine.journalState().byteLength).toBe(before.byteLength)
       expect(engine.values()).toEqual([
-        { phase: 'c0', at: 1.5, code: 1000, bytecode: 500 },
-        { phase: 'settled', at: 2.5, code: 1100, bytecode: 500 },
+        { phase: 'control-released', at: 1.5, code: 1000, bytecode: 500, scripts: 300 },
+        { phase: 'settled', at: 2.5, code: 1100, bytecode: 500, scripts: 301 },
       ])
       const full = engine.journalState()
       expect(() => engine.record({ phase: 'final', at: 3.5 })).toThrow(/engine code.*overflow/)
@@ -1017,7 +1020,9 @@ describe('telemetry engine code shadow', () => {
       })
       expect(reading).toMatchObject({ phase: 'c0', retained: reading.heapUsed + reading.external })
       expect(Object.keys(reading)).not.toContain('engine')
-      expect(engine.values()).toEqual([{ phase: 'c0', at: reading.at, code: 2048, bytecode: 1024 }])
+      expect(engine.values()).toEqual([
+        { phase: 'c0', at: reading.at, code: 2048, bytecode: 1024, scripts: 300 },
+      ])
       const plain = await churn.settledReading('c1', {
         gc: jest.fn(),
         pause: async () => {},
@@ -1030,7 +1035,7 @@ describe('telemetry engine code shadow', () => {
     }
   })
 
-  test('reports raw, code and data slope for a code-driven series and marks an unjoined one incomplete', () => {
+  test('reports raw and code slopes, never raw less code, for a code-driven series and marks an unjoined one incomplete', () => {
     const points = Array.from({ length: 6 }, (_, i) => ({
       minutes: i + 1,
       raw: 10000000 + 100000 * (i + 1),
@@ -1045,12 +1050,8 @@ describe('telemetry engine code shadow', () => {
     })
     expect(report.raw.slopeBytesPerMinute).toBeCloseTo(100000, 3)
     expect(report.code.slopeBytesPerMinute).toBeCloseTo(40000, 3)
-    expect(report.data.slopeBytesPerMinute).toBeCloseTo(60000, 3)
-    expect([
-      report.raw.endpointBytes,
-      report.code.endpointBytes,
-      report.data.endpointBytes,
-    ]).toEqual([500000, 200000, 300000])
+    expect([report.raw.endpointBytes, report.code.endpointBytes]).toEqual([500000, 200000])
+    expect(report).not.toHaveProperty('data')
     expect(churn.EngineCodeJournal.shadow(points.slice(0, 1))).toMatchObject({ complete: false })
     expect(churn.EngineCodeJournal.shadow([points[0], { ...points[0], raw: 1 }])).toMatchObject({
       complete: false,
@@ -1068,8 +1069,9 @@ describe('telemetry engine code shadow', () => {
         }
       })
       const joined = engine.report(samples)
-      expect(joined.data.slopeBytesPerMinute).toBeCloseTo(60000, 3)
+      expect(joined.raw.slopeBytesPerMinute).toBeCloseTo(100000, 3)
       expect(joined.code.endpointBytes).toBe(200000)
+      expect(joined).not.toHaveProperty('data')
       samples[2].snapshot.memory.at = 999
       expect(engine.report(samples)).toMatchObject({
         scope: 'shadow',
@@ -1107,6 +1109,7 @@ describe('telemetry engine code shadow', () => {
         at: reference.final.at,
         code: expect.any(Number),
         bytecode: expect.any(Number),
+        scripts: expect.any(Number),
       },
     ])
     expect(reference.journals.allocationBeforeControl).toContain('engine-code')

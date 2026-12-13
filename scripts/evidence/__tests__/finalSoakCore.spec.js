@@ -2010,6 +2010,15 @@ describe('scripts/evidence/finalSoakCore', () => {
       }
     })
 
+    it('names the workload abort reason in the verdict headline', async () => {
+      const supervisor = (s) => ({ ...s, aborted: 'step h06o0 failed: no broker' })
+      const report = await check(fx.healthy(), { supervisor })
+      expect(formatReport(report).split('\n')[0]).toBe(
+        'CORE VERDICT: REJECTED; the workload aborted: step h06o0 failed: no broker'
+      )
+      expect(formatReport(await check(fx.healthy())).split('\n')[0]).toBe('CORE VERDICT: ACCEPTED')
+    })
+
     it('fails a run shorter than 12 hours in acceptance mode', async () => {
       const header = (h) => ({
         ...h,

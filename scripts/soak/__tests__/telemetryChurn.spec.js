@@ -26,6 +26,7 @@ const {
   WORKER_TOKEN,
   compactRuns,
   controlManifest,
+  describeError,
   labelOf,
   logInputs,
   recordId,
@@ -56,7 +57,11 @@ const {
   verifyChurnStages,
   verifyChurnStream,
   verifyChurnTransition,
+  verifyChurnWorker,
   verifyDecoderMemory,
+  assertStreamAccounted,
+  churnReopens,
+  STALE_GET_MS,
 } = require('../../e2e/telemetry/evidence')
 
 const mockReads = { symbols: 0 }
@@ -304,6 +309,105 @@ describe('telemetry profile', () => {
     await expect(failing.processes.message('producer', 'result', 500)).rejects.toThrow(
       'Telemetry worker producer failed: boom'
     )
+  })
+
+  test('fails a stage wait at once on the stage failure a worker sends before its cleanup', async () => {
+    const early = rig()
+    early.processes.start('producer')
+    early.say('producer', { type: 'hello' })
+    early.say('producer', { type: 'stage-failed', name: 'Error', message: 'no owed Push' })
+    await expect(early.processes.message('producer', 'stage-done', 500)).rejects.toThrow(
+      'Telemetry worker producer failed: no owed Push'
+    )
+    const messages = early.processes.workers.get('producer').messages
+    expect(early.processes.workers.get('producer').error.message).toBe(
+      'Telemetry worker producer failed: no owed Push'
+    )
+    expect(messages.map((m) => m.type)).toEqual(['hello', 'stage-failed'])
+  })
+
+  test('answers in-flight and cleanup decodes for failed workers and cancelled peers', async () => {
+    const { processes, say } = rig()
+    const decodeRaw = jest.fn(async () => ({ parse: 'ok' }))
+    const decoder = new DecoderCoordinator({ make: () => ({ decodeRaw }) })
+    const churn = new TelemetryChurn({ processes, decoder })
+    const admin = processes.start('admin')
+    const peer = processes.start('producer')
+    const request = { type: 'decode', id: 1, rawB64: 'YQ==' }
+    say('admin', { type: 'hello' })
+    say('producer', { type: 'hello' })
+    say('admin', request)
+    say('admin', { type: 'stage-failed', message: 'no owed Push' })
+    const primary = admin.error
+    peer.aborted = true
+    say('producer', { type: 'stage-failed', message: 'cancelled' })
+    say('admin', { ...request, id: 2 })
+    say('producer', request)
+    say('producer', { ...request, id: 2, rawB64: Buffer.alloc(4097).toString('base64') })
+    await turn()
+    const reply = { type: 'decoded', id: 1, body: { parse: 'ok' } }
+    expect(admin.child.send).toHaveBeenCalledWith(reply)
+    expect(admin.child.send).toHaveBeenCalledWith({ ...reply, id: 2 })
+    expect(peer.child.send).toHaveBeenCalledWith(reply)
+    expect(peer.child.send).toHaveBeenCalledWith({
+      type: 'decoded',
+      id: 2,
+      error: 'Decoder input is outside its bound',
+    })
+    expect(decodeRaw).toHaveBeenCalledTimes(3)
+    expect(decodeRaw).toHaveBeenCalledWith(Buffer.from('a'), { budgetMs: 6000 })
+    expect(() => processes.send('admin', { type: 'stage' })).toThrow('gone')
+    expect(churn.cause).toBe(primary)
+    await expect(processes.message('admin', 'result', 500)).rejects.toBe(primary)
+    expect(admin.messages.map((m) => m.type)).toEqual(['hello', 'stage-failed'])
+  })
+
+  test('rejects cleanup decodes outside the handshake and IPC bounds', () => {
+    const onDecode = jest.fn()
+    const { processes, say } = rig({ onDecode, messageBytes: 256, totalBytes: 600 })
+    const request = { type: 'decode', id: 1, rawB64: 'YQ==' }
+    const admin = processes.start('admin')
+    say('admin', request)
+    expect(admin.child.send.mock.calls[0][0]).toEqual({
+      type: 'decoded',
+      id: 1,
+      error: 'a message before hello',
+    })
+    const peer = processes.start('consumer')
+    say('consumer', { type: 'hello' })
+    say('consumer', { type: 'stage-failed', message: 'cancelled' })
+    const primary = peer.error
+    say('consumer', { ...request, token: 'wrong' })
+    say('consumer', { ...request, id: 2, rawB64: 'x'.repeat(300) })
+    expect(peer.bytes).toBeLessThan(processes.totalBytes)
+    say('consumer', { ...request, id: 3 })
+    expect(peer.bytes).toBeGreaterThan(processes.totalBytes)
+    expect(peer.child.send.mock.calls.map(([m]) => m)).toEqual([
+      { type: 'decoded', id: 1, error: 'a substituted handshake or message' },
+      { type: 'decoded', id: 2, error: 'IPC overflow' },
+      { type: 'decoded', id: 3, error: 'IPC overflow' },
+    ])
+    expect(peer.error).toBe(primary)
+
+    const previous = process.env.TELEMETRY_LONG_WINDOW
+    try {
+      process.env.TELEMETRY_LONG_WINDOW = '1'
+      const rejected = processes.start('producer')
+      say('producer', { type: 'hello', execArgv: ['--expose-gc'] })
+      const flagsError = rejected.error
+      expect(flagsError.message).toContain('missing long-window worker flags')
+      say('producer', request)
+      expect(rejected.error).toBe(flagsError)
+      expect(rejected.child.send.mock.calls[0][0]).toEqual({
+        type: 'decoded',
+        id: 1,
+        error: 'a message before hello',
+      })
+    } finally {
+      if (previous === undefined) delete process.env.TELEMETRY_LONG_WINDOW
+      else process.env.TELEMETRY_LONG_WINDOW = previous
+    }
+    expect(onDecode).not.toHaveBeenCalled()
   })
 
   test('releases every subscription batch between lifecycle windows', () => {
@@ -787,12 +891,15 @@ describe('telemetry wire proofs', () => {
     ).toEqual(['r2'])
   })
 
-  test('proves a replacement only with a later accepted nonempty Push on the same socket', () => {
+  test('proves a replacement only with a later accepted nonempty Push under its subscription', () => {
     const records = [get(1), push(2)]
     expect(TelemetryProofs.provingPush(records, records[0]).requestKey).toBe('r2')
+    const moved = [get(1), push(2, { socketId: 2 })]
+    expect(TelemetryProofs.provingPush(moved, moved[0]).requestKey).toBe('r2')
     const rejected = [
       ['a Push at the Get response time', push(2, { writeAt: 15 })],
-      ['a Push on another socket', push(2, { socketId: 2 })],
+      ['a Push under another subscription ID', push(2, { subscriptionId: 9 })],
+      ['a moved Push under another subscription ID', push(2, { socketId: 2, subscriptionId: 9 })],
       ['a final', push(2, { terminating: true })],
       ['an empty Push', push(2, { metricsBytes: 0 })],
       ['a rejected Push', push(2, { response: { errorCode: 42, responseAt: 25 } })],
@@ -840,6 +947,154 @@ describe('telemetry wire proofs', () => {
     ]
     expect(TelemetryProofs.selection(records)).toEqual(['r2', 'r5', 'r8', 'r9'])
     expect(TelemetryProofs.selection([get(1)])).toEqual([])
+  })
+
+  test('judges a Push by the subscription in force on any socket, not by a Get on its own socket', () => {
+    const moved = push(3, { socketId: 4 })
+    expect(TelemetryProofs.subscriptionOf([get(1), push(2), moved], moved).get.requestKey).toBe(
+      'r1'
+    )
+    const custom = get(4, {
+      response: { ...get(4).response, requestedMetrics: ['com.example.'], subscriptionId: 8 },
+    })
+    const later = push(5, { socketId: 4, subscriptionId: 8 })
+    expect(TelemetryProofs.governing([get(1), moved, custom, later], later)).toBe(custom)
+    const violation = (records, p) => TelemetryProofs.subscriptionOf(records, p).violation
+    expect(violation([push(2)], push(2))).toBe('no subscription in force')
+    expect(violation([get(1), push(1, { writeAt: 14 })], push(1, { writeAt: 14 }))).toBe(
+      'no subscription in force'
+    )
+    expect(violation([get(1)], push(2, { socketId: 4, subscriptionId: 9 }))).toBe(
+      'the Push carries another subscription ID than the one in force'
+    )
+    const foreign = get(1, { response: { ...get(1).response, uuid: 'other' } })
+    expect(violation([foreign], push(2))).toBe(
+      'the subscription in force belongs to another instance ID'
+    )
+    const missing = 'the Push or the Get in force has no integer subscription ID'
+    expect(violation([get(1)], push(2, { subscriptionId: undefined }))).toBe(missing)
+    const unset = get(1, { response: { ...get(1).response, subscriptionId: undefined } })
+    expect(violation([unset], push(2, { subscriptionId: undefined }))).toBe(missing)
+  })
+
+  test('refuses a stale subscription ID after a newer Get on another socket', () => {
+    const newer = get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } })
+    const stale = push(3, { socketId: 1, subscriptionId: 7 })
+    const records = [get(1), newer, stale]
+    expect(TelemetryProofs.subscriptionOf(records, stale)).toEqual({
+      violation: 'the Push carries another subscription ID than the one in force',
+    })
+    expect(TelemetryProofs.provingPush(records, records[0])).toBeUndefined()
+  })
+
+  test('takes the Get answered last as in force, not the Get written last', () => {
+    const a = get(1, {
+      writeAt: 10,
+      response: { ...get(1).response, requestedMetrics: [], subscriptionId: 7, responseAt: 50 },
+    })
+    const b = get(2, {
+      socketId: 4,
+      writeAt: 20,
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+    })
+    const p = push(3, { socketId: 4, subscriptionId: 8, writeAt: 60 })
+    expect(TelemetryProofs.inForce([a, b, p], 60)).toBe(a)
+    expect(TelemetryProofs.inForce([a, b, p], 45)).toBe(b)
+    expect(TelemetryProofs.subscriptionOf([a, b, p], p).violation).toBe(
+      'the Push carries another subscription ID than the one in force'
+    )
+    const tied = get(3, { response: { ...get(3).response, responseAt: 50 } })
+    expect(TelemetryProofs.inForce([a, b, tied], 50)).toBe(tied)
+    expect(TelemetryProofs.overlap({ records: [a, b, p] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+  })
+
+  describe('a final judged by the subscription its close captured', () => {
+    const closure = { at: 30 }
+    const abandoned = get(2, {
+      response: { ...get(2).response, subscriptionId: 8, responseAt: 35 },
+    })
+    const final = (subscriptionId) => push(4, { terminating: true, subscriptionId, writeAt: 40 })
+
+    test('accepts the captured ID when a Get pending at close is answered before the final', () => {
+      const [captured, f] = [get(1), final(7)]
+      expect(TelemetryProofs.subscriptionOf([captured, abandoned, f], f, closure).get).toBe(
+        captured
+      )
+    })
+
+    test('refuses a final labelled with the abandoned Get ID', () => {
+      const f = final(8)
+      expect(TelemetryProofs.subscriptionOf([get(1), abandoned, f], f, closure)).toEqual({
+        violation: 'the Push carries another subscription ID than the one in force',
+      })
+    })
+
+    test('refuses to judge a final without its close', () => {
+      const f = final(7)
+      expect(TelemetryProofs.subscriptionOf([get(1), f], f)).toEqual({
+        violation: 'a terminating Push is judged without its close',
+      })
+    })
+  })
+
+  test('finds a telemetry request written while another is unanswered', () => {
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2), get(3)] })).toBeNull()
+    expect(
+      TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 15 }), get(3)] })
+    ).toBeNull()
+    expect(TelemetryProofs.overlap({ records: [get(1), push(2, { writeAt: 14 })] })).toBe(
+      'r2 was written while r1 was unanswered'
+    )
+    const unanswered = push(2, { response: undefined })
+    expect(TelemetryProofs.overlap({ records: [unanswered, get(3)] })).toBe(
+      'r3 was written while r2 was unanswered'
+    )
+    const cancelled = {
+      records: [unanswered, get(3)],
+      cancellations: [{ requestKey: 'r2', at: 25 }],
+    }
+    expect(TelemetryProofs.overlap(cancelled)).toBeNull()
+    cancelled.cancellations[0].at = 31
+    expect(TelemetryProofs.overlap(cancelled)).toBe('r3 was written while r2 was unanswered')
+    const final = push(3, { terminating: true, writeAt: 12 })
+    expect(TelemetryProofs.overlap({ records: [get(1), final] })).toBeNull()
+  })
+
+  test('hangs an owed proof on the retirement of the proving tick only', () => {
+    const retirements = [
+      { tick: 3, get: 'r1' },
+      { tick: 6, get: 'r2' },
+    ]
+    expect(TelemetryProofs.retirementOf(retirements, 3)).toBe(retirements[0])
+    expect(TelemetryProofs.retirementOf(retirements, 6)).toBe(retirements[1])
+    expect(TelemetryProofs.retirementOf(retirements, 9)).toBeNull()
+  })
+
+  test('declares the first Push of a socket telemetry moved to and refuses an ungoverned Push', () => {
+    expect(TelemetryProofs.selection([get(1), push(2), push(3, { socketId: 4 })])).toEqual([
+      'r2',
+      'r3',
+    ])
+    expect(() => TelemetryProofs.selection([push(2)])).toThrow(
+      'The accepted Push r2: no subscription in force'
+    )
+    expect(() => TelemetryProofs.selection([get(1), push(2, { subscriptionId: 9 })])).toThrow(
+      'The accepted Push r2: the Push carries another subscription ID than the one in force'
+    )
+  })
+
+  test('hangs an owed proof on the retirement Get of its segment, else the first Get', () => {
+    const records = [get(1), get(2, { socketId: 2 }), get(3, { socketId: 3 })]
+    expect(TelemetryProofs.owedGet(records, U, null, 's').requestKey).toBe('r1')
+    expect(TelemetryProofs.owedGet(records, U, { segment: 's', get: 'r2' }, 's').requestKey).toBe(
+      'r2'
+    )
+    expect(TelemetryProofs.owedGet(records, U, { segment: 'o', get: 'r2' }, 's').requestKey).toBe(
+      'r1'
+    )
+    expect(TelemetryProofs.owedGet(records, U, { segment: 's', get: 'r9' }, 's')).toBeUndefined()
   })
 
   test('selects the terminal segment final like every other accepted final', () => {
@@ -1682,6 +1937,31 @@ describe('telemetry profile ordinary work', () => {
     expect(work.ids().late).toHaveLength(3)
   })
 
+  test('a failed run stops the producer loop at once instead of waiting out its slots', async () => {
+    let now = 0
+    const send = jest.fn(async () => [])
+    const work = new OrdinaryWork({
+      kind: 'producer',
+      client: { send },
+      stem: STEM,
+      topic: 't',
+      ctl: 'c',
+      clock: { now: () => now },
+      sleep: async (ms) => {
+        now += ms
+        await new Promise(setImmediate)
+      },
+      slots: [0, 300000, 600000],
+    })
+    work.running = true
+    work.corpus()
+    await until(() => send.mock.calls.length === 1)
+    await work.stop({ failed: true })
+    expect(work.running).toBe(false)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(now).toBeLessThan(1000)
+  })
+
   test('sends core work to the control topic and describes the cluster for an admin', async () => {
     const send = jest.fn(async () => [])
     const producer = new OrdinaryWork({
@@ -2415,29 +2695,58 @@ describe('telemetry profile worker', () => {
     await expect(worker.reopen({ tick: 5 })).rejects.toThrow('no replacement Get within 15000 ms')
   })
 
+  const metadataRecord = (index, responseAt) => ({
+    type: 'request',
+    apiKey: 3,
+    index,
+    requestKey: `r${index}`,
+    socketId: 1,
+    normal: true,
+    writeAt: responseAt - 1,
+    response: { errorCode: 0, responseAt },
+  })
+  const connectRecord = (index, socketId, at) => ({ type: 'connect', index, socketId, at })
+  const pushRecord = (index, socketId) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response: { errorCode: 0, responseAt: index * 10 + 1 },
+  })
+  const coreRecord = (index, writeAt) => ({
+    type: 'request',
+    apiKey: 0,
+    index,
+    requestKey: `r${index}`,
+    socketId: 2,
+    normal: true,
+    writeAt,
+    response: { errorCode: 0, responseAt: writeAt + 2 },
+  })
+  /** A lifecycle that read Metadata and then had an accepted Push on telemetry socket 3. */
+  const listedRecords = () => [metadataRecord(1, 5), connectRecord(2, 3, 6), pushRecord(3, 3)]
+
   test('faults one telemetry socket beside ordinary work and proves the recovery Get', async () => {
-    const records = []
+    const records = listedRecords()
     const current = { id: 'producer-lc-2', observer: observerOf(records) }
     const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
-    const tap = { retire: jest.fn(() => fault), telemetry: () => [] }
+    const tap = {
+      retire: jest.fn(() => fault),
+      telemetry: () => [{ segment: current.id, ordinal: 3 }],
+    }
     let slept = 0
     const { worker, ordinary } = make({
       current,
       tap,
       sleep: async () => {
         slept += 1
-        if (slept === 1)
-          records.push({
-            type: 'request',
-            apiKey: 1,
-            index: 1,
-            requestKey: 'r1',
-            socketId: 2,
-            normal: true,
-            writeAt: 12,
-            response: { errorCode: 0, responseAt: 14 },
-          })
-        if (slept === 2) records.push(getRecord(2, 4, { writeAt: 40 }))
+        if (slept === 1) records.push(coreRecord(4, 12))
+        if (slept === 2) records.push(getRecord(5, 4, { writeAt: 40 }))
       },
     })
     const claim = await worker.retire({ tick: 3 })
@@ -2448,16 +2757,88 @@ describe('telemetry profile worker', () => {
       faulted: 3,
       declaredAt: 10,
       faultedAt: 15,
-      core: 'r1',
-      get: 'r2',
+      core: 'r4',
+      get: 'r5',
     })
     expect(worker.owed.has('retire')).toBe(true)
+  })
+
+  test('arms the fault of an idle lifecycle only after a core request moved telemetry to a listed broker', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    let open = [{ segment: current.id, ordinal: 2 }]
+    const log = []
+    const tap = {
+      retire: jest.fn(() => {
+        log.push(['retire', open.map((r) => r.ordinal)])
+        return { segment: current.id, ordinal: 4, declaredAt: 60, hit: Promise.resolve(65) }
+      }),
+      telemetry: () => open,
+    }
+    const steps = [
+      () => {
+        open = []
+        records.push(connectRecord(4, 4, 31))
+      },
+      () => (open = [{ segment: current.id, ordinal: 4 }]),
+      () => records.push(pushRecord(5, 4)),
+      () => records.push(coreRecord(6, 61)),
+      () => records.push(getRecord(7, 5, { writeAt: 70 })),
+    ]
+    const { worker, ordinary } = make({
+      current,
+      tap,
+      sleep: async () => steps.shift()?.(),
+    })
+    ordinary.core.mockImplementation(async () => {
+      log.push(['core'])
+      if (!records.some((r) => r.apiKey === 3)) records.push(metadataRecord(3, 30))
+    })
+    const claim = await worker.retire({ tick: 0 })
+    expect(log).toEqual([['core'], ['retire', [4]], ['core']])
+    expect(claim).toMatchObject({ tick: 0, faulted: 4, core: 'r6', get: 'r7' })
+  })
+
+  test('never arms a fault on a bootstrap-address socket telemetry has not left', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2), metadataRecord(3, 25)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: the one open telemetry socket (2) has no accepted Get or Push'
+    )
+    expect(ordinary.core).not.toHaveBeenCalled()
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('says that no Metadata was read when a core request of an idle lifecycle read none', async () => {
+    const records = [connectRecord(1, 2, 1), pushRecord(2, 2)]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const tap = { retire: jest.fn(), telemetry: () => [{ segment: current.id, ordinal: 2 }] }
+    const { worker, ordinary } = make({ current, tap })
+    await expect(worker.retire({ tick: 0 })).rejects.toThrow(
+      'no telemetry stream on a listed broker within 4000 ms: no Metadata answer has been read'
+    )
+    expect(ordinary.core).toHaveBeenCalledTimes(1)
+    expect(tap.retire).not.toHaveBeenCalled()
+  })
+
+  test('fits every wait of the retire stage inside its budget, so the inner step names the failure', async () => {
+    const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
+    const fault = { segment: current.id, ordinal: 3, declaredAt: 10, hit: Promise.resolve(15) }
+    const tap = { retire: () => fault, telemetry: () => [{ segment: current.id, ordinal: 3 }] }
+    const { worker } = make({ current, tap })
+    let now = 0
+    worker.clock = { now: () => (now += 2000) }
+    const error = await worker.retire({ tick: 3 }).catch((e) => e)
+    expect(error.message).toMatch(/^producer: no core request beside the fault within \d+ ms$/)
+    expect(Number(/within (\d+) ms/.exec(error.message)[1])).toBeLessThan(8000)
   })
 
   test.each([new Error('core failed'), undefined, null, false, 0])(
     'preserves the exact core rejection %p beside a retirement',
     async (reason) => {
-      const current = { id: 'producer-lc-2', observer: observerOf([]) }
+      const current = { id: 'producer-lc-2', observer: observerOf(listedRecords()) }
       const tap = {
         retire: () => ({
           segment: current.id,
@@ -2465,13 +2846,85 @@ describe('telemetry profile worker', () => {
           declaredAt: 10,
           hit: Promise.resolve(15),
         }),
+        telemetry: () => [{ segment: current.id, ordinal: 3 }],
       }
       const { worker, ordinary } = make({ current, tap })
       ordinary.core.mockRejectedValueOnce(reason)
       await expect(worker.retire({ tick: 3 })).rejects.toBe(reason)
+      expect(ordinary.core).toHaveBeenCalledTimes(1)
       expect(worker.claims.retirements).toEqual([])
     }
   )
+
+  describe('owed proof after telemetry moved to a listed broker', () => {
+    const pushRecord = (index, socketId, over = {}) => ({
+      type: 'request',
+      apiKey: 72,
+      index,
+      requestKey: `r${index}`,
+      socketId,
+      uuid: U,
+      subscriptionId: 7,
+      terminating: false,
+      metricsBytes: 10,
+      writeAt: index * 10,
+      response: { errorCode: 0, responseAt: index * 10 + 5 },
+      ...over,
+    })
+    const moved = (push) => {
+      const current = { id: 'producer-lc-2', observer: observerOf([getRecord(1, 2), push]) }
+      const { worker } = make({
+        current,
+        tap: {
+          telemetry: () => [
+            { segment: current.id, ordinal: 2 },
+            { segment: current.id, ordinal: 6 },
+          ],
+        },
+      })
+      worker.owed.add('reopen')
+      return worker
+    }
+
+    test('proves the reopen by subscription on the moved socket, with two sockets still open', async () => {
+      const worker = moved(pushRecord(2, 6))
+      await expect(worker.proveOwed(2)).resolves.toEqual({
+        get: 'r1',
+        push: 'r2',
+        owedBy: ['reopen'],
+      })
+      expect(worker.owed.size).toBe(0)
+    })
+
+    test('refuses a moved Push under another subscription ID', async () => {
+      const worker = moved(pushRecord(2, 6, { subscriptionId: 9 }))
+      await expect(worker.proveOwed(2)).rejects.toThrow('producer: no owed current Push within')
+    })
+  })
+
+  test('hangs a retire proof on the proving tick retirement, not on the latest one', async () => {
+    const custom = getRecord(3, 1, {
+      response: { ...getRecord(3, 1).response, subscriptionId: 8 },
+    })
+    const records = [
+      getRecord(1, 1),
+      { ...pushRecord(2, 1), subscriptionId: 7 },
+      custom,
+      { ...pushRecord(4, 1), subscriptionId: 8 },
+    ]
+    const current = { id: 'producer-lc-2', observer: observerOf(records) }
+    const { worker } = make({ current })
+    worker.claims.retirements = [
+      { tick: 3, segment: current.id, get: 'r1' },
+      { tick: 5, segment: current.id, get: 'r3' },
+    ]
+    worker.owed.add('retire')
+    await expect(worker.proveOwed(3)).resolves.toEqual({
+      get: 'r1',
+      push: 'r2',
+      owedBy: ['retire'],
+    })
+  })
 
   test('confirms the selection with a later Get and discharges the push owed on the current socket', async () => {
     const records = [getRecord(1, 3)]
@@ -2517,12 +2970,135 @@ describe('telemetry profile worker', () => {
       selection: 'com.example.',
       get: 'r2',
       subscriptionId: 8,
-      proof: { socketId: 3, get: 'r1', push: 'r3', owedBy: ['reopen'] },
+      proof: { get: 'r1', push: 'r3', owedBy: ['reopen'] },
     })
     expect(worker.owed.size).toBe(0)
     expect(worker.claims.proofs).toEqual([
       { tick: 1, segment: current.id, push: 'r3', owedBy: ['reopen'] },
     ])
+  })
+
+  test('saves bounded wire timing at the owed Push timeout and after close', async () => {
+    const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'owed-push-'))
+    try {
+      let now = 0
+      const records = [getRecord(1, 3)]
+      records[0].response.requestedMetrics = []
+      const observer = observerOf(records)
+      observer.directory = path.join(directory, 'observer')
+      const current = { id: 'admin-lc-2', observer }
+      const { worker, segments, ordinary } = make({
+        kind: 'admin',
+        current,
+        tap: { restore: jest.fn() },
+      })
+      worker.clock = { now: () => now }
+      worker.sleep = async (ms) => {
+        now += ms
+      }
+      worker.owed.add('retire')
+      worker.claims.retirements.push({ tick: 3, segment: current.id, get: 'r1' })
+      const command = { tick: 3, index: 3, selection: 'org.apache.kafka.' }
+      await worker.fenceConfirmation(command)
+      records.push(getRecord(2, 3), coreRecord(3, 30))
+      for (let i = 4; i < 24; i++)
+        records.push({
+          ...pushRecord(i, 6),
+          subscriptionId: 7,
+          response: { errorCode: 89, responseAt: i * 10 + 1 },
+        })
+      const pending = { ...pushRecord(24, 6), subscriptionId: 7, response: null, raw: 'private' }
+      records.push(pending)
+      now = 300
+      const failure = await worker.confirm(command).catch((error) => error)
+      expect(failure.message).toBe('admin: no owed current Push within 5000 ms')
+      const read = (phase) =>
+        JSON.parse(fs.readFileSync(path.join(directory, `admin-lc-2-push-${phase}.json`), 'utf8'))
+      const timeout = read('timeout')
+      expect(timeout).toMatchObject({
+        diagnostic: true,
+        scope: 'shadow',
+        acceptanceEligible: false,
+        kind: 'admin',
+        segment: current.id,
+        phase: 'timeout',
+        origin: performance.timeOrigin,
+        tick: 3,
+        owedBy: ['retire'],
+        owedGet: 'r1',
+        selectionGet: 'r2',
+        poll: { startedAt: 300, deadline: 5300, lastLookupAt: 5350 },
+        omitted: 5,
+      })
+      expect(timeout.wire).toHaveLength(18)
+      expect(timeout.wire[0]).toMatchObject({ requestKey: 'r1', requestedMetrics: [] })
+      expect(timeout.wire[1]).toMatchObject({
+        requestKey: 'r2',
+        socketId: 3,
+        responseAt: 25,
+        responseUuid: U,
+        responseSubscriptionId: 7,
+        requestedMetrics: ['org.apache.kafka.'],
+        pushIntervalMs: 1000,
+      })
+      expect(timeout.wire.at(-2)).toMatchObject({ requestKey: 'r23', errorCode: 89 })
+      expect(timeout.wire.at(-1)).toEqual({
+        requestKey: 'r24',
+        apiKey: 72,
+        socketId: 6,
+        uuid: U,
+        subscriptionId: 7,
+        metricsBytes: 10,
+        terminating: false,
+        writeAt: 240,
+        responseAt: null,
+        errorCode: null,
+      })
+      worker.sampler = { endSampling: jest.fn() }
+      ordinary.stop = jest.fn()
+      worker.registry.restore = jest.fn()
+      segments.close = async () => {
+        now = 5400
+        pending.response = { responseAt: now, errorCode: 0 }
+      }
+      const decodeError = new Error('decoder unavailable')
+      observer.decodeAccepted.mockImplementation(async () => {
+        expect(read('closed').wire.at(-1)).toMatchObject({
+          requestKey: 'r24',
+          responseAt: 5400,
+          errorCode: 0,
+        })
+        throw decodeError
+      })
+      const errors = [failure]
+      await worker.cleanup(errors)
+      expect(errors).toEqual([failure, decodeError])
+      expect(read('timeout')).toEqual(timeout)
+      expect(worker.claims.proofs).toEqual([])
+      expect(worker.claims.transitions).toEqual([])
+    } finally {
+      fs.rmSync(directory, { recursive: true, force: true })
+    }
+  })
+
+  test('skips snapshots on success and keeps the timeout if a write fails', async () => {
+    const { worker, to } = make()
+    const write = jest.spyOn(worker, 'writePushTimeout')
+    worker.owed.add('reopen')
+    to.observer.records.push({ ...pushRecord(2, 3), subscriptionId: 7 })
+    await expect(worker.proveOwed(1)).resolves.toMatchObject({ push: 'r2' })
+    expect(write).not.toHaveBeenCalled()
+    expect(worker.pushTimeout).toBeUndefined()
+    to.observer.records.pop()
+    worker.owed.add('reopen')
+    const disk = new Error('disk full')
+    write.mockImplementation(() => {
+      throw disk
+    })
+    await expect(worker.proveOwed(2)).rejects.toMatchObject({
+      message: 'producer: no owed current Push within 5000 ms',
+      cause: disk,
+    })
   })
 
   test('accepts a matching Get written between readback and confirmation delivery', async () => {
@@ -2642,6 +3218,72 @@ describe('telemetry profile worker', () => {
     expect(worker.send).toHaveBeenCalledWith({ type: 'progress', sealed: { id: 'producer-lc-2' } })
   })
 
+  test('sends a stage failure to the parent before cleanup and still throws it', async () => {
+    const { worker } = make()
+    const order = []
+    const primary = new Error('no owed current Push within 5000 ms')
+    worker.sampler = { phaseStartedAt: 0 }
+    worker.begin = jest.fn(async () => {
+      throw primary
+    })
+    worker.send.mockImplementation((m) => order.push(m.type))
+    worker.cleanup = jest.fn(async () => order.push('cleanup'))
+    await expect(worker.work(360000)).rejects.toBe(primary)
+    expect(order).toEqual(['phase', 'stage-failed', 'cleanup'])
+    expect(worker.send).toHaveBeenCalledWith({
+      type: 'stage-failed',
+      name: 'Error',
+      message: expect.stringContaining('no owed current Push within 5000 ms'),
+    })
+  })
+
+  test('keeps the stage failure when the parent channel is gone, and still cleans up', async () => {
+    const { worker } = make()
+    const primary = new Error('stage')
+    const gone = new Error('channel closed')
+    worker.sampler = { phaseStartedAt: 0 }
+    worker.begin = jest.fn(async () => {
+      throw primary
+    })
+    worker.send.mockImplementation((m) => {
+      if (m.type === 'stage-failed') throw gone
+    })
+    worker.cleanup = jest.fn(async () => {})
+    const failed = await worker.work(360000).catch((error) => error)
+    expect(failed.errors).toEqual([primary, gone])
+    expect(worker.cleanup).toHaveBeenCalledTimes(1)
+  })
+
+  test('a failed producer cleanup does not wait out the corpus slots', async () => {
+    const { worker, segments } = make({ tap: { telemetry: () => [], restore: () => {} } })
+    let now = 0
+    const send = jest.fn(async () => [])
+    worker.ordinary = new OrdinaryWork({
+      kind: 'producer',
+      client: { send },
+      stem: STEM,
+      topic: 't',
+      ctl: 'c',
+      clock: { now: () => now },
+      sleep: async (ms) => {
+        now += ms
+        await new Promise(setImmediate)
+      },
+      slots: [0, 300000],
+    })
+    worker.ordinary.running = true
+    worker.ordinary.corpus()
+    worker.sampler = { endSampling: async () => {} }
+    worker.registry.restore = () => {}
+    segments.close = async () => {}
+    const primary = new Error('no owed current Push within 5000 ms')
+    const errors = [primary]
+    await worker.cleanup(errors)
+    expect(now).toBeLessThan(1000)
+    expect(send).toHaveBeenCalledTimes(1)
+    expect(errors).toEqual([primary])
+  })
+
   test.each(['consumer', 'shareConsumer'])(
     'joins a failed %s without waiting for the unproduced corpus',
     async (kind) => {
@@ -2734,6 +3376,9 @@ describe('telemetry profile worker', () => {
     const bad = process.askDecode(Buffer.from('cd'))
     handlers.message({ type: 'decoded', id: 2, error: 'boom' })
     await expect(bad).rejects.toThrow('boom')
+    const empty = process.askDecode(Buffer.from('ef'))
+    handlers.message({ type: 'decoded', id: 3, error: '' })
+    await expect(empty).rejects.toThrow()
     for (let i = 0; i < 16; i++) process.askDecode(Buffer.from('x')).catch(() => {})
     await expect(process.askDecode(Buffer.from('y'))).rejects.toThrow('Too many decode requests')
     handlers.unhandledRejection()
@@ -2741,6 +3386,38 @@ describe('telemetry profile worker', () => {
     await expect(
       new TelemetryWorkerProcess({ kind: 'admin', soak: {}, proc: {}, env }).run()
     ).rejects.toThrow('needs its parent channel')
+  })
+})
+
+describe('telemetry failure descriptions', () => {
+  test('names the inner errors and causes of a nested aggregate in order', () => {
+    const inner = new AggregateError(
+      [new Error('first real cause'), new TypeError('second')],
+      'Telemetry cleanup failed'
+    )
+    const outer = new AggregateError(
+      [inner, new Error('late', { cause: new RangeError('why late') })],
+      'Telemetry churn failed'
+    )
+    expect(describeError(outer)).toBe(
+      'Telemetry churn failed; AggregateError: Telemetry cleanup failed; Error: first real cause; ' +
+        'TypeError: second; Error: late; RangeError: why late'
+    )
+  })
+
+  test('gives a plain error its message alone and bounds the fan-out, the depth and a message', () => {
+    expect(describeError(new Error('boom'))).toBe('boom')
+    expect(describeError(undefined)).toBe('undefined')
+    const wide = new AggregateError(
+      Array.from({ length: 40 }, (_, i) => new Error(`e${i}`)),
+      'wide'
+    )
+    expect(describeError(wide).split('; ')).toHaveLength(16)
+    const long = new AggregateError([new Error('x'.repeat(5000))], 'long')
+    expect(describeError(long)).toBe(`long; Error: ${'x'.repeat(1024)}`)
+    const loop = new Error('loop')
+    loop.cause = loop
+    expect(describeError(loop).split('; ')).toHaveLength(5)
   })
 })
 
@@ -3436,7 +4113,7 @@ describe('telemetry churn verification of one worker', () => {
         after: 1,
         get: 'r2',
         subscriptionId: 8,
-        proof: { socketId: 3, get: 'r1', push: 'r3', owedBy: ['reopen'] },
+        proof: { get: 'r1', push: 'r3', owedBy: ['reopen'] },
       },
       tick: { actions: ['reopen', 'subscription'] },
       rotation: { selection: 'com.example.', readback: 'com.example.', setAt: 40, readbackAt: 45 },
@@ -3450,6 +4127,24 @@ describe('telemetry churn verification of one worker', () => {
 
     test('accepts a confirmed transition with its owed current Push', () => {
       expect(() => verifyChurnTransition(base())).not.toThrow()
+    })
+
+    test('accepts the owed proof on the socket telemetry moved to after Metadata', () => {
+      const input = base()
+      input.transcript.records[2].socketId = 6
+      expect(() => verifyChurnTransition(input)).not.toThrow()
+    })
+
+    test('hangs a retirement proof on the tick recovery Get', () => {
+      const input = base()
+      input.tick = { actions: ['retire', 'subscription'] }
+      input.claim.proof = { get: 'r2', push: 'r3', owedBy: ['retire'] }
+      input.retirement = { tick: 1, segment: 's', get: 'r2' }
+      expect(() => verifyChurnTransition(input)).not.toThrow()
+      input.claim.proof.get = 'r1'
+      expect(() => verifyChurnTransition(input)).toThrow(
+        'The proof Get is not the replacement Get of the latest obligation'
+      )
     })
 
     test.each([
@@ -3484,6 +4179,16 @@ describe('telemetry churn verification of one worker', () => {
         'a Push at the Get response time',
         (i) => (i.transcript.records[2].writeAt = 1),
         'No proving Push after the Get r1',
+      ],
+      [
+        'a moved Push under another subscription ID',
+        (i) => Object.assign(i.transcript.records[2], { socketId: 6, subscriptionId: 9 }),
+        'No proving Push after the Get r1',
+      ],
+      [
+        'a proof Get that is not the first Get of the reopened segment',
+        (i) => (i.claim.proof.get = 'r2'),
+        'The proof Get is not the replacement Get of the latest obligation',
       ],
       [
         'a proof under an empty selection',
@@ -3652,6 +4357,7 @@ describe('telemetry churn complete-stream accounting', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     writeAt: index * 10,
     response: { errorCode: 0, uuid: U, responseAt: index * 10 + 5 },
     ...over,
@@ -3661,6 +4367,7 @@ describe('telemetry churn complete-stream accounting', () => {
       response: {
         errorCode: 0,
         uuid: U,
+        subscriptionId: 7,
         requestedMetrics: ['org.apache.kafka.'],
         responseAt: index * 10 + 5,
       },
@@ -3826,6 +4533,580 @@ describe('telemetry churn complete-stream accounting', () => {
   })
 })
 
+describe('telemetry churn stale-broker 117 refresh', () => {
+  const ID = 'shareConsumer-lc-4'
+  const UUID = '32c730ef-4ce1-4b35-836e-a639ad93228a'
+  const STALE = 1773105284
+  const FRESH = -1552415973
+  /** Archived requests, trimmed to their fields; the connect timestamp is a fixture for the join. */
+  const real = () => {
+    const base = (key, apiKey, writeAt, over) => ({
+      type: 'request',
+      requestKey: key,
+      socketId: 4,
+      node: '3',
+      apiKey,
+      apiVersion: 0,
+      uuid: UUID,
+      writeAt,
+      index: Number(key.slice(1)),
+      ...over,
+    })
+    const get = (key, writeAt, responseAt, subscriptionId, metrics) =>
+      base(key, 71, writeAt, {
+        response: {
+          responseAt,
+          errorCode: 0,
+          uuid: UUID,
+          subscriptionId,
+          pushIntervalMs: 1000,
+          requestedMetrics: metrics,
+        },
+      })
+    const push = (key, writeAt, responseAt, subscriptionId, errorCode, over = {}) =>
+      base(key, 72, writeAt, {
+        subscriptionId,
+        terminating: false,
+        metricsBytes: 571,
+        response: { responseAt, errorCode },
+        ...over,
+      })
+    return {
+      records: [
+        get('r16', 209452.439626, 209454.022516, STALE, ['com.example.']),
+        push('r39', 210811.827178, 210812.831368, STALE, 117),
+        get('r40', 210814.257392, 210814.679917, FRESH, ['org.apache.kafka.']),
+        push('r44', 211427.162792, 211428.201393, FRESH, 89),
+        get('r55', 212429.444898, 212430.041254, FRESH, ['org.apache.kafka.']),
+        push('r64', 213697.700902, 213699.812516, FRESH, 0),
+        push('r72', 214702.128822, 214703.07873, FRESH, 0),
+        push('r515', 268829.806002, 268831.924517, FRESH, 0, {
+          socketId: 9,
+          node: '1',
+          terminating: true,
+          metricsBytes: 233,
+        }),
+        { type: 'connect', socketId: 4, node: '3', at: 209440 },
+      ],
+      sockets: [
+        { id: 4, kind: 'telemetry', node: '3', closedAt: 224728.50487 },
+        { id: 9, kind: 'telemetry', node: '1', closedAt: 268832.30584 },
+      ],
+      faults: [],
+      cancellations: [],
+      closures: [{ at: 268828.571697, end: 268880.564347, pending: [] }],
+    }
+  }
+  /** The archived verdict timeline of that run. */
+  const TIMELINE = { epochAt: 29350.587946, boundaryAt: 389350.612804 }
+  /**
+   * The archived parent and worker facts of the reopen into this segment, at boundary tick 8: the
+   * final rotation's readback, the worker's confirmation stage receipt and clock stamps, and its
+   * reopen and transition claims.
+   */
+  const archive = () => ({
+    rotations: [{ tick: 8, index: 18, readbackAt: 224932.698521 }],
+    stages: [
+      {
+        tick: 8,
+        stage: 'confirm',
+        kind: 'shareConsumer',
+        sentAt: 224350.794667,
+        releasedAt: 224932.825112,
+        fence: { parentAt: 224546.762158 },
+        parentAt: 229268.85534,
+        workerStartedAt: 208826.232636,
+        workerDoneAt: 213741.377025,
+      },
+    ],
+    workers: {
+      shareConsumer: {
+        journal: [{ type: 'connect-called', from: 'shareConsumer-lc-3', to: ID, at: 209430 }],
+        timing: { phaseAt: 13810.473941, goAt: 13823.784215, boundaryAt: 373824.489096 },
+        claims: {
+          reopens: [{ tick: 8, from: 'shareConsumer-lc-3', to: ID }],
+          transitions: [
+            {
+              tick: 8,
+              index: 18,
+              selection: 'org.apache.kafka.',
+              segment: ID,
+              receivedAt: 208826.232636,
+              releasedAt: 209408.273907,
+              get: 'r40',
+              proof: { get: 'r16', push: 'r64' },
+            },
+          ],
+        },
+      },
+    },
+  })
+  /** The largest worker-to-parent offset the archived facts allow: the stage receipt bounds it. */
+  const HI = 229268.85534 - 213741.377025
+  const key = (t, k) => t.records.find((r) => r.requestKey === k)
+  const verify = (change = () => {}, reopen = (r) => r) => {
+    const transcript = real()
+    change(transcript)
+    const reopens = churnReopens(archive(), TIMELINE)
+    reopens[ID] = reopen({ ...reopens[ID] })
+    return () => verifyChurnStream({ [ID]: transcript }, {}, reopens)
+  }
+
+  test('derives the boundary batch, final readback and worker clock range from the archive', () => {
+    const reopens = churnReopens(archive(), TIMELINE)
+    expect(reopens).toEqual({
+      [ID]: {
+        batch: ['com.example.', '', 'org.apache.kafka.', 'com.example.', '', 'org.apache.kafka.'],
+        releasedAt: 209408.273907,
+        calledAt: 209430,
+        readbackAt: 224932.698521,
+        clock: { lo: 29350.587946 - 13823.784215, hi: HI },
+        get: 'r40',
+        proofPush: 'r64',
+      },
+    })
+    expect(reopens[ID].clock.lo).toBeLessThanOrEqual(reopens[ID].clock.hi)
+  })
+
+  test('accepts the archived stale Get, 117, recovery and 89, and reports them', () => {
+    const lagMs = 209452.439626 + HI - 224932.698521
+    expect(lagMs).toBeCloseTo(47.22, 2)
+    expect(verify()()).toEqual({
+      staleRefreshes: [{ segment: ID, node: '3', push: 'r39', throttle: 'r44', lagMs }],
+    })
+  })
+
+  test('reports no throttle when the recovery is followed by an accepted Push', () => {
+    const { staleRefreshes } = verify((t) => {
+      Object.assign(key(t, 'r44').response, { errorCode: 0 })
+    })()
+    expect(staleRefreshes).toEqual([expect.objectContaining({ push: 'r39', throttle: null })])
+  })
+
+  const emptyRefresh = (pushed) =>
+    verify(
+      (t) => {
+        key(t, 'r40').response.requestedMetrics = []
+        key(t, 'r55').response.requestedMetrics = []
+        const keep = pushed ? [16, 39, 40, 44, 55] : [16, 39, 40, 55]
+        t.records = t.records.filter((r) => r.type === 'connect' || keep.includes(r.index))
+      },
+      (r) => ({ ...r, batch: ['com.example.', ''], proofPush: null })
+    )
+
+  test('accepts polling after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(false)().staleRefreshes).toEqual([
+      expect.objectContaining({ push: 'r39', throttle: null }),
+    ])
+  })
+
+  test('refuses a throttled Push after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(true)).toThrow(`Unqualified broker throttle for r44 of ${ID}`)
+  })
+
+  test('excuses only the refresh Pushes from the lifecycle correction budget', () => {
+    const names = ['shareConsumer-lc-3', ID]
+    const transcripts = { [names[0]]: { records: [], cancellations: [] }, [ID]: real() }
+    const check = (excused, change = () => {}) => {
+      change(transcripts[ID])
+      return () => verifyChurnLifecycles({ names, transcripts, uuid: UUID, excused })
+    }
+    expect(check(new Set([`${ID}/r39`, `${ID}/r44`]))).not.toThrow()
+    expect(check(undefined)).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`${ID}/r39`]))).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`${ID}/r44`]))).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`shareConsumer-lc-3/r39`, `shareConsumer-lc-3/r44`]))).toThrow(
+      'Corrective Push budget exceeded'
+    )
+    expect(
+      check(new Set([`${ID}/r39`, `${ID}/r44`]), (t) => (key(t, 'r72').response.errorCode = 42))
+    ).toThrow('Corrective Push budget exceeded')
+  })
+
+  test('keeps every 117 outside churn segments undeclared', () => {
+    expect(() => assertStreamAccounted({ [ID]: real() }, { errors: { [ID]: [42] } })).toThrow(
+      /^Undeclared error 117 for r39 of shareConsumer-lc-4$/
+    )
+  })
+
+  test.each([
+    [
+      'a stale Get answered after the 117',
+      (t) => (key(t, 'r16').response.responseAt = 210813),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a stale Get before its socket connected',
+      (t) => (key(t, 'r16').writeAt = 209439),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'missing node identities throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.node),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a connect on a contradictory node',
+      (t) => (t.records.find((r) => r.type === 'connect').node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a socket on a contradictory node',
+      (t) => (t.sockets[0].node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing socket identity throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.socketId),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing recovery answer time',
+      (t) => delete key(t, 'r40').response.responseAt,
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a missing reconnect call time',
+      () => {},
+      (r) => ({ ...r, calledAt: undefined }),
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a segment without a preceding batch',
+      () => {},
+      () => undefined,
+      'r39',
+      'no subscription batch precedes the segment',
+    ],
+    [
+      'a second 117 in the segment',
+      (t) => (key(t, 'r64').response.errorCode = 117),
+      undefined,
+      'r64',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a failed reconnect Get',
+      (t) => (key(t, 'r16').response.errorCode = 42),
+      undefined,
+      'r39',
+      'the reconnect Get failed',
+    ],
+    [
+      'a reconnect Get on another socket',
+      (t) => (key(t, 'r16').socketId = 5),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get on another node',
+      (t) => (key(t, 'r16').node = '1'),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get later than the bound after the final readback',
+      () => {},
+      (r) => ({ ...r, readbackAt: r.readbackAt - STALE_GET_MS }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a release 3 s after the final readback with the Get right after the release',
+      () => {},
+      (r) => ({ ...r, readbackAt: r.readbackAt - 3000 }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a worker clock range wide enough to hide the delay',
+      () => {},
+      (r) => ({ ...r, clock: { ...r.clock, hi: r.clock.hi + STALE_GET_MS } }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a boundary without a final readback',
+      () => {},
+      (r) => ({ ...r, readbackAt: undefined }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a boundary without a worker clock',
+      () => {},
+      (r) => ({ ...r, clock: undefined }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a reconnect Get written before the release',
+      () => {},
+      (r) => ({ ...r, releasedAt: 209452.439626 + 1 }),
+      'r39',
+      'the reconnect Get precedes the release',
+    ],
+    [
+      'a reconnect Get that set another push interval',
+      (t) => (key(t, 'r16').response.pushIntervalMs = 5000),
+      undefined,
+      'r39',
+      'the reconnect Get did not set the 1000 ms interval',
+    ],
+    [
+      'a reconnect Get without a subscription ID',
+      (t) => delete key(t, 'r16').response.subscriptionId,
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a Push without a subscription ID',
+      (t) => delete key(t, 'r39').subscriptionId,
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a reconnect Get and a Push that both omit the subscription ID',
+      (t) => {
+        delete key(t, 'r16').response.subscriptionId
+        delete key(t, 'r39').subscriptionId
+      },
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a subscription ID outside 32 bits',
+      (t) => {
+        key(t, 'r16').response.subscriptionId = 2147483648
+        key(t, 'r39').subscriptionId = 2147483648
+      },
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a recovery Get without a subscription ID',
+      (t) => delete key(t, 'r40').response.subscriptionId,
+      undefined,
+      'r39',
+      'the recovery Get carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a Push that does not say it is nonterminating',
+      (t) => delete key(t, 'r39').terminating,
+      undefined,
+      'r39',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a lone 117 on a later Push',
+      (t) => {
+        key(t, 'r39').response.errorCode = 0
+        key(t, 'r44').response.errorCode = 0
+        key(t, 'r64').response.errorCode = 117
+      },
+      undefined,
+      'r64',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a 117 on the reconnect Get',
+      (t) => (key(t, 'r16').response.errorCode = 117),
+      undefined,
+      'r16',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a reconnect Get for another instance',
+      (t) => (key(t, 'r16').uuid = U),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a Get between the 117 and the confirmed recovery Get',
+      (t) =>
+        t.records.splice(2, 0, {
+          ...key(t, 'r40'),
+          requestKey: 'r41',
+          index: 41,
+          writeAt: 210813.5,
+          response: { ...key(t, 'r40').response, responseAt: 210813.9 },
+        }),
+      undefined,
+      'r39',
+      'the recovery Get is not the confirmed selection Get',
+    ],
+    [
+      'a Push between the 117 and the confirmed recovery Get',
+      (t) =>
+        t.records.splice(2, 0, {
+          ...key(t, 'r44'),
+          requestKey: 'r41',
+          index: 41,
+          subscriptionId: STALE,
+          writeAt: 210813,
+          response: { responseAt: 210813.5, errorCode: 0 },
+        }),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get on another node',
+      (t) => (key(t, 'r40').node = '1'),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a 117 after a Get that answered the final selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['org.apache.kafka.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered the final selection',
+    ],
+    [
+      'a stale value the batch never set',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['never.scheduled.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale value from an earlier batch only',
+      () => {},
+      (r) => ({ ...r, batch: ['', 'org.apache.kafka.'] }),
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale empty selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = []),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a Push under another ID than the reconnect Get',
+      (t) => (key(t, 'r39').subscriptionId = 5),
+      undefined,
+      'r39',
+      'the Push carried another ID than the reconnect Get',
+    ],
+    [
+      'a recovery Get after one interval',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 + 1000),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get before the 117 answer',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 - 1),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'no recovery Get',
+      (t) => (t.records = t.records.filter((r) => r.requestKey !== 'r40')),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get on another socket',
+      (t) => (key(t, 'r40').socketId = 5),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a failed recovery Get',
+      (t) => (key(t, 'r40').response.errorCode = 42),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get with a non-final selection',
+      (t) => (key(t, 'r40').response.requestedMetrics = ['com.example.']),
+      undefined,
+      'r39',
+      'the recovery Get answered another selection than the final one',
+    ],
+    [
+      'a recovery Get that kept the stale ID',
+      (t) => (key(t, 'r40').response.subscriptionId = STALE),
+      undefined,
+      'r39',
+      'the recovery Get kept the stale ID',
+    ],
+    [
+      'a recovery Get the confirmation did not prove',
+      () => {},
+      (r) => ({ ...r, get: 'r55' }),
+      'r39',
+      'the recovery Get is not the confirmed selection Get',
+    ],
+    [
+      'a 117 Push named as the proof',
+      () => {},
+      (r) => ({ ...r, proofPush: 'r39' }),
+      'r39',
+      'the Push is the proving Push',
+    ],
+  ])('refuses %s', (_name, change, reopen, push, reason) => {
+    expect(verify(change, reopen)).toThrow(`Undeclared error 117 for ${push} of ${ID}: ${reason}`)
+  })
+
+  test.each([
+    [
+      'a terminating 117 outside the deleted-subscription rule',
+      (t) => (key(t, 'r515').response.errorCode = 117),
+      `Unqualified final subscription error for r515 of ${ID}`,
+    ],
+    [
+      'a recovery Get for another instance',
+      (t) => (key(t, 'r40').uuid = U),
+      'Get rotated accepted UUID',
+    ],
+    [
+      'a 76 in place of the 117',
+      (t) => (key(t, 'r39').response.errorCode = 76),
+      `Undeclared error 76 for r39 of ${ID}`,
+    ],
+    [
+      'an 89 the refresh does not explain',
+      (t) => (key(t, 'r44').writeAt = 210814.679917 + 100),
+      `Unqualified broker throttle for r44 of ${ID}`,
+    ],
+  ])('still refuses %s', (_name, change, message) => {
+    expect(verify(change)).toThrow(message)
+  })
+})
+
 describe('telemetry churn lifecycle identity and correction', () => {
   const names = ['producer-lc-0', 'producer-lc-1', 'producer-lc-2']
   const Z = '00000000-0000-0000-0000-000000000000'
@@ -3840,6 +5121,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     response: {
       errorCode: 0,
       uuid: U,
+      subscriptionId: 7,
       requestedMetrics: ['org.apache.kafka.'],
       responseAt: index * 10 + 5,
     },
@@ -3852,6 +5134,7 @@ describe('telemetry churn lifecycle identity and correction', () => {
     requestKey: `r${index}`,
     socketId: 1,
     uuid: U,
+    subscriptionId: 7,
     terminating: false,
     metricsBytes: 10,
     writeAt: index * 10,
@@ -3880,6 +5163,10 @@ describe('telemetry churn lifecycle identity and correction', () => {
 
   test('allows the setup zero ID and one correction after a sent final', () => {
     expect(verify()).not.toThrow()
+  })
+
+  test('accepts a Push on the socket telemetry moved to under the subscription in force', () => {
+    expect(verify((t) => (t['producer-lc-2'].records[1].socketId = 4))).not.toThrow()
   })
 
   test.each([
@@ -3931,8 +5218,227 @@ describe('telemetry churn lifecycle identity and correction', () => {
       (t) => (t['producer-lc-2'].records[0].response.requestedMetrics = []),
       'A Push was accepted under an empty selection',
     ],
+    [
+      'a moved Push accepted under an empty selection',
+      (t) => {
+        t['producer-lc-2'].records[0].response.requestedMetrics = []
+        t['producer-lc-2'].records[1].socketId = 4
+      },
+      'A Push was accepted under an empty selection',
+    ],
+    [
+      'a Push with no subscription in force',
+      (t) => t['producer-lc-2'].records.shift(),
+      'A Push was accepted: no subscription in force',
+    ],
+    [
+      'a moved Push under another subscription ID',
+      (t) => {
+        t['producer-lc-2'].records[0].response.subscriptionId = 7
+        Object.assign(t['producer-lc-2'].records[1], { socketId: 4, subscriptionId: 8 })
+      },
+      'A Push was accepted: the Push carries another subscription ID than the one in force',
+    ],
+    [
+      'a stale subscription ID after a newer Get on another socket',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1),
+          get(2, { socketId: 4, response: { ...get(2).response, subscriptionId: 8 } }),
+          push(3),
+        ]),
+      'A Push was accepted: the Push carries another subscription ID than the one in force',
+    ],
+    [
+      'a Push without a subscription ID',
+      (t) => (t['producer-lc-2'].records[1].subscriptionId = undefined),
+      'A Push was accepted: the Push or the Get in force has no integer subscription ID',
+    ],
+    [
+      'Gets answered out of order across sockets',
+      (t) =>
+        (t['producer-lc-2'].records = [
+          get(1, { response: { ...get(1).response, requestedMetrics: [], responseAt: 50 } }),
+          get(2, {
+            socketId: 4,
+            response: { ...get(2).response, subscriptionId: 8, responseAt: 40 },
+          }),
+          push(6, { socketId: 4, subscriptionId: 8 }),
+        ]),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
+    [
+      'a Push written while a Get is unanswered',
+      (t) => (t['producer-lc-2'].records[1].writeAt = 12),
+      'Overlapping telemetry requests: r2 was written while r1 was unanswered',
+    ],
   ])('refuses %s', (_name, change, message) => {
     expect(verify(change)).toThrow(message)
+  })
+
+  test('allows a final written beside the Push its close abandoned', () => {
+    const abandon = (t) => {
+      const records = t['producer-lc-1'].records
+      records[3].response = { errorCode: 0, responseAt: 47 }
+      records[4].writeAt = 41
+    }
+    expect(verify(abandon)).not.toThrow()
+    expect(
+      verify((t) => {
+        abandon(t)
+        t['producer-lc-1'].records[4].terminating = false
+      })
+    ).toThrow('Overlapping telemetry requests: r5 was written while r4 was unanswered')
+    const cancel = (t) => {
+      const lifecycle = t['producer-lc-1']
+      lifecycle.records[3].response = undefined
+      lifecycle.records[4].writeAt = 41
+      lifecycle.cancellations = [{ requestKey: 'r4', at: 41 }]
+    }
+    expect(verify(cancel)).not.toThrow()
+  })
+})
+
+describe('telemetry churn worker proof on a retire and subscription tick', () => {
+  const churnModule = require('../telemetryChurn')
+  const SELECTION = 'org.apache.kafka.'
+  const schedule = { perKind: 2, name: (kind, i) => `${kind}-lc-${i}` }
+  const tick = { number: 3, index: 0, actions: ['retire', 'subscription'] }
+
+  beforeEach(() => {
+    jest
+      .spyOn(churnModule, 'TelemetrySchedule')
+      .mockImplementation(() => ({ ticks: [tick], selection: () => SELECTION }))
+  })
+  afterEach(() => jest.restoreAllMocks())
+
+  const get = (index, socketId, subscriptionId) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    writeAt: index * 10,
+    response: {
+      errorCode: 0,
+      uuid: U,
+      subscriptionId,
+      pushIntervalMs: 1000,
+      requestedMetrics: [SELECTION],
+      responseAt: index * 10 + 5,
+    },
+  })
+  const push = (index, socketId, subscriptionId, response) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    requestKey: `r${index}`,
+    socketId,
+    uuid: U,
+    subscriptionId,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response,
+  })
+  /**
+   * One worker: a setup lifecycle, then a lifecycle whose telemetry socket is faulted at tick 3 and
+   * whose recovery Get, on a new socket, is also the tick's selection Get. The owed proof hangs on
+   * that recovery Get, not on the lifecycle's first Get.
+   * @returns {object} `verifyChurnWorker` input
+   */
+  const input = () => {
+    const ok = (index) => ({ errorCode: 0, responseAt: index * 10 + 5 })
+    return {
+      kind: 'producer',
+      uuid: U,
+      schedule,
+      archive: {
+        rotations: [
+          {
+            tick: 3,
+            index: 0,
+            selection: SELECTION,
+            readback: SELECTION,
+            setAt: 50,
+            readbackAt: 51,
+          },
+        ],
+      },
+      transcripts: {
+        'producer-lc-0': { records: [get(1, 1, 7)] },
+        'producer-lc-1': {
+          records: [
+            get(1, 1, 7),
+            push(2, 1, 7, ok(2)),
+            push(4, 1, 7, undefined),
+            {
+              type: 'request',
+              apiKey: 3,
+              index: 5,
+              requestKey: 'r5',
+              socketId: 2,
+              writeAt: 50,
+              response: ok(5),
+            },
+            get(6, 3, 8),
+            push(7, 3, 8, ok(7)),
+          ],
+          sockets: [
+            { id: 1, kind: 'telemetry', closedAt: 45 },
+            { id: 2, kind: 'normal' },
+            { id: 3, kind: 'telemetry' },
+          ],
+          faults: [{ socketId: 1, at: 35 }],
+          cancellations: [
+            { requestKey: 'r4', socketId: 1, at: 35, end: 45, disposition: 'faulted-transport' },
+          ],
+        },
+      },
+      facts: {
+        journal: [{ seq: 1, type: 'select', from: 'producer-lc-0', to: 'producer-lc-1' }],
+        claims: {
+          setup: { segment: 'producer-lc-0', uuid: U, get: 'r1' },
+          initial: { segment: 'producer-lc-1', cachedUuid: U, get: 'r1', push: 'r2' },
+          reopens: [],
+          retirements: [
+            {
+              tick: 3,
+              segment: 'producer-lc-1',
+              faulted: 1,
+              core: 'r5',
+              get: 'r6',
+              declaredAt: 30,
+            },
+          ],
+          transitions: [
+            {
+              tick: 3,
+              index: 0,
+              selection: SELECTION,
+              segment: 'producer-lc-1',
+              receivedAt: 55,
+              releasedAt: 55,
+              after: 5,
+              get: 'r6',
+              subscriptionId: 8,
+              proof: { get: 'r6', push: 'r7', owedBy: ['retire'] },
+            },
+          ],
+          proofs: [{ tick: 3, segment: 'producer-lc-1', push: 'r7', owedBy: ['retire'] }],
+        },
+      },
+    }
+  }
+
+  test('hangs the proof on the tick retirement recovery Get, not on the first Get', () => {
+    expect(() => verifyChurnWorker(input())).not.toThrow()
+    const first = input()
+    first.facts.claims.transitions[0].proof.get = 'r1'
+    expect(() => verifyChurnWorker(first)).toThrow(
+      'The proof Get is not the replacement Get of the latest obligation'
+    )
   })
 })
 
@@ -4244,6 +5750,29 @@ describe('telemetry churn coordinated stage replay', () => {
 })
 
 describe('telemetry profile evidence after an expired bound', () => {
+  test('keeps the stage failure a killed worker sent before cleanup', () => {
+    const churn = new TelemetryChurn({
+      fixture: {},
+      processes: rig().processes,
+      decoder: {},
+      record: jest.fn(),
+      clock: { now: () => 0 },
+      limits: {},
+      verdict: jest.fn(),
+      brokers: [],
+      stem: STEM,
+      line: '4.3.1',
+      directory: '/evidence',
+      source: {},
+    })
+    const early = { type: 'stage-failed', name: 'Error', message: 'no owed Push' }
+    expect(churn.partial('producer', [early], null).failures).toEqual([
+      { name: 'Error', message: 'no owed Push' },
+    ])
+    const full = { type: 'failure', failures: [{ name: 'Error', message: 'full' }] }
+    expect(churn.partial('producer', [early, full], null).failures).toEqual(full.failures)
+  })
+
   test('keeps every received progress row, sealed receipt, failure fact and exit without a verdict', () => {
     const made = rig()
     const source = { churn: { file: 'c', sha256: 'a' }, driver: { file: 'd', sha256: 'b' } }
@@ -4953,6 +6482,353 @@ describe('telemetry churn archive replay', () => {
   const journalOf = (made) =>
     made.record.results.rows.find((r) => r.clientKind === 'producer' && r.input).input.reference
       .native.journal.rows
+
+  describe('with a subscription batch whose reopened share segment met a stale broker', () => {
+    const STALE = 1773105284
+    const FRESH = -1552415973
+    const SELECTIONS = ['com.example.', '', 'org.apache.kafka.']
+
+    beforeEach(() => {
+      churnModule.TelemetrySchedule.mockImplementation(() => ({
+        ticks: [
+          {
+            number: 0,
+            at: 0,
+            actions: ['reopen', 'subscription'],
+            transitions: [1, 2, 3],
+            index: 3,
+          },
+        ],
+        warmupMs: 60000,
+        endMs: 360000,
+        required: () => ({ ...NONE }),
+        measured: () => false,
+        stages: () => ['confirm'],
+        selection: (index) => SELECTIONS[(index - 1) % 3],
+      }))
+    })
+
+    /**
+     * Turns `world()` into a run with one reopen tick whose batch sets `com.example.`, then
+     * nothing, then `org.apache.kafka.`. Every worker reopens lifecycle 1 into lifecycle 2, after
+     * the parent's three sets and readbacks, and proves the final selection there. The share
+     * consumer's reopened segment carries the archived Kafka 4.3.1 sequence of shareConsumer-lc-4
+     * (its time deltas and subscription IDs): a reconnect Get 45 ms after the final readback that
+     * still answered `com.example.`, the 117 of its Push, the immediate recovery Get, the 89 of the
+     * next Push, the Get after it and the proving Push. Worker clocks map onto the parent's with an
+     * offset of exactly 1000 ms.
+     * @param {object} made a `world()` @returns {object} the same world
+     */
+    const staleReopen = (made) => {
+      const { archive, transcripts, bundles, sink } = made
+      const { calls, receipts } = archive.decoder
+      archive.tickStarts = [{ tick: 0, beganAt: 1050 }]
+      archive.rotations = SELECTIONS.map((selection, i) => ({
+        tick: 0,
+        index: i + 1,
+        selection,
+        readback: selection,
+        requestedAt: 1096 + i,
+        setAt: 1096.5 + i,
+        readbackAt: 1097 + i,
+      }))
+      archive.stages = []
+      for (const kind of churnModule.KINDS) {
+        const facts = archive.workers[kind]
+        const { uuid } = facts
+        const clientId = `${STEM}-${kind}`
+        const name = (n) => `${kind}-lc-${n}`
+        const share = kind === 'shareConsumer'
+        const request = (index, apiKey, writeAt, responseAt, over) => ({
+          type: 'request',
+          apiKey,
+          apiVersion: 0,
+          index,
+          requestKey: `r${index}`,
+          socketId: 4,
+          uuid,
+          clientId,
+          node: NODE,
+          writeAt,
+          ...over,
+          response: { responseAt, ...over.response },
+        })
+        const get = (index, writeAt, responseAt, subscriptionId, requestedMetrics) =>
+          request(index, 71, writeAt, responseAt, {
+            response: {
+              errorCode: 0,
+              uuid,
+              subscriptionId,
+              pushIntervalMs: 1000,
+              telemetryMaxBytes: 4096,
+              requestedMetrics,
+            },
+          })
+        const lines = []
+        const push = (index, writeAt, responseAt, subscriptionId, errorCode) => {
+          const raw = Buffer.from(`${kind} reopened metrics ${index}`)
+          lines.push({
+            t: 'push',
+            key: `r${index}`,
+            b64: raw.toString('base64'),
+            bytes: raw.length,
+            sha256: sha(raw),
+          })
+          if (errorCode === 0) {
+            sink.push({
+              v: 1,
+              node: NODE,
+              seq: sink.length + 1,
+              clientInstanceId: uuid,
+              clientId,
+              dataSha256: sha(raw),
+              dataBytes: raw.length,
+              terminating: false,
+              pushIntervalMs: 1000,
+              parse: 'ok',
+            })
+            const body = {
+              dataSha256: sha(raw),
+              dataBytes: raw.length,
+              parse: 'ok',
+              truncated: false,
+              metrics: [
+                { name: 'org.apache.kafka.producer.count', points: [{ attrs: [], asInt: 1 }] },
+              ],
+            }
+            lines.push({
+              t: 'proof',
+              key: `r${index}`,
+              rawB64: raw.toString('base64'),
+              rawSha256: sha(raw),
+              receipts: [],
+              decoded: {
+                requestKey: `r${index}`,
+                uuid,
+                node: NODE,
+                compressionType: 0,
+                transmittedSha256: sha(raw),
+                transmittedBytes: raw.length,
+                rawSha256: sha(raw),
+                rawBytes: raw.length,
+                decoded: body,
+                exportIdentity: { node: NODE, seq: sink.length },
+              },
+            })
+            calls.push({ kind, rawSha256: sha(raw) })
+            receipts.push({
+              rawSha256: sha(raw),
+              bodySha256: sha(JSON.stringify(body)),
+              line: LINE,
+              code: 0,
+              signal: null,
+              identity: { verified: true, line: LINE },
+              memory: MEMORY,
+            })
+          }
+          return request(index, 72, writeAt, responseAt, {
+            subscriptionId,
+            terminating: false,
+            compressionType: 0,
+            metricsBytes: raw.length,
+            metricsSha256: sha(raw),
+            response: { errorCode },
+          })
+        }
+        const final = ['org.apache.kafka.']
+        const records = share
+          ? [
+              get(1, 144, 145.6, STALE, ['com.example.']),
+              push(2, 1503.4, 1504.4, STALE, 117),
+              get(3, 1505.8, 1506.2, FRESH, final),
+              push(4, 2118.7, 2119.8, FRESH, 89),
+              get(5, 3121, 3121.6, FRESH, final),
+              push(6, 4389.3, 4391.4, FRESH, 0),
+              get(7, 4400, 4401, 5, []),
+            ]
+          : [
+              get(1, 144, 145.6, FRESH, final),
+              push(2, 1144, 1146, FRESH, 0),
+              get(3, 1200, 1201, 5, []),
+            ]
+        transcripts[name(2)] = {
+          owner: name(2),
+          records: [{ type: 'connect', socketId: 4, node: NODE, at: 102 }, ...records],
+          sockets: [{ id: 4, kind: 'telemetry', node: NODE, closedAt: 4410 }],
+          faults: [],
+          cancellations: [],
+          failures: [],
+          cleanup: { children: 0, timers: 0, stillOpen: [], attached: 0 },
+          closures: [{ at: 4402, end: 4405, pending: [] }],
+        }
+        bundles[name(2)] = lines
+        const recovery = share ? 'r3' : 'r1'
+        const proof = share ? 'r6' : 'r2'
+        facts.claims.reopens = [
+          {
+            tick: 0,
+            from: name(1),
+            to: name(2),
+            observedAt: 82,
+            closedAt: 96,
+            cachedUuid: uuid,
+            pause: { pausedAt: 81, idleAt: 81.5, confirmedAt: 82 },
+            get: recovery,
+          },
+        ]
+        facts.claims.transitions = [
+          {
+            tick: 0,
+            index: 3,
+            selection: 'org.apache.kafka.',
+            segment: name(2),
+            receivedAt: 80,
+            releasedAt: 100,
+            after: 0,
+            get: recovery,
+            subscriptionId: FRESH,
+            proof: { get: 'r1', push: proof, owedBy: ['reopen'] },
+          },
+        ]
+        facts.claims.proofs = [{ tick: 0, segment: name(2), push: proof, owedBy: ['reopen'] }]
+        facts.journal[1].at = 84
+        facts.journal.push(
+          { seq: 7, type: 'disconnect-resolved', from: name(1), to: name(2), at: 96 },
+          { seq: 8, type: 'connect-called', from: name(1), to: name(2), at: 101 }
+        )
+        facts.stages = [{ tick: 0, stage: 'confirm', startedAt: 80, doneAt: 5000 }]
+        archive.stages.push({
+          tick: 0,
+          stage: 'confirm',
+          kind,
+          sentAt: 1060,
+          releasedAt: 1100,
+          fence: { parentAt: 1096, receivedAt: 80, after: 0, segment: name(2) },
+          parentAt: 6100,
+          workerStartedAt: 80,
+          workerDoneAt: 5000,
+        })
+      }
+      archive.inputs.shareConsumer.closures[2] = { at: 4402, end: 4405 }
+      return made
+    }
+    const replay = (change = () => {}) =>
+      verify((made) => {
+        staleReopen(made)
+        change(made)
+      })
+    const shareRecord = (made, key) =>
+      made.transcripts['shareConsumer-lc-2'].records.find((r) => r.requestKey === key)
+
+    test('accepts the archived stale-broker 117 and its 89 through the whole churn verifier', () => {
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay()).not.toThrow()
+      expect(log).toHaveBeenCalledWith(
+        'Churn stale-broker 117 refreshes accepted: 1 shareConsumer-lc-2/r2+r4 node 1 at most +45 ms after the readback'
+      )
+    })
+
+    test('rounds the maximum stale Get lag up in the report', () => {
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay((made) => (shareRecord(made, 'r1').writeAt = 144.22))).not.toThrow()
+      expect(log).toHaveBeenCalledWith(
+        'Churn stale-broker 117 refreshes accepted: 1 shareConsumer-lc-2/r2+r4 node 1 at most +46 ms after the readback'
+      )
+    })
+
+    test('still refuses the same 117 when the reconnect Get set another push interval', () => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay((made) => (shareRecord(made, 'r1').response.pushIntervalMs = 5000))).toThrow(
+        'Undeclared error 117 for r2 of shareConsumer-lc-2: the reconnect Get did not set the 1000 ms interval'
+      )
+    })
+
+    test.each([
+      [
+        'a stale Get answered after the 117',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 1504.6
+          shareRecord(made, 'r1').response.responseAt = 1505
+        },
+      ],
+      [
+        'a stale Get written before reconnect',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 100.5
+        },
+      ],
+      [
+        'missing refresh node identities',
+        (made) => {
+          for (const key of ['r1', 'r2', 'r3', 'r4', 'r5']) delete shareRecord(made, key).node
+        },
+      ],
+      [
+        'a contradictory socket node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].node = '2'
+        },
+      ],
+      [
+        'a contradictory connect node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].records[0].node = '2'
+        },
+      ],
+      [
+        'a refresh after the socket closed',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 103
+        },
+      ],
+    ])('refuses %s through the whole churn verifier', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Undeclared error 117 for r2 of shareConsumer-lc-2')
+    })
+
+    test.each([
+      [
+        'an 89 before its Push',
+        (made) => {
+          shareRecord(made, 'r4').writeAt = 2400
+        },
+      ],
+      [
+        'an answer before the Get following the 89',
+        (made) => {
+          shareRecord(made, 'r5').response.responseAt = 3120
+        },
+      ],
+      [
+        'a socket closed before the Get following the 89 answered',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 3121.2
+        },
+      ],
+    ])('refuses %s', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Unqualified broker throttle for r4 of shareConsumer-lc-2')
+    })
+
+    test('still counts a rejected Push outside the refresh against the correction budget', () => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(
+        replay((made) => {
+          const records = made.transcripts['producer-lc-2'].records
+          const accepted = records.find((r) => r.requestKey === 'r2')
+          records.splice(records.indexOf(accepted), 0, {
+            ...accepted,
+            index: 9,
+            requestKey: 'r9',
+            writeAt: 1000,
+            response: { errorCode: 42, responseAt: 1001 },
+          })
+          const line = made.bundles['producer-lc-2'].find((l) => l.t === 'push' && l.key === 'r2')
+          made.bundles['producer-lc-2'].push({ ...line, key: 'r9' })
+        })
+      ).toThrow('Corrective Push budget exceeded')
+    })
+  })
 
   test('replays an archive whose journal resolves every compressed Push and whose share capture is kept once', () => {
     const made = world()

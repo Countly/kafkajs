@@ -183,7 +183,8 @@ stale_exceptions label-new "$NEW_LABELS" "$out/label.hits"
 hits test-only-export -n -E 'forTest|testOnly|__test' -- 'src/*.js' ':!*.spec.js' ':!*__tests__*' ':!*/fixtures/*'
 check test-only-export ''
 # A consumer reads the process-wide handler and rebalance-callback stores only through the helpers that check
-# the store is its own; the runner's defaults and the producer's transactional enlistment are enumerated.
+# the store is its own; the runner's defaults, the join window's run check and the producer's transactional
+# enlistment are enumerated.
 hits ambient-store -n -E 'handlerContext\.current\b|RebalanceHooks\.current\b|RebalanceHooks\.refusal\(\)|\{[^}]*\bcurrent\b[^}]*\} = require\([^)]*(handlerContext|rebalanceHooks)' -- 'src/*.js' ':!*.spec.js' ':!*__tests__*' ':!*/fixtures/*'
 AMBIENT_STORE=$(cat <<'LIST'
 src/consumer/index.js:    const identity = handlerContext.current()
@@ -194,6 +195,7 @@ src/consumer/runner.js:  autoCommitOffsetsIfNecessary(batch = handlerContext.cur
 src/consumer/runner.js:    batch = handlerContext.current() ?? null,
 src/consumer/runner.js:    { operation, invocation = RebalanceHooks.current() } = {}
 src/consumer/consumerGroup.js:  async position(entry, { operation, invocation = RebalanceHooks.current() } = {}) {
+src/consumer/joinWindow.js:    const batch = handlerContext.current()
 src/producer/eosManager/index.js:      const identity = handlerContext.current()
 LIST
 )

@@ -38,6 +38,26 @@ describe('Consumer > Batch', () => {
     expect(batch.messages).toEqual([{ offset: '4' }, { offset: '5' }])
   })
 
+  describe('Batch.admissionOf', () => {
+    const partitionData = { partition: 0, highWatermark: '100', messages: [{ offset: '1' }] }
+
+    it('returns the very admission the batch was built under, and keeps it off the batch own properties', () => {
+      const admission = { validatedAgainst: 5, admitted: true }
+      const batch = new Batch(topic, 0, partitionData, admission)
+
+      expect(Batch.admissionOf(batch)).toBe(admission)
+      admission.admitted = false
+      expect(Batch.admissionOf(batch).admitted).toBe(false)
+      expect(JSON.stringify(batch)).not.toContain('validatedAgainst')
+      expect(Object.values(batch)).not.toContain(admission)
+    })
+
+    it('is undefined for a batch built outside a fetch and for an object that is not a batch', () => {
+      expect(Batch.admissionOf(new Batch(topic, 0, partitionData))).toBeUndefined()
+      expect(Batch.admissionOf({ topic, partition: 0, messages: [] })).toBeUndefined()
+    })
+  })
+
   describe('#isEmpty', () => {
     it('returns true when empty', () => {
       const batch = new Batch(topic, 0, {

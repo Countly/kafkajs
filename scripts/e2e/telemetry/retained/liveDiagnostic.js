@@ -39,7 +39,7 @@ const main = async ([selector, directory, variant]) => {
     )
   }
   const { buildTelemetryChurn, PROFILES } = require('../../../soak/soak')
-  const { sourceStamp } = require('../../../soak/telemetryChurn')
+  const { describeError, sourceStamp } = require('../../../soak/telemetryChurn')
   const results = []
   const target = path.join(directory, variant)
   fs.mkdirSync(target)
@@ -81,7 +81,7 @@ const main = async ([selector, directory, variant]) => {
   } catch (error) {
     fs.writeFileSync(
       path.join(target, 'failure.json'),
-      JSON.stringify({ ...identity, message: error.stack })
+      JSON.stringify({ ...identity, message: error.stack, inner: describeError(error) })
     )
     results.push({ variant, completed: false, error: error.message })
   } finally {

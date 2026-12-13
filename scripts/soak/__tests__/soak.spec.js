@@ -3371,6 +3371,34 @@ describe('Share soak owner', () => {
     expect(shares.restore).toHaveBeenCalledTimes(1)
   })
 
+  test('settle appends one case-settled row after the completion, stamped on the cleanup clock', async () => {
+    const { owner, rows } = build()
+    await owner.run()
+    await owner.close()
+    const hrtimeMs = () => Number(process.hrtime.bigint() / 1000000n)
+    const before = hrtimeMs()
+    owner.settle()
+    const after = hrtimeMs()
+
+    const done = rows.find(({ event }) => event === 'case-complete')
+    const settled = rows.filter(({ event }) => event === 'case-settled')
+    expect(settled).toHaveLength(1)
+    expect(rows.at(-1)).toBe(settled[0])
+    expect(settled[0]).toMatchObject({
+      case: SHARE_SOAK_TITLE,
+      scenario: done.scenario,
+      scope: 'scored',
+      profile: 'tv2',
+      schema: done.schema,
+      selector: done.selector,
+      soakProfile: done.soakProfile,
+      stem: done.stem,
+    })
+    expect(Number.isSafeInteger(settled[0].settledAt)).toBe(true)
+    expect(settled[0].settledAt).toBeGreaterThanOrEqual(before)
+    expect(settled[0].settledAt).toBeLessThanOrEqual(after)
+  })
+
   test('completes with exact counts and every physical identity once', async () => {
     const { owner, rows } = build()
     await owner.run()
@@ -6855,7 +6883,6 @@ describe('telemetry resource evidence', () => {
       peakBytes: 167772160,
       controlRssDriftBytes: 2097152,
       controlRetainedDriftBytes: 262144,
-      noiseLoadPerCpu: 1.0,
       noiseFreeBytes: 268435456,
       noisePressure: 5,
     })
@@ -7012,6 +7039,22 @@ describe('telemetry resource evidence', () => {
     change(input)
     expect(evaluate(input).violations).toContain(label)
     expect(evaluate(input).ok).toBe(false)
+  })
+
+  test('fails one skipped grid time that the sample count and span checks alone would pass', () => {
+    const input = run()
+    const [missed] = input.samples.splice(5, 1)
+    input.sampler = { skipped: [], readFailures: [] }
+    expect(input.samples).toHaveLength(TELEMETRY.minSamples)
+    expect(evaluate(input)).toMatchObject({ ok: true, violations: [] })
+
+    input.sampler.skipped = [missed.admittedAtMs]
+    expect(evaluate(input)).toMatchObject({
+      ok: false,
+      outcome: 'failed',
+      violations: ['sampler skipped a reading'],
+      measured: { skippedSamples: 1 },
+    })
   })
 
   test.each(['steep slope', 'last endpoint'])(
@@ -7378,7 +7421,7 @@ describe('telemetry resident-size reference', () => {
 
   test('allows the share consumer a setup peak of 96 MiB plus its exact declared journal bytes and no more', () => {
     const { input, declared } = shareInput()
-    expect(declared).toBe(23192560)
+    expect(declared).toBe(23193584)
     setPeak(input, 96 * MIB + declared)
     expect(evaluate(input)).toMatchObject({
       ok: true,
@@ -7621,47 +7664,66 @@ describe('telemetry resident-size reference', () => {
     expect(verdict.inconclusive).toContain('resident-size peak capability')
   })
 
-  test('uses a load-per-CPU ceiling of one only for the telemetry verdict', () => {
-    for (const name of ['before', 'boundary', 'after']) {
-      for (const loadPerCpu of [0.99, 1.0, 1.01]) {
-        const input = make()
-        const context = input.reference.host[name]
-        context.loadPerCpu = loadPerCpu
-        context.load1 = context.cpus * loadPerCpu
-        expect(evaluate(input)).toMatchObject({
-          ok: loadPerCpu <= 1,
-          outcome: loadPerCpu <= 1 ? 'passed' : 'inconclusive',
-          violations: [],
-          inconclusive: loadPerCpu <= 1 ? [] : [`host noise ${name}`],
-        })
-      }
-    }
-  })
+  const loadHost = (input, name, loadPerCpu) => {
+    const context = input.reference.host[name]
+    context.loadPerCpu = loadPerCpu
+    context.load1 = context.cpus * loadPerCpu
+  }
 
-  test('keeps the long-window noise ceiling at 0.75 load per CPU when that lane is selected', () => {
+  test('records host load without judging it, in both lanes', () => {
     const previous = process.env.TELEMETRY_LONG_WINDOW
     let LongVerdict
+    let TELEMETRY_LONG
     try {
       process.env.TELEMETRY_LONG_WINDOW = '1'
       jest.isolateModules(() => {
-        LongVerdict = require('../soak').TelemetryResourceVerdict
+        ;({ TelemetryResourceVerdict: LongVerdict, TELEMETRY_LONG } = require('../soak'))
       })
     } finally {
       if (previous === undefined) delete process.env.TELEMETRY_LONG_WINDOW
       else process.env.TELEMETRY_LONG_WINDOW = previous
     }
+    expect(TELEMETRY).not.toHaveProperty('noiseLoadPerCpu')
+    expect(TELEMETRY_LONG).not.toHaveProperty('noiseLoadPerCpu')
+    for (const name of ['before', 'boundary', 'after']) {
+      for (const loadPerCpu of [0.76, 1.01, 1.52, 4]) {
+        const input = make()
+        loadHost(input, name, loadPerCpu)
+        expect(evaluate(input)).toMatchObject({
+          ok: true,
+          outcome: 'passed',
+          violations: [],
+          inconclusive: [],
+        })
+        expect(LongVerdict.evaluate(input).inconclusive).toEqual([])
+      }
+    }
+  })
+
+  test('still requires the recorded load of every host context', () => {
+    for (const name of ['before', 'boundary', 'after']) {
+      for (const change of [(c) => delete c.load1, (c) => (c.load1 = NaN)]) {
+        const input = make()
+        change(input.reference.host[name])
+        expect(evaluate(input)).toMatchObject({ ok: false, outcome: 'failed' })
+        expect(evaluate(input).violations).toContain(`host context ${name}`)
+      }
+    }
+  })
+
+  test('fails a seeded violation under high load instead of calling it inconclusive', () => {
     const input = make()
-    const context = input.reference.host.before
-    context.loadPerCpu = 0.9
-    context.load1 = context.cpus * 0.9
-    expect(LongVerdict.evaluate(input).inconclusive).toContain('host noise before')
-    expect(evaluate(input).inconclusive).not.toContain('host noise before')
+    for (const name of ['before', 'boundary', 'after']) loadHost(input, name, 1.52)
+    grow(input.samples[5].snapshot.memory, TELEMETRY.activeBytes + 1)
+    expect(evaluate(input)).toMatchObject({
+      ok: false,
+      outcome: 'failed',
+      violations: ['active retained ceiling'],
+      inconclusive: [],
+    })
   })
 
   test('is inconclusive on a noisy host and keeps the unavailable pressure capability visible', () => {
-    const loaded = make()
-    loaded.reference.host.before.load1 = 4.04
-    expect(evaluate(loaded).inconclusive).toContain('host noise before')
     const memory = make()
     memory.reference.host.after.freeBytes = 268435455
     expect(evaluate(memory).inconclusive).toContain('host noise after')

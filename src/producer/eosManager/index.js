@@ -3,17 +3,16 @@ const handlerContext = require('../../consumer/handlerContext')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const { isRetriableSetupFailure } = require('../../network/connectionFailure')
 const {
-  KafkaJSBrokerNotFound,
   KafkaJSCommitFailedError,
   KafkaJSDeliveryTimeout,
   KafkaJSError,
-  KafkaJSGroupCoordinatorNotFound,
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProducerClosedError,
-  KafkaJSProtocolError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
 } = require('../../errors')
 const { isUsableTopicId, usableTopicIds } = require('../../protocol/requests/topicIds')
 const ProducerStateManager = require('../state')
@@ -71,14 +70,6 @@ const COMMIT_PENDING =
 const TRANSACTIONAL_ID_AUTHORIZATION_FAILED = 53
 
 /**
- * The not-found links of failed coordinator lookups' cause chains. A retrier's re-wrap keeps such a
- * link in its own chain, so a boundary can still tell that discovery ran out, and an unrelated
- * `KafkaJSBrokerNotFound` is never mistaken for it. Weak: nothing is retained.
- * @type {WeakSet<Error>}
- */
-const exhaustedLookups = new WeakSet()
-
-/**
  * @param {Error} error
  * @returns {Error[]} the error and its `cause` links, outermost first; a loop ends the chain
  */
@@ -91,27 +82,6 @@ const causeChain = (error) => {
 }
 
 /**
- * Records a failed coordinator lookup whose discovery ran out of its budget: a
- * `KafkaJSGroupCoordinatorNotFound` or a `KafkaJSBrokerNotFound` in its cause chain. A not-found
- * error caused by a broker's non-retriable answer is a refusal, not a discovery that ran out, and
- * is not recorded: the boundary classifies the answer instead.
- * @param {Error} error what the lookup rejected with
- * @returns {Error} the same error
- */
-const markLookupFailure = (error) => {
-  for (const link of causeChain(error)) {
-    const refused = link.cause instanceof KafkaJSProtocolError && link.cause.retriable === false
-    if (
-      (link instanceof KafkaJSGroupCoordinatorNotFound && !refused) ||
-      link instanceof KafkaJSBrokerNotFound
-    ) {
-      exhaustedLookups.add(link)
-    }
-  }
-  return error
-}
-
-/**
  * @param {Error} error
  * @returns {boolean} whether a coordinator lookup's cause chain holds
  *   TRANSACTIONAL_ID_AUTHORIZATION_FAILED (53)
@@ -120,10 +90,18 @@ const refusesTransactionalId = (error) =>
   causeChain(error).some((link) => link.code === TRANSACTIONAL_ID_AUTHORIZATION_FAILED)
 
 /**
+ * Whether `error` stands for a coordinator lookup that ran out: its retries or
+ * `retry.maxTotalTime` ended on transient failures (the `unavailable` and `deadline` lookup
+ * outcomes). Such a lookup sent nothing to the coordinator, so a commit it fails is pending, not
+ * of unknown outcome. A lookup a permanent failure decided (`refused`) is not: the boundary
+ * classifies the deciding error instead.
  * @param {Error} error
- * @returns {boolean} whether `error` stands for a coordinator lookup whose discovery ran out
+ * @returns {boolean}
  */
-const isDiscoveryExhausted = (error) => causeChain(error).some((link) => exhaustedLookups.has(link))
+const isDiscoveryExhausted = (error) => {
+  const outcome = lookupOutcomeOf(error)
+  return outcome === LOOKUP_OUTCOMES.UNAVAILABLE || outcome === LOOKUP_OUTCOMES.DEADLINE
+}
 
 /**
  * The error a call rejects with when coordinator discovery ran out and the call can be made again:
@@ -344,6 +322,8 @@ const captureOffsets = (request) => {
  *   fenced (47 or 90) or its transactional id refused (53), called with the armed error this
  *   manager is about to reject with, so the
  *   producer can make its other identity and its lifecycle fatal too
+ * @param {() => number} [options.now] the state manager's wall clock, in ms; `Date.now()` when
+ *   absent
  * @returns {EosManager}
  */
 const createEosManager = ({
@@ -356,6 +336,7 @@ const createEosManager = ({
   deliveryRetries,
   getGeneration = () => undefined,
   onFenced,
+  now,
 }) => {
   if (transactional && !transactionalId) {
     throw new KafkaJSNonRetriableError('Cannot manage transactions without a transactionalId')
@@ -459,24 +440,13 @@ const createEosManager = ({
   const coordinators = new TransactionCoordinators({ cluster, transactionalId })
 
   /**
-   * Records a lookup failure whose discovery ran out on a side branch, so the boundary that sees
-   * it decides; the caller gets the lookup's own promise, which keeps its timing.
-   * @param {Promise<import('./transactionCoordinators').Coordinator>} lookup
-   * @returns {Promise<import('./transactionCoordinators').Coordinator>} the same lookup
-   */
-  const marked = (lookup) => {
-    lookup.catch(markLookupFailure)
-    return lookup
-  }
-
-  /**
    * One lookup of this producer's transaction coordinator, under the cluster's own retries: the
    * binding its lease holds, or a new discovery when it holds none.
    * @param {import('../generation')} [generation] the lifecycle the caller captured
    * @returns {Promise<import('./transactionCoordinators').Coordinator>} the coordinator
    * @throws {Error} the lookup's error, as it is
    */
-  const findTransactionCoordinator = (generation) => marked(coordinators.transaction(generation))
+  const findTransactionCoordinator = (generation) => coordinators.transaction(generation)
 
   /**
    * Adapts the transaction coordinator to what an InitProducerId needs: its negotiated versions,
@@ -601,6 +571,7 @@ const createEosManager = ({
       )
     },
     getGeneration,
+    ...(now ? { now } : {}),
   })
 
   const transactionalGuard = () => {
@@ -981,9 +952,12 @@ const createEosManager = ({
      * sent again first (`resendAbortOwed`). When the version moved from 1 to 2, or an epoch bump
      * is still owed, the producer id is then re-initialized (KIP-360). A failure of either rejects
      * the call, leaves the producer `READY` - `FATAL_ERROR` when it was fatal - and keeps what was
-     * owed for the next call. A lookup that fails retriably, a connection reset above all, is
-     * retried under the producer's `retry` settings; one that is not retriable, or whose retries
-     * ran out, rejects the call the same way.
+     * owed for the next call. Under version 1 a producer whose sequence state holds partitions
+     * idle for more than 300 s owes that bump too, to forget them (`reclaimDue`), with the same
+     * retries and the same rejection: going on under the old epoch after an InitProducerId whose
+     * answer was lost would be fenced. A lookup that fails retriably, a connection reset above
+     * all, is retried under the producer's `retry` settings; one that is not retriable, or whose
+     * retries ran out, rejects the call the same way.
      * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-890%3A+Transactions+Server-Side+Defense
      * @returns {Promise<void>}
      * @throws {import('../../errors').KafkaJSNonRetriableError} outside `READY`, or on a producer
@@ -1016,6 +990,9 @@ const createEosManager = ({
       if (abortOwed !== null) {
         await resendAbortOwed(generation)
         generation?.check()
+      }
+      if (!bumpOwed && stateManager.reclaimDue()) {
+        bumpOwed = true
       }
       await bumpIfOwed(generation)
       generation?.check()
@@ -1388,7 +1365,14 @@ const createEosManager = ({
             stateManager.markAddSent()
             await retrierFor(generation)(async (bail, retryCount, retryTime) => {
               generation?.check()
-              const transactionCoordinator = await findTransactionCoordinator(generation)
+              let transactionCoordinator
+              try {
+                transactionCoordinator = await findTransactionCoordinator(generation)
+              } catch (e) {
+                generation?.check()
+                if (isRetriableSetupFailure(e)) throw e
+                return bail(e)
+              }
               generation?.check()
               try {
                 await transactionCoordinator.send((broker) =>
@@ -1429,7 +1413,7 @@ const createEosManager = ({
                 // A retriable lookup failure (a reset coordinator setup) takes this retry; a
                 // spent or refused discovery rejects as it is, so the budgets do not nest.
                 try {
-                  groupCoordinator = await marked(group.find(generation))
+                  groupCoordinator = await group.find(generation)
                 } catch (e) {
                   generation?.check()
                   if (isRetriableSetupFailure(e)) throw e
@@ -1497,14 +1481,6 @@ const createEosManager = ({
 }
 
 createEosManager.surfaceInTransaction = surfaceInTransaction
-createEosManager.markLookupFailure = markLookupFailure
 createEosManager.isDiscoveryExhausted = isDiscoveryExhausted
-
-/**
- * @param {Error} error
- * @returns {boolean} whether `error` itself is a lookup link whose identity decides discovery
- *   exhaustion: a copy of it would not be recognised
- */
-createEosManager.isExhaustedLookup = (error) => exhaustedLookups.has(error)
 
 module.exports = createEosManager

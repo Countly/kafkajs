@@ -383,9 +383,11 @@ class ScriptedCluster {
    *   client may dial; a dial to any other endpoint fails
    * @param {Schedule} [options.schedule] routes the calls; one is made when omitted
    * @param {'default'|'sasl'|'consumer'|'tv1'|'tv2'|'offsets'|'transactions'|'storage'|'securityAdmin'|'clusterAdmin'|'share'|'telemetry'} [options.profile='default'] what the cluster advertises
-   * @param {Record<string, [number, number]>} [options.advertise] `[version, version]` per API
-   *   name, over the profile's: how a test makes the client negotiate another single version, the
-   *   only one the cluster then accepts; a non-singleton range is rejected
+   * @param {Record<string, [number, number]>} [options.advertise] `[min, max]` per API name, over
+   *   the profile's: how a test makes the client negotiate another version. `[version, version]`
+   *   is the only one the cluster then accepts; a wider ascending range (not for ApiVersions) lets
+   *   the client select within it per request, and the cluster accepts every version in it that has
+   *   a wire pair
    * @param {object|boolean} [options.bounded] opt-in bounded capture, see `bound`; `true` takes
    *   the default limits
    */
@@ -442,11 +444,13 @@ class ScriptedCluster {
       if (
         !Array.isArray(range) ||
         range.length !== 2 ||
-        !Number.isInteger(range[0]) ||
-        range[0] < 0 ||
-        range[0] !== range[1]
+        !range.every((version) => Number.isInteger(version) && version >= 0) ||
+        range[0] > range[1] ||
+        (api === 'ApiVersions' && range[0] !== range[1])
       ) {
-        throw new Error(`ScriptedCluster: advertise ${api} must select one version`)
+        throw new Error(
+          `ScriptedCluster: advertise ${api} must select one version, or an ascending range of them`
+        )
       }
       this.advertised.set(api, [...range])
     }
@@ -1198,15 +1202,19 @@ class ScriptedCluster {
    * @param {string} api the API name
    * @param {number} version the version requested
    * @returns {WirePair}
-   * @throws {Error} when the cluster advertises the API at another version or not at all, or has
-   *   no wire pair for the version it advertises
+   * @throws {Error} when the cluster advertises the API at other versions or not at all, or has
+   *   no wire pair for the version requested
    */
   pairFor(api, version) {
-    const offered = this.advertised.get(api)?.[0]
-    if (offered !== version) {
+    const offered = this.advertised.get(api)
+    if (offered === undefined || version < offered[0] || version > offered[1]) {
       throw new Error(
         `ScriptedCluster: ${api} v${version} was requested but the cluster advertises ${
-          offered === undefined ? 'no version of it' : `v${offered}`
+          offered === undefined
+            ? 'no version of it'
+            : offered[0] === offered[1]
+              ? `v${offered[0]}`
+              : `v${offered[0]}-v${offered[1]}`
         }`
       )
     }

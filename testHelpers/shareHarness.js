@@ -293,7 +293,8 @@ const harness = async ({
     topicId: jest.fn((name) => [...names].find(([, candidate]) => candidate === name)?.[0]),
     hasNode: jest.fn(() => true),
     cachedLeader: jest.fn(() => 0),
-    applyLeaderHint: jest.fn(async () => true),
+    hintWrite: jest.fn(() => ({ disconnects: 0, recoveries: 0, revision: 0 })),
+    publishLeaderHints: jest.fn(({ hints }) => hints.length),
     refreshMetadata: jest.fn(async () => {}),
   }
   const routing = { cluster: metadata }

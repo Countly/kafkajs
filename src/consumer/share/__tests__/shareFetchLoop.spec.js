@@ -27,6 +27,7 @@ const { ConsumerOperation } = require('../../groupProtocol/interface')
 const { requests } = require('../../../protocol/requests')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const {
+  KafkaJSConnectionClosedError,
   KafkaJSError,
   KafkaJSInvariantViolation,
   KafkaJSProtocolError,
@@ -457,6 +458,34 @@ describe('share node socket integration', () => {
       release.resolve()
       await polling
     }
+  })
+
+  test('a data socket that closes after its setup fails the open retriably, unwritten and unbound', async () => {
+    h = await harness()
+    const [m] = h.members
+    m.want = [A0]
+    const pool = m.broker.connectionPool
+    const connect = m.broker.connect.bind(m.broker)
+    const setup = jest.spyOn(m.broker, 'connect').mockImplementationOnce(async (options) => {
+      await connect(options)
+      await pool.pool[pool.connectionIndexFor(apiKeys.ShareFetch)].disconnect({ drainTimeout: 0 })
+    })
+
+    const { value } = await settled(m.loop.poll())
+
+    expect(setup).toHaveBeenCalledWith(expect.objectContaining({ apiKey: apiKeys.ShareFetch }))
+    expect(value).toMatchObject({ backoff: true, reset: false })
+    expect(value.error).toBeInstanceOf(KafkaJSConnectionClosedError)
+    expect(value.error.retriable).toBe(true)
+    expect(value.error.message).toBe('The share data connection closed after its setup')
+    expect(fetchFrames(h)).toEqual([])
+    expect(m.session.binding).toBeNull()
+    expect(m.session.epoch).toBe(0)
+
+    h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['after-setup'])])])
+    await m.loop.poll()
+    expect(m.handled.map(({ value: handled }) => handled)).toEqual(['after-setup'])
+    expect(fetchFrames(h).map(({ fields }) => fields.shareSessionEpoch)).toEqual([0])
   })
 
   test('a data socket lost between the answer and its handlers skips the handlers and drops the decoded records', async () => {
@@ -1228,7 +1257,146 @@ describe('share node socket integration', () => {
       ])
     })
 
-    test('a session reset while the leader lookup awaits keeps the provider from installing routing', async () => {
+    test("publishes an answer's hints and reports their moves before that answer's handlers run", async () => {
+      h = await harness({ nodes: 3 })
+      const [n0] = h.members
+      n0.want = [A0, A1]
+      const real = await h.realCluster(served())
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [part({ partition: 0, code: 6, leader: hint(2, 8) }), acquire(1, 20, ['b'])],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      const handle = n0.dispatch
+      const seen = []
+      n0.dispatch = async (rows) => {
+        seen.push({
+          partitions: rows.map(({ partition }) => partition),
+          leaderId: real.cluster.cachedLeader('topic-a', 0),
+          leaderEpoch: real.cluster.leaderEpoch('topic-a', 0),
+          moves: [...n0.moves],
+        })
+        await handle(rows)
+      }
+      await n0.loop.poll()
+      // The handler of partition 1 runs inside the answer that moved partition 0, and already
+      // routes partition 0 to its new leader.
+      expect(seen).toEqual([
+        {
+          partitions: [1],
+          leaderId: 2,
+          leaderEpoch: 8,
+          moves: [
+            { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+          ],
+        },
+      ])
+      expect(n0.handled.map(({ value }) => value)).toEqual(['b'])
+      expect(real.refreshes()).toBe(0)
+    })
+
+    test('an answer with one hinted move and one unhinted move reports the first before the handlers and the second after the refresh, each once', async () => {
+      h = await harness({ nodes: 3 })
+      const [n0] = h.members
+      const A2 = { topicId: A, partition: 2 }
+      n0.want = [A0, A1, A2]
+      const real = await h.realCluster({
+        'topic-a': {
+          topicId: A,
+          partitions: [
+            { leader: 0, epoch: 5 },
+            { leader: 0, epoch: 5 },
+            { leader: 0, epoch: 5 },
+          ],
+        },
+      })
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [
+              part({ partition: 0, code: 6, leader: hint(2, 8) }),
+              part({ partition: 1, code: 6, leader: hint(-1, -1) }),
+              acquire(2, 20, ['c']),
+            ],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      // The refresh the unhinted move waits for serves both new leaders.
+      real.table.get('topic-a').partitions[0] = { leader: 2, epoch: 8 }
+      real.table.get('topic-a').partitions[1] = { leader: 2, epoch: 9 }
+      const events = []
+      const handle = n0.dispatch
+      n0.dispatch = async (rows) => {
+        events.push({
+          at: 'handlers',
+          partitions: rows.map(({ partition }) => partition),
+          moves: [...n0.moves],
+        })
+        await handle(rows)
+      }
+      const refresh = real.cluster.refreshMetadata.bind(real.cluster)
+      jest.spyOn(real.cluster, 'refreshMetadata').mockImplementation(async (...args) => {
+        events.push({ at: 'refresh', moves: [...n0.moves] })
+        return refresh(...args)
+      })
+      await n0.loop.poll()
+      const move = (partition) => ({
+        topic: 'topic-a',
+        topicId: A,
+        partition,
+        leaderId: 2,
+        reason: 'leader-moved',
+      })
+      // Partition 0 is reported when its hint publishes, ahead of the handlers; partition 1 only
+      // once the refresh after the handlers has run.
+      expect(events).toEqual([
+        { at: 'handlers', partitions: [2], moves: [move(0)] },
+        { at: 'refresh', moves: [move(0)] },
+      ])
+      expect(n0.moves).toEqual([move(0), move(1)])
+      expect(real.refreshes()).toBe(1)
+      expect(real.cluster.cachedLeader('topic-a', 1)).toBe(2)
+    })
+
+    test('a leader-hint publication that throws is logged at debug, the answer is still delivered and one refresh settles its move', async () => {
+      const logger = keepLog()
+      h = await harness({ nodes: 3, loop: { logger } })
+      const [n0] = h.members
+      n0.want = [A0, A1]
+      const real = await h.realCluster(served())
+      h.scriptNodes('ShareFetch', {
+        0: [
+          fetchAnswer(
+            [part({ partition: 0, code: 6, leader: hint(2, 8) }), acquire(1, 20, ['b'])],
+            { nodeEndpoints: endpoints }
+          ),
+        ],
+      })
+      jest.spyOn(real.cluster, 'publishLeaderHints').mockImplementationOnce(() => {
+        throw new Error('publication failed')
+      })
+      real.table.get('topic-a').partitions[0] = { leader: 2, epoch: 9 }
+
+      await n0.loop.poll()
+
+      expect(logger.lines.filter(({ level }) => level === 'debug')).toContainEqual({
+        level: 'debug',
+        message: 'Best-effort leader hint publication failed',
+        error: 'publication failed',
+      })
+      expect(n0.handled.map(({ value }) => value)).toEqual(['b'])
+      expect(real.refreshes()).toBe(1)
+      expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
+      expect(n0.moves).toEqual([
+        { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+      ])
+    })
+
+    test('a session reset while the refresh after a refused hint awaits reports only the moves its publication made', async () => {
       h = await harness({ nodes: 3 })
       const [n0] = h.members
       n0.want = [A0, A1]
@@ -1248,13 +1416,13 @@ describe('share node socket integration', () => {
         ],
       })
       h.script('ShareAcknowledge', [topError(122)])
-      const original = real.cluster.applyLeaderHint.bind(real.cluster)
+      const published = jest.spyOn(real.cluster, 'publishLeaderHints')
       const entered = deferred()
       const release = deferred()
-      jest.spyOn(real.cluster, 'applyLeaderHint').mockImplementationOnce(async (...args) => {
+      // Partition 2 is unknown to the cache, so its hint is refused and the answer refreshes.
+      jest.spyOn(real.cluster, 'refreshMetadata').mockImplementationOnce(async () => {
         entered.resolve()
         await release.promise
-        return original(...args)
       })
       const captured = {}
       n0.dispatch = async (rows) => {
@@ -1273,11 +1441,17 @@ describe('share node socket integration', () => {
         expect(await round).toMatchObject({
           value: { reset: false, closed: false, backoff: true },
         })
-        expect(real.cluster.cachedLeader('topic-a', 0)).toBe(0)
-        expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(5)
-        expect(n0.moves).toEqual([])
-        expect(real.refreshes()).toBe(0)
-        expect(real.cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+        // The answer's one publication ran under the live open, before the reset.
+        expect(published).toHaveBeenCalledTimes(1)
+        expect(published.mock.results[0].value).toBe(1)
+        expect(real.cluster.cachedLeader('topic-a', 0)).toBe(2)
+        expect(real.cluster.leaderEpoch('topic-a', 0)).toBe(8)
+        // Partition 0 was reported when its hint published; partition 2 waited for the refresh,
+        // which the reset discarded.
+        expect(n0.moves).toEqual([
+          { topic: 'topic-a', topicId: A, partition: 0, leaderId: 2, reason: 'leader-moved' },
+        ])
+        expect(real.cluster.refreshMetadata).toHaveBeenCalledTimes(1)
         expect(n0.sleeps[0]).toBeGreaterThanOrEqual(50)
         await n0.loop.poll()
         const reopened = fetchFrames(h)[1]

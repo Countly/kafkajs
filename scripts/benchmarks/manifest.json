@@ -21,6 +21,8 @@
         { "key": "p90", "unit": "ms" },
         { "key": "p99", "unit": "ms" },
         { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
         { "key": "elapsedMs", "unit": "ms" }
       ],
       "arms": ["fork", "kafkajs@2.2.4"]
@@ -47,9 +49,113 @@
         { "key": "p90", "unit": "ms" },
         { "key": "p99", "unit": "ms" },
         { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
         { "key": "elapsedMs", "unit": "ms" }
       ],
       "arms": ["fork", "kafkajs@2.2.4"]
+    },
+    {
+      "name": "paired-produce-cpu",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-latency",
+        "--duration-ms",
+        "30000"
+      ],
+      "broker": true,
+      "namedOnly": true,
+      "metrics": [
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "p50", "unit": "ms" },
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "arms": ["fork@base", "fork", "fork@base-aa"],
+      "paired": {
+        "base": "fork@base",
+        "control": "fork@base-aa",
+        "candidate": "fork",
+        "judged": "mainThreadCpuMicrosPerSend",
+        "metrics": ["mainThreadCpuMicrosPerSend", "cpuMicrosPerSend", "p50"]
+      }
+    },
+    {
+      "name": "paired-produce-cpu-planted",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-latency",
+        "--duration-ms",
+        "30000"
+      ],
+      "broker": true,
+      "namedOnly": true,
+      "metrics": [
+        { "key": "mainThreadCpuMicrosPerSend", "unit": "us" },
+        { "key": "cpuMicrosPerSend", "unit": "us" },
+        { "key": "p50", "unit": "ms" },
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "arms": ["fork@base", "fork@base-planted", "fork@base-aa"],
+      "paired": {
+        "base": "fork@base",
+        "control": "fork@base-aa",
+        "candidate": "fork@base-planted",
+        "candidateArgs": ["--busy-micros-per-send", "5"],
+        "judged": "mainThreadCpuMicrosPerSend",
+        "metrics": ["mainThreadCpuMicrosPerSend", "cpuMicrosPerSend", "p50"]
+      }
+    },
+    {
+      "name": "paired-produce-throughput-cpu",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--keys",
+        "index",
+        "--headers",
+        "2",
+        "--value-type",
+        "buffer"
+      ],
+      "broker": true,
+      "namedOnly": true,
+      "metrics": [
+        { "key": "mainThreadCpuMicrosPerMessage", "unit": "us" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "arms": ["fork@base", "fork", "fork@base-aa"],
+      "paired": {
+        "base": "fork@base",
+        "control": "fork@base-aa",
+        "candidate": "fork",
+        "judged": "mainThreadCpuMicrosPerMessage",
+        "metrics": ["mainThreadCpuMicrosPerMessage", "cpuMicrosPerMessage", "messagesPerSecond"]
+      }
     },
     {
       "name": "compare-produce-throughput",
@@ -292,6 +398,90 @@
         "1000000",
         "--batch",
         "1"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "produceRequestsPerRoundP50", "unit": "requests" },
+          { "key": "produceRequestsPerRoundMax", "unit": "requests" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-100k-tls",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--size",
+        "102400",
+        "--batch",
+        "8",
+        "--tls",
+        "on"
+      ],
+      "broker": true,
+      "metrics": [
+        { "key": "messagesPerSecond", "unit": "msg/s" },
+        { "key": "cpuMicrosPerMessage", "unit": "us" },
+        { "key": "elapsedMs", "unit": "ms" }
+      ],
+      "diagnostic": {
+        "args": ["--probe", "on"],
+        "metrics": [
+          { "key": "sendCallMicrosP50", "unit": "us" },
+          { "key": "sendCallMicrosP99", "unit": "us" },
+          { "key": "peakRssBytes", "unit": "bytes" },
+          { "key": "peakArrayBuffers", "unit": "bytes" },
+          { "key": "gcCountPer10kMessages", "unit": "collections" },
+          { "key": "gcPauseMsPer10kMessages", "unit": "ms" },
+          { "key": "produceRequestsPerRoundP50", "unit": "requests" },
+          { "key": "produceRequestsPerRoundMax", "unit": "requests" }
+        ]
+      },
+      "arms": ["fork", "kafkajs@2.2.4"],
+      "namedOnly": true
+    },
+    {
+      "name": "compare-produce-throughput-1m-tls",
+      "adapter": "clientCompare",
+      "command": [
+        "scripts/benchmarks/clientCompare.js",
+        "--client",
+        "{client}",
+        "--package",
+        "{package}",
+        "--workload",
+        "produce-throughput",
+        "--duration-ms",
+        "30000",
+        "--size",
+        "1000000",
+        "--batch",
+        "1",
+        "--tls",
+        "on"
       ],
       "broker": true,
       "metrics": [

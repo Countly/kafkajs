@@ -76,7 +76,29 @@ class TelemetryExportReader {
    * @returns {object[]} node/sequence-ordered records with canonical UUIDs
    * @throws {Error} on overflow, corruption, replaced sink or invalid cursor
    */
-  readExports({ uuid, after = {} } = {}) {
+  readExports(options = {}) {
+    return this.#readExports(options)
+  }
+
+  /**
+   * Returns the exact bytes read for each node, including any unfinished tail, only after
+   * validating every complete record. A node that has not exported yet has an empty buffer.
+   * @returns {{rows:object[],bytesByNode:Object<string,Buffer>}} unfiltered rows and source bytes
+   * @throws {Error} on overflow or corrupt evidence
+   */
+  readSnapshot() {
+    const bytesByNode = {}
+    const rows = this.#readExports({}, bytesByNode)
+    return { rows, bytesByNode }
+  }
+
+  /**
+   * @param {object} options per-node selection
+   * @param {Object<string,Buffer>} [bytesByNode] local to a single snapshot
+   * @returns {object[]} validated, selected records in node and sequence order
+   * @throws {Error} on overflow, corruption, replaced sink or invalid cursor
+   */
+  #readExports({ uuid, after = {} }, bytesByNode) {
     const wanted = uuid === undefined ? undefined : canonicalUuid(uuid)
     if (
       !after ||
@@ -98,14 +120,18 @@ class TelemetryExportReader {
       try {
         fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW)
       } catch (error) {
-        if (error.code === 'ENOENT' && !(after[node] > 0)) continue
+        if (error.code === 'ENOENT' && !(after[node] > 0)) {
+          if (bytesByNode) bytesByNode[node] = Buffer.alloc(0)
+          continue
+        }
         throw error
       }
       let rows
       try {
         const stat = fs.fstatSync(fd)
         if (!stat.isFile() || stat.size > this.fileBytes) throw new Error('Telemetry sink file cap')
-        rows = this.#readRows(fd, stat.size)
+        if (bytesByNode) bytesByNode[node] = Buffer.alloc(stat.size)
+        rows = this.#readRows(fd, stat.size, bytesByNode?.[node])
       } finally {
         fs.closeSync(fd)
       }
@@ -149,10 +175,11 @@ class TelemetryExportReader {
    * validation pass. No sink bytes, cursors or evidence are rewritten, cached or dropped.
    * @param {number} fd original no-follow file descriptor
    * @param {number} size bounded size captured before reading
+   * @param {Buffer} [snapshot] optional destination for the exact stat-sized prefix
    * @returns {object[]} complete source rows in their original file order
    * @throws {Error|SyntaxError} for a short read, overlong record or malformed complete JSON
    */
-  #readRows(fd, size) {
+  #readRows(fd, size, snapshot) {
     if (size === 0) return []
     const buffer = Buffer.alloc(2 * RECORD_CAP)
     const rows = []
@@ -161,6 +188,7 @@ class TelemetryExportReader {
       const length = Math.min(RECORD_CAP, size - position)
       if (fs.readSync(fd, buffer, kept, length, position) !== length)
         throw new Error('Telemetry sink changed during read')
+      if (snapshot) buffer.copy(snapshot, position, kept, kept + length)
       position += length
       const end = kept + length
       const bytes = buffer.subarray(0, end)
@@ -231,21 +259,147 @@ const checkedResource = (answer, name) => {
 }
 
 /**
+ * Sends one initial Get on a disposable connection outside the scenario's observed streams.
+ * The response decoder maps an all-zero UUID to null. Never reuse an assigned identity.
+ * @param {object} node endpoint and bounded observations for this broker
+ * @param {AbortSignal} scope current readback check
+ * @param {function():number} remaining milliseconds left in the readback
+ * @param {Function} dial IPv4 transport
+ * @returns {Promise<object>} one successful subscription
+ */
+const probeSubscription = async (node, scope, remaining, dial = net.connect) => {
+  const Connection = require('../src/network/connection')
+  const { createLogger, LEVELS } = require('../src/loggers')
+  const get = require('../src/protocol/requests/getTelemetrySubscriptions').protocol({ version: 0 })
+  const stamp = () => ({ at: globalThis.performance.now(), utc: new Date().toISOString() })
+  const guard = () => {
+    scope.throwIfAborted()
+    remaining()
+  }
+  scope.throwIfAborted()
+  const timeout = remaining()
+  const { host, port, clientId } = node
+  const sample = { start: stamp() }
+  node.attempts++
+  node.first ??= sample
+  node.last = sample
+  let closed
+  const connection = new Connection({
+    host,
+    port,
+    clientId,
+    logger: createLogger({ level: LEVELS.NOTHING, logCreator: () => () => {} }),
+    connectionTimeout: timeout,
+    requestTimeout: timeout,
+    socketFactory: ({ onConnect }) => {
+      const socket = dial({ host, port, family: 4 }, onConnect)
+      closed = new Promise((resolve) => socket.once('close', resolve))
+      return socket
+    },
+  })
+  let closing
+  const close = () => {
+    closing ??= connection.disconnect({ drainTimeout: 0 }).then(() => closed)
+  }
+  scope.addEventListener('abort', close, { once: true })
+  let failure
+  try {
+    await connection.connect({ preDialGuard: guard })
+    guard()
+    const answer = await connection.send({
+      ...get({ clientInstanceId: null }),
+      guard,
+      onWrite: () => {
+        sample.write = stamp()
+      },
+      onDecoded: ({ errorCode, clientInstanceId, requestedMetrics, pushIntervalMs }) => {
+        Object.assign(sample, {
+          response: stamp(),
+          errorCode,
+          clientInstanceId,
+          requestedMetrics: requestedMetrics.slice(0, 3),
+          metricCount: requestedMetrics.length,
+          pushIntervalMs,
+        })
+      },
+    })
+    guard()
+    if (!answer.clientInstanceId || answer.pushIntervalMs <= 0 || answer.telemetryMaxBytes <= 0)
+      throw new Error('Invalid initial telemetry subscription')
+    return answer
+  } catch (error) {
+    failure = scope.aborted ? scope.reason : error
+    sample.failed = stamp()
+    sample.error = String(failure?.message ?? failure).slice(0, 200)
+    throw failure
+  } finally {
+    scope.removeEventListener('abort', close)
+    close()
+    await closing.catch((error) => {
+      if (sample.failed)
+        throw new AggregateError([failure, error], 'Subscription probe cleanup failed')
+      throw error
+    })
+  }
+}
+
+/**
+ * Checks each configured broker until it serves the exact single-prefix selection.
+ * @param {object} readiness matching client ID, asserted topology and scenario evidence
+ * @param {object} entries expected resource values
+ * @param {function():number} remaining shared readback budget
+ * @returns {function(AbortSignal):Promise<boolean>} poll step for pending brokers only
+ */
+const subscriptionCheck = ({ brokers, clientId, observations, dial }, entries, remaining) => {
+  const nodes = NODES.map((id) => {
+    const nodeId = Number(id)
+    const broker = brokers.find((b) => b.nodeId === nodeId)
+    if (
+      brokers.length !== NODES.length ||
+      broker?.host !== 'localhost' ||
+      ENDPOINTS.configured[broker.port] !== id
+    )
+      throw new Error(`Missing configured telemetry endpoint for node ${id}`)
+    return { nodeId, host: broker.host, port: broker.port, clientId, attempts: 0, ready: false }
+  })
+  observations.push(...nodes)
+  return async (scope) => {
+    for (const node of nodes) {
+      if (node.ready) continue
+      const answer = await probeSubscription(node, scope, remaining, dial)
+      scope.throwIfAborted()
+      remaining()
+      node.ready =
+        answer.pushIntervalMs === Number(entries['interval.ms']) &&
+        answer.requestedMetrics.length === 1 &&
+        answer.requestedMetrics[0] === entries.metrics
+    }
+    return nodes.every((node) => node.ready)
+  }
+}
+
+/**
  * Waits for a created CLIENT_METRICS resource's values and listing to converge together.
  * API errors fail immediately; only successful but stale readbacks are retried.
  * @param {object} admin connected, telemetry-disabled fixture admin
  * @param {{type:number,name:string}} resource newly created resource
  * @param {Object<string,string>} entries exact expected configuration values
  * @param {AbortSignal} signal enclosing scenario scope
+ * @param {object} [readiness] optional serving broker check within the same deadline
  * @returns {Promise<object>} successful resource readback within three seconds
  * @throws {Error} API failure, cancellation or deadline with the last observed mismatches
  */
-const readCreatedTelemetryResource = async (admin, resource, entries, signal) => {
+const readCreatedTelemetryResource = async (admin, resource, entries, signal, readiness) => {
   const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
   const names = Object.keys(entries)
   const label = 'Client metrics resource readback'
-  const deadline = performance.now() + 3000
-  const timeout = () => Math.max(1, Math.ceil(deadline - performance.now()))
+  const deadline = globalThis.performance.now() + 3000
+  const timeout = () => {
+    const ms = Math.ceil(deadline - globalThis.performance.now())
+    if (readiness && ms <= 0) throw new Error(`${label} did not settle within 3000 ms`)
+    return Math.max(1, ms)
+  }
+  let checkSubscriptions
   let read
   let actual
   let listing
@@ -265,6 +419,7 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
       signal,
       3000,
       async (scope) => {
+        if (checkSubscriptions) return checkSubscriptions(scope)
         read = checkedResource(
           await admin.describeConfigs({
             timeout: timeout(),
@@ -276,12 +431,23 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
         scope.throwIfAborted()
         listing = await admin.listConfigResources({ resourceTypes: [16], timeout: timeout() })
         scope.throwIfAborted()
-        return differences().length === 0
+        if (differences().length) return false
+        if (!readiness) return true
+        checkSubscriptions = subscriptionCheck(readiness, entries, timeout)
+        return checkSubscriptions(scope)
       },
       { delayMs: 50, label }
     )
   } catch (error) {
     if (signal.aborted || error?.message !== `${label} did not settle within 3000 ms`) throw error
+    if (checkSubscriptions) {
+      const pending = readiness.observations
+        .filter((node) => !node.ready)
+        .map(({ nodeId, port, attempts, last }) => ({ nodeId, port, attempts, last }))
+      throw new Error(`${error.message}; pending subscriptions=${JSON.stringify(pending)}`, {
+        cause: error,
+      })
+    }
     throw new Error(
       `${error.message}; ${differences().join('; ')}; ` +
         `last config=${JSON.stringify(actual)}; last listing=${JSON.stringify(listing?.resources)}`,
@@ -299,7 +465,14 @@ const readCreatedTelemetryResource = async (admin, resource, entries, signal) =>
  * @param {object} admin completed configuration-resource admin API
  * @param {{name:string,entries:Object<string,string>}} config exact resource values
  * @param {function():Promise<void>} work lazy body after successful readback
- * @param {{now?:function():number,signal?:AbortSignal}} [options] receipt clock and creation scope
+ * @param {object} [options] resource ownership options
+ * @param {function():number} [options.now] receipt clock
+ * @param {AbortSignal} [options.signal] creation scope
+ * @param {object} [options.readiness] require all configured brokers to serve the resource
+ * @param {object[]} options.readiness.brokers checked cluster topology
+ * @param {string} options.readiness.clientId matching client ID for disposable Gets
+ * @param {object[]} options.readiness.observations receives per-broker results even on failure
+ * @param {Function} [options.readiness.dial] transport for broker-free checks
  * @returns {Promise<object>} readback and verified deletion receipt, after work completes
  * @throws {Error|AggregateError} setup, work or cleanup failure
  */
@@ -307,7 +480,7 @@ const withTelemetryResource = async (
   admin,
   { name, entries },
   work,
-  { now = () => performance.now(), signal } = {}
+  { now = () => performance.now(), signal, readiness } = {}
 ) => {
   const { NEVER } = require('../src/producer/__tests__/fixtures/bounded')
   signal ||= NEVER
@@ -337,7 +510,13 @@ const withTelemetryResource = async (
   let failed = false
   try {
     checkedResource(await alter(0, entries), name)
-    receipt.readback = await readCreatedTelemetryResource(admin, resource, entries, signal)
+    receipt.readback = await readCreatedTelemetryResource(
+      admin,
+      resource,
+      entries,
+      signal,
+      readiness
+    )
     signal.throwIfAborted()
     receipt.createdAt = now()
     await work()
@@ -1068,8 +1247,8 @@ class TelemetryWireObserver {
 
   /**
    * Confirms the first foreground socket after public connect succeeds. Core connect precedes
-   * telemetry resume on every factory. Other setup-only sockets require foreground fetch proof
-   * or actual ordinary/telemetry traffic.
+   * telemetry resume on every factory. Every other socket needs its own ordinary or telemetry
+   * traffic.
    * @param {number} [socketId=1] first socket of this observed client
    * @returns {void}
    * @throws {Error} if the socket is not the first successful foreground bootstrap
@@ -1086,45 +1265,6 @@ class TelemetryWireObserver {
       throw new Error('Not a proven foreground bootstrap socket')
     state.kind = 'normal'
     state.foregroundBootstrap = true
-  }
-
-  /**
-   * Proves a broker's setup-only foreground socket from its paired Fetch/ShareFetch socket.
-   * The pool negotiates on index zero before opening its dedicated fetch connection. Only one
-   * such pair per node is permitted; telemetry advertisements, extra sockets, missing negotiation
-   * or an unanswered fetch cannot establish ownership. Validate all candidates before relabelling.
-   * @returns {void}
-   * @throws {Error} if any undecided socket lacks exact foreground fetch setup evidence
-   */
-  confirmForegroundFetchSetup() {
-    const candidates = [...this.#sockets.values()].filter((s) => s.kind === 'undecided')
-    for (const setup of candidates) {
-      const peers = [...this.#sockets.values()].filter((s) => s.node === setup.node)
-      const sibling = peers.find((s) => s.id !== setup.id)
-      const requests = this.#records.filter((r) => r.type === 'request' && r.socketId === setup.id)
-      const negotiated = requests.findLast((r) => r.apiKey === 18 && r.response?.errorCode === 0)
-      const fetch = this.#records.find(
-        (r) => r.socketId === sibling?.id && [1, 78].includes(r.apiKey) && r.response
-      )
-      if (
-        peers.length !== 2 ||
-        sibling?.kind !== 'normal' ||
-        !negotiated ||
-        requests.some((r) => r.apiKey !== 18 || !r.response) ||
-        setup.ranges[71] ||
-        setup.ranges[72] ||
-        !fetch ||
-        !setup.ranges[fetch.apiKey] ||
-        negotiated.response.responseAt >= fetch.writeAt ||
-        setup.id >= sibling.id ||
-        requests.some((r) => r.clientId !== fetch.clientId)
-      )
-        throw new Error('Not a proven foreground fetch setup socket')
-    }
-    for (const setup of candidates) {
-      setup.kind = 'normal'
-      setup.foregroundBootstrap = true
-    }
   }
 
   /**
@@ -2123,9 +2263,76 @@ const verifyMetricWindows = ({ kind, samples, requests, connects, delta }) => {
   }
 }
 
+/**
+ * The observer does not parse Metadata, so any answered Metadata request counts. That equals "an
+ * answer that lists brokers", which the product acts on, because a Metadata response always
+ * carries the broker list (`Brokers` is non-nullable in every version).
+ * @param {object[]} records one observer transcript
+ * @returns {object|undefined} the first answered Metadata request on any of the client's sockets
+ */
+const firstMetadataAnswer = (records) =>
+  records.find((r) => r.type === 'request' && r.apiKey === 3 && r.response)
+
+/**
+ * @param {object[]} records one observer transcript
+ * @returns {boolean} whether the client has read a Metadata answer on any of its sockets
+ */
+const readMetadata = (records) => Boolean(firstMetadataAnswer(records))
+
+/**
+ * Judges the telemetry socket a client keeps once it has read Metadata. Telemetry starts on the
+ * bootstrap address and, when the client processes the first Metadata answer, closes a socket it no
+ * longer uses at once and reopens on a listed broker. The stream is established when the one open
+ * telemetry socket carried a successful exchange written after that answer: an accepted nonempty
+ * Push, or a successful Get (an empty subscription sends no Push). Its own answer comes a round
+ * trip later, so a socket telemetry was leaving is closed by then.
+ * @param {object[]} records the client's observer transcript
+ * @param {{ordinal:number}[]} open the open sockets classified as telemetry by a 71/72 frame;
+ *   `ordinal` is the observer socket id
+ * @param {string} uuid the client instance ID
+ * @returns {{socket: object}|{waiting: string}} the one open socket when established, else which
+ *   condition still fails
+ */
+const judgeListedTelemetry = (records, open, uuid) => {
+  const metadata = firstMetadataAnswer(records)
+  if (!metadata) return { waiting: 'no Metadata answer has been read' }
+  if (open.length !== 1)
+    return {
+      waiting: `${open.length} open telemetry sockets, expected one (telemetry has not left a socket, or has sent nothing on a new one)`,
+    }
+  const [socket] = open
+  const wanted = canonicalUuid(uuid)
+  const carried = records.some(
+    (r) =>
+      r.type === 'request' &&
+      r.socketId === socket.ordinal &&
+      r.writeAt > metadata.response.responseAt &&
+      r.uuid === wanted &&
+      r.response?.errorCode === 0 &&
+      ((r.apiKey === 71 && r.response.uuid === wanted) ||
+        (r.apiKey === 72 && !r.terminating && r.metricsBytes > 0))
+  )
+  return carried
+    ? { socket }
+    : {
+        waiting: `the one open telemetry socket (${socket.ordinal}) has no accepted Get or Push written and answered after the Metadata answer`,
+      }
+}
+
+/**
+ * @param {object[]} records the client's observer transcript @param {{ordinal:number}[]} open the
+ *   open telemetry sockets @param {string} uuid the client instance ID
+ * @returns {object|undefined} the one open socket when the stream is established (see
+ *   `judgeListedTelemetry`)
+ */
+const listedTelemetry = (records, open, uuid) => judgeListedTelemetry(records, open, uuid).socket
+
 module.exports = {
   readCreatedTopicConfig,
   canonicalUuid,
+  judgeListedTelemetry,
+  listedTelemetry,
+  readMetadata,
   checkedResource,
   DecoderGate,
   DecoderMemory,

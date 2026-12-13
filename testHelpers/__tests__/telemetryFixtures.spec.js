@@ -6,7 +6,10 @@ const os = require('os')
 const path = require('path')
 const {
   canonicalUuid,
+  judgeListedTelemetry,
+  listedTelemetry,
   readCreatedTopicConfig,
+  readMetadata,
   TelemetryExportReader,
   TelemetryWireObserver,
   withTelemetryResource,
@@ -460,6 +463,213 @@ describe('client metrics resource ownership', () => {
       expect(jest.getTimerCount()).toBe(0)
     })
   })
+  describe('subscription readiness', () => {
+    beforeEach(() => jest.useFakeTimers())
+    const brokers = [19092, 19095, 19098].map((port, index) => ({
+      nodeId: index + 1,
+      host: 'localhost',
+      port,
+    }))
+    const setup = ({ replies = [], hold } = {}) => {
+      const admin = fixture()
+      const controller = new AbortController()
+      const sockets = []
+      const observations = []
+      const dial = jest.fn(({ port }, onConnect) => {
+        const socket = fakeSocket(port)
+        const reply = replies[sockets.length]
+        sockets.push(socket)
+        socket.destroy = jest.fn(() => {
+          socket.destroyed = true
+          if (hold !== 'close') socket.emit('close')
+        })
+        socket.write = (bytes) => {
+          socket.originalWrite(bytes)
+          if (hold !== 'Get')
+            Promise.resolve().then(() => socket.emit('data', get71Response(0, reply)))
+          return true
+        }
+        if (hold !== 'connect') onConnect()
+        return socket
+      })
+      const readiness = { clientId: 'fixture', brokers, observations, dial }
+      const work = jest.fn()
+      const run = () =>
+        withTelemetryResource(admin, config, work, {
+          signal: controller.signal,
+          readiness,
+        })
+      const checkCleanup = () => {
+        expect(admin.incrementalAlterConfigs).toHaveBeenCalledTimes(2)
+        for (const socket of sockets) {
+          expect(socket.destroy).toHaveBeenCalledTimes(1)
+          expect(socket.listenerCount('close')).toBe(0)
+          expect(socket.listenerCount('data')).toBe(0)
+        }
+        expect(jest.getTimerCount()).toBe(0)
+      }
+      return { admin, controller, sockets, readiness, work, run, checkCleanup }
+    }
+
+    test('retries only the stale first broker with a fresh Get after readback', async () => {
+      const { admin, sockets, readiness, work, run, checkCleanup } = setup({
+        replies: [{ interval: 300000, metrics: [] }],
+      })
+      admin.listConfigResources
+        .mockResolvedValueOnce({ resources: [] })
+        .mockResolvedValueOnce({ resources: [] })
+      const pending = run()
+      await jest.advanceTimersByTimeAsync(49)
+      expect(sockets).toHaveLength(0)
+      await jest.advanceTimersByTimeAsync(50)
+      expect(sockets).toHaveLength(3)
+      expect(work).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(1)
+      await pending
+      expect(work).toHaveBeenCalledTimes(1)
+      expect(admin.describeConfigs).toHaveBeenCalledTimes(2)
+      expect(readiness.dial.mock.calls.map(([endpoint]) => endpoint)).toEqual(
+        [19092, 19095, 19098, 19092].map((port) => ({ host: 'localhost', port, family: 4 }))
+      )
+      const get = frame(i16(71), i16(0), i32(0), text16('fixture'), TAGS, Buffer.alloc(16), TAGS)
+      for (const socket of sockets) expect(socket.written).toEqual([get])
+      expect(readiness.observations).toMatchObject([
+        {
+          nodeId: 1,
+          attempts: 2,
+          ready: true,
+          first: { requestedMetrics: [], pushIntervalMs: 300000, write: { at: 50 } },
+          last: {
+            clientInstanceId: ID,
+            requestedMetrics: ['org.apache.kafka.'],
+            pushIntervalMs: 1000,
+            response: { at: 100, utc: expect.any(String) },
+          },
+        },
+        { nodeId: 2, attempts: 1, ready: true },
+        { nodeId: 3, attempts: 1, ready: true },
+      ])
+      checkCleanup()
+    })
+
+    test('waits for each socket close before the next Get or work', async () => {
+      const { sockets, work, run, checkCleanup } = setup({ hold: 'close' })
+      const pending = run()
+      for (let index = 0; index < brokers.length; index++) {
+        await jest.advanceTimersByTimeAsync(0)
+        expect(work).not.toHaveBeenCalled()
+        expect(sockets).toHaveLength(index + 1)
+        expect(sockets[index].destroyed).toBe(true)
+        sockets[index].emit('close')
+      }
+      await pending
+      expect(work).toHaveBeenCalledTimes(1)
+      checkCleanup()
+    })
+
+    test('refuses incomplete broker coverage before dialing', async () => {
+      const { readiness, work, run, checkCleanup } = setup()
+      readiness.brokers = [brokers[0], brokers[1], brokers[1]]
+      await expect(run()).rejects.toThrow('endpoint for node 3')
+      expect(readiness.dial).not.toHaveBeenCalled()
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('keeps a broker refusal first when deletion also fails', async () => {
+      const { admin, sockets, readiness, work, run, checkCleanup } = setup({
+        replies: [{ error: 35 }],
+      })
+      const deletion = new Error('deletion failed')
+      admin.incrementalAlterConfigs
+        .mockImplementationOnce(admin.incrementalAlterConfigs.getMockImplementation())
+        .mockRejectedValueOnce(deletion)
+      const error = await run().catch((e) => e)
+      expect(error.errors[0]).toMatchObject({ type: 'UNSUPPORTED_VERSION' })
+      expect(error.errors[1]).toBe(deletion)
+      expect(readiness.observations[0].last).toMatchObject({ errorCode: 35 })
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('rejects an unassigned instance ID without retrying', async () => {
+      const { sockets, work, run, checkCleanup } = setup({
+        replies: [{ id: '00000000-0000-0000-0000-000000000000' }],
+      })
+      await expect(run()).rejects.toThrow('Invalid initial telemetry subscription')
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('records a connection error and stops before any Get', async () => {
+      const { sockets, readiness, work, run, checkCleanup } = setup({ hold: 'connect' })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(0)
+      sockets[0].emit('error', new Error('connection refused'))
+      expect((await pending).message).toContain('connection refused')
+      expect(readiness.observations[0]).toMatchObject({
+        nodeId: 1,
+        attempts: 1,
+        last: { failed: { at: 0 }, error: expect.stringContaining('connection refused') },
+      })
+      expect(sockets).toHaveLength(1)
+      expect(sockets[0].written).toEqual([])
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('shares the readback deadline and reports incorrect intervals and prefixes', async () => {
+      const { admin, sockets, work, run, checkCleanup } = setup({
+        replies: [{ interval: 1001 }, { metrics: ['org.apache.kafka.', 'extra.'] }],
+      })
+      const ready = await admin.describeConfigs()
+      admin.describeConfigs.mockImplementationOnce(
+        () => new Promise((resolve) => setTimeout(() => resolve(ready), 2975))
+      )
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(2999)
+      expect(sockets).toHaveLength(3)
+      expect(admin.incrementalAlterConfigs).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      const error = await pending
+      expect(error.message).toContain('3000 ms')
+      expect(error.message).toContain('"nodeId":1')
+      expect(error.message).toContain('"pushIntervalMs":1001')
+      expect(error.message).toContain('"nodeId":2')
+      expect(error.message).toContain('extra.')
+      expect(error.message).not.toContain('"nodeId":3')
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test('drops a late Get reply after the deadline closes its socket', async () => {
+      const { sockets, readiness, work, run, checkCleanup } = setup({ hold: 'Get' })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(3000)
+      expect((await pending).message).toContain('3000 ms')
+      sockets[0].emit('data', get71Response(0))
+      await jest.advanceTimersByTimeAsync(100)
+      expect(readiness.observations[0].ready).toBe(false)
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+
+    test.each(['connect', 'Get'])('cancels a pending %s and releases the socket', async (hold) => {
+      const { controller, sockets, work, run, checkCleanup } = setup({ hold })
+      const pending = run().catch((e) => e)
+      await jest.advanceTimersByTimeAsync(0)
+      expect(sockets[0].written).toHaveLength(hold === 'connect' ? 0 : 1)
+      controller.abort(new Error('cancelled'))
+      await jest.advanceTimersByTimeAsync(0)
+      expect(await pending).toBe(controller.signal.reason)
+      expect(sockets).toHaveLength(1)
+      expect(work).not.toHaveBeenCalled()
+      checkCleanup()
+    })
+  })
   test('waits for a stale broker listing to observe the acknowledged deletion', async () => {
     const admin = fixture()
     admin.listConfigResources
@@ -545,13 +755,16 @@ const apiVersionsResponse = (correlation, ranges) =>
     ...ranges.flatMap(([key, low, high]) => [i16(key), i16(low), i16(high)]),
     i32(0)
   )
-const get71Response = (correlation, { interval = 1000, metrics = ['org.apache.kafka.'] } = {}) =>
+const get71Response = (
+  correlation,
+  { interval = 1000, metrics = ['org.apache.kafka.'], error = 0, id = ID } = {}
+) =>
   frame(
     i32(correlation),
     TAGS,
     i32(0),
-    i16(0),
-    uuidBytes(ID),
+    i16(error),
+    uuidBytes(id),
     i32(7),
     uvar(2),
     i8(0),
@@ -1010,19 +1223,10 @@ describe('telemetry wire observer', () => {
     expect(observer.closedAt(1)).toBe(42)
   })
 
-  test('proves the foreground negotiation socket paired with a share fetch connection', async () => {
+  test('owns a node by the one socket that negotiated and fetched, and rejects a socket that only negotiated', async () => {
     const { ordinaryOwnership } = require('../../scripts/e2e/telemetry/semantics')
     const { observer } = observe()
-    const setup = open(observer, 19095)
-    send(setup, apiVersions(1))
-    receive(setup, apiVersionsResponse(1, [[78, 0, 0]]))
-    const fetch = open(observer, 19095)
-    send(fetch, frame(header2(78, 0, 2)))
-    receive(fetch, metadataResponse(2))
-    expect(observer.undecided()).toHaveLength(1)
-    observer.confirmForegroundFetchSetup()
-    expect(observer.undecided()).toEqual([])
-    expect(
+    const ownership = () =>
       ordinaryOwnership(
         {
           owner: 'client',
@@ -1031,45 +1235,22 @@ describe('telemetry wire observer', () => {
         },
         { owner: 'client', clientId: 'client' }
       )
-    ).toEqual(['2:bootstrap', '2:ordinary'])
-    setup.emit('close')
+    const fetch = open(observer, 19095)
+    send(fetch, apiVersions(1))
+    receive(fetch, apiVersionsResponse(1, [[78, 0, 0]]))
+    send(fetch, frame(header2(78, 0, 2)))
+    receive(fetch, metadataResponse(2))
+    expect(observer.undecided()).toEqual([])
+    expect(ownership()).toEqual(['2:ordinary'])
+    const quiet = open(observer, 19095)
+    send(quiet, apiVersions(1))
+    receive(quiet, apiVersionsResponse(1, [[78, 0, 0]]))
+    expect(observer.undecided()).toHaveLength(1)
+    expect(ownership).toThrow('Unowned or additional quiet socket')
     fetch.emit('close')
+    quiet.emit('close')
     await observer.dispose()
     observer.assertClean()
-  })
-
-  test.each([
-    'extra socket',
-    'other node',
-    'ordinary sibling',
-    'unanswered fetch',
-    'missing negotiation',
-    'telemetry advertised',
-  ])('rejects an unproven foreground fetch setup: %s', (defect) => {
-    const { observer } = observe()
-    const setup = open(observer, 19095)
-    if (defect !== 'missing negotiation') {
-      send(setup, apiVersions(1))
-      receive(
-        setup,
-        apiVersionsResponse(
-          1,
-          defect === 'telemetry advertised'
-            ? [
-                [78, 0, 0],
-                [71, 0, 0],
-                [72, 0, 0],
-              ]
-            : [[78, 0, 0]]
-        )
-      )
-    }
-    const fetch = open(observer, defect === 'other node' ? 19098 : 19095)
-    send(fetch, defect === 'ordinary sibling' ? metadata(2) : frame(header2(78, 0, 2)))
-    if (defect !== 'unanswered fetch') receive(fetch, metadataResponse(2))
-    if (defect === 'extra socket') open(observer, 19095)
-    expect(() => observer.confirmForegroundFetchSetup()).toThrow('foreground fetch setup')
-    expect(observer.undecided().some((s) => s.socketId === 1)).toBe(true)
   })
 
   test('retains a decoder timeout after detaching every observer listener', async () => {
@@ -2991,6 +3172,29 @@ describe('required live archive dimensions and semantics', () => {
     delete a.oracles.subscriptionDeletions
     expect(() => a.verify()).toThrow('Unqualified final subscription error')
   })
+  test('accepts a zero-byte Push after every custom point is unregistered only with its own client instance id', () => {
+    const a = customArchive()
+    const transcript = a.streams.producer.transcript
+    const last = transcript.records.at(-1)
+    a.files['case-required/producer/push-r60.bin'] = Buffer.alloc(0)
+    a.record.zeroPushes = [
+      { owner: 'producer', requestKey: 'r60', disposition: 'all-custom-points-unregistered' },
+    ]
+    transcript.records.push({
+      ...clone(last),
+      requestKey: 'r60',
+      index: 60,
+      metricsBytes: 0,
+      metricsSha256: hash(Buffer.alloc(0)),
+      compressionType: 0,
+      terminating: false,
+      writeAt: 6001,
+      response: { errorCode: 0, responseAt: 6002 },
+    })
+    a.verify()
+    transcript.records.at(-1).uuid = '11111111-2222-3333-4444-555555555555'
+    expect(() => a.verify()).toThrow('Zero-byte Push without its successful subscription')
+  })
   test.each([
     ['metric', 'Custom metric count differs'],
     ['series', 'Custom total point count differs'],
@@ -4578,14 +4782,15 @@ describe('broker throttle evidence', () => {
       response: { responseAt, errorCode, ...fields.response },
     })
     return {
+      sockets: [{ id: 1, kind: 'telemetry', node: '1', closedAt: 3805 }],
       records: [
         request(72, 1000, 1002, code),
         request(71, 1003, 1004, 0, {
-          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000 },
+          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000, requestedMetrics: [''] },
         }),
         request(72, 1800, 1802, 89, { subscriptionId: 2 }),
         request(71, 2802, 2803, 0, {
-          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000 },
+          response: { uuid: ID, subscriptionId: 2, pushIntervalMs: 1000, requestedMetrics: [''] },
         }),
         request(72, 3803, 3804, 0, { subscriptionId: 2 }),
       ],
@@ -4812,5 +5017,164 @@ describe('offline decoder preparation', () => {
       ])
     )
     expect(args.slice(-2)).toEqual(['org.countly.kafkajs.telemetry.FullTelemetryDecoder', raw])
+  })
+})
+
+describe('listed telemetry stream', () => {
+  const metadata = (index, responseAt) => ({
+    type: 'request',
+    apiKey: 3,
+    index,
+    socketId: 1,
+    writeAt: responseAt - 1,
+    response: { responseAt },
+  })
+  const connect = (index, socketId, at) => ({ type: 'connect', index, socketId, at })
+  const push = (index, socketId, over = {}) => ({
+    type: 'request',
+    apiKey: 72,
+    index,
+    socketId,
+    uuid: ID,
+    terminating: false,
+    metricsBytes: 10,
+    writeAt: index * 10,
+    response: { errorCode: 0, responseAt: index * 10 + 1 },
+    ...over,
+  })
+  const get = (index, socketId, over = {}) => ({
+    type: 'request',
+    apiKey: 71,
+    index,
+    socketId,
+    uuid: ID,
+    writeAt: index * 10,
+    response: { errorCode: 0, uuid: ID, responseAt: index * 10 + 1 },
+    ...over,
+  })
+  const listed = { segment: 's', ordinal: 3 }
+  const established = [metadata(1, 10), connect(2, 3, 11), push(3, 3)]
+
+  test('returns the one open socket that carried an accepted Push written after the Metadata answer', () => {
+    expect(listedTelemetry(established, [listed], ID)).toBe(listed)
+    expect(readMetadata(established)).toBe(true)
+  })
+
+  test('accepts a successful Get after the Metadata answer when an empty subscription sends no Push', () => {
+    const polling = [metadata(1, 10), connect(2, 3, 11), get(3, 3)]
+    expect(listedTelemetry(polling, [listed], ID)).toBe(listed)
+  })
+
+  test('keeps a socket dialed before the Metadata answer that telemetry still pushes on after it', () => {
+    const kept = [connect(1, 3, 5), metadata(2, 10), push(3, 3)]
+    expect(listedTelemetry(kept, [listed], ID)).toBe(listed)
+  })
+
+  test.each([
+    ['no Metadata answer', [connect(2, 3, 11), push(3, 3)], [listed]],
+    [
+      'an unanswered Metadata request',
+      [{ ...metadata(1, 10), response: undefined }, connect(2, 3, 11), push(3, 3)],
+      [listed],
+    ],
+    [
+      'a bootstrap-address socket whose accepted Push was written before the Metadata answer',
+      [connect(1, 3, 1), push(2, 3), metadata(3, 25)],
+      [listed],
+    ],
+    ['no accepted Push on the socket', [metadata(1, 10), connect(2, 3, 11)], [listed]],
+    [
+      'an accepted Push on another socket',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 4)],
+      [listed],
+    ],
+    [
+      'a refused Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { response: { errorCode: 7 } })],
+      [listed],
+    ],
+    [
+      'an empty Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { metricsBytes: 0 })],
+      [listed],
+    ],
+    [
+      'only a terminating Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { terminating: true })],
+      [listed],
+    ],
+    [
+      "another client's Push",
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        push(3, 3, { uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA') }),
+      ],
+      [listed],
+    ],
+    [
+      'a failed Get',
+      [metadata(1, 10), connect(2, 3, 11), get(3, 3, { response: { errorCode: 7 } })],
+      [listed],
+    ],
+    [
+      'a Get written before the Metadata answer',
+      [connect(1, 3, 1), get(2, 3), metadata(3, 25)],
+      [listed],
+    ],
+    [
+      'a Push written before the Metadata answer but answered after it',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        push(3, 3, { writeAt: 5, response: { errorCode: 0, responseAt: 15 } }),
+      ],
+      [listed],
+    ],
+    [
+      'an unanswered Push',
+      [metadata(1, 10), connect(2, 3, 11), push(3, 3, { response: undefined })],
+      [listed],
+    ],
+    [
+      'a Get answered for another client',
+      [
+        metadata(1, 10),
+        connect(2, 3, 11),
+        get(3, 3, {
+          response: { errorCode: 0, uuid: canonicalUuid('AAAAAAAAAAAAAAAAAAAAAA'), responseAt: 31 },
+        }),
+      ],
+      [listed],
+    ],
+    ['the bootstrap socket still open beside it', established, [{ ordinal: 2 }, listed]],
+    ['no open telemetry socket', established, []],
+  ])('refuses %s', (_name, records, open) => {
+    expect(listedTelemetry(records, open, ID)).toBeUndefined()
+  })
+
+  test.each([
+    ['no Metadata answer', [connect(2, 3, 11), push(3, 3)], [listed], /no Metadata answer/],
+    ['no open telemetry socket', established, [], /0 open telemetry sockets/],
+    [
+      'two open telemetry sockets',
+      established,
+      [{ ordinal: 2 }, listed],
+      /2 open telemetry sockets/,
+    ],
+    [
+      'an open socket without an exchange after the answer',
+      [metadata(1, 10), connect(2, 3, 11)],
+      [listed],
+      /telemetry socket \(3\) has no accepted Get or Push/,
+    ],
+  ])('names the failing condition for %s', (_name, records, open, reason) => {
+    expect(judgeListedTelemetry(records, open, ID)).toEqual({
+      waiting: expect.stringMatching(reason),
+    })
+  })
+
+  test('reads no Metadata from a transcript without an answered Metadata request', () => {
+    expect(readMetadata([connect(1, 1, 1), push(2, 1)])).toBe(false)
   })
 })

@@ -37,6 +37,7 @@ const capturedOptions = async (config = {}) => {
   const logger = newLogger()
   const cluster = {
     onTopicRecreated: () => () => {},
+    onPartitionRouted: () => () => {},
     offsetOperations: () => new (require('../offsetManager/offsetOperations'))(),
     addMultipleTargetTopics: async () => {},
     disconnect: async () => {},

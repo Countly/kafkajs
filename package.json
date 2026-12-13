@@ -1,6 +1,6 @@
 {
   "name": "@countly/kafkajs",
-  "version": "3.0.0-alpha.9f",
+  "version": "3.0.0-rc.0",
   "description": "KafkaJS-compatible, pure-JS Apache Kafka client for Kafka 4.0+ and Node.js 22+ (Countly-maintained fork of kafkajs)",
   "author": "Tulio Ornelas <ornelas.tulio@gmail.com>",
   "main": "index.js",
@@ -188,27 +188,44 @@
     "test:e2e:telemetry-unsupported": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/unsupportedLive.spec.js 'unsupported telemetry'",
     "test:e2e:telemetry-java": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/javaInteropLive.spec.js 'java telemetry interoperability'",
     "test:e2e:telemetry-outcomes": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/outcomesLive.spec.js 'foreground outcomes'",
-    "test:e2e:telemetry-soak": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/shutdownLive.spec.js 'telemetry churn'",
-    "test:group:telemetry-seeded-control": "TELEMETRY_E2E=1 jest --detectOpenHandles --runInBand --reporters=./testHelpers/quietReporter.js --testPathPatterns 'src/telemetry/__tests__/shutdownLive\\.spec\\.js' --testNamePattern '^telemetry seeded control$'"
+    "test:e2e:telemetry-soak": "KAFKAJS_RESOURCE_REPORTER=1 timeout -k 10s 600s node \"${P9_CLUSTER_GUARD:?set sole live guard}\" \"${KAFKA_VERSION:?set broker line}\" tv2 TELEMETRY_E2E src/telemetry/__tests__/shutdownLive.spec.js 'telemetry churn'"
   },
   "devDependencies": {
-    "@eslint/compat": "^1.4.1",
+    "@eslint/compat": "^2.1.1",
     "@eslint/js": "^9.39.5",
     "@types/jest": "^30",
     "@types/node": "^24",
     "eslint": "^9.39.5",
     "eslint-config-prettier": "^10.1.8",
     "eslint-plugin-jest": "^29.16.6",
-    "eslint-plugin-n": "^18.3.0",
+    "eslint-plugin-n": "^18.6.0",
     "eslint-plugin-prettier": "^5.5.6",
-    "globals": "^17.12.0",
+    "globals": "^17.15.0",
     "jest": "^30.5.1",
     "jest-extended": "^7.0.0",
-    "js-yaml": "^4.3.2",
+    "js-yaml": "^5.5.1",
     "mockdate": "^2.0.5",
     "prettier": "^3.9.6",
-    "semver": "^6.3.1",
+    "semver": "^7.8.6",
     "typescript": "^5"
+  },
+  "overrides": {
+    "@typescript-eslint/typescript-estree": {
+      "minimatch": "^11.0.12"
+    },
+    "test-exclude": {
+      "glob": "^14.0.9",
+      "minimatch": "^11.0.12"
+    },
+    "@jest/reporters": {
+      "glob": "^14.0.9"
+    },
+    "jest-config": {
+      "glob": "^14.0.9"
+    },
+    "jest-runtime": {
+      "glob": "^14.0.9"
+    }
   },
   "optionalDependencies": {
     "lz4-napi": "2.10.0"

@@ -20,12 +20,6 @@ describe('Producer > Producing to invalid topics', () => {
   })
 
   it('it rejects when producing to an invalid topic name, but is able to subsequently produce to a valid topic', async () => {
-    producer = createProducer({
-      cluster: createCluster(),
-      logger: newLogger(),
-    })
-    await producer.connect()
-
     const message = { key: `key-${secureRandom()}`, value: `value-${secureRandom()}` }
     const invalidTopicName = `${topicName}-abc)(*&^%`
     await expect(producer.send({ topic: invalidTopicName, messages: [message] })).rejects.toThrow(

@@ -131,8 +131,9 @@ describe('telemetry subscription documentation', () => {
       '117 or 76',
       '16384',
       'persistent client-owned shell',
-      'established-only',
-      'never dials or starts authentication',
+      'terminating Push itself never dials or starts authentication',
+      'close starts no connection',
+      'may still finish, within the close budget, and carry the final',
     ])
       expect(guide.toLowerCase()).toContain(text.toLowerCase())
     expect(read('docs/Configuration.md')).toContain('## Telemetry transport cost')
@@ -418,7 +419,7 @@ describe('telemetry resource documentation', () => {
   test('documents per-client memory and natural exit without claiming measured passes', () => {
     expect(telemetry).toContain('## Resource bounds and natural shutdown')
     expect(testing).toContain('### Telemetry resource and churn evidence')
-    for (const value of ['64 KiB/min', '1 MiB', '8 MiB', '256 KiB', '64 MiB'])
+    for (const value of ['64 KiB/min', '1 MiB', '8 MiB', '64 MiB'])
       expect(telemetry).toContain(value)
     expect(telemetry).toContain('not measured results from a unit test')
     expect(telemetry).toContain('one occupied shell')
@@ -437,21 +438,23 @@ describe('telemetry resource documentation', () => {
     expect(testing).not.toMatch(/absolute lifetime peak RSS at most 64 MiB/)
     expect(telemetry).toContain('refused before either selection array is built')
     expect(telemetry).toContain('64 MiB above')
+    const journals = squeeze('docs/TelemetryJournals.md')
+    for (const document of [testing, telemetry, journals]) {
+      expect(document).toContain('schema 10')
+      expect(document).toContain('Theil–Sen slope')
+      expect(document).toContain('used size of V8')
+      expect(document).not.toContain('Δdata')
+      expect(document).not.toMatch(/schema 6|closed ceiling judge/)
+    }
     for (const document of [testing, telemetry]) {
-      expect(document).toContain(
-        'Δdata = Δ(heapUsed + external) − Δ(V8 code_and_metadata_size + bytecode_and_metadata_size)'
-      )
       expect(document).toContain('first use M − M0 ≤ 1 MiB')
       expect(document).toContain('measured warm-up lifecycle')
-      expect(document).toContain('schema 6')
       expect(document).toContain('96 MiB plus its declared journal bytes')
       expect(document).toContain('shadow only')
     }
-    for (const document of [telemetry, squeeze('docs/TelemetryJournals.md')]) {
-      expect(document).toContain('closed data below −256 KiB is recorded as facts')
+    for (const document of [telemetry, journals])
       expect(document).toContain('unsettled active readings are recorded as facts')
-    }
-    expect(testing).toContain('closed data below −256 KiB is recorded as facts')
+    expect(testing).toContain('reported and never judged')
     expect(testing).toContain('the five-minute lane no longer judges a closed ceiling')
     expect(testing).not.toContain('below −256 KiB is inconclusive')
     expect(testing).toContain('may take up to twelve collection rounds')
@@ -460,8 +463,11 @@ describe('telemetry resource documentation', () => {
     expect(testing).toContain('live-flags control')
     expect(testing).toContain('23,192,560')
     expect(testing).toContain('123,855,856')
-    expect(testing).toContain('one-minute load per CPU above 1.0')
-    expect(testing).toContain('resource verifier keeps its load-per-CPU threshold at 0.75')
+    expect(testing).not.toContain('one-minute load per CPU above')
+    expect(testing).not.toContain('load-per-CPU threshold')
+    expect(testing).toContain('The one-minute load is recorded and required but never judged')
+    expect(testing).toContain('a skipped sample time or a missed workload tick fails')
+    expect(testing).toContain('The resource verifier treats load the same way.')
     expect(testing).toContain('`--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`')
     expect(squeeze('docs/TelemetryJournals.md')).toContain(
       '`WORKER_FLAGS`, `--expose-gc --min-semi-space-size=1 --max-semi-space-size=1`'

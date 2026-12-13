@@ -14,6 +14,7 @@ const {
   KafkaJSTimeout,
 } = require('../../errors')
 const { newLogger, connectionOpts } = require('testHelpers')
+const { publishHint } = require('../../../testHelpers/leaderHint')
 
 const TOPIC = 'test-topic'
 const ID_A = '01020304-0506-0708-090a-0b0c0d0e0f10'
@@ -620,9 +621,9 @@ describe('Cluster > metadata contract', () => {
       const [partition] = cluster.findTopicPartitionMetadata(TOPIC)
       const before = { ...partition }
 
-      await expect(
-        cluster.applyLeaderHint({ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 6 })
-      ).resolves.toBe(true)
+      expect(
+        publishHint(cluster, { topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 6 })
+      ).toBe(1)
 
       expect(cluster.findTopicPartitionMetadata(TOPIC)[0]).toEqual({
         ...before,

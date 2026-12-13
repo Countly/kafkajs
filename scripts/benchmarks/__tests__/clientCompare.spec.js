@@ -116,6 +116,7 @@ const fakeKafka = ({
     allGcs: { started: 0, stopped: 0, resulted: 0, closed: 0 },
     intervals: [],
     clearedIntervals: [],
+    spins: [],
   }
   let elapsedNs = 0n
   let ready
@@ -141,6 +142,10 @@ const fakeKafka = ({
       ? (previous) =>
           previous ? { user: 400 * state.callbacks + 800, system: 100 } : { user: 0, system: 0 }
       : null,
+    busySpin: (micros) => {
+      state.spins.push({ micros, sendsBefore: state.sends.length })
+      elapsedNs += BigInt(micros) * 1000n
+    },
     countFullGcs: () => {
       state.gc.startedAt.push(state.callbacks)
       return {
@@ -713,6 +718,48 @@ describe('Benchmarks > clientCompare', () => {
       }
     })
 
+    test('parseArgs reads --busy-micros-per-send on produce-latency only, from 1 to 1000, and leaves it absent otherwise', () => {
+      const parse = (...extra) => parseArgs(['--client', '/c', '--package', 'kafkajs', ...extra])
+
+      expect(parse('--workload', 'produce-latency', '--busy-micros-per-send', '5')).toMatchObject({
+        busyMicrosPerSend: 5,
+      })
+      expect(parse('--workload', 'produce-latency').busyMicrosPerSend).toBeUndefined()
+      for (const bad of [
+        ['--workload', 'produce-throughput', '--busy-micros-per-send', '5'],
+        ['--workload', 'consume-throughput', '--busy-micros-per-send', '5'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '0'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '1001'],
+        ['--workload', 'produce-latency', '--busy-micros-per-send', '2.5'],
+      ]) {
+        expect(() => parse(...bad)).toThrow(/usage/)
+      }
+    })
+
+    test('parseArgs reads --tls on, which defaults the brokers to their TLS listeners, and refuses any other mode', () => {
+      const parse = (...extra) =>
+        parseArgs([
+          '--client',
+          '/c',
+          '--package',
+          'kafkajs',
+          '--workload',
+          'produce-throughput',
+          ...extra,
+        ])
+
+      expect(parse('--tls', 'on')).toMatchObject({
+        tls: 'on',
+        brokers: ['localhost:9093', 'localhost:9096', 'localhost:9099'],
+      })
+      expect(parse('--tls', 'on', '--brokers', 'a:1')).toMatchObject({
+        tls: 'on',
+        brokers: ['a:1'],
+      })
+      expect(parse().tls).toBeUndefined()
+      expect(() => parse('--tls', 'off')).toThrow(/usage/)
+    })
+
     test('parseArgs reads --fork-linger as an integer from 0 to 2147483647 and --fork-idempotent as true or false on produce-throughput, and leaves them unset otherwise', () => {
       const parse = (...extra) =>
         parseArgs([
@@ -839,8 +886,26 @@ describe('Benchmarks > clientCompare', () => {
         elapsedMs: 820,
         measuredMessages: 40,
         messagesPerSecond: (40 / 820) * 1000,
+        cpuMicrosPerSend: 1500 / 40,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerSend: 900 / 40,
         settings: { defaults: null },
       })
+    })
+
+    test('produce-latency takes the CPU of the measured window only, and the thread CPU only where the Node has it', async () => {
+      const kafka = fakeKafka({ threadCpu: false })
+      const taken = []
+      const cpuUsage = kafka.timing.cpuUsage
+      kafka.timing.cpuUsage = (previous) => {
+        taken.push(kafka.state.sends.length)
+        return cpuUsage(previous)
+      }
+      const { metrics } = await run('produce-latency', 40, kafka)
+
+      expect(taken).toEqual([1, 41])
+      expect(metrics).toMatchObject({ cpuMicrosPerSend: 1500 / 40, threadCpuUsageSupported: false })
+      expect(metrics).not.toHaveProperty('mainThreadCpuMicrosPerSend')
     })
 
     test('produce-throughput sends batches of 500 and the last batch carries the remainder', async () => {
@@ -852,6 +917,8 @@ describe('Benchmarks > clientCompare', () => {
         messagesPerSecond: 200000,
         measuredMessages: 1200,
         cpuMicrosPerMessage: 1500 / 1200,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerMessage: 900 / 1200,
         settings: { defaults: null },
         leaders: { 1: 3 },
       })
@@ -968,6 +1035,23 @@ describe('Benchmarks > clientCompare', () => {
       expect(state.consumerGroups[0]).toContain(topic)
       expect(state.configs[0].brokers).toEqual(BROKERS)
       expect(state.configs[0].logLevel).toBe(0)
+      expect(state.configs[0].ssl).toBeUndefined()
+    })
+
+    test('connects over TLS with the test certificate authority when tls is on', async () => {
+      const kafka = fakeKafka()
+      await runWorkload(
+        kafka.client,
+        'produce-latency',
+        { messages: 5, size: 8, brokers: BROKERS, tls: 'on' },
+        kafka.timing
+      )
+
+      expect(kafka.state.configs[0].ssl).toEqual({
+        servername: 'localhost',
+        rejectUnauthorized: false,
+        ca: [expect.stringContaining('BEGIN CERTIFICATE')],
+      })
     })
 
     test('deletes its topic and disconnects every client when the workload fails', async () => {
@@ -1004,6 +1088,8 @@ describe('Benchmarks > clientCompare', () => {
         measuredMessages: 150000,
         messagesPerSecond: 5000,
         cpuMicrosPerMessage: 1500 / 150000,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerMessage: 900 / 150000,
         settings: { defaults: null },
         leaders: { 1: 3 },
       })
@@ -1873,9 +1959,11 @@ describe('Benchmarks > clientCompare', () => {
         'cpuMicrosPerMessage',
         'elapsedMs',
         'leaders',
+        'mainThreadCpuMicrosPerMessage',
         'measuredMessages',
         'messagesPerSecond',
         'settings',
+        'threadCpuUsageSupported',
       ])
       expect(three.state.intervals).toEqual([])
       expect(three.state.allGcs).toEqual({ started: 0, stopped: 0, resulted: 0, closed: 0 })
@@ -1908,8 +1996,25 @@ describe('Benchmarks > clientCompare', () => {
         elapsedMs: 30000,
         measuredMessages: 300,
         messagesPerSecond: 10,
+        cpuMicrosPerSend: 1500 / 300,
+        threadCpuUsageSupported: true,
+        mainThreadCpuMicrosPerSend: 900 / 300,
         settings: { defaults: null },
       })
+      expect(state.spins).toEqual([])
+    })
+
+    test('produce-latency with --busy-micros-per-send spins that long before every send, inside its timed span, and says so', async () => {
+      const { metrics, state } = await runWith(
+        'produce-latency',
+        { messages: 20, durationMs: null, busyMicrosPerSend: 5 },
+        fakeKafka({ sendMs: 1 })
+      )
+
+      expect(state.spins).toEqual(
+        Array.from({ length: 21 }, (_, n) => ({ micros: 5, sendsBefore: n }))
+      )
+      expect(metrics).toMatchObject({ p50: 1.005, busyMicrosPerSend: 5, measuredMessages: 20 })
     })
 
     test('consume-throughput reports CPU per message, event-loop delay and Fetch requests and bytes of the measured window only', async () => {

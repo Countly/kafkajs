@@ -88,7 +88,7 @@ describe('Non-idempotent producer delivery expiry', () => {
 
   it('applies a late leader hint without resending a settled batch', async () => {
     const Cluster = require('../../cluster')
-    const applied = jest.spyOn(Cluster.prototype, 'applyLeaderHint')
+    const published = jest.spyOn(Cluster.prototype, 'publishLeaderHints')
     const schedule = new Schedule()
     const late = schedule.hold({ api: 'Produce' })
     const wire = producerScript(
@@ -173,22 +173,26 @@ describe('Non-idempotent producer delivery expiry', () => {
       })
       await pump(
         () =>
-          applied.mock.calls.length > 0 &&
+          published.mock.calls.length > 0 &&
           wire.requests().filter(({ api }) => api === 'Metadata').length > metadataBefore &&
           wire.timeline().filter(({ api, kind }) => api === 'Metadata' && kind === 'response')
             .length > responsesBefore
       )
-      expect(applied).toHaveBeenCalledWith(
+      // The late answer's hint is judged against the attempt that carried it: the topic id read
+      // when the request was handed over and the broker table captured at its write.
+      expect(published).toHaveBeenCalledTimes(1)
+      expect(published).toHaveBeenCalledWith(
         {
-          topic: TOPIC,
-          partition: 0,
-          leaderId: 1,
-          leaderEpoch: 2,
+          hints: [{ topic: TOPIC, partition: 0, leaderId: 1, leaderEpoch: 2 }],
           nodeEndpoints: [{ nodeId: 1, host: 'node1', port: 9093, rack: null }],
         },
-        { fence: expect.any(Generation) }
+        {
+          write: expect.objectContaining({ revision: expect.any(Number) }),
+          topicIds: new Map([[TOPIC, '01020304-0506-0708-090a-0b0c0d0e0f10']]),
+          fence: expect.any(Generation),
+        }
       )
-      expect(await applied.mock.results[0].value).toBe(true)
+      expect(published.mock.results[0].value).toBe(1)
       await task
       await jest.advanceTimersByTimeAsync(1000)
       expect(wire.requests().filter(({ api }) => api === 'Produce')).toHaveLength(1)
@@ -199,7 +203,7 @@ describe('Non-idempotent producer delivery expiry', () => {
       if (task) await task
       await client.disconnect()
       wire.assertClean()
-      applied.mockRestore()
+      published.mockRestore()
     }
   })
 

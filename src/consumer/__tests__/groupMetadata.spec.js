@@ -47,6 +47,7 @@ const build = ({ groupProtocol = 'classic', groupInstanceId = null } = {}) => {
       onTopicRecreated: () => () => {},
       offsetOperations: () => new OffsetOperations(),
       disconnect: async () => {},
+      onPartitionRouted: () => () => {},
     },
     groupId: GROUP_ID,
     logger: newLogger(),

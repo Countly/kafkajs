@@ -629,17 +629,15 @@ describe('required memory gate composition', () => {
     )
     expect(jobs['share-soak-verdict']).toContain('needs: [select, share-soak, share-soak-verify]')
     expect(jobs.resources).toContain('node: [22, 24, 26]')
-    expect(jobs.resources).toContain('    timeout-minutes: 105')
+    expect(jobs.resources).toContain('    timeout-minutes: 120')
     expect(jobs.resources).toContain(
       '- name: Upload resource and calibration evidence\n' +
         '        if: always()\n' +
         '        timeout-minutes: 2\n' +
-        '        uses: actions/upload-artifact@v4'
+        '        uses: actions/upload-artifact@v7'
     )
     expect(jobs['telemetry-soak']).toContain('node: [22, 24, 26]')
     expect(jobs['telemetry-soak']).toContain("kafka: ['4.3.1', '4.2.2']")
-    expect(jobs['telemetry-seeded-control']).toContain('node: [22, 24, 26]')
-    expect(jobs['telemetry-seeded-control']).toContain("KAFKA_VERSION: '4.3.1'")
     expect(jobs['live-owner-census']).toContain('node: [22, 24, 26]')
     expect(jobs['live-owner-census']).toContain("kafka: ['4.3.1', '4.2.2']")
     expect(jobs['live-owner-census']).toContain('variant: [capture, scalar]')

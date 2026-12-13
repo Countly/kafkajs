@@ -16,7 +16,10 @@ const {
   KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProducerClosedError,
+  KafkaJSSASLAuthenticationError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const { createErrorFromCode } = require('../../protocol/error')
@@ -1247,6 +1250,138 @@ describe('Epoch bump failure at transaction boundaries', () => {
   })
 })
 
+describe('Sequence state reclaim at a transaction-version-1 begin', () => {
+  const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
+  const FLOOR = 10000
+  const IDLE = 300000
+  const TOPIC = 'topic-a'
+  const REQUEST_TIMED_OUT = 7
+  const PRODUCER_FENCED = 90
+
+  /**
+   * A transactional producer in READY under transaction version 1, on a clock at 0, whose
+   * sequencer holds `entries` partition entries made at 0 and never used since. Its coordinator
+   * keeps the epoch as Kafka's `TransactionMetadata` does: an InitProducerId with the current
+   * epoch bumps it, one with the epoch that bump replaced is a retry answered with the current
+   * epoch, any other is fenced; an AddPartitionsToTxn under any epoch but the current one is
+   * fenced.
+   * @param {number} entries
+   * @returns {Promise<object>} manager, broker, clock and the coordinator's `bump`
+   */
+  const fixture = async (entries) => {
+    const clock = { time: 0 }
+    const cluster = createFakeCluster()
+    const broker = cluster.broker
+    broker.negotiatedVersion = () => 5
+    const coordinator = { epoch: -1, replaced: null }
+    const bump = async ({ producerEpoch }) => {
+      if (producerEpoch === coordinator.replaced) {
+        return { producerId: '1000', producerEpoch: coordinator.epoch }
+      }
+      if (producerEpoch !== coordinator.epoch) {
+        throw createErrorFromCode(PRODUCER_FENCED)
+      }
+      coordinator.replaced = coordinator.epoch
+      coordinator.epoch += 1
+      return { producerId: '1000', producerEpoch: coordinator.epoch }
+    }
+    broker.initProducerId.mockImplementation(bump)
+    broker.addPartitionsToTxn.mockImplementation(async ({ producerEpoch }) => {
+      if (producerEpoch !== coordinator.epoch) {
+        throw createErrorFromCode(PRODUCER_FENCED)
+      }
+      return {}
+    })
+    const manager = createEosManager({
+      cluster,
+      logger: newLogger(),
+      transactional: true,
+      transactionalId: 'reclaim',
+      retry: { retries: 0 },
+      now: () => clock.time,
+    })
+    await manager.initProducerId()
+    for (let partition = 0; partition < entries; partition += 1) {
+      manager.stateManager.advance(TOPIC, partition, 1)
+    }
+    broker.initProducerId.mockClear()
+    return { manager, broker, clock, bump }
+  }
+
+  test('a producer holding more than 10000 partition entries re-initializes before its next transaction only once some were idle for more than 300 s', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR)
+    await manager.beginTransaction()
+    manager.stateManager.advance(TOPIC, FLOOR, 1)
+    await manager.abort()
+    await manager.beginTransaction()
+    await manager.abort()
+    expect(broker.initProducerId).not.toHaveBeenCalled()
+
+    clock.time = IDLE + 1
+    await manager.beginTransaction()
+
+    expect(broker.initProducerId).toHaveBeenCalledTimes(1)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    await manager.abort()
+  })
+
+  test('a failed reclaim re-initialization rejects the begin, leaves the producer READY, and stays owed until one succeeds', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(REQUEST_TIMED_OUT))
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({ code: REQUEST_TIMED_OUT })
+
+    expect(manager.stateManager.state()).toBe('READY')
+    expect(manager.getProducerEpoch()).toBe(0)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).not.toBeNull()
+    expect(manager.stateManager.reclaimDue()).toBe(false)
+    await manager.beginTransaction()
+    expect(broker.initProducerId).toHaveBeenCalledTimes(2)
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(manager.stateManager.sequencer.entry(TOPIC, 0)).toBeNull()
+    await manager.abort()
+  })
+
+  test('a reclaim re-initialization whose answer was lost after the coordinator bumped is repeated at the next begin, which takes the bumped epoch and is not fenced', async () => {
+    const { manager, broker, clock, bump } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockImplementationOnce(async (request) => {
+      await bump(request)
+      throw createErrorFromCode(REQUEST_TIMED_OUT)
+    })
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({ code: REQUEST_TIMED_OUT })
+    expect(manager.getProducerEpoch()).toBe(0)
+
+    await manager.beginTransaction()
+    await manager.addPartitionsToTransaction([{ topic: TOPIC, partitions: [{ partition: 0 }] }])
+
+    const sentEpochs = broker.initProducerId.mock.calls.map(([request]) => request.producerEpoch)
+    expect(sentEpochs).toEqual([0, 0])
+    expect(manager.getProducerEpoch()).toBe(1)
+    expect(broker.addPartitionsToTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ producerEpoch: 1 })
+    )
+    expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    await manager.abort()
+  })
+
+  test('a fatal answer to the reclaim re-initialization rejects the begin and leaves the producer fatal', async () => {
+    const { manager, broker, clock } = await fixture(FLOOR + 1)
+    clock.time = IDLE + 1
+    broker.initProducerId.mockRejectedValueOnce(createErrorFromCode(47))
+
+    await expect(manager.beginTransaction()).rejects.toMatchObject({
+      category: 'applicationRecoverable',
+    })
+
+    expect(manager.stateManager.state()).toBe('FATAL_ERROR')
+  })
+})
+
 describe('Initialization whose lifecycle closes after its retry succeeds', () => {
   const { createFakeCluster } = require('../__tests__/fixtures/fakeCluster')
 
@@ -1515,12 +1650,27 @@ describe('Transaction coordinator discovery that runs out', () => {
   const PENDING =
     'The transaction coordinator could not be found; the commit is pending, call commit() again'
   const TOPICS = [{ topic: 'topic-a', partitions: [{ partition: 0, offset: '5' }] }]
-  const notFound = () => new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator')
+  /**
+   * @template {Error} E
+   * @param {E} error
+   * @returns {E} `error` as the end of a lookup whose retries ran out
+   */
+  const unavailable = (error) => markLookupOutcome(error, LOOKUP_OUTCOMES.UNAVAILABLE)
+  /**
+   * @template {Error} E
+   * @param {E} error
+   * @returns {E} `error` as the end of a lookup that `retry.maxTotalTime` ended
+   */
+  const pastDeadline = (error) => markLookupOutcome(error, LOOKUP_OUTCOMES.DEADLINE)
+  const notFound = () =>
+    unavailable(new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator'))
   const spent = () =>
-    new KafkaJSNumberOfRetriesExceeded(new KafkaJSBrokerNotFound('Broker 1 not found'), {
-      retryCount: 3,
-      retryTime: 1,
-    })
+    unavailable(
+      new KafkaJSNumberOfRetriesExceeded(new KafkaJSBrokerNotFound('Broker 1 not found'), {
+        retryCount: 3,
+        retryTime: 1,
+      })
+    )
 
   /**
    * A transactional manager over the fake cluster at transaction version `level`, its producer id
@@ -1649,6 +1799,114 @@ describe('Transaction coordinator discovery that runs out', () => {
     expect(manager.stateManager.state()).toBe('READY')
   })
 
+  /** @returns {Error} a refused connection, as the socket reports it */
+  const connectionRefused = () =>
+    new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', { code: 'ECONNREFUSED' })
+
+  const SPENT_LOOKUPS = [
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 3,
+            retryTime: 1,
+          })
+        ),
+    ],
+    [
+      'spent its retries on reset connections',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(
+            new KafkaJSConnectionError('Connection error: read ECONNRESET', { code: 'ECONNRESET' }),
+            { retryCount: 3, retryTime: 1 }
+          )
+        ),
+    ],
+    [
+      'spent its retries on refused connections',
+      () =>
+        unavailable(
+          new KafkaJSNumberOfRetriesExceeded(connectionRefused(), { retryCount: 3, retryTime: 1 })
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on refused connections',
+      () =>
+        pastDeadline(
+          new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: connectionRefused() })
+        ),
+    ],
+  ]
+
+  test.each(SPENT_LOOKUPS)(
+    'sendOffsets arms ABORTABLE_ERROR, not a fatal error, when the AddOffsetsToTxn lookup %s (TV1)',
+    async (_how, make) => {
+      const { manager, cluster, broker } = await build()
+      const exhausted = make()
+      cluster.findGroupCoordinator.mockRejectedValueOnce(exhausted)
+
+      const error = await manager
+        .sendOffsets({ consumerGroupId: 'g', topics: TOPICS })
+        .catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+      expect(error.cause).toBe(exhausted)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.addOffsetsToTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('ABORTABLE_ERROR')
+      await manager.abort()
+      expect(manager.stateManager.state()).toBe('READY')
+      await manager.beginTransaction()
+      expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+    }
+  )
+
+  describe.each([1, 2])('transaction version %i group lookup', (level) => {
+    test.each(SPENT_LOOKUPS)(
+      'sendOffsets arms ABORTABLE_ERROR after one lookup budget when the group lookup %s',
+      async (_how, make) => {
+        const { manager, cluster, broker } = await build({ level })
+        const exhausted = make()
+        failGroupLookups(cluster, () => exhausted)
+
+        const error = await manager
+          .sendOffsets({ consumerGroupId: 'g', topics: TOPICS })
+          .catch((e) => e)
+
+        expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)
+        expect(error.cause).toBe(exhausted)
+        expect(lookupsOf(cluster, COORDINATOR_TYPES.GROUP)).toBe(1)
+        expect(broker.txnOffsetCommit).not.toHaveBeenCalled()
+        expect(manager.stateManager.state()).toBe('ABORTABLE_ERROR')
+        await manager.abort()
+        expect(manager.stateManager.state()).toBe('READY')
+        await manager.beginTransaction()
+        expect(manager.stateManager.state()).toBe('IN_TRANSACTION')
+      }
+    )
+  })
+
+  test('an InitProducerId whose lookup a rejected login decided rejects with it, not as a lookup that ran out', async () => {
+    const { manager, cluster, broker } = await build({ begun: false })
+    const login = new KafkaJSSASLAuthenticationError('SASL PLAIN authentication failed')
+    const refused = markLookupOutcome(
+      Object.assign(
+        new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', { cause: login }),
+        { lastError: new KafkaJSConnectionError('Connection lost') }
+      ),
+      LOOKUP_OUTCOMES.REFUSED
+    )
+    cluster.findGroupCoordinator.mockRejectedValueOnce(refused)
+
+    const error = await manager.initProducerId().catch((e) => e)
+
+    expect(error).toBe(refused)
+    expect(error.retriable).toBe(false)
+    expect(broker.initProducerId).not.toHaveBeenCalled()
+  })
+
   describe.each([1, 2])('transaction version %i', (level) => {
     test('commit holds the commit when the coordinator cannot be found', async () => {
       const { manager, cluster, broker } = await build({ level })
@@ -1728,6 +1986,95 @@ describe('Transaction coordinator discovery that runs out', () => {
       expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
       expect(broker.endTxn).not.toHaveBeenCalled()
       expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
+    test('a lookup that spent its retries on a refused connection holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const refused = unavailable(
+        new KafkaJSNumberOfRetriesExceeded(
+          new KafkaJSConnectionError('Connection error: connect ECONNREFUSED', {
+            code: 'ECONNREFUSED',
+          }),
+          { retryCount: 3, retryTime: 1 }
+        )
+      )
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw refused
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(refused)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
+    test('a lookup that spent its retries on COORDINATOR_NOT_AVAILABLE answers holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const exhausted = unavailable(
+        new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+          retryCount: 3,
+          retryTime: 1,
+        })
+      )
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw exhausted
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(exhausted)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
+    test('a lookup that retry.maxTotalTime ended on a retriable answer holds the commit as one that found no coordinator', async () => {
+      const { manager, cluster, broker } = await build({ level })
+      manager.stateManager.markOffsetsAdded()
+      const timedOut = pastDeadline(
+        new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: createErrorFromCode(15) })
+      )
+      cluster.findGroupCoordinator.mockImplementation(async () => {
+        throw timedOut
+      })
+
+      const error = await manager.commit().catch((e) => e)
+
+      expect(error).toMatchObject({ name: 'KafkaJSError', message: PENDING, retriable: true })
+      expect(error.cause).toBe(timedOut)
+      expect(cluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+      expect(broker.endTxn).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('COMMITTING')
+      expect(manager.stateManager.transaction.commitPending()).toBe(true)
+    })
+
+    test('an InitProducerId whose lookup retry.maxTotalTime ended on a retriable answer is retriable and arms nothing', async () => {
+      const { manager, cluster, broker } = await build({ level, begun: false })
+      const timedOut = pastDeadline(
+        new KafkaJSDeliveryTimeout('Gave up after 2 attempts', { cause: createErrorFromCode(15) })
+      )
+      cluster.findGroupCoordinator.mockRejectedValueOnce(timedOut)
+
+      const error = await manager.initProducerId().catch((e) => e)
+
+      expect(error).toBeInstanceOf(KafkaJSError)
+      expect(error).not.toBeInstanceOf(KafkaJSDeliveryTimeout)
+      expect(error.retriable).toBe(true)
+      expect(error.cause).toBe(timedOut)
+      expect(broker.initProducerId).not.toHaveBeenCalled()
+      expect(manager.stateManager.state()).toBe('UNINITIALIZED')
+
+      await manager.initProducerId()
+      expect(manager.stateManager.state()).toBe('READY')
+      expect(broker.initProducerId).toHaveBeenCalledTimes(1)
     })
 
     /**

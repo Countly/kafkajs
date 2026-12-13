@@ -606,8 +606,11 @@ describe('a Fetch that crosses a withhold', () => {
     h = await opened({ partitions: [0, 1], knownNodes: [0, 1] })
     h.setResponse(reply(42, [0, 1]))
     await h.group.fetch(NODE_ID)
-    const hint = gate()
-    h.cluster.applyLeaderHint = jest.fn(() => hint.promise)
+    // The withhold lands inside the answer's hint publication, before any row is handled.
+    h.cluster.publishLeaderHints.mockImplementationOnce(() => {
+      h.group.withholdAssignment(refusal())
+      return 1
+    })
     h.setResponse(
       reply(42, [
         {
@@ -619,11 +622,8 @@ describe('a Fetch that crosses a withhold', () => {
         1,
       ])
     )
-    const pending = h.group.fetch(NODE_ID)
-    await until(() => h.cluster.applyLeaderHint.mock.calls.length === 1)
-    h.group.withholdAssignment(refusal())
-    hint.release(true)
-    expect(await pending).toEqual([])
+    expect(await h.group.fetch(NODE_ID)).toEqual([])
+    expect(h.cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
 
     await heal(h, [0, 1])
     h.setResponse(reply(42, [0, 1]))
@@ -632,6 +632,37 @@ describe('a Fetch that crosses a withhold', () => {
       { sessionId: 42, sessionEpoch: 1, topics: [], forgotten: [] },
       { sessionId: 42, sessionEpoch: 2, topics: [], forgotten: [] },
     ])
+  })
+
+  test('a leader-hint publication that throws is logged at debug and the rest of the answer is still served', async () => {
+    h = await opened({ partitions: [0, 1], knownNodes: [0, 1] })
+    h.setResponse(reply(42, [0, 1]))
+    await h.group.fetch(NODE_ID)
+    const debug = jest.spyOn(h.group.logger, 'debug')
+    h.cluster.publishLeaderHints.mockImplementationOnce(() => {
+      throw new Error('publication failed')
+    })
+    h.setResponse(
+      reply(42, [
+        {
+          partition: 0,
+          errorCode: 6,
+          records: false,
+          currentLeader: { leaderId: 1, leaderEpoch: 9 },
+        },
+        1,
+      ])
+    )
+
+    const batches = await h.group.fetch(NODE_ID)
+
+    expect(h.cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
+    expect(debug).toHaveBeenCalledWith('Best-effort leader hint publication failed', {
+      groupId: h.group.groupId,
+      error: 'publication failed',
+    })
+    expect(batches).toHaveLength(1)
+    expect(batches[0]).toMatchObject({ partition: 1 })
   })
 
   test('a withhold from the UNKNOWN_LEADER_EPOCH warning sink leaves cluster leader epoch untouched, skips sibling rows, and recovers after a usable install', async () => {

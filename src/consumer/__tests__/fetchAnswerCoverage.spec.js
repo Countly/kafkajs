@@ -108,7 +108,9 @@ const createGroup = async ({
     committedOffsets: () => ({}),
     topicId: (topic) => topicIds[topic],
     leaderEpoch: () => -1,
-    hasNode: () => true,
+    onPartitionRouted: () => () => {},
+    hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
+    publishLeaderHints: () => 0,
   }
 
   const topicConfigurations = {}

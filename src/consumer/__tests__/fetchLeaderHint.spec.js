@@ -21,31 +21,42 @@ beforeAll(async () => {
   ;({ CORRUPTED_RECORD_BATCH, ABORTED_AND_COMMITTED_BATCHES } = await prepareRecordBatches())
 })
 
+/**
+ * @param {object} cluster the fetch harness's stand-in cluster
+ * @returns {Array<[object[], number]>} each answer's published hints and how many moved
+ */
+const publications = (cluster) =>
+  cluster.publishLeaderHints.mock.calls.map(([{ hints }], index) => [
+    hints,
+    cluster.publishLeaderHints.mock.results[index].value,
+  ])
+
 describe('Consumer > KIP-951 leader hints on fetch', () => {
   test('a CurrentLeader hint re-routes the next round without a rejoin', async () => {
     const { group, cluster, requestRejoin, setResponse } = await createFetchGroup({
       partitions: [0],
     })
+    const nodeEndpoints = [{ nodeId: 2, host: 'kafka2', port: 9095, rack: null }]
 
     setResponse(
       fetchResponse(
         [{ partition: 0, errorCode: 6, currentLeader: { leaderId: 2, leaderEpoch: 9 } }],
-        {
-          nodeEndpoints: [{ nodeId: 2, host: 'kafka2', port: 9095, rack: null }],
-        }
+        { nodeEndpoints }
       )
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.applyLeaderHint).toHaveBeenCalledWith(
+    // One publication for the answer, judged against the write the frame captured and the topic
+    // ids the request was built with.
+    expect(cluster.hintWrite).toHaveBeenCalledTimes(1)
+    expect(cluster.publishLeaderHints).toHaveBeenCalledTimes(1)
+    expect(cluster.publishLeaderHints).toHaveBeenCalledWith(
+      { hints: [{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 9 }], nodeEndpoints },
       {
-        topic: TOPIC,
-        partition: 0,
-        leaderId: 2,
-        leaderEpoch: 9,
-        nodeEndpoints: [{ nodeId: 2, host: 'kafka2', port: 9095, rack: null }],
-      },
-      { fence: group.authority }
+        write: cluster.hintWrite.mock.results[0].value,
+        topicIds: new Map([[TOPIC, TOPIC_ID]]),
+        fence: group.authority,
+      }
     )
     // A usable hint is the refresh: nothing else is needed this round.
     expect(cluster.refreshMetadata).not.toHaveBeenCalled()
@@ -65,11 +76,9 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.hasNode).toHaveBeenCalledWith(2)
-    expect(cluster.applyLeaderHint).toHaveBeenCalledWith(
-      expect.objectContaining({ leaderId: 2, leaderEpoch: 9, nodeEndpoints: undefined }),
-      { fence: group.authority }
-    )
+    expect(publications(cluster)).toEqual([
+      [[{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 9 }], 1],
+    ])
     expect(cluster.refreshMetadata).not.toHaveBeenCalled()
   })
 
@@ -86,34 +95,10 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.applyLeaderHint).not.toHaveBeenCalled()
+    expect(publications(cluster)).toEqual([
+      [[{ topic: TOPIC, partition: 0, leaderId: 7, leaderEpoch: 9 }], 0],
+    ])
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
-  })
-
-  test('the node-id membership test survives the string/number boundary', async () => {
-    // BrokerPool keys its broker map with Object.keys, i.e. strings, while a decoded LeaderId is a
-    // number. Both cases run side by side so a coercion bug cannot make them both pass.
-    const { group, cluster, setResponse } = await createFetchGroup({
-      partitions: [0],
-      knownNodes: [0, 2],
-    })
-
-    setResponse(
-      fetchResponse([
-        { partition: 0, errorCode: 6, currentLeader: { leaderId: 2, leaderEpoch: 9 } },
-      ])
-    )
-    await group.fetch(NODE_ID)
-    expect(cluster.applyLeaderHint).toHaveBeenCalled()
-
-    cluster.applyLeaderHint.mockClear()
-    setResponse(
-      fetchResponse([
-        { partition: 0, errorCode: 6, currentLeader: { leaderId: 99, leaderEpoch: 10 } },
-      ])
-    )
-    await group.fetch(NODE_ID)
-    expect(cluster.applyLeaderHint).not.toHaveBeenCalled()
   })
 
   test('a leaderId of -1 is no hint at all', async () => {
@@ -126,15 +111,14 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.applyLeaderHint).not.toHaveBeenCalled()
+    expect(cluster.publishLeaderHints).not.toHaveBeenCalled()
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
   })
 
   test('endpoints that do not name the hinted leader fall back to the membership test', async () => {
     // A response can move several partitions and omit the listener for one of their leaders. The
-    // endpoints are still the freshest addresses for the nodes they do name, so they are
-    // forwarded - but they vouch for node 5, not for the leader, which is why the hint is only
-    // applied here because the client already knows node 2.
+    // endpoints are still published with the answer, but they vouch for node 5, not for the
+    // leader: the hint moves the partition only because the client already knows node 2.
     const { group, cluster, setResponse } = await createFetchGroup({
       partitions: [0],
       knownNodes: [0, 2],
@@ -149,11 +133,13 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.hasNode).toHaveBeenCalledWith(2)
-    expect(cluster.applyLeaderHint).toHaveBeenCalledWith(
-      expect.objectContaining({ leaderId: 2, nodeEndpoints: otherNodeEndpoints }),
-      { fence: group.authority }
+    expect(cluster.publishLeaderHints).toHaveBeenCalledWith(
+      expect.objectContaining({ nodeEndpoints: otherNodeEndpoints }),
+      expect.objectContaining({ fence: group.authority })
     )
+    expect(publications(cluster)).toEqual([
+      [[{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 9 }], 1],
+    ])
     expect(cluster.refreshMetadata).not.toHaveBeenCalled()
   })
 
@@ -171,8 +157,38 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     await group.fetch(NODE_ID)
 
-    expect(cluster.applyLeaderHint).not.toHaveBeenCalled()
+    expect(publications(cluster)).toEqual([
+      [[{ topic: TOPIC, partition: 0, leaderId: 7, leaderEpoch: 9 }], 0],
+    ])
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+  })
+
+  test('one answer moving two partitions publishes them together, and one refused hint asks for one refresh', async () => {
+    const { group, cluster, setResponse } = await createFetchGroup({
+      partitions: [0, 1, 2],
+      knownNodes: [0, 2],
+    })
+
+    setResponse(
+      fetchResponse([
+        { partition: 0, errorCode: 6, currentLeader: { leaderId: 2, leaderEpoch: 9 } },
+        { partition: 1, errorCode: 74, currentLeader: { leaderId: 7, leaderEpoch: 9 } },
+        { partition: 2, errorCode: 0, records: true },
+      ])
+    )
+    const batches = await group.fetch(NODE_ID)
+
+    expect(publications(cluster)).toEqual([
+      [
+        [
+          { topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 9 },
+          { topic: TOPIC, partition: 1, leaderId: 7, leaderEpoch: 9 },
+        ],
+        1,
+      ],
+    ])
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
+    expect(batches.map(({ partition }) => partition)).toEqual([2])
   })
 
   test('a hint the cache rejects refreshes, and the round still delivers the other partitions', async () => {
@@ -180,7 +196,7 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     // the cluster, the cluster declines it, and the round falls back to one refresh.
     const { group, cluster, setResponse } = await createFetchGroup({
       partitions: [0, 1],
-      applyLeaderHintResolves: false,
+      acceptLeaderHints: false,
     })
 
     setResponse(
@@ -194,7 +210,9 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     )
     const batches = await group.fetch(NODE_ID)
 
-    expect(cluster.applyLeaderHint).toHaveBeenCalledTimes(1)
+    expect(publications(cluster)).toEqual([
+      [[{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 4 }], 0],
+    ])
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
     expect(batches.map(({ partition }) => partition)).toEqual([1])
   })
@@ -217,11 +235,14 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     await group.fetch(NODE_ID)
 
     expect(lastFetchApiVersion()).toEqual(12)
-    expect(cluster.hasNode).toHaveBeenCalledWith(2)
-    expect(cluster.applyLeaderHint).toHaveBeenCalledWith(
-      expect.objectContaining({ leaderId: 2, leaderEpoch: 9, nodeEndpoints: undefined }),
-      { fence: group.authority }
+    expect(cluster.publishLeaderHints).toHaveBeenCalledWith(
+      {
+        hints: [{ topic: TOPIC, partition: 0, leaderId: 2, leaderEpoch: 9 }],
+        nodeEndpoints: undefined,
+      },
+      expect.objectContaining({ fence: group.authority })
     )
+    expect(publications(cluster)).toEqual([[expect.any(Array), 1]])
     expect(cluster.refreshMetadata).not.toHaveBeenCalled()
   })
 
@@ -241,14 +262,14 @@ describe('Consumer > KIP-951 leader hints on fetch', () => {
     await group.fetch(NODE_ID)
 
     expect(lastFetchApiVersion()).toEqual(12)
-    expect(cluster.applyLeaderHint).not.toHaveBeenCalled()
+    expect(publications(cluster)).toEqual([[expect.any(Array), 0]])
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
   })
 
   test('the next round routes to the hinted node', async () => {
     const { group, findBrokerCalls, setResponse } = await createFetchGroup({
       partitions: [0],
-      applyLeaderHintMovesLeaderTo: 2,
+      leaderHintMovesTo: 2,
     })
 
     setResponse(
@@ -446,7 +467,7 @@ describe('Consumer > a moved leader reaches its new node within the idle and bus
       partitions: busy ? [0, 1] : [0],
       partitionLeaders: busy ? { 0: 0, 1: 1 } : { 0: 0 },
       knownNodes: [0, 1],
-      applyLeaderHintMovesLeaderTo: 1,
+      leaderHintMovesTo: 1,
     })
     jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
     h.group.maxWaitTime = MAX_WAIT
@@ -512,7 +533,7 @@ describe('Consumer > a moved leader reaches its new node within the idle and bus
             partitions.includes(0) &&
             !(partitions.length === 1 && partitions[0] === 1)
         ),
-        hints: h.cluster.applyLeaderHint.mock.calls.length,
+        hints: h.cluster.publishLeaderHints.mock.results.filter(({ value }) => value > 0).length,
         refreshes: h.cluster.refreshMetadata.mock.calls.length,
         rejoins: h.requestRejoin.mock.calls.length,
         fetchers: manager.getFetchers().length,

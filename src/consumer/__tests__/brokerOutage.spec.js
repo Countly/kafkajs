@@ -1,7 +1,15 @@
-const { Kafka, PartitionAssigners } = require('../../../index')
-const { KafkaJSConnectionError } = require('../../errors')
+const { Kafka, PartitionAssigners, logLevel } = require('../../../index')
+const {
+  KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  LOOKUP_OUTCOMES,
+  endedLookupOf,
+  lookupOutcomeOf,
+} = require('../../errors')
 const createConsumer = require('../index')
 const Runner = require('../runner')
+const CoordinatorLookup = require('../coordinatorLookup')
+const CoordinatorRegistry = require('../../cluster/coordinatorRegistry')
 const ClassicMembership = require('../groupProtocol/classic')
 const HeartbeatBackoff = require('../groupProtocol/heartbeatBackoff')
 const { createCluster, newLogger } = require('testHelpers')
@@ -23,7 +31,9 @@ const NODES = [
   { id: COORDINATOR, host: 'node1', port: 9092 },
 ]
 const NOT_COORDINATOR = 16
+const COORDINATOR_NOT_AVAILABLE = 15
 const COORDINATOR_LOAD_IN_PROGRESS = 14
+const GROUP_AUTHORIZATION_FAILED = 30
 const OUTAGE_MS = 600
 const SESSION_TIMEOUT = 4000
 // One retry and 10 to 20 ms between attempts: without riding the outage out, the consumer would
@@ -312,6 +322,266 @@ describe('Consumer > broker outages', () => {
       expect(events.joins).toHaveLength(1)
     }
   )
+
+  describe('a short restart of the only broker, its heartbeat answered NOT_COORDINATOR', () => {
+    const ONLY = [NODES[LEADER]]
+
+    it('rides out a coordinator lookup whose connection is lost and then refused: no crash, no rejoin, the same member carries on and no record is delivered twice', async () => {
+      const { cluster, breaker, events } = scenario({}, {}, { nodes: ONLY })
+      endlessRecords(cluster)
+      await start(events)
+      await until(() => events.records.length > 0, 'the first record')
+
+      const outageAt = cluster.requests().length
+      const lookup = cluster.schedule.hold({ api: 'FindCoordinator' })
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await lookup.arrived()
+      breaker.take(LEADER, 'refused')
+      lookup.release()
+      await sleep(OUTAGE_MS)
+      const deliveredAtRestore = events.records.length
+      const restoredAt = cluster.requests().length
+      breaker.restore(LEADER)
+      await until(
+        () =>
+          events.crashes.length > 0 ||
+          (wire(cluster, 'Heartbeat', restoredAt).some(({ answeredOrder }) => answeredOrder) &&
+            events.records.length > deliveredAtRestore),
+        'a heartbeat answered and a record delivered after the restart, or a crash'
+      )
+
+      expect(events.crashes).toEqual([])
+      expect(wire(cluster, 'FindCoordinator', outageAt).length).toBeGreaterThan(1)
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+      expect(events.rebalancing).toEqual([])
+      expect(new Set(wire(cluster, 'Heartbeat').map(({ fields }) => fields.memberId))).toEqual(
+        new Set(['member-1'])
+      )
+      expect(new Set(events.records).size).toBe(events.records.length)
+      expect(events.records).toEqual(events.records.map((_, offset) => String(offset)))
+    })
+
+    it.each(
+      [
+        ['spent its retries', { retries: 1 }, 'unavailable'],
+        ['reached retry.maxTotalTime', { retries: 100, maxTotalTime: 60 }, 'deadline'],
+      ].flatMap(([how, lookupRetry, outcome]) =>
+        [14, 15, 16].map((code) => [how, code, lookupRetry, outcome])
+      )
+    )(
+      'a classic join whose coordinator lookup %s on code %i is decided by that lookup, never as a fresh group answer, and writes no JoinGroup',
+      async (_how, code, lookupRetry, outcome) => {
+        const { cluster, events } = scenario(
+          {
+            sessionTimeout: 1000,
+            retry: { ...RETRY, retries: 5, restartOnFailure: async () => false },
+          },
+          { retry: { ...RETRY, ...lookupRetry } },
+          { nodes: ONLY }
+        )
+        cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+          coordinators: coordinatorKeys.map((key) => ({
+            key,
+            nodeId: -1,
+            host: '',
+            port: -1,
+            errorCode: code,
+            errorMessage: null,
+          })),
+        }))
+        const startedAt = performance.now()
+        await start(events)
+        await until(() => events.crashes.length > 0, 'a crash', 1000)
+        const crashedIn = events.crashedAt[0] - startedAt
+        const { error } = events.crashes[0]
+
+        expect(wire(cluster, 'JoinGroup')).toHaveLength(0)
+        expect(lookupOutcomeOf(error)).toBe(outcome)
+        expect(endedLookupOf(error).cause).toMatchObject({ code })
+        if (outcome === 'deadline') {
+          // Decided at once: the join's outage keeps retry.maxTotalTime, and the consumer's own
+          // join retries do not start another discovery.
+          expect(crashedIn).toBeLessThan(1000)
+          expect(wire(cluster, 'FindCoordinator').length).toBeLessThanOrEqual(8)
+        }
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it('a classic join whose lookup spent its retries on one COORDINATOR_NOT_AVAILABLE answer rides that outage, looks the coordinator up again and joins', async () => {
+      const { cluster, events } = scenario({}, { retry: { ...RETRY, retries: 0 } }, { nodes: ONLY })
+      const [node] = ONLY
+      let unavailableAnswers = 1
+      cluster.answer('FindCoordinator', ({ coordinatorKeys }) => {
+        const unavailable = unavailableAnswers > 0
+        unavailableAnswers -= 1
+        return {
+          coordinators: coordinatorKeys.map((key) => ({
+            key,
+            nodeId: unavailable ? -1 : node.id,
+            host: unavailable ? '' : node.host,
+            port: unavailable ? -1 : node.port,
+            errorCode: unavailable ? COORDINATOR_NOT_AVAILABLE : 0,
+            errorMessage: null,
+          })),
+        }
+      })
+      const resolve = CoordinatorRegistry.prototype.resolve
+      const outcomes = []
+      jest.spyOn(CoordinatorRegistry.prototype, 'resolve').mockImplementation(function (...args) {
+        return resolve.apply(this, args).catch((error) => {
+          outcomes.push(lookupOutcomeOf(error))
+          throw error
+        })
+      })
+
+      await start(events)
+      await until(
+        () => events.records.length > 0 || events.crashes.length > 0,
+        'the first record, or a crash'
+      )
+
+      expect({ crashes: events.crashes, outcomes: new Set(outcomes) }).toEqual({
+        crashes: [],
+        outcomes: new Set([LOOKUP_OUTCOMES.UNAVAILABLE]),
+      })
+      expect(wire(cluster, 'FindCoordinator').length).toBeGreaterThanOrEqual(2)
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+    })
+
+    it('rides out the same lost lookup when retry.maxTotalTime ends it first, as the fetch loop ignores that deadline', async () => {
+      const { cluster, breaker, events } = scenario(
+        {},
+        { retry: { ...RETRY, retries: 100, maxTotalTime: 60 } },
+        { nodes: ONLY }
+      )
+      endlessRecords(cluster)
+      await start(events)
+      await until(() => events.records.length > 0, 'the first record')
+
+      // Every coordinator lookup the member ends, whichever of its requests asked; the outage stays
+      // well inside sessionTimeout, past which a lost connection crashes by design.
+      const resolve = CoordinatorRegistry.prototype.resolve
+      const endedLookups = []
+      jest.spyOn(CoordinatorRegistry.prototype, 'resolve').mockImplementation(function (...args) {
+        return resolve.apply(this, args).catch((error) => {
+          endedLookups.push({
+            outcome: lookupOutcomeOf(error),
+            timedOut: error instanceof KafkaJSDeliveryTimeout,
+            lost: lostConnection(error),
+          })
+          throw error
+        })
+      })
+      const lookup = cluster.schedule.hold({ api: 'FindCoordinator' })
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await lookup.arrived()
+      const outageAt = performance.now()
+      breaker.take(LEADER, 'refused')
+      lookup.release()
+      await waitForCondition(
+        () =>
+          endedLookups.some(({ outcome }) => outcome === LOOKUP_OUTCOMES.DEADLINE) ||
+          events.crashes.length > 0,
+        { attempts: 300, delay: 5 }
+      )
+      await sleep(Math.max(0, OUTAGE_MS - (performance.now() - outageAt)))
+      expect({ crashes: events.crashes, endedLookups }).toEqual({
+        crashes: [],
+        endedLookups: expect.arrayContaining([
+          { outcome: LOOKUP_OUTCOMES.DEADLINE, timedOut: true, lost: true },
+        ]),
+      })
+      const restoredAt = cluster.requests().length
+      breaker.restore(LEADER)
+      await until(
+        () =>
+          events.crashes.length > 0 ||
+          wire(cluster, 'Heartbeat', restoredAt).some(({ answeredOrder }) => answeredOrder),
+        'a heartbeat answered after the restart, or a crash'
+      )
+
+      expect(events.crashes).toEqual([])
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+      expect(new Set(wire(cluster, 'Heartbeat').map(({ fields }) => fields.memberId))).toEqual(
+        new Set(['member-1'])
+      )
+    })
+
+    it('rides out a coordinator lookup answered COORDINATOR_NOT_AVAILABLE past its retries: no crash, no rejoin, the same member carries on', async () => {
+      const { cluster, events } = scenario({}, {}, { nodes: ONLY })
+      const [node] = ONLY
+      let unavailable = false
+      cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: unavailable ? -1 : node.id,
+          host: unavailable ? '' : node.host,
+          port: unavailable ? -1 : node.port,
+          errorCode: unavailable ? COORDINATOR_NOT_AVAILABLE : 0,
+          errorMessage: null,
+        })),
+      }))
+      endlessRecords(cluster)
+      await start(events)
+      await until(() => events.records.length > 0, 'the first record')
+
+      const outageAt = cluster.requests().length
+      unavailable = true
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await until(
+        () => events.crashes.length > 0 || wire(cluster, 'FindCoordinator', outageAt).length > 2,
+        'lookups past one retry budget, or a crash'
+      )
+      await sleep(OUTAGE_MS)
+      const deliveredAtRestore = events.records.length
+      const restoredAt = cluster.requests().length
+      unavailable = false
+      await until(
+        () =>
+          events.crashes.length > 0 ||
+          (wire(cluster, 'Heartbeat', restoredAt).some(({ answeredOrder }) => answeredOrder) &&
+            events.records.length > deliveredAtRestore),
+        'a heartbeat answered and a record delivered once the coordinator is available, or a crash'
+      )
+
+      expect(events.crashes).toEqual([])
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+      expect(events.rebalancing).toEqual([])
+      expect(new Set(wire(cluster, 'Heartbeat').map(({ fields }) => fields.memberId))).toEqual(
+        new Set(['member-1'])
+      )
+      expect(new Set(events.records).size).toBe(events.records.length)
+    })
+
+    it('still crashes when the lookup is refused with GROUP_AUTHORIZATION_FAILED, with the refusal as the cause', async () => {
+      const { cluster, events } = scenario({}, {}, { nodes: ONLY })
+      await start(events)
+      await until(() => events.records.length === 1, 'the first record')
+
+      cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: -1,
+          host: '',
+          port: -1,
+          errorCode: GROUP_AUTHORIZATION_FAILED,
+          errorMessage: null,
+        })),
+      }))
+      cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: NOT_COORDINATOR })
+      await until(() => events.crashes.length > 0, 'a crash', 2000)
+
+      const [{ error }] = events.crashes
+      const chain = []
+      for (let link = error; link && !chain.includes(link); link = link.cause) chain.push(link)
+      expect(chain.some(({ message }) => message === 'Failed to find group coordinator')).toBe(true)
+      expect(chain.some(({ type }) => type === 'GROUP_AUTHORIZATION_FAILED')).toBe(true)
+      expect(error.retriable).toBe(false)
+      expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
+    })
+  })
 
   it('a coordinator that moves while the old one stays up is looked up again, without a rejoin', async () => {
     const { cluster, events } = scenario()
@@ -1332,6 +1602,319 @@ describe('Consumer > broker outages', () => {
     await consumer.disconnect()
     consumer = undefined
     cluster.assertClean()
+  })
+
+  it('a consumer-protocol member whose coordinator moved and whose new lookup retry.maxTotalTime ended on COORDINATOR_NOT_AVAILABLE backs off, keeps its member id and epoch, and heartbeats once the coordinator is back', async () => {
+    const cluster = consumerProtocolScript(
+      createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
+      { coordinator: COORDINATOR, batches: 1 }
+    )
+    let unavailable = false
+    cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: unavailable ? -1 : COORDINATOR,
+        host: unavailable ? '' : NODES[COORDINATOR].host,
+        port: unavailable ? -1 : NODES[COORDINATOR].port,
+        errorCode: unavailable ? COORDINATOR_NOT_AVAILABLE : 0,
+        errorMessage: null,
+      })),
+    }))
+    const kafka = new Kafka(
+      cluster.kafkaOptions({ retry: { ...RETRY, retries: 100, maxTotalTime: 60 } })
+    )
+    consumer = kafka.consumer({
+      groupId: 'outage-group',
+      groupProtocol: 'consumer',
+      maxWaitTimeInMs: 20,
+      retry: RETRY,
+    })
+    const events = { crashes: [], records: [], joins: [], rebalancing: [] }
+    consumer.on(consumer.events.GROUP_JOIN, ({ payload }) => events.joins.push(payload))
+    consumer.on(consumer.events.CRASH, ({ payload }) => events.crashes.push(payload))
+    await start(events)
+    await until(() => events.records.length === 1, 'the first record')
+    const joins = events.joins.length
+
+    const resolve = CoordinatorLookup.prototype.resolve
+    const rejections = []
+    jest.spyOn(CoordinatorLookup.prototype, 'resolve').mockImplementation(function (...args) {
+      return resolve.apply(this, args).catch((error) => {
+        rejections.push({ error, at: performance.now() })
+        throw error
+      })
+    })
+    const backoff = jest.spyOn(HeartbeatBackoff.prototype, 'onFailedAttempt')
+    unavailable = true
+    cluster.schedule.once({ api: 'ConsumerGroupHeartbeat' }, { errorCode: NOT_COORDINATOR })
+    await until(
+      () =>
+        rejections.some(({ error }) => lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE) ||
+        events.crashes.length > 0,
+      'a heartbeat lookup that retry.maxTotalTime ended, or a crash',
+      4000
+    )
+    const ended = rejections.find(
+      ({ error }) => lookupOutcomeOf(error) === LOOKUP_OUTCOMES.DEADLINE
+    )
+    const backedOff = backoff.mock.calls.length
+    const restoredAt = cluster.requests().length
+    unavailable = false
+    await until(
+      () =>
+        events.crashes.length > 0 ||
+        wire(cluster, 'ConsumerGroupHeartbeat', restoredAt).some(
+          ({ node, answeredOrder }) => node === COORDINATOR && answeredOrder !== undefined
+        ),
+      'a heartbeat answered after the coordinator is back, or a crash'
+    )
+
+    expect(events.crashes).toEqual([])
+    expect(ended.error).toBeInstanceOf(KafkaJSDeliveryTimeout)
+    expect(ended.error.cause).toMatchObject({ code: COORDINATOR_NOT_AVAILABLE })
+    expect(backedOff).toBeGreaterThan(0)
+    expect(events.joins).toHaveLength(joins)
+    const members = wire(cluster, 'ConsumerGroupHeartbeat')
+      .slice(1)
+      .map(({ fields }) => [fields.memberId, fields.memberEpoch])
+    expect(new Set(members.map(([memberId]) => memberId)).size).toBe(1)
+    expect(new Set(members.map(([, epoch]) => epoch))).toEqual(new Set([1]))
+    await consumer.disconnect()
+    consumer = undefined
+  })
+
+  describe('a heartbeat coordinator lookup a broker refuses while the handler is busy', () => {
+    /** Makes every coordinator lookup end refused with GROUP_AUTHORIZATION_FAILED, or answer again. */
+    const refuseLookups = (cluster, refused = true) =>
+      cluster.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+        coordinators: coordinatorKeys.map((key) => ({
+          key,
+          nodeId: refused ? -1 : COORDINATOR,
+          host: refused ? '' : NODES[COORDINATOR].host,
+          port: refused ? -1 : NODES[COORDINATOR].port,
+          errorCode: refused ? GROUP_AUTHORIZATION_FAILED : 0,
+          errorMessage: null,
+        })),
+      }))
+
+    /**
+     * @param {'classic'|'consumer'} kind
+     * @param {object} [retry] the consumer's retry options
+     * @returns {{ cluster: object, events: object }}
+     */
+    const member = (kind, retry = RETRY) => {
+      if (kind === 'classic') return scenario({ retry })
+      const cluster = consumerProtocolScript(
+        createScriptedCluster({ nodes: NODES, profile: 'consumer' }),
+        { coordinator: COORDINATOR, batches: 1 }
+      )
+      consumer = new Kafka(cluster.kafkaOptions({ retry: RETRY })).consumer({
+        groupId: 'outage-group',
+        groupProtocol: 'consumer',
+        maxWaitTimeInMs: 20,
+        retry,
+      })
+      const events = { crashes: [], records: [], joins: [], rebalancing: [] }
+      consumer.on(consumer.events.GROUP_JOIN, ({ payload }) => events.joins.push(payload))
+      consumer.on(consumer.events.CRASH, ({ payload }) => events.crashes.push(payload))
+      return { cluster, events }
+    }
+
+    /**
+     * Moves the coordinator and refuses every lookup after it, so the next heartbeat meets the
+     * refusal, and waits until a lookup was refused.
+     * @returns {Promise<number>} the index of the first request after the move
+     */
+    const refuseHeartbeats = async (kind, cluster) => {
+      const refusedAt = cluster.requests().length
+      refuseLookups(cluster)
+      cluster.schedule.once(
+        { api: kind === 'classic' ? 'Heartbeat' : 'ConsumerGroupHeartbeat' },
+        { errorCode: NOT_COORDINATOR }
+      )
+      await until(
+        () =>
+          wire(cluster, 'FindCoordinator', refusedAt).some(
+            ({ answeredOrder }) => answeredOrder !== undefined
+          ),
+        'a refused coordinator lookup'
+      )
+      return refusedAt
+    }
+
+    /**
+     * Holds every handler until released, and refuses the heartbeat lookups once `workers`
+     * records are in their handlers, so only the heartbeat timer meets the refusal.
+     * @returns {Promise<{ release: () => void, refusedAt: number }>}
+     */
+    const refuseWhileHeld = async (kind, cluster, events, run = {}, workers = 1) => {
+      let release
+      const held = new Promise((resolve) => (release = resolve))
+      await start(events, {
+        eachMessage: async ({ partition, message }) => {
+          events.records.push(workers === 1 ? message.offset : `${partition}:${message.offset}`)
+          await held
+        },
+        ...run,
+      })
+      await until(() => events.records.length === workers, 'a record in every worker')
+      return { release, refusedAt: await refuseHeartbeats(kind, cluster) }
+    }
+
+    /** @returns {Error} the run's one crash, after checking it ended the run without a restart */
+    const onlyCrash = (events) => {
+      expect(events.crashes).toHaveLength(1)
+      const [{ error, restart }] = events.crashes
+      expect(restart).toBe(false)
+      expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+      expect(endedLookupOf(error).cause).toMatchObject({ type: 'GROUP_AUTHORIZATION_FAILED' })
+      return error
+    }
+
+    it.each(['classic', 'consumer'])(
+      'a %s member keeps its membership while the handler runs, then crashes once with the refusal as the cause, delivering nothing more and not restarting',
+      async (kind) => {
+        const { cluster, events } = member(kind)
+        const { release, refusedAt } = await refuseWhileHeld(kind, cluster, events)
+        await sleep(300)
+
+        expect(events.crashes).toEqual([])
+        release()
+        await until(() => events.crashes.length > 0, 'a crash', 2000)
+        await sleep(100)
+
+        expect(events.crashes).toHaveLength(1)
+        const [{ error, restart }] = events.crashes
+        expect(restart).toBe(false)
+        expect(lookupOutcomeOf(error)).toBe(LOOKUP_OUTCOMES.REFUSED)
+        expect(endedLookupOf(error).cause).toMatchObject({ type: 'GROUP_AUTHORIZATION_FAILED' })
+        expect(events.records).toHaveLength(1)
+        expect(events.joins).toHaveLength(1)
+        // No rejoin was made up for the refusal: no JoinGroup, no joining (epoch 0) heartbeat.
+        expect(
+          kind === 'classic'
+            ? wire(cluster, 'JoinGroup', refusedAt)
+            : wire(cluster, 'ConsumerGroupHeartbeat', refusedAt).filter(
+                ({ fields }) => fields.memberEpoch === 0
+              )
+        ).toEqual([])
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it.each(['classic', 'consumer'])(
+      'a %s member whose restartOnFailure returns true after the ACL is fixed is asked once and runs again',
+      async (kind) => {
+        const restartOnFailure = jest.fn(async () => {
+          refuseLookups(cluster, false)
+          return true
+        })
+        const { cluster, events } = member(kind, { ...RETRY, restartOnFailure })
+        const { release } = await refuseWhileHeld(kind, cluster, events)
+        release()
+        await until(() => events.joins.length > 1, 'a join of the restarted run', 4000)
+
+        expect(restartOnFailure).toHaveBeenCalledTimes(1)
+        expect(events.crashes).toHaveLength(1)
+        expect(events.crashes[0].restart).toBe(true)
+        expect(lookupOutcomeOf(restartOnFailure.mock.calls[0][0])).toBe(LOOKUP_OUTCOMES.REFUSED)
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it.each([
+      [1, true],
+      [1, false],
+      [2, true],
+      [2, false],
+    ])(
+      'a classic member with %i worker(s) and auto-commit %s lets the handlers already running finish, then delivers nothing more and crashes once with the refusal',
+      async (workers, autoCommit) => {
+        const { cluster, events } = scenario({}, {}, { partitions: 2, batches: 3 })
+        const { release, refusedAt } = await refuseWhileHeld(
+          'classic',
+          cluster,
+          events,
+          { autoCommit, partitionsConsumedConcurrently: workers },
+          workers
+        )
+        await sleep(300)
+        const delivered = [...events.records]
+
+        expect(events.crashes).toEqual([])
+        release()
+        await until(() => events.crashes.length > 0, 'a crash', 2000)
+        await sleep(100)
+
+        onlyCrash(events)
+        expect(events.records).toEqual(delivered)
+        expect(events.records).toHaveLength(workers)
+        expect(wire(cluster, 'JoinGroup', refusedAt)).toEqual([])
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
+
+    it('a classic member whose fetcher is backing off from a lost leader crashes once with the refusal while the leader is still down', async () => {
+      const warnings = []
+      const { cluster, breaker, events } = scenario(
+        {},
+        {
+          logLevel: logLevel.WARN,
+          logCreator:
+            () =>
+            ({ log }) =>
+              warnings.push(log.message),
+        }
+      )
+      await start(events)
+      await until(() => events.records.length === 1, 'the first record')
+      breaker.take(LEADER, 'refused')
+      await until(
+        () => warnings.includes('Lost a connection while fetching, trying again'),
+        'a local Fetch retry'
+      )
+      const refusingAt = performance.now()
+      await refuseHeartbeats('classic', cluster)
+      await until(() => events.crashes.length > 0, 'a crash', 2000)
+
+      onlyCrash(events)
+      // Without the admission on the fetcher's retry the round never ends, and only the end of
+      // the leader outage window, a session timeout later, would crash it, with the Fetch error.
+      expect(events.crashedAt[0] - refusingAt).toBeLessThan(SESSION_TIMEOUT)
+      expect(events.records).toHaveLength(1)
+      expect(events.joins).toHaveLength(1)
+      await consumer.disconnect()
+      consumer = undefined
+      breaker.restore(LEADER)
+    })
+
+    it.each(['classic', 'consumer'])(
+      'a %s member stopped while its restartOnFailure is still deciding is not restarted, even when the callback returns true',
+      async (kind) => {
+        let decide
+        const restartOnFailure = jest.fn(() => new Promise((resolve) => (decide = resolve)))
+        const { cluster, events } = member(kind, { ...RETRY, restartOnFailure })
+        const { release } = await refuseWhileHeld(kind, cluster, events)
+        release()
+        await until(() => restartOnFailure.mock.calls.length === 1, 'the restart decision')
+
+        refuseLookups(cluster, false)
+        const stopping = consumer.stop()
+        decide(true)
+        await stopping
+        await sleep(300)
+
+        expect(restartOnFailure).toHaveBeenCalledTimes(1)
+        expect(events.crashes).toHaveLength(1)
+        expect(events.crashes[0].restart).toBe(false)
+        expect(events.joins).toHaveLength(1)
+        await consumer.disconnect()
+        consumer = undefined
+      }
+    )
   })
 
   describe('a consumer-protocol member and its fencing', () => {

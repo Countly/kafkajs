@@ -1,22 +1,27 @@
 'use strict'
 
 /**
- * The code-accounting sanity of the data quantity, run in its own `node --expose-gc` process by
- * `resources.spec.js` on every Node line. It takes settled readings through the same protocol the
- * memory arms use and prints, per step, how the retained bytes, the engine's bytecode and
- * compiled-code bytes, and the data bytes (retained minus code) moved:
+ * The code-accounting sanity of the data quantity, run in its own `node` process with the memory
+ * flags by `resources.spec.js` on every Node line. It takes settled readings through the same
+ * protocol the memory arms use and prints, per step, how the retained bytes, the engine-space
+ * bytes, bytecode plus external script source, and the data bytes (object spaces plus external)
+ * moved:
  *
- * - compiling and running distinct functions moves the code counters, and they never account for
- *   more bytes than the heap grew by, so the subtraction cannot hide a leak;
+ * - compiling and running distinct functions moves bytecode, which the source guard watches;
  * - a retained array a little over 1 MiB, on the heap and as a typed array, moves the data bytes
- *   by at least 1 MiB while the code counters stay near still, so a real leak is not subtracted.
+ *   by at least 1 MiB while the engine spaces stay near still, so a real leak is never engine.
  *
+ * Every reading's spaces must add up to `heapUsed`, or `dataBytes` throws and the child fails; a
+ * process without exactly `MEMORY_FLAGS` takes no reading.
  * It never calls `process.exit`.
  */
 const path = require('node:path')
 
 const ROOT = path.join(__dirname, '..', '..', '..', '..')
-const { ProcessMemory, dataBytes } = require(path.join(ROOT, 'testHelpers', 'processMemory.js'))
+const { MEMORY_FLAGS, ProcessMemory, dataBytes, sourceBytes } = require(
+  path.join(ROOT, 'testHelpers', 'processMemory.js')
+)
+const { splitCheckpoint } = require(path.join(ROOT, 'testHelpers', 'heapSpaces.js'))
 
 const FUNCTIONS = 600
 const STATEMENTS = 40
@@ -24,22 +29,21 @@ const MIB = 1048576
 const HEAP_ELEMENTS = MIB / 8 + 8192
 const TYPED_BYTES = MIB + 65536
 
-/**
- * @param {object} reading a settled reading @returns {number} bytecode plus compiled-code bytes at
- *   its final checkpoint
- */
-const codeBytes = (reading) => {
-  const { bytecode, code } = reading.gc.checkpoints.at(-1).engine
-  return bytecode + code
-}
+/** @param {object} reading a settled reading @returns {object} its final checkpoint */
+const last = (reading) => reading.gc.checkpoints.at(-1)
+
+/** @param {object} reading a settled reading @returns {number} its engine-space bytes */
+const engineBytes = (reading) => splitCheckpoint(last(reading)).engine
 
 /**
  * @param {object} before the settled reading before a step @param {object} after the one after it
- * @returns {{retained: number, code: number, data: number}} how far each quantity moved
+ * @returns {{retained: number, engine: number, source: number, data: number}} how far each
+ *   quantity moved
  */
 const moved = (before, after) => ({
   retained: after.retained - before.retained,
-  code: codeBytes(after) - codeBytes(before),
+  engine: engineBytes(after) - engineBytes(before),
+  source: sourceBytes(last(after)) - sourceBytes(last(before)),
   data: dataBytes(after) - dataBytes(before),
 })
 
@@ -61,7 +65,7 @@ const compiled = (index) => {
 
 /** @returns {Promise<{compile: object, heapArray: object, typedArray: object}>} the three steps */
 const run = async () => {
-  const memory = new ProcessMemory()
+  const memory = new ProcessMemory({ flags: MEMORY_FLAGS })
   const keep = []
   const base = await memory.settled()
   for (let index = 0; index < FUNCTIONS; index++) keep.push(compiled(index))

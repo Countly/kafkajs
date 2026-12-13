@@ -40,6 +40,7 @@ const {
   ProducerProbe,
   coordinatorOf,
   describeError,
+  firstProduceMs,
   readData,
 } = require('./fixtures/liveProbe')
 const {
@@ -565,7 +566,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
       expect(commit.error.message).toBe(
         'The transaction coordinator could not be found; the commit is pending, call commit() again'
       )
-      expect(commit.error.cause?.name).toBe('KafkaJSGroupCoordinatorNotFound')
+      expect(commit.error.cause?.name).toBe('KafkaJSNumberOfRetriesExceeded')
+      expect(commit.error.cause?.code).toBe(GROUP_COORDINATOR_NOT_AVAILABLE)
       expect(endsWhileDown).toBe(0)
       expect(brokerBack).toBe(true)
       expect(retried.error).toBeNull()
@@ -808,7 +810,7 @@ describeRestart('Producer > transaction recovery (live)', () => {
         ]
         cleanup.add('state spies', () => spies.forEach((spy) => spy.mockRestore()))
 
-        await createTopic({ topic, partitions: 1, replicas: 3 })
+        const warmUp = await createTopic({ topic, partitions: 1, replicas: 3, warmUp: true })
         await createTopic({ topic: inputTopic, partitions: 1, replicas: 3 })
         const admin = new Kafka({ brokers, logLevel: logLevel.NOTHING }).admin()
         await admin.connect()
@@ -962,6 +964,7 @@ describeRestart('Producer > transaction recovery (live)', () => {
           },
           wireVersions: wireVersionsOf(requests),
           wire: { frames: sockets.frames.trace(), replies: repliesOf(requests) },
+          warmUp: { durationMs: warmUp.durationMs, firstProduceMs: firstProduceMs(requests) },
           transactionVersion: cluster.level,
           inputBefore,
           staged,

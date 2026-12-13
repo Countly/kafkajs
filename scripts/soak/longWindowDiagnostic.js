@@ -6,6 +6,7 @@ const path = require('node:path')
 const Module = require('node:module')
 const { execFileSync } = require('node:child_process')
 const { JournalConstancy } = require('../../testHelpers/fixedJournal')
+const { seedViolations } = require('./liveSeed')
 const root = path.resolve(__dirname, '../..')
 
 /** Runs one adopted long-window job and archives its measurements and functional evidence. */
@@ -15,7 +16,8 @@ class LongWindowDiagnostic {
    * @param {string} options.directory the fresh output directory
    * @param {'unseeded'|'seeded'|'warmup-seed'} options.arm the arm of this job
    * @param {object} options.identity the shared record facts from `identityOf`
-   * @param {object} options.modules the loaded `{ buildTelemetryChurn, PROFILES, ShadowReport, LONG_WINDOW }`
+   * @param {object} options.modules the loaded
+   *   `{ buildTelemetryChurn, PROFILES, ShadowReport, LONG_WINDOW, TELEMETRY }`
    */
   constructor({ directory, arm, identity, modules }) {
     Object.assign(this, { directory, arm, identity, modules })
@@ -62,13 +64,13 @@ class LongWindowDiagnostic {
     const seed = seedModeOf(arm)
     if (seed) env.TELEMETRY_SEED = seed
     LongWindowDiagnostic.aliasTestHelpers()
-    const { buildTelemetryChurn, PROFILES } = require('./soak')
+    const { buildTelemetryChurn, PROFILES, TELEMETRY } = require('./soak')
     const { ShadowReport } = require('./longWindow')
     const run = new LongWindowDiagnostic({
       directory,
       arm,
       identity,
-      modules: { buildTelemetryChurn, PROFILES, ShadowReport, LONG_WINDOW },
+      modules: { buildTelemetryChurn, PROFILES, ShadowReport, LONG_WINDOW, TELEMETRY },
     })
     await run.execute()
   }
@@ -118,7 +120,11 @@ class LongWindowDiagnostic {
     try {
       result = await owner.run()
     } catch (error) {
-      this.write('failure.json', { error: error.stack, partial: owner.evidence() })
+      this.write('failure.json', {
+        error: error.stack,
+        inner: require('./telemetryChurn').describeError(error),
+        partial: owner.evidence(),
+      })
       throw error
     } finally {
       await owner.close()
@@ -184,18 +190,30 @@ class LongWindowDiagnostic {
   }
 
   /**
-   * Checks run correctness without consulting the intentionally ineligible resource verdict.
+   * Checks run correctness without consulting the intentionally ineligible resource verdict,
+   * including that the arm's seed retained exactly what its mode asks for (`seedViolations`).
    * @param {object} worker a worker entry of the churn result
    * @param {object} oracle the independent durability oracle of the run
-   * @returns {string[]} worker flag, functional, oracle and journal failures
+   * @returns {string[]} worker flag, functional, seed, oracle and journal failures, and a natural
+   *   exit later than `TELEMETRY.exitMs` after the explicit-disconnect receipt
    */
-  functionalViolations({ input, facts, shadow, exit, execArgv }, oracle) {
+  functionalViolations({ input, facts, shadow, exit, execArgv, seed }, oracle) {
+    const { seedModeOf } = require('./longWindow')
     const violations = JournalConstancy.violations(input)
+    violations.push(
+      ...seedViolations(seed ?? null, {
+        mode: seedModeOf(this.arm),
+        samples: input.samples?.length,
+        limits: this.modules.TELEMETRY,
+      })
+    )
     if (
       !Array.isArray(execArgv) ||
       !this.modules.LONG_WINDOW.v8Flags.every((flag) => execArgv.includes(flag))
     )
-      violations.push('missing long-window worker flag --no-flush-bytecode')
+      violations.push(
+        `missing long-window worker flags ${this.modules.LONG_WINDOW.v8Flags.join(' ')}`
+      )
     if (oracle?.ok !== true || oracle.violations?.length !== 0)
       violations.push(`durability oracle: ${oracle?.violations?.join(', ') || 'missing or failed'}`)
     if (facts.requirements?.ok !== true || facts.requirements.violations?.length !== 0)
@@ -220,7 +238,11 @@ class LongWindowDiagnostic {
       exit.killed ||
       exit.aborted ||
       exit.watchdogExpired ||
-      !(Number.isFinite(exit.afterDisconnectMs) && exit.afterDisconnectMs >= 0)
+      !(
+        Number.isFinite(exit.afterDisconnectMs) &&
+        exit.afterDisconnectMs >= 0 &&
+        exit.afterDisconnectMs <= this.modules.TELEMETRY.exitMs
+      )
     )
       violations.push('the child did not exit naturally')
     return violations

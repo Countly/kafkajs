@@ -279,6 +279,7 @@ describe('Consumer > applying a sync result', () => {
         refreshMetadataIfNecessary: async () => {},
         committedOffsets: () => ({}),
         findTopicPartitionMetadata: () => [{ partitionId: 0 }, { partitionId: 1 }],
+        onPartitionRouted: () => () => {},
       },
       groupId: 'apply-group',
       topics: ['topic-a'],

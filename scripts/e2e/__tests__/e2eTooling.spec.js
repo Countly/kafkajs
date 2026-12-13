@@ -1307,8 +1307,8 @@ describe('broker telemetry fixture', () => {
     expect(alone['timeout-minutes']).toBeGreaterThan(0)
     const names = resources.steps.map((step) => step.name ?? step.uses)
     expect(names).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Run the bounded-resource schedules',
     ])
@@ -1390,7 +1390,6 @@ describe('broker telemetry fixture', () => {
       'journal-controls',
       'retained-diagnostic',
       'telemetry-soak',
-      'telemetry-seeded-control',
       'live-owner-census',
       'share-peak',
       'telemetry-long-window',
@@ -1475,14 +1474,14 @@ describe('broker telemetry fixture', () => {
         expect(job['continue-on-error']).toBeUndefined()
         continue
       }
-      const checkout = job.steps.findIndex((step) => step.uses === 'actions/checkout@v4')
+      const checkout = job.steps.findIndex((step) => step.uses === 'actions/checkout@v7')
       expect(checkout).toBeGreaterThanOrEqual(0)
       if (name === 'share-soak') expect(job.steps[checkout].with['fetch-depth']).toBe(2)
-      expect(job.steps[checkout + 1].uses).toBe('actions/setup-node@v4')
+      expect(job.steps[checkout + 1].uses).toBe('actions/setup-node@v7')
       if (name === 'unit') continue
       expect(job.steps.at(-1)).toMatchObject({
         if: 'always()',
-        uses: 'actions/upload-artifact@v4',
+        uses: 'actions/upload-artifact@v7',
         with: { 'include-hidden-files': true },
       })
     }
@@ -1539,12 +1538,12 @@ describe('broker telemetry fixture', () => {
     expect(controlsRun.run).toContain('testHelpers/__tests__/telemetryFixtures.spec.js')
     expect(controlsRun['continue-on-error']).toBeUndefined()
     const resources = workflow.jobs.resources
-    expect(resources['timeout-minutes']).toBe(105)
+    expect(resources['timeout-minutes']).toBe(120)
     expect(resources.strategy).toEqual({ 'fail-fast': false, matrix: { node: [22, 24, 26] } })
     expect(resources.env.TELEMETRY_RESOURCES_ARTIFACT_DIR).toContain('telemetry-resources')
     expect(resources.steps.map((step) => step.name ?? step.uses)).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Stamp the run and prepare the artifact directory',
       'Measure single-client memory alone on the idle runner',
@@ -1554,7 +1553,7 @@ describe('broker telemetry fixture', () => {
     ])
     const memory = resources.steps.find((step) => step.name?.startsWith('Measure'))
     expect(memory.env.TELEMETRY_RESOURCES_QUIET).toBe('1')
-    expect(memory.run).toContain('timeout -k 10s 540s node --expose-gc')
+    expect(memory.run).toContain('timeout -k 10s 1500s node --expose-gc')
     expect(memory.run).toContain("--testNamePattern 'resource memory for'")
     expect(memory.run).toContain('--runInBand --ci --detectOpenHandles')
     const validate = resources.steps.find((step) => step.run?.includes('resourceArtifact.js'))
@@ -1569,13 +1568,13 @@ describe('broker telemetry fixture', () => {
       name: 'Upload resource and calibration evidence',
       if: 'always()',
       'timeout-minutes': 2,
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
     })
     const journals = workflow.jobs['journal-controls']
     expect(journals['timeout-minutes']).toBe(60)
     expect(journals.steps.map((step) => step.name ?? step.uses)).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Run the admin and live-flags journal controls serially on the idle runner',
       'Upload journal control evidence',
@@ -1604,7 +1603,7 @@ describe('broker telemetry fixture', () => {
       expect(step['timeout-minutes']).toBeGreaterThan(0)
     expect(journals.steps.at(-1)).toMatchObject({
       if: 'always()',
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: {
         name: 'journal-controls-$' + '{{ matrix.group.name }}-node$' + '{{ matrix.node }}',
         path: '.tmp/journal-controls/',
@@ -1726,7 +1725,7 @@ describe('broker telemetry fixture', () => {
     const all = Object.keys(workflow.jobs).filter((id) => id !== 'select')
     const full = select('')
     expect(full.full).toBe('true')
-    const defaults = all.filter((id) => id !== 'telemetry-seeded-control')
+    const defaults = all
     expect(JSON.parse(full.jobs).sort()).toEqual([...defaults].sort())
     expect(runnable(full)).toEqual(defaults)
     expect(runnable(full, 'pull_request')).toEqual(defaults)
@@ -1753,7 +1752,13 @@ describe('broker telemetry fixture', () => {
       expect(select(input).full).toBe('false')
       expect(runnable(select(input))).toEqual(defaults)
     }
-    for (const input of ['soak', 'share-soak-extra', 'resources,unknown', 'select'])
+    for (const input of [
+      'soak',
+      'share-soak-extra',
+      'resources,unknown',
+      'select',
+      'telemetry-seeded-control',
+    ])
       expect(() => select(input)).toThrow(/Unknown job/)
     for (const id of ['share-soak-verify', 'share-soak-verdict', 'verdict']) {
       expect(
@@ -1816,7 +1821,7 @@ describe('broker telemetry fixture', () => {
     expect(job.steps.at(-1)).toMatchObject({
       if: 'always()',
       'timeout-minutes': 2,
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: { 'if-no-files-found': 'error', 'include-hidden-files': true },
     })
     expect(job.steps.at(-1).with.name).toBe(
@@ -1877,7 +1882,7 @@ describe('broker telemetry fixture', () => {
     expect(JSON.stringify(census)).not.toMatch(/verifyEvidence|resourceArtifact\.js|forceExit/)
     expect(census.steps.at(-1)).toMatchObject({
       if: 'always()',
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: { 'if-no-files-found': 'error', 'include-hidden-files': true },
     })
     expect(census.steps.at(-1).with.name).toBe(
@@ -1889,73 +1894,20 @@ describe('broker telemetry fixture', () => {
     expect(census.steps.at(-1).with.path).toContain('.tmp/live-census/')
   })
 
-  test('wires the seeded live control as its own job whose records stay out of acceptance evidence', () => {
+  test('keeps the five-minute seeded control retired: no job, script or workflow seed', () => {
     const yaml = require('js-yaml')
     const { LIVE_SEED } = require('../../soak/liveSeed')
-    const { TELEMETRY } = require('../../soak/soak')
     const workflow = yaml.load(read('.github/workflows/memory-gates.yml').toString())
-    const control = workflow.jobs['telemetry-seeded-control']
-    const soak = workflow.jobs['telemetry-soak']
-    expect(control.strategy).toEqual({ 'fail-fast': false, matrix: { node: [22, 24, 26] } })
-    expect(control.env.KAFKA_VERSION).toBe('4.3.1')
-    expect(control.env.COMPOSE_FILE).toBe('docker-compose.telemetry.yml')
-    for (const identity of ['github.run_id', 'github.run_attempt', 'strategy.job-index'])
-      expect(control.env.COMPOSE_PROJECT_NAME).toContain(identity)
-    expect(control.env.COMPOSE_PROJECT_NAME).not.toBe(soak.env.COMPOSE_PROJECT_NAME)
-    expect(control.env.TELEMETRY_EVIDENCE_DIR).not.toBe(soak.env.TELEMETRY_EVIDENCE_DIR)
+    const scripts = JSON.parse(read('package.json').toString()).scripts
+    expect(workflow.jobs).not.toHaveProperty('telemetry-seeded-control')
+    expect(scripts).not.toHaveProperty('test:group:telemetry-seeded-control')
+    expect(workflow.jobs.select.steps[0].run).not.toContain('telemetry-seeded-control')
     for (const [name, job] of Object.entries(workflow.jobs)) {
       const sets = [job.env, ...(job.steps ?? []).map((step) => step.env)].filter(
         (env) => env && LIVE_SEED.env in env
       )
-      expect({ name, sets: sets.length }).toEqual({
-        name,
-        sets: name === 'telemetry-seeded-control' ? 1 : 0,
-      })
+      expect({ name, sets: sets.length }).toEqual({ name, sets: 0 })
     }
-    const steps = control.steps.filter((step) => step.run)
-    for (const step of steps) expect(step['timeout-minutes']).toBeGreaterThan(0)
-    const ordered = [
-      'run.sh verify',
-      'fetch.sh',
-      'prepareDecoder.js',
-      'ci.js preflight',
-      'docker compose -f "$COMPOSE_FILE" pull',
-      'docker compose -f "$COMPOSE_FILE" -f .tmp/telemetry-churn-reporter/compose.json up',
-      'ci.js capture',
-      'test:group:telemetry-seeded-control',
-      'requireControl(',
-      'ci.js stop',
-    ]
-    const positions = ordered.map((text) => steps.findIndex((step) => step.run.includes(text)))
-    expect(positions.every((index) => index >= 0)).toBe(true)
-    expect([...positions].sort((a, b) => a - b)).toEqual(positions)
-    const run = steps[positions[7]]
-    expect(run.env[LIVE_SEED.env]).toBe(LIVE_SEED.mode)
-    expect(run.run).toBe('timeout -k 10s 600s npm run test:group:telemetry-seeded-control -- --ci')
-    const soakRun = soak.steps.find((step) => step.run?.includes('test:group:telemetry-soak'))
-    expect(run['timeout-minutes']).toBe(soakRun['timeout-minutes'])
-    expect(TELEMETRY.caseMs / 1000 + 10).toBeLessThanOrEqual(600)
-    expect(run['timeout-minutes'] * 60).toBeGreaterThan(600)
-    expect(control['timeout-minutes']).toBe(soak['timeout-minutes'])
-    const total = steps.reduce((sum, step) => sum + step['timeout-minutes'], 0)
-    expect(control['timeout-minutes']).toBeGreaterThan(total)
-    expect(steps[positions[8]].run).toContain(
-      "require('./scripts/soak/liveSeed').requireControl(process.env.TELEMETRY_EVIDENCE_DIR)"
-    )
-    expect(steps[positions[9]].if).toBe('always()')
-    expect(steps[positions[9]].run).toContain('verifyCleanup(')
-    expect(control.steps.at(-1)).toMatchObject({
-      if: 'always()',
-      uses: 'actions/upload-artifact@v4',
-      with: {
-        name: 'e2e-telemetry-seeded-node$' + '{{ matrix.node }}',
-        'if-no-files-found': 'error',
-        'include-hidden-files': true,
-      },
-    })
-    const serialized = JSON.stringify(control)
-    expect(serialized).not.toMatch(/verifyEvidence|scripts\/evidence\/verify\.js|forceExit/)
-    expect(workflow.jobs.verdict.needs).not.toContain('telemetry-seeded-control')
   })
 })
 
@@ -3136,69 +3088,86 @@ describe('complete telemetry evidence controls', () => {
       }
     )
 
-    test.each(['valid', 'early exit', 'source timeout', 'malformed row', 'wrong ready UUID'])(
-      'joins the parent handshake for %s',
-      async (mode) => {
-        const a = archive()
-        const writes = []
-        let pending = 0
-        try {
-          const childRecord = a.record.results.children.admin
-          const marker = (key) =>
-            childRecord.markers
-              .map((r) => ({ ...r, fields: JSON.parse(r.line) }))
-              .find((m) => (key === 'clientInstanceId' ? m.fields.closed === false : m.fields[key]))
-          if (mode === 'wrong ready UUID')
-            marker('closeReady').fields.clientInstanceId = 'x'.repeat(22)
-          const ready = marker('closeReady')
-          if (mode === 'wrong ready UUID') ready.fields.clientInstanceId = 'x'.repeat(22)
-          const handshake = new JavaAdminHandshake({
-            child: {
-              marker: (key) => (key === 'closeReady' ? ready : marker(key)),
-              done: mode === 'early exit' ? Promise.resolve({ code: 0 }) : new Promise(() => {}),
-            },
-            signal: new AbortController().signal,
-            clientId: 'case-java-admin',
-            now: () => 261,
-            find: async (signal, _label, _ms, lookup) => {
-              pending++
-              try {
-                await Promise.resolve()
-                if (signal.aborted) throw signal.reason
-                if (mode === 'source timeout') throw new Error('source timeout')
-                const found = lookup()
-                if (!found) throw new Error('checkpoint timeout')
-                return found
-              } finally {
-                pending--
-              }
-            },
-            capture: () => a.capture(260, true),
-            rowsOf: (id) => {
-              expect(id).toBe(canonicalUuid(ready.fields.clientInstanceId))
-              const rows = clone(a.rows.admin)
-              if (mode === 'malformed row') rows[1].metrics.pop()
-              return rows
-            },
-            send: async (raw) => {
-              writes.push(raw)
-            },
+    test.each([
+      'valid',
+      'early exit',
+      'exit during capture',
+      'source timeout',
+      'malformed row',
+      'wrong ready UUID',
+    ])('joins the parent handshake for %s', async (mode) => {
+      const a = archive()
+      const writes = []
+      let exit
+      const done = new Promise((resolve) => {
+        exit = resolve
+      })
+      let captureCancelled = false
+      let pending = 0
+      try {
+        const childRecord = a.record.results.children.admin
+        const marker = (key) =>
+          childRecord.markers
+            .map((r) => ({ ...r, fields: JSON.parse(r.line) }))
+            .find((m) => (key === 'clientInstanceId' ? m.fields.closed === false : m.fields[key]))
+        if (mode === 'wrong ready UUID')
+          marker('closeReady').fields.clientInstanceId = 'x'.repeat(22)
+        const ready = marker('closeReady')
+        if (mode === 'wrong ready UUID') ready.fields.clientInstanceId = 'x'.repeat(22)
+        const handshake = new JavaAdminHandshake({
+          child: {
+            marker: (key) => (key === 'closeReady' ? ready : marker(key)),
+            done: mode === 'early exit' ? Promise.resolve({ code: 0 }) : done,
+          },
+          signal: new AbortController().signal,
+          clientId: 'case-java-admin',
+          now: () => 261,
+          find: async (signal, _label, _ms, lookup) => {
+            pending++
+            try {
+              await Promise.resolve()
+              if (signal.aborted) throw signal.reason
+              if (mode === 'source timeout') throw new Error('source timeout')
+              const found = await lookup(signal)
+              if (!found) throw new Error('checkpoint timeout')
+              return found
+            } finally {
+              pending--
+            }
+          },
+          capture: async (signal) => {
+            if (mode === 'exit during capture') {
+              exit({ code: 0 })
+              await Promise.resolve()
+              captureCancelled = signal.aborted
+            }
+            return a.capture(260, true)
+          },
+          rowsOf: (id) => {
+            expect(id).toBe(canonicalUuid(ready.fields.clientInstanceId))
+            const rows = clone(a.rows.admin)
+            if (mode === 'malformed row') rows[1].metrics.pop()
+            return rows
+          },
+          send: async (raw) => {
+            writes.push(raw)
+          },
+        })
+        if (mode === 'valid') {
+          await expect(handshake.run()).resolves.toMatchObject({
+            command: { raw: a.record.results.java.admin.checkpoint.command.raw },
           })
-          if (mode === 'valid') {
-            await expect(handshake.run()).resolves.toMatchObject({
-              command: { raw: a.record.results.java.admin.checkpoint.command.raw },
-            })
-            expect(writes).toHaveLength(1)
-          } else {
-            await expect(handshake.run()).rejects.toThrow()
-            expect(writes).toHaveLength(0)
-          }
-          expect(pending).toBe(0)
-        } finally {
-          a.close()
+          expect(writes).toHaveLength(1)
+        } else {
+          await expect(handshake.run()).rejects.toThrow()
+          expect(writes).toHaveLength(0)
         }
+        if (mode === 'exit during capture') expect(captureCancelled).toBe(true)
+        expect(pending).toBe(0)
+      } finally {
+        a.close()
       }
-    )
+    })
   })
 })
 
@@ -3752,7 +3721,13 @@ describe('subscription deletion final telemetry outcome', () => {
 
 describe('Java node export capture', () => {
   const crypto = require('crypto')
-  const { assertJavaCaptures, readNodeExports } = require('../telemetry/semantics')
+  const {
+    assertJavaCaptures,
+    captureJavaExports,
+    readNodeExports,
+  } = require('../telemetry/semantics')
+  const { TelemetryExportReader } = require('../../../testHelpers/telemetryFixtures')
+  const { createJavaInteropArchive } = require('../../../testHelpers/javaTelemetryArchive')
   const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
   const line = (node, seq) => JSON.stringify({ node, seq }) + '\n'
   /** @returns {string} an evidence directory where node 3 has not exported yet */
@@ -3799,6 +3774,163 @@ describe('Java node export capture', () => {
       3: Buffer.from(line(3, 1)),
     }
     expect(() => assertJavaCaptures([receipt(prefixes)], dir)).toThrow('Invalid capture length')
+  })
+
+  describe('live reads', () => {
+    let archive, file, full, scope, options
+    beforeEach(() => {
+      archive = createJavaInteropArchive()
+      file = path.join(archive.directory, 'exports-2.jsonl')
+      full = fs.readFileSync(file)
+      fs.truncateSync(file, full.length - 1)
+      scope = new AbortController()
+      options = {
+        reader: new TelemetryExportReader(archive.directory),
+        signal: scope.signal,
+        now: jest.fn(() => 100),
+        delay: jest.fn(),
+        deadline: 500,
+      }
+    })
+    afterEach(() => archive.close())
+
+    test('captures the exact completed append on every node', async () => {
+      options.delay.mockImplementationOnce(() => {
+        fs.appendFileSync(file, '\n')
+        options.now.mockReturnValue(110)
+      })
+      const result = await captureJavaExports(options)
+      expect(options.delay).toHaveBeenCalledTimes(1)
+      expect(result).toEqual(archive.capture(110))
+      expect(() => assertJavaCaptures([result], archive.directory)).not.toThrow()
+    })
+
+    test('captures absent and empty nodes with zero cursors', async () => {
+      fs.unlinkSync(path.join(archive.directory, 'exports-1.jsonl'))
+      fs.appendFileSync(file, '\n')
+      fs.truncateSync(path.join(archive.directory, 'exports-3.jsonl'), 0)
+      const empty = { bytes: 0, sha256: sha256(Buffer.alloc(0)) }
+      const result = await captureJavaExports(options)
+      expect(result.cursors).toEqual({ 1: 0, 2: 3, 3: 0 })
+      expect(result.nodes).toEqual({
+        1: empty,
+        2: { bytes: full.length, sha256: sha256(full) },
+        3: empty,
+      })
+      expect(() => assertJavaCaptures([result], archive.directory)).not.toThrow()
+    })
+
+    test.each([
+      [
+        'a stub',
+        '{"v":1,"node":"2","seq":4,"stub":true,"truncated":true}\n',
+        'Invalid telemetry export record',
+      ],
+      ['malformed JSON before a partial tail', '{broken}\n{', SyntaxError],
+    ])('never accepts or retries %s appended during capture', async (_name, append, error) => {
+      fs.appendFileSync(file, '\n')
+      const { ino } = fs.statSync(file)
+      const { fstatSync } = fs
+      // The validation read has a fixed size. A second read for hashing would see the append.
+      const stat = jest.spyOn(fs, 'fstatSync').mockImplementation((fd) => {
+        const info = fstatSync(fd)
+        if (info.ino === ino && info.size === full.length) fs.appendFileSync(file, append)
+        return info
+      })
+      try {
+        await expect(captureJavaExports(options)).resolves.toEqual(archive.capture(100))
+      } finally {
+        stat.mockRestore()
+      }
+      await expect(captureJavaExports(options)).rejects.toThrow(error)
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('bounds an unfinished append and identifies its node', async () => {
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Partial Java node capture on node 2'
+      )
+      expect(options.delay).toHaveBeenCalledTimes(5)
+    })
+
+    test('rejects a valid replacement of the observed prefix', async () => {
+      options.delay.mockImplementationOnce(() => {
+        // Change only the last observed byte. The completed record still parses identically.
+        const replacement = full.toString().replace(/}\n$/, ' }\n')
+        fs.writeFileSync(file, replacement)
+      })
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Changed Java capture prefix on node 2'
+      )
+      expect(options.delay).toHaveBeenCalledTimes(1)
+    })
+
+    test('rejects truncation back to a complete row', async () => {
+      options.delay.mockImplementationOnce(() => fs.truncateSync(file, full.indexOf(10) + 1))
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Changed Java capture prefix on node 2'
+      )
+    })
+
+    test('stops before rereading on cancellation', async () => {
+      options.delay.mockImplementationOnce((signal) => {
+        expect(signal).toBe(scope.signal)
+        scope.abort(new Error('capture cancelled'))
+      })
+      const reads = jest.spyOn(options.reader, 'readSnapshot')
+      await expect(captureJavaExports(options)).rejects.toThrow('capture cancelled')
+      expect(reads).toHaveBeenCalledTimes(1)
+    })
+
+    test('rejects an append completed after the sample deadline', async () => {
+      options.delay.mockImplementationOnce(() => {
+        fs.appendFileSync(file, '\n')
+        options.now.mockReturnValue(501)
+      })
+      await expect(captureJavaExports(options)).rejects.toThrow('Late Java node capture')
+    })
+
+    test('does not retry malformed complete JSON', async () => {
+      fs.appendFileSync(file, '\n{broken}\n')
+      await expect(captureJavaExports(options)).rejects.toThrow(SyntaxError)
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('does not retry a duplicate sequence', async () => {
+      fs.appendFileSync(file, '\n' + JSON.stringify(archive.rows.consumer[0]) + '\n')
+      await expect(captureJavaExports(options)).rejects.toThrow('sequence or node mismatch')
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('does not retry overflow even with a partial tail', async () => {
+      fs.writeFileSync(path.join(archive.directory, 'OVERFLOW-2.json'), '{}')
+      await expect(captureJavaExports(options)).rejects.toThrow('Telemetry fixture overflow')
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('replay rejects a matching hash over a partial prefix', () => {
+      const proof = archive.capture(100)
+      const partial = fs.readFileSync(file)
+      proof.nodes[2] = { bytes: partial.length, sha256: sha256(partial) }
+      fs.appendFileSync(file, '\n')
+      expect(() => assertJavaCaptures([proof], archive.directory)).toThrow(
+        'Partial Java node capture'
+      )
+    })
+
+    test('replay rejects changed hashes and forged cursors', () => {
+      fs.appendFileSync(file, '\n')
+      const changed = archive.capture(100)
+      changed.nodes[2].sha256 = sha256(full.subarray(0, -1))
+      expect(() => assertJavaCaptures([changed], archive.directory)).toThrow(
+        'Changed Java capture prefix'
+      )
+      const forged = archive.capture(100)
+      forged.cursors[2]--
+      expect(() => assertJavaCaptures([forged], archive.directory)).toThrow(
+        'Forged Java capture cursor'
+      )
+    })
   })
 })
 

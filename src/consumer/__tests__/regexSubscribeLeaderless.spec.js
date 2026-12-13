@@ -1,6 +1,7 @@
 const Cluster = require('../../cluster')
 const createConsumer = require('../index')
 const { requests } = require('../../protocol/requests')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const {
   NODE_ID,
   TOPIC,
@@ -124,7 +125,9 @@ describe('Consumer > the fetch grouping, for a partition whose cached leader is 
 
     expect(batches.map(({ partition }) => partition)).toEqual([0])
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
-    expect(findBrokerCalls).toEqual([{ nodeId: NODE_ID, fence: group.authority }])
+    expect(findBrokerCalls).toEqual([
+      { nodeId: NODE_ID, fence: group.authority, apiKey: apiKeys.Fetch },
+    ])
   })
 
   test.each([-1, -2])(

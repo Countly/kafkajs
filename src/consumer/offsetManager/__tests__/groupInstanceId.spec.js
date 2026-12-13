@@ -21,7 +21,7 @@ describe('Consumer > OffsetManager > groupInstanceId', () => {
     const mockCluster = withGroupCoordinator(
       {
         committedOffsets: jest.fn(() => ({})),
-        defaultOffset: jest.fn(() => '0'),
+        defaultOffset: jest.fn(() => '-1'),
         topicId: jest.fn(),
       },
       mockCoordinator

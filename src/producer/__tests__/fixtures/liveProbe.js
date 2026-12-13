@@ -9,6 +9,7 @@ const { Admission } = require('../../state/admission')
 const Generation = require('../../generation')
 const { Kafka, CompressionTypes, ConfigResourceTypes, logLevel } = require('../../../../index')
 const { readLog, committedRecords } = require('../../../../testHelpers/rawLog')
+const { isWarmUp } = require('../../../../testHelpers/topicWarmUp')
 const {
   createConnectionPool,
   createTopic,
@@ -878,7 +879,9 @@ class ProducerProbe {
    * The closing probe. It sends on a fresh ordinary topic (RF 2), apart from the workload's log.
    * @param {object} options
    * @param {{ send: Function }} [options.sender] the producer, or a fresh transaction of it
-   * @param {string} options.topic the probe topic, created here
+   * @param {string} options.topic the probe topic, created and warmed up here (`createTopic`'s
+   *   `warmUp`), so the probe's first acks -1 write does not race a short request timeout; the
+   *   read-back leaves the warm-up record out
    * @param {() => Promise<void>} [options.finish] ends a transaction the sender opened, after the
    *   send was delivered
    * @param {number} [options.isolationLevel] how the probe topic is read back; read_committed for
@@ -905,11 +908,12 @@ class ProducerProbe {
     const step = (op, ms = Infinity, label) => bounded(signal, ms, op, { label })
     const before = await step((scope) => this.quiet({ signal: scope }))
     const resourcesBefore = this.resources()
-    await step(() =>
+    const warmUp = await step(() =>
       createTopic({
         topic,
         partitions: 1,
         replicas: 2,
+        warmUp: true,
         config: [
           { name: 'max.message.bytes', value: String(PROBE_TOPIC_LIMIT) },
           { name: 'retention.ms', value: '-1' },
@@ -940,18 +944,29 @@ class ProducerProbe {
     signal.throwIfAborted()
     const first = this.acquires.length
     const mark = this.frames?.mark() ?? 0
-    this.inEntry = true
-    let delivered
+    const requests = []
+    const unlisten = this.producer.on(this.producer.events.REQUEST, ({ payload }) =>
+      requests.push(payload)
+    )
+    let waitingAfterEntry
+    let entry
+    let outcome
     try {
-      delivered = settle(
-        sender.send({ topic, messages, acks: -1, compression: CompressionTypes.None })
-      )
+      this.inEntry = true
+      let delivered
+      try {
+        delivered = settle(
+          sender.send({ topic, messages, acks: -1, compression: CompressionTypes.None })
+        )
+      } finally {
+        this.inEntry = false
+      }
+      waitingAfterEntry = this.admission.waitingBytes
+      entry = this.resources()
+      outcome = await step(() => delivered, budgetMs + 5000, 'The closing probe send')
     } finally {
-      this.inEntry = false
+      unlisten()
     }
-    const waitingAfterEntry = this.admission.waitingBytes
-    const entry = this.resources()
-    const outcome = await step(() => delivered, budgetMs + 5000, 'The closing probe send')
     const acquired = this.acquires
       .slice(first)
       .filter(({ instance }) => instance === this.admission)
@@ -973,9 +988,11 @@ class ProducerProbe {
       signal,
       async () => {
         const [log] = (await readLog({ brokers: this.brokers, topic, isolationLevel })).values()
-        return isolationLevel === ISOLATION_LEVEL.READ_COMMITTED
-          ? committedRecords(log)
-          : log.records.filter(({ batchContext }) => !batchContext.isControlBatch)
+        const records =
+          isolationLevel === ISOLATION_LEVEL.READ_COMMITTED
+            ? committedRecords(log)
+            : log.records.filter(({ batchContext }) => !batchContext.isControlBatch)
+        return records.filter((record) => !isWarmUp(record))
       },
       (records) => records.length >= ids.length,
       this.readBackBudget
@@ -1005,9 +1022,17 @@ class ProducerProbe {
       observed: { bytes: acquired[0].bytes, inEntry: acquired[0].inEntry, waitingAfterEntry },
       frames: { produce: produces.length, largest },
       records: data.length,
+      warmUp: { durationMs: warmUp.durationMs, firstProduceMs: firstProduceMs(requests) },
     }
   }
 }
+
+/**
+ * @param {Array<{ apiName: string, duration: number }>} requests a producer's `REQUEST` payloads
+ * @returns {number|null} how long the first Produce among them took, ms; null when none was sent
+ */
+const firstProduceMs = (requests) =>
+  requests.find(({ apiName }) => apiName === 'Produce')?.duration ?? null
 
 /** @type {Function|null} */
 let BatchOwnershipClass = null
@@ -1167,14 +1192,14 @@ const sequenceGaps = (records) => {
 
 /**
  * @param {Map<number, { records: object[] }>} log what `readLog` returned
- * @returns {object[]} the data records of every partition, control records left out, by partition
- *   then offset
+ * @returns {object[]} the data records of every partition, control and warm-up records
+ *   (`isWarmUp`) left out, by partition then offset
  */
 const dataRecords = (log) =>
   [...log.entries()]
     .sort(([a], [b]) => a - b)
     .flatMap(([, { records }]) =>
-      records.filter(({ batchContext }) => !batchContext.isControlBatch)
+      records.filter((record) => !record.batchContext.isControlBatch && !isWarmUp(record))
     )
 
 /**
@@ -1184,7 +1209,8 @@ const dataRecords = (log) =>
  * @param {object} [options]
  * @param {boolean} [options.committed=false] the records a read_committed reader is given, by the
  *   Java client's rules, instead of everything the log holds
- * @returns {Promise<object[]>} the records by partition then offset, control records left out
+ * @returns {Promise<object[]>} the records by partition then offset, control and warm-up records
+ *   left out
  */
 const readData = async (brokers, topic, { committed = false } = {}) => {
   const log = await readLog({
@@ -1193,7 +1219,9 @@ const readData = async (brokers, topic, { committed = false } = {}) => {
     isolationLevel: committed ? ISOLATION_LEVEL.READ_COMMITTED : ISOLATION_LEVEL.READ_UNCOMMITTED,
   })
   if (!committed) return dataRecords(log)
-  return [...log.entries()].sort(([a], [b]) => a - b).flatMap(([, part]) => committedRecords(part))
+  return [...log.entries()]
+    .sort(([a], [b]) => a - b)
+    .flatMap(([, part]) => committedRecords(part).filter((record) => !isWarmUp(record)))
 }
 
 /**
@@ -1272,6 +1300,7 @@ module.exports = {
   coordinatorOf,
   dataRecords,
   describeError,
+  firstProduceMs,
   leaderOf,
   probeLayout,
   readData,

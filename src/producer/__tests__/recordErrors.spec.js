@@ -33,6 +33,9 @@ const {
   KafkaJSNumberOfRetriesExceeded,
   KafkaJSProtocolError,
   KafkaJSTransactionAbortableError,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
+  markLookupOutcome,
 } = require('../../errors')
 const {
   newLogger,
@@ -136,6 +139,8 @@ const createCluster = (broker, partitionMetadata) => ({
   findLeaderForPartitions: (topic, partitions) => ({ [NODE_ID]: partitions.map(Number) }),
   findBroker: async () => broker,
   topicId: () => undefined,
+  hintWrite: () => ({ disconnects: 0, recoveries: 0, revision: 0 }),
+  publishLeaderHints: () => 0,
   targetTopics: new Set(),
   isConnected: () => true,
 })
@@ -467,7 +472,6 @@ const createRealChainSender = async (
     findConnectedBroker: async () => coordinator,
     findGroupCoordinator: async () => coordinator,
     removeBroker: () => {},
-    applyLeaderHint: async () => true,
   })
   const eosManager = createEosManager({
     logger,
@@ -1200,14 +1204,18 @@ describe('Producer > the record errors of a shared batch', () => {
   test('lookup errors and answers with an unexpected cause keep their identity', async () => {
     const { producer, cluster } = await start({ idempotent: false })
     const entries = Object.freeze([Object.freeze({ batchIndex: 0, errorMessage: 'bad' })])
-    const marked = createEosManager.markLookupFailure(
+    const marked = markLookupOutcome(
       Object.assign(new KafkaJSBrokerNotFound('no broker', { retriable: false }), {
         topic: TOPIC,
         partition: 0,
         recordErrors: entries,
-      })
+      }),
+      LOOKUP_OUTCOMES.UNAVAILABLE
     )
-    const below = createEosManager.markLookupFailure(new KafkaJSBrokerNotFound('no broker'))
+    const below = markLookupOutcome(
+      new KafkaJSBrokerNotFound('no broker'),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
     const answer = answerError(INVALID_RECORD, [0])
     answer.cause = below
     cluster.broker.produce
@@ -2111,6 +2119,81 @@ describe('Accumulator.projectionsFor', () => {
     expect(getter).not.toHaveBeenCalled()
     expect(sends[0].value).toBe(delivered)
     expect(sends[1].value).toBe(delivered)
+    expectRaw(answer)
+  })
+
+  test.each([
+    [
+      'an answer that itself ended a coordinator lookup',
+      (answer) => markLookupOutcome(answer, LOOKUP_OUTCOMES.UNAVAILABLE),
+    ],
+    [
+      'a delivery timeout over the answer that ended a coordinator lookup',
+      (answer) =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('late', { cause: answer }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])('%s gets no projection and keeps its identity and outcome', async (_, wrap) => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+    const delivered = wrap(answer)
+    const outcome = lookupOutcomeOf(delivered)
+
+    const projected = await settleWith(batch, delivered, occurrenceFor(answer, batch))
+
+    expect(outcome).not.toBeNull()
+    expect(projected).toBeNull()
+    expect(sends[0].value).toBe(delivered)
+    expect(sends[1].value).toBe(delivered)
+    expect(lookupOutcomeOf(sends[0].value)).toBe(outcome)
+    expectRaw(answer)
+  })
+
+  test.each([
+    [
+      'an answer whose own cause is an Error with no lookup outcome',
+      (answer) => {
+        answer.cause = new Error('inner')
+      },
+    ],
+    [
+      'an answer whose cause is an accessor',
+      (answer, getter) => {
+        Object.defineProperty(answer, 'cause', { get: getter, configurable: true })
+      },
+    ],
+    [
+      'an answer with no cause of its own',
+      (answer) => {
+        delete answer.cause
+      },
+    ],
+  ])('%s gets no projection and runs no getter', async (_, change) => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+    const getter = jest.fn(() => undefined)
+    change(answer, getter)
+
+    const projected = await settleWith(batch, answer, occurrenceFor(answer, batch))
+
+    expect(projected).toBeNull()
+    expect(getter).not.toHaveBeenCalled()
+    expect(sends[0].value).toBe(answer)
+    expect(sends[1].value).toBe(answer)
+  })
+
+  test('an answer whose own cause is undefined is projected onto each send', async () => {
+    const { batch, sends } = await sharedBatch()
+    const answer = answerError(INVALID_RECORD, [0])
+
+    expect(Object.getOwnPropertyDescriptor(answer, 'cause')).toMatchObject({ value: undefined })
+    const projected = await settleWith(batch, answer, occurrenceFor(answer, batch))
+
+    expect(projected).not.toBeNull()
+    expect(sends[0].value).not.toBe(answer)
+    expectProtocolParity(sends[0].value, answer)
     expectRaw(answer)
   })
 

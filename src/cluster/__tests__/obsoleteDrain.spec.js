@@ -3,13 +3,13 @@ const Broker = require('../../broker')
 const Cluster = require('../index')
 const Generation = require('../../producer/generation')
 const ConnectionPool = require('../../network/connectionPool')
+const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
+const { ON_WRITE } = require('../../broker/privateOptions')
+const { CLUSTER_REBOOTSTRAP } = require('../instrumentationEvents')
 const { KafkaJSConnectionClosedError, KafkaJSConnectionError } = require('../../errors')
-const { responseHeaderVersion } = require('../../protocol/headers')
-const apiKeys = require('../../protocol/requests/apiKeys')
-const { respondWithFrame } = require('../../../testHelpers/fakeSocket')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
-const metadataPair = require('../../../testHelpers/wire/metadataV13')
 const { newLogger } = require('testHelpers')
+const { hintEndpoints } = require('../../../testHelpers/leaderHint')
 
 /**
  * Pairs an observable broker double with a real connection pool, without opening sockets.
@@ -102,15 +102,23 @@ const outcome = (promise) =>
   )
 
 /**
- * Runs two refreshes against the bootstrap broker whose replies are both ready at once; each
- * publishes in full, the older first.
+ * Runs two refreshes begun together; the line sends them one after the other, each on the broker
+ * current when it starts, and each publishes in full, the older first.
  * @param {ReturnType<typeof build>} fixture
  * @param {object} older the first reply
  * @param {object} newer the second reply
  * @returns {Promise<Map<string, Broker>>} the brokers the two replies built, by host
  */
 const overlap = async ({ pool, seed }, older, newer) => {
-  seed.metadata.mockResolvedValueOnce(older).mockResolvedValueOnce(newer)
+  const replies = [older, newer]
+  const answer = async () => replies.shift()
+  seed.metadata.mockImplementation(answer)
+  const create = pool.createBroker.getMockImplementation()
+  pool.createBroker.mockImplementation((options) => {
+    const created = create(options)
+    created.metadata.mockImplementation(answer)
+    return created
+  })
   await Promise.all([
     pool.refreshMetadata([], { isCurrent: () => true }),
     pool.refreshMetadata([], { isCurrent: () => true }),
@@ -201,9 +209,9 @@ describe('Obsolete broker dispatch', () => {
     const { pool } = build()
     const old = broker(1)
     pool.brokers[1] = old
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 1, host: 'next', port: 9092 }])).toBe(1)
     const middle = pool.brokers[1]
-    await pool.applyNodeEndpoints([{ nodeId: 1, host: 'last', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 1, host: 'last', port: 9092 }])).toBe(1)
     const last = pool.brokers[1]
     expect(old.retire).toHaveBeenCalledTimes(1)
     expect(middle.retire).toHaveBeenCalledTimes(1)
@@ -224,7 +232,7 @@ describe('Obsolete broker dispatch', () => {
     const old = broker(1)
     pool.brokers[1] = old
 
-    await pool.applyNodeEndpoints([bad, { nodeId: 2, host: 'valid', port: 9093 }])
+    hintEndpoints(pool, [bad, { nodeId: 2, host: 'valid', port: 9093 }])
 
     expect(pool.brokers[1]).toBe(old)
     expect(old.retire).not.toHaveBeenCalled()
@@ -240,7 +248,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, builder } = build()
     pool.brokers = { 1: broker(1) }
 
-    await pool.applyNodeEndpoints([{ nodeId, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId, host: 'next', port: 9092 }])).toBe(0)
 
     expect(Object.keys(pool.brokers)).toEqual(['1'])
     expect(builder.buildAddressed).not.toHaveBeenCalled()
@@ -250,7 +258,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, builder } = build()
     pool.brokers = { 1: broker(1) }
 
-    await pool.applyNodeEndpoints([{ nodeId: 3, host: 'next', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 3, host: 'next', port: 9092 }])).toBe(1)
 
     expect(builder.buildAddressed).toHaveBeenCalledWith(
       expect.objectContaining({ host: 'next', port: 9092 })
@@ -262,7 +270,7 @@ describe('Obsolete broker dispatch', () => {
     const { pool, seed } = build()
     pool.brokers = { 1: broker(1, 'peer') }
     const seedPool = seed.connectionPool
-    await pool.applyNodeEndpoints([{ nodeId: 0, host: 'seed', port: 9092 }])
+    expect(hintEndpoints(pool, [{ nodeId: 0, host: 'seed', port: 9092 }])).toBe(1)
     expect(pool.seedBroker).toBe(seed)
     expect(seed.connectionPool).toBe(seedPool)
     expect(pool.brokers[0]).not.toBe(seed)
@@ -435,7 +443,7 @@ describe('Overlapping metadata refreshes', () => {
     expect(peer.retire).toHaveBeenCalledTimes(1)
   })
 
-  it('leave the broker table on the endpoint the metadata names when both replies share a data event', async () => {
+  it('leave the broker table on the endpoint the later reply names when two refreshes begin together on the wire', async () => {
     const seam = createScriptedCluster({
       nodes: [
         { id: 0, host: 'seed', port: 9092 },
@@ -459,22 +467,21 @@ describe('Overlapping metadata refreshes', () => {
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
         cluster.brokerPool.refreshMetadata([], { isCurrent: () => true }),
       ])
-      const records = await Promise.all(gates.map((gate) => gate.arrived()))
-      const frames = []
-      records.forEach(({ correlationId }, index) => {
-        const reply = {
-          brokers: [
-            { nodeId: 0, host: 'seed', port: 9092 },
-            { nodeId: 1, host: index === 0 ? 'first' : 'second', port: 9092 },
-          ],
-          controllerId: 0,
-          topics: [],
-        }
-        const header = responseHeaderVersion(apiKeys.Metadata, 13)
-        const socket = { emit: (_, frame) => frames.push(frame) }
-        respondWithFrame({ socket }, correlationId, header, metadataPair.buildResponse(reply))
+      const reply = (host) => ({
+        brokers: [
+          { nodeId: 0, host: 'seed', port: 9092 },
+          { nodeId: 1, host, port: 9092 },
+        ],
+        controllerId: 0,
+        topics: [],
       })
-      seam.sockets()[0].emit('data', Buffer.concat(frames))
+      await gates[0].arrived()
+      await settled()
+      // One Metadata request at a time: the second refresh waits for the first one's answer.
+      expect(gates[1].call).toBeNull()
+      gates[0].release(reply('first'))
+      await gates[1].arrived()
+      gates[1].release(reply('second'))
       await refreshing
 
       const { brokerPool } = cluster
@@ -492,7 +499,7 @@ describe('Overlapping metadata refreshes', () => {
       seam.assertClean()
     } finally {
       await cluster.disconnect()
-      for (const gate of gates) gate.release()
+      for (const gate of gates) if (gate.settle) gate.release()
       for (const socket of seam.sockets()) socket.destroy()
     }
   })
@@ -622,9 +629,8 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
         })
       } else {
         // The disconnect emptied the table, and a hint never makes the first member.
-        await cluster.brokerPool.applyNodeEndpoints([
-          { nodeId: 2, host: 'node2', port: 9092, rack: null },
-        ])
+        const endpoint = { nodeId: 2, host: 'node2', port: 9092, rack: null }
+        expect(hintEndpoints(cluster.brokerPool, [endpoint])).toBe(0)
         expect(cluster.brokerPool.brokers[2]).toBeUndefined()
         expect(seam.socketsOpenedTo({ host: 'node2', port: 9092 })).toBe(0)
       }
@@ -647,13 +653,20 @@ it.each(['coordinator lookup', 'cached broker', 'late endpoint'])(
 
 describe('a closed producer lifecycle and a leader hint', () => {
   const closed = new Error('the producer was closed')
-  const HINT = {
-    topic: 't',
-    partition: 0,
-    leaderId: 42,
-    leaderEpoch: 2,
+  const ANSWER = {
+    hints: [{ topic: 't', partition: 0, leaderId: 42, leaderEpoch: 2 }],
     nodeEndpoints: [{ nodeId: 42, host: 'late', port: 9092, rack: null }],
   }
+  /**
+   * @param {Cluster} cluster
+   * @param {Generation} generation the producer lifecycle the request was sent under
+   * @returns {object} the request the answer is judged against
+   */
+  const sentUnder = (cluster, generation) => ({
+    write: cluster.hintWrite(),
+    topicIds: new Map([['t', null]]),
+    fence: generation,
+  })
   /** @returns {object} a fresh Metadata response, as the cache keeps what it is given */
   const metadata = () => ({
     throttleTime: 0,
@@ -704,32 +717,13 @@ describe('a closed producer lifecycle and a leader hint', () => {
     const { cluster, generation } = await lateCluster()
     const built = jest.spyOn(cluster.connectionPoolBuilder, 'buildAddressed')
     try {
+      const request = sentUnder(cluster, generation)
       generation.close(closed)
-      const { error } = await outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
 
+      expect(cluster.publishLeaderHints(ANSWER, request)).toBe(0)
       expect(cluster.leaderEpoch('t', 0)).toBe(1)
-      expect(error).toBe(closed)
       expect(cluster.brokerPool.brokers[42]).toBeUndefined()
       expect(built).not.toHaveBeenCalled()
-    } finally {
-      await cluster.disconnect({ drainTimeout: 0 })
-    }
-  })
-
-  it('a hint whose lifecycle closes as the endpoint work ends does not update the cached epoch', async () => {
-    const { cluster, generation } = await lateCluster()
-    const apply = cluster.brokerPool.applyNodeEndpoints.bind(cluster.brokerPool)
-    cluster.brokerPool.applyNodeEndpoints = async (...args) => {
-      await apply(...args)
-      generation.close(closed)
-    }
-    try {
-      const hint = await outcome(
-        cluster.applyLeaderHint({ ...HINT, nodeEndpoints: [] }, { fence: generation })
-      )
-
-      expect(cluster.leaderEpoch('t', 0)).toBe(1)
-      expect(hint.error).toBe(closed)
     } finally {
       await cluster.disconnect({ drainTimeout: 0 })
     }
@@ -738,9 +732,7 @@ describe('a closed producer lifecycle and a leader hint', () => {
   it('a hint on an open lifecycle still installs its broker and advances the epoch', async () => {
     const { cluster, generation } = await lateCluster()
     try {
-      const hint = outcome(cluster.applyLeaderHint(HINT, { fence: generation }))
-
-      expect(await hint).toEqual({ value: true })
+      expect(cluster.publishLeaderHints(ANSWER, sentUnder(cluster, generation))).toBe(1)
       expect(cluster.leaderEpoch('t', 0)).toBe(2)
       expect(cluster.brokerPool.brokers[42].connectionPool).toMatchObject({
         host: 'late',
@@ -817,10 +809,13 @@ describe('Metadata answers across a rebootstrap', () => {
    */
   const holdMetadata = (pool) => {
     const replies = []
-    const held = () =>
-      new Promise((resolve, reject) => {
+    // Written at once, as a real broker's request is once its connection takes it.
+    const held = (topics, options) => {
+      options?.[ON_WRITE]?.()
+      return new Promise((resolve, reject) => {
         replies.push({ resolve, reject })
       })
+    }
     pool.seedBroker.metadata.mockImplementation(held)
     const create = pool.createBroker
     pool.createBroker = jest.fn((options) => {
@@ -975,11 +970,23 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(seen).toEqual([{ cluster: 'old', brokers: ['0', '1'], bootstrap: false }])
   })
 
-  it('setup endpoints of the old cluster are cleared by a rebootstrap', async () => {
+  it('setup backoff and pauses of the old cluster outlive a rebootstrap with their retention timer', async () => {
     const { pool } = build()
-    pool.setupMetadataEndpoints.set('1', 'old-peer:9092')
+    const states = pool.ensureSetupStates(ConnectionSetupPolicy.resolve({}))
+    // On the states' own clock, which their expiry is measured against.
+    states.failed('old-peer:9092', states.now(), states.begin('old-peer:9092'))
+    states.recordAuthenticationFailure('old-peer:9092', 'denied', 1000)
+    const timer = states.timer
+    expect(timer).not.toBeNull()
+
     await pool.rebootstrap('required')
-    expect([...pool.setupMetadataEndpoints]).toEqual([])
+
+    expect(pool.setupStates).toBe(states)
+    expect(states.state('old-peer:9092', states.now()).failures).toBe(1)
+    expect(states.blackout('old-peer:9092')).toMatchObject({ errorMessage: 'denied' })
+    expect(states.timer).toBe(timer)
+    states.clear()
+    expect(states.timer).toBeNull()
   })
 
   it('a refresh started after a rebootstrap never joins one from before', async () => {
@@ -1066,15 +1073,19 @@ describe('Metadata answers across a rebootstrap', () => {
     expect(pool.findConnectedBroker).toHaveBeenCalledTimes(1)
   })
 
-  it('a caller refusal after a rebootstrap wins over the overtaken error when the held reply settles', async () => {
+  it('a caller refusal after a rebootstrap wins over the overtaken error when the closed line ends the held request', async () => {
     const { pool, replies } = acrossRebootstrap()
     const refusal = new Error('caller left')
     let refused = null
     const refreshing = outcome(pool.refreshMetadata([], { guard: () => refused }))
     await settled()
 
+    // The rebootstrap closes the line, which fails the held request at once; the caller refuses
+    // from the rebootstrap's event, before the refresh takes that failure.
+    jest.spyOn(pool, 'emit').mockImplementation((eventName) => {
+      if (eventName === CLUSTER_REBOOTSTRAP) refused = refusal
+    })
     await pool.rebootstrap('required')
-    refused = refusal
     replies[0].resolve(answer('old', [SEED_NODE, OLD_PEER], ['old-topic']))
 
     expect((await refreshing).error).toBe(refusal)
@@ -1123,7 +1134,9 @@ describe('Metadata answers across a rebootstrap', () => {
   })
 
   it('a disconnect after a rebootstrap still resolves an earlier refresh silently', async () => {
-    // A held answer that arrives after both returns from the attempt and reaches the success path.
+    // The rebootstrap's closed line fails the held request at once; a disconnect from the
+    // rebootstrap's event lands before the refresh takes that failure, and its late answer is
+    // discarded.
     const answered = acrossRebootstrap()
     const answeredHooks = [
       jest.spyOn(answered.pool, 'onMetadataSuccess'),
@@ -1131,8 +1144,12 @@ describe('Metadata answers across a rebootstrap', () => {
     ]
     const refreshing = outcome(answered.pool.refreshMetadata([]))
     await settled()
+    let disconnecting = null
+    jest.spyOn(answered.pool, 'emit').mockImplementation((eventName) => {
+      if (eventName === CLUSTER_REBOOTSTRAP) disconnecting = answered.pool.disconnect()
+    })
     await answered.pool.rebootstrap('required')
-    await answered.pool.disconnect()
+    await disconnecting
     answered.replies[0].resolve(answer('old', [SEED_NODE, OLD_PEER], ['old-topic']))
 
     expect(await refreshing).toEqual({ value: undefined })
@@ -1326,7 +1343,7 @@ describe('Metadata answers across a rebootstrap', () => {
     await settled()
     expect(builder.build).toHaveBeenCalledTimes(1)
 
-    await pool.applyNodeEndpoints([{ nodeId: 7, host: 'late', port: 9092, rack: null }])
+    expect(hintEndpoints(pool, [{ nodeId: 7, host: 'late', port: 9092, rack: null }])).toBe(1)
     const late = pool.brokers[7]
     expect(late.connectionPool.host).toBe('late')
     releaseSeed()
@@ -1342,19 +1359,14 @@ describe('Metadata answers across a rebootstrap', () => {
     const peer = broker(1, 'old-peer')
     pool.brokers = { 1: peer }
     pool.metadata = answer('old', [SEED_NODE, OLD_PEER])
-    pool.setupMetadataEndpoints.set('1', 'old-peer:9092')
     const seen = []
     pool.metadataCache.onRoutingChange(() =>
-      seen.push({
-        brokers: Object.keys(pool.brokers),
-        endpoints: [...pool.setupMetadataEndpoints.keys()],
-        metadata: pool.metadata,
-      })
+      seen.push({ brokers: Object.keys(pool.brokers), metadata: pool.metadata })
     )
 
     await pool.rebootstrap('required')
 
-    expect(seen).toEqual([{ brokers: [], endpoints: [], metadata: null }])
+    expect(seen).toEqual([{ brokers: [], metadata: null }])
     expect(peer.retire).toHaveBeenCalledTimes(1)
   })
 

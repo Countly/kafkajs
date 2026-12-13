@@ -304,9 +304,7 @@ describe('Cluster > BrokerPool', () => {
       })
 
       brokerPool.findConnectedBroker = jest.fn(() => brokerPool.seedBroker)
-      jest.spyOn(brokerPool.seedBroker, 'metadata').mockImplementationOnce(() => {
-        throw leaderNotAvailableError
-      })
+      jest.spyOn(brokerPool.seedBroker, 'metadata').mockRejectedValueOnce(leaderNotAvailableError)
 
       expect(brokerPool.metadata).toEqual(null)
       await brokerPool.refreshMetadata([topicName])
@@ -322,9 +320,7 @@ describe('Cluster > BrokerPool', () => {
       })
 
       brokerPool.findConnectedBroker = jest.fn(() => brokerPool.seedBroker)
-      jest.spyOn(brokerPool.seedBroker, 'metadata').mockImplementationOnce(() => {
-        throw unknownTopicError
-      })
+      jest.spyOn(brokerPool.seedBroker, 'metadata').mockRejectedValueOnce(unknownTopicError)
 
       expect(brokerPool.metadata).toEqual(null)
       await brokerPool.refreshMetadata([topicName])
@@ -356,9 +352,7 @@ describe('Cluster > BrokerPool', () => {
         })
 
         brokerPool.findConnectedBroker = jest.fn(() => brokerPool.seedBroker)
-        jest.spyOn(brokerPool.seedBroker, 'metadata').mockImplementationOnce(() => {
-          throw unknownTopicError
-        })
+        jest.spyOn(brokerPool.seedBroker, 'metadata').mockRejectedValueOnce(unknownTopicError)
 
         expect(brokerPool.metadata).toEqual(null)
         await expect(brokerPool.refreshMetadata([topicName])).rejects.toEqual(unknownTopicError)
@@ -381,7 +375,7 @@ describe('Cluster > BrokerPool', () => {
       })
 
       it('replaces the broker when the host change', async () => {
-        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(() => ({
+        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(async () => ({
           ...brokerPool.metadata,
           brokers: brokerPool.metadata.brokers.map((broker) =>
             broker.nodeId === targetNodeId ? { ...broker, host: '0.0.0.0' } : broker
@@ -393,7 +387,7 @@ describe('Cluster > BrokerPool', () => {
       })
 
       it('replaces the broker when the port change', async () => {
-        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(() => ({
+        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(async () => ({
           ...brokerPool.metadata,
           brokers: brokerPool.metadata.brokers.map((broker) =>
             broker.nodeId === targetNodeId ? { ...broker, port: 4321 } : broker
@@ -407,7 +401,7 @@ describe('Cluster > BrokerPool', () => {
       it('keeps the broker and records the new rack when only the rack changes', async () => {
         const before = brokerPool.brokers[targetNodeId]
         const revision = brokerPool.topology.revision
-        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(() => ({
+        jest.spyOn(lastBroker, 'metadata').mockImplementationOnce(async () => ({
           ...brokerPool.metadata,
           brokers: brokerPool.metadata.brokers.map((broker) =>
             broker.nodeId === targetNodeId ? { ...broker, rack: 'south-1' } : broker

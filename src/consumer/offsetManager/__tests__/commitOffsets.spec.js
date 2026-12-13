@@ -1,7 +1,13 @@
 const OffsetManager = require('../index')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
 const { createErrorFromCode } = require('../../../protocol/error')
-const { KafkaJSNumberOfRetriesExceeded } = require('../../../errors')
+const {
+  KafkaJSDeliveryTimeout,
+  KafkaJSNumberOfRetriesExceeded,
+  LOOKUP_OUTCOMES,
+  lookupOutcomeOf,
+  markLookupOutcome,
+} = require('../../../errors')
 const { ON_WRITE, ON_DECODED } = require('../../../broker/privateOptions')
 const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 const NOT_COORDINATOR_FOR_GROUP_CODE = 16
@@ -200,6 +206,40 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
     expect(mockCluster.refreshMetadata).toHaveBeenCalled()
   })
 
+  it.each([
+    [
+      'spent its retries on COORDINATOR_NOT_AVAILABLE answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(15), {
+            retryCount: 5,
+            retryTime: 100,
+          }),
+          LOOKUP_OUTCOMES.UNAVAILABLE
+        ),
+    ],
+    [
+      'reached retry.maxTotalTime on NOT_COORDINATOR answers',
+      () =>
+        markLookupOutcome(
+          new KafkaJSDeliveryTimeout('Gave up', { cause: createErrorFromCode(16) }),
+          LOOKUP_OUTCOMES.DEADLINE
+        ),
+    ],
+  ])('does not run a second discovery when the commit lookup itself %s', async (_how, make) => {
+    const ended = make()
+    mockCluster.findGroupCoordinator.mockRejectedValue(ended)
+    const offsets = { topics: [{ topic: topic1, partitions: [{ partition: '0', offset: '1' }] }] }
+
+    const error = await offsetManager.commitOffsets(offsets).catch((e) => e)
+
+    expect(typeof ended.code).toBe('number')
+    expect(lookupOutcomeOf(error)).toBe(lookupOutcomeOf(ended))
+    expect(mockCluster.findGroupCoordinator).toHaveBeenCalledTimes(1)
+    expect(mockCluster.refreshMetadata).not.toHaveBeenCalled()
+    expect(mockCoordinator.offsetCommit).not.toHaveBeenCalled()
+  })
+
   describe('with a caller guard', () => {
     let offsets
 
@@ -288,7 +328,7 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
    */
   const failDefaultReset = async (written) => {
     const failure = createErrorFromCode(NOT_COORDINATOR_FOR_GROUP_CODE)
-    mockCluster.defaultOffset = jest.fn(() => '0')
+    mockCluster.defaultOffset = jest.fn(() => '-1')
     offsetManager.topicConfigurations = { [topic1]: { fromBeginning: false } }
     offsetManager.committedOffsets()[topic1] = { 0: '7' }
     mockCoordinator.offsetCommit.mockImplementation(async (request, options) => {
@@ -309,5 +349,43 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
   it('keeps the cached committed offset when a default reset commit failed before it was written', async () => {
     await failDefaultReset(false)
     expect(offsetManager.committedOffsets()[topic1]).toEqual({ 0: '7' })
+  })
+
+  describe('a default reset commit that succeeds', () => {
+    beforeEach(() => {
+      mockCluster.defaultOffset = jest.fn(() => '-1')
+      offsetManager.topicConfigurations = { [topic1]: { fromBeginning: false } }
+      offsetManager.committedOffsets()[topic1] = { 0: '7' }
+    })
+
+    it('clears the cached offset and fences the partition without settling its reset', async () => {
+      const apply = jest.spyOn(offsetManager.operations, 'apply')
+      const fence = jest.spyOn(offsetManager.operations, 'fence')
+
+      await offsetManager.setDefaultOffset({ topic: topic1, partition: 0 })
+
+      expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
+      expect(offsetManager.committedOffsets()[topic1]).toEqual({})
+      expect(apply).not.toHaveBeenCalled()
+      expect(fence).toHaveBeenCalledTimes(1)
+      expect(fence).toHaveBeenCalledWith(expect.any(Object), topic1, 0)
+    })
+
+    it('leaves the cell and the settlement alone when a newer operation reached the partition while the commit was in flight', async () => {
+      const apply = jest.spyOn(offsetManager.operations, 'apply')
+      mockCoordinator.offsetCommit.mockImplementation(async (request, options) => {
+        options[ON_WRITE]()
+        const newer = offsetManager.operations.begin([{ topic: topic1, partition: 0 }], {
+          mutation: true,
+        })
+        offsetManager.operations.fence(newer, topic1, 0)
+      })
+
+      await offsetManager.setDefaultOffset({ topic: topic1, partition: 0 })
+
+      expect(mockCoordinator.offsetCommit).toHaveBeenCalledTimes(1)
+      expect(offsetManager.committedOffsets()[topic1]).toEqual({ 0: '7' })
+      expect(apply).not.toHaveBeenCalled()
+    })
   })
 })
