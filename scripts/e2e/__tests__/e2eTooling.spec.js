@@ -3853,6 +3853,47 @@ describe('Java node export capture', () => {
       expect(() => assertJavaCaptures([result], archive.directory)).not.toThrow()
     })
 
+    test('captures absent and empty nodes with zero cursors', async () => {
+      fs.unlinkSync(path.join(archive.directory, 'exports-1.jsonl'))
+      fs.appendFileSync(file, '\n')
+      fs.truncateSync(path.join(archive.directory, 'exports-3.jsonl'), 0)
+      const empty = { bytes: 0, sha256: sha256(Buffer.alloc(0)) }
+      const result = await captureJavaExports(options)
+      expect(result.cursors).toEqual({ 1: 0, 2: 3, 3: 0 })
+      expect(result.nodes).toEqual({
+        1: empty,
+        2: { bytes: full.length, sha256: sha256(full) },
+        3: empty,
+      })
+      expect(() => assertJavaCaptures([result], archive.directory)).not.toThrow()
+    })
+
+    test.each([
+      [
+        'a stub',
+        '{"v":1,"node":"2","seq":4,"stub":true,"truncated":true}\n',
+        'Invalid telemetry export record',
+      ],
+      ['malformed JSON before a partial tail', '{broken}\n{', SyntaxError],
+    ])('never accepts or retries %s appended during capture', async (_name, append, error) => {
+      fs.appendFileSync(file, '\n')
+      const { ino } = fs.statSync(file)
+      const { fstatSync } = fs
+      // The validation read has a fixed size. A second read for hashing would see the append.
+      const stat = jest.spyOn(fs, 'fstatSync').mockImplementation((fd) => {
+        const info = fstatSync(fd)
+        if (info.ino === ino && info.size === full.length) fs.appendFileSync(file, append)
+        return info
+      })
+      try {
+        await expect(captureJavaExports(options)).resolves.toEqual(archive.capture(100))
+      } finally {
+        stat.mockRestore()
+      }
+      await expect(captureJavaExports(options)).rejects.toThrow(error)
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
     test('bounds an unfinished append and identifies its node', async () => {
       await expect(captureJavaExports(options)).rejects.toThrow(
         'Partial Java node capture on node 2'
@@ -3884,7 +3925,7 @@ describe('Java node export capture', () => {
         expect(signal).toBe(scope.signal)
         scope.abort(new Error('capture cancelled'))
       })
-      const reads = jest.spyOn(options.reader, 'readExports')
+      const reads = jest.spyOn(options.reader, 'readSnapshot')
       await expect(captureJavaExports(options)).rejects.toThrow('capture cancelled')
       expect(reads).toHaveBeenCalledTimes(1)
     })

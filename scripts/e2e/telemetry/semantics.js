@@ -776,8 +776,8 @@ const javaNodeCursor = (node, bytes) => {
 }
 
 /**
- * The reporter can still be appending after readExports validates the sinks. Reread all
- * nodes together and require every byte seen on the preceding attempt to survive.
+ * Hash only the bytes the reader validated. On retry every observed byte must survive,
+ * including the unfinished tail on any node still being written.
  * @param {object} options fixture reader, cancellation scope, monotonic clock, delay and deadline
  * @returns {Promise<object>} timed hashes and cursors of complete live node files
  * @throws {Error} on corruption, incomplete append, cancellation or a late sample
@@ -786,12 +786,14 @@ const captureJavaExports = async ({ reader, signal, now, delay, deadline }) => {
   const previous = {}
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted()
-    reader.readExports()
+    const { rows, bytesByNode } = reader.readSnapshot()
     const nodes = {}
-    const cursors = {}
+    const cursors = { 1: 0, 2: 0, 3: 0 }
+    // The reader returns all complete rows in contiguous sequence order per node.
+    for (const { node, seq } of rows) cursors[node] = seq
     let partial
-    for (const node of ['1', '2', '3']) {
-      const bytes = readNodeExports(reader.directory, node)
+    for (const node of Object.keys(cursors)) {
+      const bytes = bytesByNode[node]
       const prefix = previous[node]
       if (prefix)
         assert(
@@ -803,7 +805,6 @@ const captureJavaExports = async ({ reader, signal, now, delay, deadline }) => {
         partial ??= node
         continue
       }
-      cursors[node] = javaNodeCursor(node, bytes)
       nodes[node] = {
         bytes: bytes.length,
         sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
