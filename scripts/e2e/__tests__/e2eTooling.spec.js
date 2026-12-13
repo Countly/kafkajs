@@ -1307,8 +1307,8 @@ describe('broker telemetry fixture', () => {
     expect(alone['timeout-minutes']).toBeGreaterThan(0)
     const names = resources.steps.map((step) => step.name ?? step.uses)
     expect(names).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Run the bounded-resource schedules',
     ])
@@ -1475,14 +1475,14 @@ describe('broker telemetry fixture', () => {
         expect(job['continue-on-error']).toBeUndefined()
         continue
       }
-      const checkout = job.steps.findIndex((step) => step.uses === 'actions/checkout@v4')
+      const checkout = job.steps.findIndex((step) => step.uses === 'actions/checkout@v7')
       expect(checkout).toBeGreaterThanOrEqual(0)
       if (name === 'share-soak') expect(job.steps[checkout].with['fetch-depth']).toBe(2)
-      expect(job.steps[checkout + 1].uses).toBe('actions/setup-node@v4')
+      expect(job.steps[checkout + 1].uses).toBe('actions/setup-node@v7')
       if (name === 'unit') continue
       expect(job.steps.at(-1)).toMatchObject({
         if: 'always()',
-        uses: 'actions/upload-artifact@v4',
+        uses: 'actions/upload-artifact@v7',
         with: { 'include-hidden-files': true },
       })
     }
@@ -1543,8 +1543,8 @@ describe('broker telemetry fixture', () => {
     expect(resources.strategy).toEqual({ 'fail-fast': false, matrix: { node: [22, 24, 26] } })
     expect(resources.env.TELEMETRY_RESOURCES_ARTIFACT_DIR).toContain('telemetry-resources')
     expect(resources.steps.map((step) => step.name ?? step.uses)).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Stamp the run and prepare the artifact directory',
       'Measure single-client memory alone on the idle runner',
@@ -1569,13 +1569,13 @@ describe('broker telemetry fixture', () => {
       name: 'Upload resource and calibration evidence',
       if: 'always()',
       'timeout-minutes': 2,
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
     })
     const journals = workflow.jobs['journal-controls']
     expect(journals['timeout-minutes']).toBe(60)
     expect(journals.steps.map((step) => step.name ?? step.uses)).toEqual([
-      'actions/checkout@v4',
-      'actions/setup-node@v4',
+      'actions/checkout@v7',
+      'actions/setup-node@v7',
       undefined,
       'Run the admin and live-flags journal controls serially on the idle runner',
       'Upload journal control evidence',
@@ -1604,7 +1604,7 @@ describe('broker telemetry fixture', () => {
       expect(step['timeout-minutes']).toBeGreaterThan(0)
     expect(journals.steps.at(-1)).toMatchObject({
       if: 'always()',
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: {
         name: 'journal-controls-$' + '{{ matrix.group.name }}-node$' + '{{ matrix.node }}',
         path: '.tmp/journal-controls/',
@@ -1816,7 +1816,7 @@ describe('broker telemetry fixture', () => {
     expect(job.steps.at(-1)).toMatchObject({
       if: 'always()',
       'timeout-minutes': 2,
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: { 'if-no-files-found': 'error', 'include-hidden-files': true },
     })
     expect(job.steps.at(-1).with.name).toBe(
@@ -1877,7 +1877,7 @@ describe('broker telemetry fixture', () => {
     expect(JSON.stringify(census)).not.toMatch(/verifyEvidence|resourceArtifact\.js|forceExit/)
     expect(census.steps.at(-1)).toMatchObject({
       if: 'always()',
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: { 'if-no-files-found': 'error', 'include-hidden-files': true },
     })
     expect(census.steps.at(-1).with.name).toBe(
@@ -1946,7 +1946,7 @@ describe('broker telemetry fixture', () => {
     expect(steps[positions[9]].run).toContain('verifyCleanup(')
     expect(control.steps.at(-1)).toMatchObject({
       if: 'always()',
-      uses: 'actions/upload-artifact@v4',
+      uses: 'actions/upload-artifact@v7',
       with: {
         name: 'e2e-telemetry-seeded-node$' + '{{ matrix.node }}',
         'if-no-files-found': 'error',

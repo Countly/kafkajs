@@ -1484,7 +1484,7 @@ describe('five-minute reporter capacity', () => {
         '-f .tmp/telemetry-churn-reporter/compose.json'
       )
       expect(
-        job.steps.find((step) => step.uses === 'actions/upload-artifact@v4').with.path
+        job.steps.find((step) => step.uses === 'actions/upload-artifact@v7').with.path
       ).toContain('.tmp/telemetry-churn-reporter/')
       expect(jobs['telemetry-long-window'].env.TELEMETRY_CHURN_REPORTER).toBeUndefined()
       expect(

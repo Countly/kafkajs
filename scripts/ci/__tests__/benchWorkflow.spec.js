@@ -395,7 +395,7 @@ describe('bench.yml', () => {
     const row = manifest.entries.find((entry) => entry.name === 'snappyReadback')
     const { timeoutMs } = require('../../benchmarks/adapters/snappyReadback')
 
-    expect(java.uses).toBe('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3')
+    expect(java.uses).toBe('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880')
     expect(java.with).toEqual({ distribution: 'temurin', 'java-version': '21' })
     expect(job.env).toEqual({ BENCH_SNAPPY_ROWS: '1', BENCH_ROW: expr('matrix.row') })
     expect(benchJobs.plan('snappyReadback').snappy).toEqual([
@@ -780,7 +780,7 @@ describe('bench.yml', () => {
   test('pins every action to a full commit SHA', () => {
     for (const step of steps.filter((step) => step.uses))
       expect(step.uses).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/)
-    expect(raw).toContain('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1')
+    expect(raw).toContain('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0')
   })
 
   test('passes no expression into a run script', () => {

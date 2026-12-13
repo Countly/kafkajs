@@ -634,7 +634,7 @@ describe('required memory gate composition', () => {
       '- name: Upload resource and calibration evidence\n' +
         '        if: always()\n' +
         '        timeout-minutes: 2\n' +
-        '        uses: actions/upload-artifact@v4'
+        '        uses: actions/upload-artifact@v7'
     )
     expect(jobs['telemetry-soak']).toContain('node: [22, 24, 26]')
     expect(jobs['telemetry-soak']).toContain("kafka: ['4.3.1', '4.2.2']")
