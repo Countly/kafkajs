@@ -12,7 +12,7 @@ const {
   javaClosePolicy,
   assertJavaEvidence,
   assertJavaCaptures,
-  readNodeExports,
+  captureJavaExports,
   assertJavaSubscription,
   JAVA_REQUESTED,
   JavaAdminHandshake,
@@ -30,6 +30,7 @@ const { readLog } = require('../../../testHelpers/rawLog')
 const {
   bounded,
   caseTimeout,
+  delay,
   liveCase,
   liveRun,
   pollUntil,
@@ -427,24 +428,13 @@ class JavaInteropCase {
 
   /**
    * Captures all sink prefixes after reader integrity checks, including other clients' rows.
-   * @returns {object} timed read receipt, node byte hashes and sequence cursors
+   * @param {AbortSignal} signal checkpoint poll or scenario scope
+   * @param {number} deadline latest permitted sample time
+   * @returns {Promise<object>} timed read receipt, node byte hashes and sequence cursors
    * @throws {Error} for a missing, partial or corrupt node capture
    */
-  capture() {
-    this.reader.readExports()
-    const nodes = {}
-    const cursors = {}
-    for (const node of ['1', '2', '3']) {
-      const bytes = readNodeExports(this.directory, node)
-      if (bytes.length && bytes.at(-1) !== 10) throw new Error('Partial Java node capture')
-      const rows = bytes.length ? bytes.toString().trimEnd().split('\n').map(JSON.parse) : []
-      nodes[node] = {
-        bytes: bytes.length,
-        sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
-      }
-      cursors[node] = rows.length
-    }
-    return { at: clock.now(), nodes, cursors }
+  capture(signal, deadline) {
+    return captureJavaExports({ reader: this.reader, signal, now: clock.now, delay, deadline })
   }
 
   /**
@@ -462,10 +452,13 @@ class JavaInteropCase {
       now: clock.now,
       find: async (signal, label, ms, lookup) => {
         let found
-        await pollUntil(signal, ms, async () => (found = await lookup()), { delayMs: 100, label })
+        await pollUntil(signal, ms, async (scope) => (found = await lookup(scope)), {
+          delayMs: 100,
+          label,
+        })
         return found
       },
-      capture: () => this.capture(),
+      capture: (signal, deadline) => this.capture(signal, deadline),
       rowsOf: (uuid) => this.rowsOf(uuid),
       send: (raw) =>
         this.within(
@@ -508,11 +501,11 @@ class JavaInteropCase {
           'The admin capture interval',
           () => new Promise((resolve) => setTimeout(resolve, 100))
         )
-        reads.push(this.capture())
+        reads.push(await this.capture(this.signal, reads.at(-1).at + 500))
       }
       return reads
     }
-    const drain = await window(this.capture())
+    const drain = await window(await this.capture(this.signal, clock.now() + 500))
     const quiet = await window(drain.at(-1))
     this.adminProof.cessation = { drain, quiet }
     assertJavaCaptures([this.adminProof.checkpoint.proof, ...drain, ...quiet], this.directory)

@@ -106,6 +106,12 @@ Each job uploads `active-owner-census-node<N>-<variant>`, including partial fail
 
 - `active-summary.json`: source hashes, tree/run/Node/V8/flags, child IDs and
   natural-exit completeness. `sources/` archives the executed sources.
+- `<kind>/stdout.txt` contains the disconnect receipt and one readings line. After
+  the final mark, the child keeps the manifest, UUID, diagnostic flags and
+  checkpoint coverage in plain JSON and sends the remaining evidence as
+  base64-encoded gzip JSON in `censusGzip`. The supervisor checks the 64 KiB
+  stream limit before expanding the evidence (up to 256 KiB) for `result.json`.
+  Older plain readings and the replay format are unchanged.
 - `<kind>/result.json`: original `readings.matched`, `readings.actives` and their
   entire `gc.checkpoints`, native inputs/results/backings and submission/settlement
   times under `readings.native.rows`, plus the child exit/receipt facts.

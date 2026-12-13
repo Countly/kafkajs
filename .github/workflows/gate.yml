@@ -60,10 +60,10 @@ jobs:
       telemetry: ${{ steps.scope.outputs.telemetry }}
       node: ${{ steps.node.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       # Resolved once: the decoder partitions are combined only when they ran on the same Node
@@ -185,11 +185,11 @@ jobs:
       # coverage-frozen's base lookup bounds its wait by this job's time limit, counted from here.
       - name: Record the job start
         run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ needs.plan.outputs.node }}
           cache: npm
@@ -217,7 +217,7 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_ENV, `COMPOSE_FILE=${check.compose || 'docker-compose.yml'}\n`)
           fs.appendFileSync(process.env.GITHUB_ENV, `KAFKA_VERSION=${check.kafkaVersion || process.env.DEFAULT_KAFKA_VERSION}\n`)
           NODE
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         if: fromJSON(steps.entry.outputs.check).needs.java || fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
           distribution: temurin
@@ -420,7 +420,7 @@ jobs:
       - name: Stop cluster
         if: always() && fromJSON(steps.entry.outputs.check).kind == 'cluster'
         run: docker compose -f "$COMPOSE_FILE" down --volumes --remove-orphans
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-evidence-${{ matrix.id }}
@@ -438,7 +438,7 @@ jobs:
             coverage/lcov.info
             coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.partition != null
         with:
           name: decoder-partition-${{ matrix.partition }}
@@ -451,7 +451,7 @@ jobs:
           RESULT: ${{ job.status }}
         run: |
           node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-result-${{ matrix.id }}
@@ -465,8 +465,8 @@ jobs:
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - uses: actions/download-artifact@v4
@@ -480,7 +480,7 @@ jobs:
             --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
             --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
             --out .tmp/decoder-combined.json || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: decoder-combined
@@ -493,7 +493,7 @@ jobs:
           RESULT: ${{ job.status }}
         run: |
           node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-result-decoder-count-performance
@@ -506,7 +506,7 @@ jobs:
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       - uses: actions/download-artifact@v4

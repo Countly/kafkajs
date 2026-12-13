@@ -707,15 +707,21 @@ class JavaAdminHandshake {
       uuid,
       'Foreign admin checkpoint UUID'
     )
-    const proof = await find(this.scope.signal, 'fresh complete admin checkpoint', 8000, () => {
-      const receipt = capture()
-      const selected = selectJavaCheckpoint(
-        rowsOf(uuid).filter((r) => r.seq <= receipt.cursors[r.node]),
-        ready.fields,
-        { clientId }
-      )
-      return selected && { receipt, selected }
-    })
+    const proof = await find(
+      this.scope.signal,
+      'fresh complete admin checkpoint',
+      8000,
+      async (signal) => {
+        const receipt = await capture(signal, ready.at + 8000)
+        signal.throwIfAborted()
+        const selected = selectJavaCheckpoint(
+          rowsOf(uuid).filter((r) => r.seq <= receipt.cursors[r.node]),
+          ready.fields,
+          { clientId }
+        )
+        return selected && { receipt, selected }
+      }
+    )
     const { node, seq, dataSha256 } = proof.selected
     const raw = `CLOSE ${ready.fields.checkpointId} ${ready.fields.clientInstanceId} ${node} ${seq} ${dataSha256}\n`
     assert(
@@ -746,6 +752,72 @@ const readNodeExports = (directory, node) => {
   } catch (error) {
     if (error.code === 'ENOENT') return Buffer.alloc(0)
     throw error
+  }
+}
+
+/**
+ * @param {string} node broker node id
+ * @param {Buffer} bytes complete newline-terminated records
+ * @returns {number} last contiguous sequence in this exact prefix
+ * @throws {Error} for malformed records or reused, missing or foreign sequences
+ */
+const javaNodeCursor = (node, bytes) => {
+  if (!bytes.length) return 0
+  const rows = bytes
+    .toString('utf8', 0, bytes.length - 1)
+    .split('\n')
+    .map(JSON.parse)
+    .sort((a, b) => a.seq - b.seq)
+  assert(
+    rows.every((r, i) => String(r.node) === node && r.seq === i + 1),
+    'Reused Java node sequence'
+  )
+  return rows.length
+}
+
+/**
+ * Hash only the bytes the reader validated. On retry every observed byte must survive,
+ * including the unfinished tail on any node still being written.
+ * @param {object} options fixture reader, cancellation scope, monotonic clock, delay and deadline
+ * @returns {Promise<object>} timed hashes and cursors of complete live node files
+ * @throws {Error} on corruption, incomplete append, cancellation or a late sample
+ */
+const captureJavaExports = async ({ reader, signal, now, delay, deadline }) => {
+  const previous = {}
+  for (let attempt = 0; ; attempt++) {
+    signal.throwIfAborted()
+    const { rows, bytesByNode } = reader.readSnapshot()
+    const nodes = {}
+    const cursors = { 1: 0, 2: 0, 3: 0 }
+    // The reader returns all complete rows in contiguous sequence order per node.
+    for (const { node, seq } of rows) cursors[node] = seq
+    let partial
+    for (const node of Object.keys(cursors)) {
+      const bytes = bytesByNode[node]
+      const prefix = previous[node]
+      if (prefix)
+        assert(
+          bytes.subarray(0, prefix.length).equals(prefix),
+          `Changed Java capture prefix on node ${node}`
+        )
+      previous[node] = bytes
+      if (bytes.length && bytes.at(-1) !== 10) {
+        partial ??= node
+        continue
+      }
+      nodes[node] = {
+        bytes: bytes.length,
+        sha256: crypto.createHash('sha256').update(bytes).digest('hex'),
+      }
+    }
+    const at = now()
+    if (!partial) {
+      assert(at <= deadline, 'Late Java node capture')
+      return { at, nodes, cursors }
+    }
+    if (attempt === 5 || at + 10 > deadline)
+      throw new Error(`Partial Java node capture on node ${partial}`)
+    await delay(signal, 10)
   }
 }
 
@@ -782,19 +854,11 @@ const assertJavaCaptures = (receipts, directory) => {
         sha256,
         'Changed Java capture prefix'
       )
-      const rows = bytes
-        ? prefix
-            .toString()
-            .trimEnd()
-            .split('\n')
-            .map(JSON.parse)
-            .sort((a, b) => a.seq - b.seq)
-        : []
-      assert(
-        rows.every((r, i) => String(r.node) === node && r.seq === i + 1),
-        'Reused Java node sequence'
+      assert.equal(
+        receipt.cursors[node],
+        javaNodeCursor(node, prefix),
+        'Forged Java capture cursor'
       )
-      assert.equal(receipt.cursors[node], rows.length, 'Forged Java capture cursor')
     }
   }
 }
@@ -926,6 +990,7 @@ module.exports = {
   javaMarker,
   assertJavaEvidence,
   assertJavaCaptures,
+  captureJavaExports,
   readNodeExports,
   assertJavaSubscription,
   JAVA_REQUESTED,

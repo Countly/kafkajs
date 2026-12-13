@@ -145,6 +145,21 @@ describe('bench.yml', () => {
     expect(script).toMatch(/npm install --prefix "\$RUNNER_TEMP\/base" kafkajs@2\.2\.4\b/)
   })
 
+  test('packs the base_ref branch into its own prefix without failing the job, and gives report.js that prefix', () => {
+    const job = workflow.jobs.bench
+    const install = stepIn(job, 'base-src')
+
+    expect(install['continue-on-error']).toBe(true)
+    expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'p11/int'"))
+    expect(runs(install)).toMatch(/\^\[A-Za-z0-9\._\/-\]\+\$/)
+    expect(runs(install)).toMatch(
+      /git archive origin\/bench-base \| tar -x -C "\$RUNNER_TEMP\/base-src"/
+    )
+    expect(runs(install)).toMatch(/npm install --prefix "\$RUNNER_TEMP\/fork-base" /)
+    expect(at(job, 'base-src')).toBeLessThan(at(job, 'report.js'))
+    expect(runs(stepIn(job, 'report.js'))).toContain('--base-fork-dir "$RUNNER_TEMP/fork-base"')
+  })
+
   test('runs report.js for 3 runs against the two prefixes and writes into one directory', () => {
     const job = workflow.jobs.bench
     const command = runs(stepIn(job, 'report.js'))
@@ -168,6 +183,12 @@ describe('bench.yml', () => {
         description: expect.any(String),
         required: false,
         default: '',
+        type: 'string',
+      },
+      base_ref: {
+        description: expect.any(String),
+        required: false,
+        default: 'p11/int',
         type: 'string',
       },
     })
@@ -374,7 +395,7 @@ describe('bench.yml', () => {
     const row = manifest.entries.find((entry) => entry.name === 'snappyReadback')
     const { timeoutMs } = require('../../benchmarks/adapters/snappyReadback')
 
-    expect(java.uses).toBe('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3')
+    expect(java.uses).toBe('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880')
     expect(java.with).toEqual({ distribution: 'temurin', 'java-version': '21' })
     expect(job.env).toEqual({ BENCH_SNAPPY_ROWS: '1', BENCH_ROW: expr('matrix.row') })
     expect(benchJobs.plan('snappyReadback').snappy).toEqual([
@@ -759,7 +780,7 @@ describe('bench.yml', () => {
   test('pins every action to a full commit SHA', () => {
     for (const step of steps.filter((step) => step.uses))
       expect(step.uses).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/)
-    expect(raw).toContain('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1')
+    expect(raw).toContain('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0')
   })
 
   test('passes no expression into a run script', () => {

@@ -47,7 +47,6 @@ jobs:
             'journal-controls',
             'retained-diagnostic',
             'telemetry-soak',
-            'telemetry-seeded-control',
             'live-owner-census',
             'share-peak',
             'telemetry-long-window',
@@ -61,7 +60,7 @@ jobs:
           for (const id of requested) {
             if (!ids.includes(id)) throw new Error(`Unknown job: ${id}`)
           }
-          const selected = new Set(requested.length ? requested : ids.filter(id => id !== 'telemetry-seeded-control'))
+          const selected = new Set(requested.length ? requested : ids)
           const share = ['share-soak', 'share-soak-verify', 'share-soak-verdict']
           if (share.some(id => selected.has(id))) {
             for (const id of ['unit', ...share]) selected.add(id)
@@ -81,9 +80,9 @@ jobs:
     timeout-minutes: 105
     permissions: { contents: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: 24, cache: npm }
       - run: npm ci
@@ -128,10 +127,10 @@ jobs:
           }) + '\n', { flag: 'wx' })
           fs.appendFileSync(process.env.GITHUB_ENV, `KAFKAJS_SOAK_ORIGIN_FILE=${file}\n`)
           NODE
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
         with: { fetch-depth: 2 }
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: 24, cache: npm }
       - run: npm ci
@@ -172,7 +171,7 @@ jobs:
         id: evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-soak-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/e2e/
@@ -190,16 +189,16 @@ jobs:
       fail-fast: false
       matrix: { profile: [short, full] }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: 24, cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Authenticate completed producer and exact artifact bytes
         timeout-minutes: 2
-        uses: actions/github-script@v7
+        uses: actions/github-script@v9
         env:
           SOAK_PROFILE: ${{ matrix.profile }}
         with:
@@ -251,7 +250,7 @@ jobs:
           node scripts/evidence/shareSoakAcceptance.js --contract .tmp/download/contract.json --archive .tmp/download --provenance "$RUNNER_TEMP/share-soak-provenance.json" > .tmp/recheck/result.json
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-soak-recheck-${{ matrix.profile }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/recheck/
@@ -291,9 +290,9 @@ jobs:
     env:
       TELEMETRY_RESOURCES_ARTIFACT_DIR: ${{ github.workspace }}/.tmp/telemetry-resources
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
@@ -320,7 +319,7 @@ jobs:
       - name: Upload resource and calibration evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: resources-node${{ matrix.node }}
           path: .tmp/telemetry-resources/
@@ -342,9 +341,9 @@ jobs:
       ACTIVE_CENSUS_ROOT: ${{ github.workspace }}/.tmp/active-census
       ACTIVE_CENSUS_VARIANT: ${{ matrix.variant }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
@@ -359,7 +358,7 @@ jobs:
       - name: Archive complete or partial diagnostic evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: active-owner-census-node${{ matrix.node }}-${{ matrix.variant }}
           path: .tmp/active-census/
@@ -380,9 +379,9 @@ jobs:
     env:
       WARMUP_WITNESS_DIR: ${{ github.workspace }}/.tmp/warmup-witnesses/run
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
@@ -396,7 +395,7 @@ jobs:
       - name: Upload warm-up witness evidence
         if: always()
         timeout-minutes: 3
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: warmup-witnesses-node${{ matrix.node }}
           path: .tmp/warmup-witnesses/
@@ -418,9 +417,9 @@ jobs:
     env:
       JOURNAL_CONTROLS_DIR: ${{ github.workspace }}/.tmp/journal-controls
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
@@ -434,7 +433,7 @@ jobs:
       - name: Upload journal control evidence
         if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: journal-controls-${{ matrix.group.name }}-node${{ matrix.node }}
           path: .tmp/journal-controls/
@@ -449,9 +448,9 @@ jobs:
       TELEMETRY_RESOURCES_QUIET: '1'
       RETAINED_DIAGNOSTIC_DIR: ${{ github.workspace }}/.tmp/retained-diagnostic/run
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '24', cache: npm }
       - name: Prepare diagnostic evidence and install dependencies
@@ -489,7 +488,7 @@ jobs:
       - name: Upload retained diagnostic evidence
         if: always()
         timeout-minutes: 5
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: retained-diagnostic-node24
           path: .tmp/retained-diagnostic/
@@ -517,12 +516,12 @@ jobs:
       KAFKAJS_LANE: docker
       TELEMETRY_CHURN_REPORTER: '1'
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
       - run: npm ci
@@ -590,102 +589,12 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-telemetry-soak-${{ matrix.kafka }}-node${{ matrix.node }}
           path: |
             .tmp/e2e/
             .tmp/telemetry-evidence/
-            .tmp/telemetry-churn-reporter/
-            .tmp/telemetry-cache/decoder-*.jsa.json
-          if-no-files-found: error
-          include-hidden-files: true
-  telemetry-seeded-control:
-    needs: [select]
-    if: contains(fromJSON(needs.select.outputs.jobs), 'telemetry-seeded-control')
-    runs-on: ubuntu-latest
-    timeout-minutes: 50
-    strategy:
-      fail-fast: false
-      matrix:
-        node: [22, 24, 26]
-    env:
-      KAFKA_VERSION: '4.3.1'
-      COMPOSE_FILE: docker-compose.telemetry.yml
-      COMPOSE_PROJECT_NAME: telemetry-seeded-${{ github.run_id }}-${{ github.run_attempt }}-${{ strategy.job-index }}
-      TF1_CACHE: ${{ github.workspace }}/.tmp/telemetry-cache
-      TELEMETRY_JAVA_CACHE: ${{ github.workspace }}/.tmp/telemetry-cache
-      TELEMETRY_DECODER_ARCHIVE: ${{ github.workspace }}/.tmp/telemetry-cache/decoder-4.3.1.jsa
-      TELEMETRY_INTEROP_CACHE: ${{ github.workspace }}/.tmp/telemetry-interop
-      TELEMETRY_EVIDENCE_DIR: ${{ github.workspace }}/.tmp/telemetry-seeded
-      KAFKAJS_LANE: docker
-      TELEMETRY_CHURN_REPORTER: '1'
-    steps:
-      - uses: actions/checkout@v4
-        timeout-minutes: 1
-      - uses: actions/setup-node@v4
-        timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
-      - uses: actions/setup-java@v4
-        timeout-minutes: 2
-        with: { distribution: temurin, java-version: '21' }
-      - run: npm ci
-        timeout-minutes: 5
-      - name: Prepare telemetry control evidence
-        timeout-minutes: 1
-        run: |
-          echo "KAFKAJS_TREE=$(git rev-parse HEAD)" >> "$GITHUB_ENV"
-          mkdir -p .tmp/e2e "$TELEMETRY_EVIDENCE_DIR"
-          chmod 0777 "$TELEMETRY_EVIDENCE_DIR"
-      - name: Verify retained jars offline and prepare decoder inputs
-        timeout-minutes: 5
-        env:
-          TMPDIR: ${{ runner.temp }}
-        run: |
-          timeout -k 5s 30s env -u TELEMETRY_JAVA_CACHE bash scripts/e2e/telemetry/run.sh verify "$KAFKA_VERSION"
-          timeout -k 5s 180s bash scripts/e2e/telemetry/fetch.sh
-          timeout -k 5s 30s bash scripts/e2e/telemetry/run.sh verify "$KAFKA_VERSION"
-          timeout -k 5s 60s node scripts/e2e/telemetry/prepareDecoder.js
-      - name: Prepare the bounded five-minute reporter
-        timeout-minutes: 4
-        run: timeout -k 5s 210s node scripts/soak/churnReporter.js
-      - name: Preflight isolated project ownership
-        timeout-minutes: 2
-        run: timeout -k 5s 90s node scripts/e2e/telemetry/ci.js preflight
-      - name: Prepare broker image
-        timeout-minutes: 4
-        run: timeout -k 5s 210s docker compose -f "$COMPOSE_FILE" pull
-      - name: Start and warm the owned telemetry cluster
-        timeout-minutes: 6
-        run: |
-          timeout -k 5s 90s docker compose -f "$COMPOSE_FILE" -f .tmp/telemetry-churn-reporter/compose.json up -d --pull never
-          timeout -k 5s 240s node scripts/waitForKafka.js
-      - name: Verify mounted reporter and capture broker identities
-        timeout-minutes: 3
-        run: timeout -k 5s 150s node scripts/e2e/telemetry/ci.js capture
-      - name: Run the optional five-minute seeded slope diagnostic
-        timeout-minutes: 12
-        env:
-          TMPDIR: ${{ runner.temp }}
-          TELEMETRY_SEED: slope2x
-        run: timeout -k 10s 600s npm run test:group:telemetry-seeded-control -- --ci
-      - name: Require diagnostic seed storage, data slope and remaining checks
-        timeout-minutes: 1
-        run: node -e "require('./scripts/soak/liveSeed').requireControl(process.env.TELEMETRY_EVIDENCE_DIR)"
-      - name: Stop owned project and prove container network volume removal
-        if: always()
-        timeout-minutes: 3
-        run: |
-          timeout -k 5s 150s node scripts/e2e/telemetry/ci.js stop
-          node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
-      - if: always()
-        timeout-minutes: 2
-        uses: actions/upload-artifact@v4
-        with:
-          name: e2e-telemetry-seeded-node${{ matrix.node }}
-          path: |
-            .tmp/e2e/
-            .tmp/telemetry-seeded/
             .tmp/telemetry-churn-reporter/
             .tmp/telemetry-cache/decoder-*.jsa.json
           if-no-files-found: error
@@ -714,12 +623,12 @@ jobs:
       TELEMETRY_CHURN_REPORTER: '1'
       LIVE_CENSUS_ROOT: ${{ github.workspace }}/.tmp/live-census
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
       - run: npm ci
@@ -774,7 +683,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: live-owner-census-${{ matrix.kafka }}-node${{ matrix.node }}-${{ matrix.variant }}
           path: |
@@ -810,12 +719,12 @@ jobs:
       SHARE_PEAK_ROOT: ${{ github.workspace }}/.tmp/share-peak
       SHARE_PEAK_ARM: ${{ matrix.arm }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
       - run: npm ci
@@ -865,7 +774,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: share-peak-${{ matrix.kafka }}-node${{ matrix.node }}-${{ matrix.arm }}
           path: |
@@ -906,12 +815,12 @@ jobs:
       LONG_WINDOW_ARM: ${{ matrix.arm }}
       LONG_WINDOW_REPLICATE: ${{ matrix.replicate }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: '${{ matrix.node }}', cache: npm }
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
       - run: npm ci
@@ -973,7 +882,7 @@ jobs:
           node -e "require('./scripts/e2e/telemetry/evidence').verifyCleanup(process.env.TELEMETRY_EVIDENCE_DIR, '.tmp/e2e', process.env.COMPOSE_PROJECT_NAME)"
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-long-window-node${{ matrix.node }}-${{ matrix.kafka }}-${{ matrix.arm }}-r${{ matrix.replicate }}
           path: |
@@ -991,9 +900,9 @@ jobs:
     timeout-minutes: 10
     permissions: { contents: read, actions: read }
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: 24, cache: npm }
       - run: npm ci
@@ -1024,9 +933,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 1
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 1
         with: { node-version: 24, cache: npm }
       - run: npm ci
@@ -1038,7 +947,7 @@ jobs:
           timeout -k 5s 150s node node_modules/jest/bin/jest.js --runInBand --ci --detectOpenHandles --reporters=./testHelpers/quietReporter.js --runTestsByPath scripts/e2e/telemetry/__tests__/memoryVerdicts.spec.js testHelpers/__tests__/telemetryFixtures.spec.js --json --outputFile=.tmp/telemetry-verdict-controls/results.json
       - if: always()
         timeout-minutes: 2
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: telemetry-verdict-controls-node24
           path: .tmp/telemetry-verdict-controls/

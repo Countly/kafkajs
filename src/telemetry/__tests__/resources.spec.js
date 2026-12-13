@@ -1386,8 +1386,28 @@ quiet(['shareConsumer'])(
       })
       expect(run).toMatchObject({ code: 0, signal: null, failure: null })
       expect(run.readings).toMatchObject({ diagnostic: true, acceptanceEligible: false })
-      expect(run.readings).not.toHaveProperty('trend')
+      expect(run.readings.censusGzip).toEqual(expect.any(String))
       expect(run.stdoutBytes).toBeLessThan((LIMITS.outputBytes * 7) / 8)
+      const {
+        unpackActiveReadings,
+      } = require('../../../scripts/e2e/telemetry/retained/activeOutput')
+      const { validatePoint } = require('../../../scripts/e2e/telemetry/retained/activeCensus')
+      const readings = unpackActiveReadings(run.readings)
+      expect(readings).not.toHaveProperty('trend')
+      const events = fs
+        .readFileSync(path.join(directory, kind, 'census-events.jsonl'), 'utf8')
+        .trim()
+        .split('\n')
+        .map(JSON.parse)
+      const codecs = ['gzip', ...(readings.manifest.codecs.zstd ? ['zstd'] : [])]
+      expect(events.map(({ name }) => name)).toEqual(expect.arrayContaining(['M', ...codecs]))
+      for (const event of events) {
+        validatePoint(event, {
+          variant: 'scalar',
+          matched: readings.matched,
+          native: readings.native.rows.find((row) => row.id === event.pending?.[0]?.id),
+        })
+      }
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
     }
