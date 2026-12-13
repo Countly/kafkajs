@@ -88,9 +88,9 @@ jobs:
       LOAD_REPLICATION_FACTOR: ${{ inputs.replication_factor || '3' }}
       LOAD_PRODUCER_PROCESSES: ${{ inputs.producer_processes || '1' }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         timeout-minutes: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         timeout-minutes: 2
         with:
           node-version: ${{ inputs.node || '26' }}
@@ -126,7 +126,7 @@ jobs:
       - name: Upload the artifact
         if: always()
         timeout-minutes: 4
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: load-profile-${{ github.run_id }}-${{ github.run_attempt }}
           path: .tmp/load-profile/

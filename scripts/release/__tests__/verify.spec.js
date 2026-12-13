@@ -113,7 +113,6 @@ const memoryJobs = ({ replicates = [1, 2, 3], verdict = 'success', extra = [] } 
     conclusion: 'success',
   })),
   { name: 'telemetry-long-window-verdict', conclusion: 'success' },
-  { name: 'telemetry-seeded-control', conclusion: 'skipped' },
   ...extra,
   { name: 'memory-gates-verdict', conclusion: verdict },
 ]

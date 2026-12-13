@@ -221,7 +221,7 @@ describe('Workflow timeouts', () => {
     expect(commands).toContain('activeDiagnostic.js --diagnostic-only')
     expect(commands).not.toMatch(/docker|jest|\$\{\{/)
     for (const step of job.steps) expect(step['timeout-minutes']).toBeGreaterThan(0)
-    expect(job.steps.find((step) => step.uses === 'actions/upload-artifact@v4').if).toBe('always()')
+    expect(job.steps.find((step) => step.uses === 'actions/upload-artifact@v7').if).toBe('always()')
     expect(jobs.verdict.needs).not.toContain('active-owner-census')
   })
 
@@ -239,7 +239,7 @@ describe('Workflow timeouts', () => {
       expect(step['timeout-minutes']).toBeGreaterThan(0)
       if (step.run) expect(step.run).not.toContain('$' + '{{')
     }
-    expect(job.steps.find((step) => step.uses === 'actions/upload-artifact@v4').if).toBe('always()')
+    expect(job.steps.find((step) => step.uses === 'actions/upload-artifact@v7').if).toBe('always()')
     expect(jobs.verdict.needs).not.toContain('warmup-witnesses')
   })
 

@@ -516,6 +516,12 @@ const measure = async (kind) => {
     roles.stop()
     memory.stop()
     memory.mark('final')
+    if (activeCensus && !witnesses) {
+      const { packActiveReadings } = require(
+        path.join(ROOT, 'scripts/e2e/telemetry/retained/activeOutput')
+      )
+      return packActiveReadings(readings)
+    }
     return readings
   } finally {
     ProductSeed.release()

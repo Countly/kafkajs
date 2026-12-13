@@ -376,6 +376,43 @@ The `compare-*` rows run the same workload through the public API of the fork an
 | partitioner (keyless records) | `UniformStickyPartitioner`, adaptive | `DefaultPartitioner` (round robin) | `DefaultPartitioner` |
 | `acks`, compression | -1, none | -1, none | the row's |
 
+**Comparing producer CPU costs.** The latency rows report process CPU time per awaited send
+(`cpuMicrosPerSend`) and main-thread CPU time per send (`mainThreadCpuMicrosPerSend`).
+The throughput rows report main-thread CPU time per message (`mainThreadCpuMicrosPerMessage`).
+The measurements exclude warm-up. On Node versions without `process.threadCpuUsage`, the
+report explains why main-thread measurements are unavailable.
+
+Select these rows by name in the benchmark workflow. They do not affect the CI verdict.
+
+| Row | Workload | Measurement |
+|---|---|---|
+| `paired-produce-cpu` | Await each single-message send | Main-thread CPU per send |
+| `paired-produce-cpu-planted` | Run the base build with `--busy-micros-per-send 5` to add 5 µs of work per send | Sensitivity of the per-send comparison |
+| `paired-produce-throughput-cpu` | Send batches of 500 keyed Buffer records with two headers each | Main-thread CPU per message |
+
+Each round runs the build from `base_ref` (the integration branch by default) twice,
+as `fork@base` and `fork@base-aa`, and runs the candidate once. The candidate is the
+workflow branch (`fork`) or the modified base workload (`fork@base-planted`) for the
+planted control. If the base build cannot be packed, the paired rows report errors
+and other rows still run.
+
+Each comparison uses 13 rounds regardless of `--runs`. The report excludes the first
+round from the verdict. In the next 12 rounds each of the six possible orders occurs
+twice. This balances each build's position in the schedule. Performance can still
+drift during the run.
+
+For each measured round, the control difference `a` is the second base arm's value
+(`fork@base-aa`) minus the first arm's value (`fork@base`), regardless of run order.
+The candidate difference `d` is the candidate value minus the mean of the two base
+values. The report uses the upper middle value for an even number of observations.
+
+A change is shown only if all 12 measured rounds complete, the relevant measurements
+and window checks are valid, at least 11 differences have the sign of the median
+`d`, and `abs(median(d))` exceeds `median(abs(a))`. The table also reports the
+largest absolute control difference. Other metrics provide context. A result of
+`not shown` leaves the size and direction of a possible change unresolved.
+The planted control tests sensitivity for single sends only.
+
 `compare-produce-throughput-same`, `compare-consume-throughput-same`, `compare-consume-throughput-1k` and `compare-consume-throughput-1k-same` also take a CPU profile per arm (`node --cpu-prof`) in one extra run after the five, which is not in the medians; the profiles are in the `bench-ordinary` artifact under `bench-raw/<row>/<arm>-cpu-profile/`. With both arms, the compare rows that run without being named are currently planned at about 215 minutes of the `bench` job's 300-minute limit, and the twenty-one named-only rows at about 155 more (together about 370, which with the job's setup would not fit); these are planning figures from the cost model, with the diagnostic runs counted, and not a measurement of setup time. The plan comes from the cost model in `scripts/benchmarks/adapters/clientCompare.js` (`plannedSeconds`, with its per-run overhead and per-record and per-byte costs), fitted to an earlier run of the `bench` job on a GitHub-hosted runner with Kafka 4.4.0 and Node 24, the job's settings. That earlier run took 92 minutes for the compare rows it had then; the previous model, with a 15-second overhead per run and corpus rates taken from a 200,000-record run, had planned those rows at 206 minutes.
 
 The `stickyBalance-healthy` and `stickyBalance-slow-broker` rows compare round robin, uniform sticky and adaptive sticky partitioning, each with an A/A copy of its reference: 24 rounds on a healthy cluster (A/A limit 3 % of p99), and 9 with one broker's answers delayed 300 ms after the warm-up (A/A limit 10 %). The slow-broker row offers 120 000 sends in 6 s and drains until every send settles, at most 130 s. Every offered send ends delivered, rejected or unsettled. `rejected` counts every rejection; `refused` is the part of it that the full buffer refused (`KafkaJSBufferExhaustedError`, never partitioned), so other rejections are `rejected` minus `refused`. Whatever a row's status, its details show a table of each arm's delivered, rejected, refused and unsettled sends; on an invalid row these are observed counts, not validated measurements. A run is valid only when the partitioner ran once per send the buffer admitted, nothing is left unsettled, and both the slow broker and the others answered Produce requests. The `partitioner calls = admitted records` control reads that send accounting run by run on its own, so a run that is invalid only for its timing, such as an offer tick more than 50 ms late, fails `every observation valid` and not the accounting control.
@@ -655,7 +692,24 @@ active Get/Push stream. Each batch's final Get carries and returns the same inst
 requested prefix list and a 1000 ms interval. A nonempty reopened lifecycle owes an accepted normal
 Push after its replacement Get on that socket. An empty selection keeps the resource and polls
 without a Push; it is never deleted into the 300 000 ms fallback. Error 42 remains the only permitted
-churn stream error; an undeclared 117 still fails verification. The in-lifecycle
+churn stream error, with one exception. The parent reads each change back from one broker, and every
+broker applies config changes on its own (Kafka 4.3.1 even updates the cache that answers the
+readback before the telemetry manager), so a reopened client's first Get can still meet a broker
+that answers a value set earlier in the same batch. Kafka then rejects the first Push with 117, and
+the client gets the new subscription at once, as the Java client does. The verifier accepts that one
+117 per reopened segment only when the segment's first three telemetry requests are that Get, the
+Push under its ID, and the recovery Get on the same socket, node and instance, each with a signed
+32-bit subscription ID. The Get must be written after the worker's release and at most 2 s after the
+parent's readback of the batch's final selection, measured on the parent's clock: the worker's write
+time plus the largest worker-to-parent clock offset the stage receipts, fences and epoch stamps
+allow. It must set the configured 1000 ms interval and answer a nonempty value set earlier in the
+batch, not the final one. The recovery Get is written after the 117 and within that interval,
+answers the final selection under a new ID and is the Get the confirmation proved; the 117 Push is
+never the proof. Kafka keeps the time of the rejected Push, so the next Push may get 89; that one 89
+is accepted only as the refresh throttle the stream rules already define, right after the recovery
+Get. The 117 and that 89 are the only rejected Pushes kept out of the one-correction (error 42)
+budget of the lifecycle check. The verifier prints the count of accepted refreshes, each with the
+largest possible delay after the readback. Every other 117 fails and names the failed condition. The in-lifecycle
 117 → Get → filtered Push path remains covered by `src/telemetry/__tests__/subscriptionLive.spec.js`.
 The frozen long-window method keeps its original subscription schedule, identity and readings; only
 the five-minute lane uses these disconnected batches.
@@ -730,7 +784,17 @@ show the slope violation (also the endpoint violation whenever its measured valu
 Producer legacy unseeded is judged by paired slope and endpoint ordering above fixed on the same Node;
 admin legacy is recorded only. The separate live-flags control uses the live worker's exact flags and
 two-collection probe, fixed seeded/unseeded for all four kinds on Node 22/24/26. Its unseeded result
-is recorded only and its seed must show both violations. Legacy evidence is retained. See
+is recorded only and its seed must show both violations. Legacy evidence is retained.
+
+The positive control of the live slope bound is the long-window `seeded` arm: each of its producer,
+consumer, admin and share consumer workers retains twice the slope limit on every sample, and the
+long-window verdict requires its data slope to reach 96 KiB/min. The long-window driver also checks
+that each worker's seed retained exactly what its arm asks for (no seed when unseeded, one buffer per
+sample for `seeded`, the first twelve samples only for `warmup-seed`) and that every worker exits
+naturally within 10 s of its explicit-disconnect receipt. There is no five-minute seeded control: over
+five minutes a single bytecode-flush or heap step is as large as the whole seed, so its slope could
+not tell the seed from noise, and the five-minute verdict judges no slope. The live check that a seed
+adds no stray five-minute violation went with it. See
 [Telemetry churn journal storage](TelemetryJournals.md) for capacities, roles and the CI job split.
 
 The evidence verifier recomputes everything from the archive instead of trusting a boolean: the fixed
@@ -806,6 +870,8 @@ The comparison used the merge base with the pull request's base branch (also for
 `npm run test:pack` packs the library with `npm pack`, fails if the tarball holds a spec file, a fixture, a type-test file or anything from `otel/`, installs the tarball into a throwaway directory, and runs an ESM/CJS interop smoke test plus a Node 16-module-resolution types check against it. This is the closest local equivalent to what a real consumer installing the package would get.
 
 ## OpenTelemetry package
+
+Use Node.js 22.15.0 or later for the OpenTelemetry tests and package smoke checks. The test SDKs require this version. The published instrumentation still supports Node.js 22.0.0 and later.
 
 `otel/` is a separate package, the OpenTelemetry instrumentation for this library, with its own `package.json`, lockfile and dependencies. `npm run test:otel` packs the library, installs the tarball into `otel/` the way a consumer would, and runs that package's own tests. It needs the npm registry and is not part of `npm test`.
 
