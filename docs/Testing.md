@@ -844,6 +844,8 @@ A release refuses while the switch is on: `scripts/release/verify.js` fails when
 
 ## OpenTelemetry package
 
+Use Node.js 22.15.0 or later for the OpenTelemetry tests and package smoke checks. The test SDKs require this version. The published instrumentation still supports Node.js 22.0.0 and later.
+
 `otel/` is a separate package, the OpenTelemetry instrumentation for this library, with its own `package.json`, lockfile and dependencies. `npm run test:otel` packs the library, installs the tarball into `otel/` the way a consumer would, and runs that package's own tests. It needs the npm registry and is not part of `npm test`.
 
 ## Logging
