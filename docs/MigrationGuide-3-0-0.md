@@ -2348,18 +2348,20 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
-- **Each awaited `send()` costs more client CPU than in kafkajs 2.2.4.** The producer now does more
-  work per send: per-partition send order, its own copy of each record's buffers, a delivery
-  deadline, retry fencing and the newer Produce response. In a loop that sends one message and
-  waits for its answer before the next, that is about 60–120µs more CPU per send, so the median
-  wait is about 14% longer than in kafkajs 2.2.4 with the same settings. Batched or concurrent
-  sends are not slowed: their throughput is about 1.24 times kafkajs 2.2.4. *What to do:* if
-  per-send latency matters, send several messages per `send()` or `sendBatch()` call, or keep
-  several sends in flight instead of awaiting each one. The extra short-lived objects also let V8
-  grow its young generation, so a process doing only one-at-a-time sends can show a higher resident
-  memory (RSS) than with kafkajs 2.2.4; it levels off after warm-up and is not retained data. And
-  `send()` now copies its records before it returns (so the caller may change its buffers
-  afterwards): about 0.5 ms of synchronous work per 500 records, work kafkajs 2.2.4 did later.
+- **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0, a loop
+  that awaited each single-message `send()` used about 60–120 µs more CPU per send than
+  kafkajs 2.2.4. With matched settings, median latency rose about 14%. The producer copies
+  records, preserves per-partition order, enforces a delivery deadline, fences retries and
+  handles the newer Produce response. Copying 500 records before `send()` returned took
+  about 0.5 ms of synchronous work in the profiled run. Callers can then reuse their buffers.
+
+  In the separate batched benchmark, throughput was about 24% higher than in kafkajs 2.2.4.
+  To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
+  keep several sends in flight when your application can do so.
+
+  The single-message workload also used more resident memory as V8 grew its young
+  generation. Resident memory leveled off after warm-up in the 30-second measurements.
+  Those short runs cannot rule out slower growth in a long-lived process.
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,
