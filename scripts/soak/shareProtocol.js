@@ -2,6 +2,56 @@ const Decoder = require('../../src/protocol/decoder')
 const { readRequestHeader } = require('../../testHelpers/fakeSocket')
 
 /**
+ * Checks a flexible Metadata reply synchronously while the owner builds the manifest.
+ * The caller has already matched the frame length and correlation ID.
+ * @param {Buffer} payload Response header tags followed by the complete body.
+ * @param {number} version Metadata version from the request bytes.
+ * @returns {void}
+ * @throws {Error} Unsupported version, malformed response or any broker error.
+ */
+const checkShareMetadata = (payload, version) => {
+  if (version !== 12 && version !== 13) throw new Error(`unsupported version ${version}`)
+  const decoder = new Decoder(payload)
+  const array = (name, read) =>
+    Decoder.requireArray(decoder.readUVarIntArray(read), `MetadataResponse.${name}`)
+  const checkError = (level) => {
+    const code = decoder.readInt16()
+    if (code !== 0) throw new Error(`${level} error ${code}`)
+  }
+  decoder.readTaggedFields() // Response header v1
+  decoder.readInt32() // ThrottleTimeMs
+  array('Brokers', () => {
+    decoder.readInt32()
+    Decoder.requireValue(decoder.readUVarIntString(), 'MetadataResponse.Brokers.Host')
+    decoder.readInt32()
+    decoder.readUVarIntString()
+    decoder.readTaggedFields()
+  })
+  decoder.readUVarIntString() // ClusterId
+  decoder.readInt32() // ControllerId
+  array('Topics', () => {
+    checkError('topic')
+    decoder.readUVarIntString()
+    decoder.readUuid()
+    decoder.readBoolean()
+    array('Topics.Partitions', () => {
+      checkError('partition')
+      decoder.readInt32() // PartitionIndex
+      decoder.readInt32() // LeaderId
+      decoder.readInt32() // LeaderEpoch
+      for (const name of ['ReplicaNodes', 'IsrNodes', 'OfflineReplicas'])
+        array(`Topics.Partitions.${name}`, () => decoder.readInt32())
+      decoder.readTaggedFields()
+    })
+    decoder.readInt32() // TopicAuthorizedOperations
+    decoder.readTaggedFields()
+  })
+  if (version === 13) checkError('top-level')
+  decoder.readTaggedFields()
+  if (decoder.offset !== payload.length) throw new Error('trailing response bytes')
+}
+
+/**
  * Reads actual Produce batch attributes, including every concatenated batch, from original bytes.
  * Only the modern record-batch formats used by this workload are admitted.
  * @param {Buffer} frame Original length-prefixed request.
@@ -118,4 +168,4 @@ const shareFetchSession = (frame) => {
   }
 }
 
-module.exports = { produceCodecs, shareRequestSummary, shareFetchSession }
+module.exports = { checkShareMetadata, produceCodecs, shareRequestSummary, shareFetchSession }

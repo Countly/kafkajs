@@ -59,6 +59,9 @@ const {
   verifyChurnTransition,
   verifyChurnWorker,
   verifyDecoderMemory,
+  assertStreamAccounted,
+  churnReopens,
+  STALE_GET_MS,
 } = require('../../e2e/telemetry/evidence')
 
 const mockReads = { symbols: 0 }
@@ -4320,6 +4323,580 @@ describe('telemetry churn complete-stream accounting', () => {
   })
 })
 
+describe('telemetry churn stale-broker 117 refresh', () => {
+  const ID = 'shareConsumer-lc-4'
+  const UUID = '32c730ef-4ce1-4b35-836e-a639ad93228a'
+  const STALE = 1773105284
+  const FRESH = -1552415973
+  /** Archived requests, trimmed to their fields; the connect timestamp is a fixture for the join. */
+  const real = () => {
+    const base = (key, apiKey, writeAt, over) => ({
+      type: 'request',
+      requestKey: key,
+      socketId: 4,
+      node: '3',
+      apiKey,
+      apiVersion: 0,
+      uuid: UUID,
+      writeAt,
+      index: Number(key.slice(1)),
+      ...over,
+    })
+    const get = (key, writeAt, responseAt, subscriptionId, metrics) =>
+      base(key, 71, writeAt, {
+        response: {
+          responseAt,
+          errorCode: 0,
+          uuid: UUID,
+          subscriptionId,
+          pushIntervalMs: 1000,
+          requestedMetrics: metrics,
+        },
+      })
+    const push = (key, writeAt, responseAt, subscriptionId, errorCode, over = {}) =>
+      base(key, 72, writeAt, {
+        subscriptionId,
+        terminating: false,
+        metricsBytes: 571,
+        response: { responseAt, errorCode },
+        ...over,
+      })
+    return {
+      records: [
+        get('r16', 209452.439626, 209454.022516, STALE, ['com.example.']),
+        push('r39', 210811.827178, 210812.831368, STALE, 117),
+        get('r40', 210814.257392, 210814.679917, FRESH, ['org.apache.kafka.']),
+        push('r44', 211427.162792, 211428.201393, FRESH, 89),
+        get('r55', 212429.444898, 212430.041254, FRESH, ['org.apache.kafka.']),
+        push('r64', 213697.700902, 213699.812516, FRESH, 0),
+        push('r72', 214702.128822, 214703.07873, FRESH, 0),
+        push('r515', 268829.806002, 268831.924517, FRESH, 0, {
+          socketId: 9,
+          node: '1',
+          terminating: true,
+          metricsBytes: 233,
+        }),
+        { type: 'connect', socketId: 4, node: '3', at: 209440 },
+      ],
+      sockets: [
+        { id: 4, kind: 'telemetry', node: '3', closedAt: 224728.50487 },
+        { id: 9, kind: 'telemetry', node: '1', closedAt: 268832.30584 },
+      ],
+      faults: [],
+      cancellations: [],
+      closures: [{ at: 268828.571697, end: 268880.564347, pending: [] }],
+    }
+  }
+  /** The archived verdict timeline of that run. */
+  const TIMELINE = { epochAt: 29350.587946, boundaryAt: 389350.612804 }
+  /**
+   * The archived parent and worker facts of the reopen into this segment, at boundary tick 8: the
+   * final rotation's readback, the worker's confirmation stage receipt and clock stamps, and its
+   * reopen and transition claims.
+   */
+  const archive = () => ({
+    rotations: [{ tick: 8, index: 18, readbackAt: 224932.698521 }],
+    stages: [
+      {
+        tick: 8,
+        stage: 'confirm',
+        kind: 'shareConsumer',
+        sentAt: 224350.794667,
+        releasedAt: 224932.825112,
+        fence: { parentAt: 224546.762158 },
+        parentAt: 229268.85534,
+        workerStartedAt: 208826.232636,
+        workerDoneAt: 213741.377025,
+      },
+    ],
+    workers: {
+      shareConsumer: {
+        journal: [{ type: 'connect-called', from: 'shareConsumer-lc-3', to: ID, at: 209430 }],
+        timing: { phaseAt: 13810.473941, goAt: 13823.784215, boundaryAt: 373824.489096 },
+        claims: {
+          reopens: [{ tick: 8, from: 'shareConsumer-lc-3', to: ID }],
+          transitions: [
+            {
+              tick: 8,
+              index: 18,
+              selection: 'org.apache.kafka.',
+              segment: ID,
+              receivedAt: 208826.232636,
+              releasedAt: 209408.273907,
+              get: 'r40',
+              proof: { get: 'r16', push: 'r64' },
+            },
+          ],
+        },
+      },
+    },
+  })
+  /** The largest worker-to-parent offset the archived facts allow: the stage receipt bounds it. */
+  const HI = 229268.85534 - 213741.377025
+  const key = (t, k) => t.records.find((r) => r.requestKey === k)
+  const verify = (change = () => {}, reopen = (r) => r) => {
+    const transcript = real()
+    change(transcript)
+    const reopens = churnReopens(archive(), TIMELINE)
+    reopens[ID] = reopen({ ...reopens[ID] })
+    return () => verifyChurnStream({ [ID]: transcript }, {}, reopens)
+  }
+
+  test('derives the boundary batch, final readback and worker clock range from the archive', () => {
+    const reopens = churnReopens(archive(), TIMELINE)
+    expect(reopens).toEqual({
+      [ID]: {
+        batch: ['com.example.', '', 'org.apache.kafka.', 'com.example.', '', 'org.apache.kafka.'],
+        releasedAt: 209408.273907,
+        calledAt: 209430,
+        readbackAt: 224932.698521,
+        clock: { lo: 29350.587946 - 13823.784215, hi: HI },
+        get: 'r40',
+        proofPush: 'r64',
+      },
+    })
+    expect(reopens[ID].clock.lo).toBeLessThanOrEqual(reopens[ID].clock.hi)
+  })
+
+  test('accepts the archived stale Get, 117, recovery and 89, and reports them', () => {
+    const lagMs = 209452.439626 + HI - 224932.698521
+    expect(lagMs).toBeCloseTo(47.22, 2)
+    expect(verify()()).toEqual({
+      staleRefreshes: [{ segment: ID, node: '3', push: 'r39', throttle: 'r44', lagMs }],
+    })
+  })
+
+  test('reports no throttle when the recovery is followed by an accepted Push', () => {
+    const { staleRefreshes } = verify((t) => {
+      Object.assign(key(t, 'r44').response, { errorCode: 0 })
+    })()
+    expect(staleRefreshes).toEqual([expect.objectContaining({ push: 'r39', throttle: null })])
+  })
+
+  const emptyRefresh = (pushed) =>
+    verify(
+      (t) => {
+        key(t, 'r40').response.requestedMetrics = []
+        key(t, 'r55').response.requestedMetrics = []
+        const keep = pushed ? [16, 39, 40, 44, 55] : [16, 39, 40, 55]
+        t.records = t.records.filter((r) => r.type === 'connect' || keep.includes(r.index))
+      },
+      (r) => ({ ...r, batch: ['com.example.', ''], proofPush: null })
+    )
+
+  test('accepts polling after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(false)().staleRefreshes).toEqual([
+      expect.objectContaining({ push: 'r39', throttle: null }),
+    ])
+  })
+
+  test('refuses a throttled Push after the recovery Get installs an empty selection', () => {
+    expect(emptyRefresh(true)).toThrow(`Unqualified broker throttle for r44 of ${ID}`)
+  })
+
+  test('excuses only the refresh Pushes from the lifecycle correction budget', () => {
+    const names = ['shareConsumer-lc-3', ID]
+    const transcripts = { [names[0]]: { records: [], cancellations: [] }, [ID]: real() }
+    const check = (excused, change = () => {}) => {
+      change(transcripts[ID])
+      return () => verifyChurnLifecycles({ names, transcripts, uuid: UUID, excused })
+    }
+    expect(check(new Set([`${ID}/r39`, `${ID}/r44`]))).not.toThrow()
+    expect(check(undefined)).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`${ID}/r39`]))).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`${ID}/r44`]))).toThrow('Corrective Push budget exceeded')
+    expect(check(new Set([`shareConsumer-lc-3/r39`, `shareConsumer-lc-3/r44`]))).toThrow(
+      'Corrective Push budget exceeded'
+    )
+    expect(
+      check(new Set([`${ID}/r39`, `${ID}/r44`]), (t) => (key(t, 'r72').response.errorCode = 42))
+    ).toThrow('Corrective Push budget exceeded')
+  })
+
+  test('keeps every 117 outside churn segments undeclared', () => {
+    expect(() => assertStreamAccounted({ [ID]: real() }, { errors: { [ID]: [42] } })).toThrow(
+      /^Undeclared error 117 for r39 of shareConsumer-lc-4$/
+    )
+  })
+
+  test.each([
+    [
+      'a stale Get answered after the 117',
+      (t) => (key(t, 'r16').response.responseAt = 210813),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a stale Get before its socket connected',
+      (t) => (key(t, 'r16').writeAt = 209439),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'missing node identities throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.node),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a connect on a contradictory node',
+      (t) => (t.records.find((r) => r.type === 'connect').node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a socket on a contradictory node',
+      (t) => (t.sockets[0].node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing socket identity throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.socketId),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing recovery answer time',
+      (t) => delete key(t, 'r40').response.responseAt,
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a missing reconnect call time',
+      () => {},
+      (r) => ({ ...r, calledAt: undefined }),
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a segment without a preceding batch',
+      () => {},
+      () => undefined,
+      'r39',
+      'no subscription batch precedes the segment',
+    ],
+    [
+      'a second 117 in the segment',
+      (t) => (key(t, 'r64').response.errorCode = 117),
+      undefined,
+      'r64',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a failed reconnect Get',
+      (t) => (key(t, 'r16').response.errorCode = 42),
+      undefined,
+      'r39',
+      'the reconnect Get failed',
+    ],
+    [
+      'a reconnect Get on another socket',
+      (t) => (key(t, 'r16').socketId = 5),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get on another node',
+      (t) => (key(t, 'r16').node = '1'),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a reconnect Get later than the bound after the final readback',
+      () => {},
+      (r) => ({ ...r, readbackAt: r.readbackAt - STALE_GET_MS }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a release 3 s after the final readback with the Get right after the release',
+      () => {},
+      (r) => ({ ...r, readbackAt: r.readbackAt - 3000 }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a worker clock range wide enough to hide the delay',
+      () => {},
+      (r) => ({ ...r, clock: { ...r.clock, hi: r.clock.hi + STALE_GET_MS } }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a boundary without a final readback',
+      () => {},
+      (r) => ({ ...r, readbackAt: undefined }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a boundary without a worker clock',
+      () => {},
+      (r) => ({ ...r, clock: undefined }),
+      'r39',
+      `the reconnect Get is not within ${STALE_GET_MS} ms after the final readback`,
+    ],
+    [
+      'a reconnect Get written before the release',
+      () => {},
+      (r) => ({ ...r, releasedAt: 209452.439626 + 1 }),
+      'r39',
+      'the reconnect Get precedes the release',
+    ],
+    [
+      'a reconnect Get that set another push interval',
+      (t) => (key(t, 'r16').response.pushIntervalMs = 5000),
+      undefined,
+      'r39',
+      'the reconnect Get did not set the 1000 ms interval',
+    ],
+    [
+      'a reconnect Get without a subscription ID',
+      (t) => delete key(t, 'r16').response.subscriptionId,
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a Push without a subscription ID',
+      (t) => delete key(t, 'r39').subscriptionId,
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a reconnect Get and a Push that both omit the subscription ID',
+      (t) => {
+        delete key(t, 'r16').response.subscriptionId
+        delete key(t, 'r39').subscriptionId
+      },
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a subscription ID outside 32 bits',
+      (t) => {
+        key(t, 'r16').response.subscriptionId = 2147483648
+        key(t, 'r39').subscriptionId = 2147483648
+      },
+      undefined,
+      'r39',
+      'the reconnect Get or the Push carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a recovery Get without a subscription ID',
+      (t) => delete key(t, 'r40').response.subscriptionId,
+      undefined,
+      'r39',
+      'the recovery Get carries no signed 32-bit subscription ID',
+    ],
+    [
+      'a Push that does not say it is nonterminating',
+      (t) => delete key(t, 'r39').terminating,
+      undefined,
+      'r39',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a lone 117 on a later Push',
+      (t) => {
+        key(t, 'r39').response.errorCode = 0
+        key(t, 'r44').response.errorCode = 0
+        key(t, 'r64').response.errorCode = 117
+      },
+      undefined,
+      'r64',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a 117 on the reconnect Get',
+      (t) => (key(t, 'r16').response.errorCode = 117),
+      undefined,
+      'r16',
+      'not the first Push after the reconnect Get',
+    ],
+    [
+      'a reconnect Get for another instance',
+      (t) => (key(t, 'r16').uuid = U),
+      undefined,
+      'r39',
+      'the reconnect Get is on another socket, node or instance',
+    ],
+    [
+      'a Get between the 117 and the confirmed recovery Get',
+      (t) =>
+        t.records.splice(2, 0, {
+          ...key(t, 'r40'),
+          requestKey: 'r41',
+          index: 41,
+          writeAt: 210813.5,
+          response: { ...key(t, 'r40').response, responseAt: 210813.9 },
+        }),
+      undefined,
+      'r39',
+      'the recovery Get is not the confirmed selection Get',
+    ],
+    [
+      'a Push between the 117 and the confirmed recovery Get',
+      (t) =>
+        t.records.splice(2, 0, {
+          ...key(t, 'r44'),
+          requestKey: 'r41',
+          index: 41,
+          subscriptionId: STALE,
+          writeAt: 210813,
+          response: { responseAt: 210813.5, errorCode: 0 },
+        }),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get on another node',
+      (t) => (key(t, 'r40').node = '1'),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a 117 after a Get that answered the final selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['org.apache.kafka.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered the final selection',
+    ],
+    [
+      'a stale value the batch never set',
+      (t) => (key(t, 'r16').response.requestedMetrics = ['never.scheduled.']),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale value from an earlier batch only',
+      () => {},
+      (r) => ({ ...r, batch: ['', 'org.apache.kafka.'] }),
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a stale empty selection',
+      (t) => (key(t, 'r16').response.requestedMetrics = []),
+      undefined,
+      'r39',
+      'the reconnect Get answered no superseded value of the batch',
+    ],
+    [
+      'a Push under another ID than the reconnect Get',
+      (t) => (key(t, 'r39').subscriptionId = 5),
+      undefined,
+      'r39',
+      'the Push carried another ID than the reconnect Get',
+    ],
+    [
+      'a recovery Get after one interval',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 + 1000),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get before the 117 answer',
+      (t) => (key(t, 'r40').writeAt = 210812.831368 - 1),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'no recovery Get',
+      (t) => (t.records = t.records.filter((r) => r.requestKey !== 'r40')),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get on another socket',
+      (t) => (key(t, 'r40').socketId = 5),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a failed recovery Get',
+      (t) => (key(t, 'r40').response.errorCode = 42),
+      undefined,
+      'r39',
+      'no immediate recovery Get',
+    ],
+    [
+      'a recovery Get with a non-final selection',
+      (t) => (key(t, 'r40').response.requestedMetrics = ['com.example.']),
+      undefined,
+      'r39',
+      'the recovery Get answered another selection than the final one',
+    ],
+    [
+      'a recovery Get that kept the stale ID',
+      (t) => (key(t, 'r40').response.subscriptionId = STALE),
+      undefined,
+      'r39',
+      'the recovery Get kept the stale ID',
+    ],
+    [
+      'a recovery Get the confirmation did not prove',
+      () => {},
+      (r) => ({ ...r, get: 'r55' }),
+      'r39',
+      'the recovery Get is not the confirmed selection Get',
+    ],
+    [
+      'a 117 Push named as the proof',
+      () => {},
+      (r) => ({ ...r, proofPush: 'r39' }),
+      'r39',
+      'the Push is the proving Push',
+    ],
+  ])('refuses %s', (_name, change, reopen, push, reason) => {
+    expect(verify(change, reopen)).toThrow(`Undeclared error 117 for ${push} of ${ID}: ${reason}`)
+  })
+
+  test.each([
+    [
+      'a terminating 117 outside the deleted-subscription rule',
+      (t) => (key(t, 'r515').response.errorCode = 117),
+      `Unqualified final subscription error for r515 of ${ID}`,
+    ],
+    [
+      'a recovery Get for another instance',
+      (t) => (key(t, 'r40').uuid = U),
+      'Get rotated accepted UUID',
+    ],
+    [
+      'a 76 in place of the 117',
+      (t) => (key(t, 'r39').response.errorCode = 76),
+      `Undeclared error 76 for r39 of ${ID}`,
+    ],
+    [
+      'an 89 the refresh does not explain',
+      (t) => (key(t, 'r44').writeAt = 210814.679917 + 100),
+      `Unqualified broker throttle for r44 of ${ID}`,
+    ],
+  ])('still refuses %s', (_name, change, message) => {
+    expect(verify(change)).toThrow(message)
+  })
+})
+
 describe('telemetry churn lifecycle identity and correction', () => {
   const names = ['producer-lc-0', 'producer-lc-1', 'producer-lc-2']
   const Z = '00000000-0000-0000-0000-000000000000'
@@ -5695,6 +6272,353 @@ describe('telemetry churn archive replay', () => {
   const journalOf = (made) =>
     made.record.results.rows.find((r) => r.clientKind === 'producer' && r.input).input.reference
       .native.journal.rows
+
+  describe('with a subscription batch whose reopened share segment met a stale broker', () => {
+    const STALE = 1773105284
+    const FRESH = -1552415973
+    const SELECTIONS = ['com.example.', '', 'org.apache.kafka.']
+
+    beforeEach(() => {
+      churnModule.TelemetrySchedule.mockImplementation(() => ({
+        ticks: [
+          {
+            number: 0,
+            at: 0,
+            actions: ['reopen', 'subscription'],
+            transitions: [1, 2, 3],
+            index: 3,
+          },
+        ],
+        warmupMs: 60000,
+        endMs: 360000,
+        required: () => ({ ...NONE }),
+        measured: () => false,
+        stages: () => ['confirm'],
+        selection: (index) => SELECTIONS[(index - 1) % 3],
+      }))
+    })
+
+    /**
+     * Turns `world()` into a run with one reopen tick whose batch sets `com.example.`, then
+     * nothing, then `org.apache.kafka.`. Every worker reopens lifecycle 1 into lifecycle 2, after
+     * the parent's three sets and readbacks, and proves the final selection there. The share
+     * consumer's reopened segment carries the archived Kafka 4.3.1 sequence of shareConsumer-lc-4
+     * (its time deltas and subscription IDs): a reconnect Get 45 ms after the final readback that
+     * still answered `com.example.`, the 117 of its Push, the immediate recovery Get, the 89 of the
+     * next Push, the Get after it and the proving Push. Worker clocks map onto the parent's with an
+     * offset of exactly 1000 ms.
+     * @param {object} made a `world()` @returns {object} the same world
+     */
+    const staleReopen = (made) => {
+      const { archive, transcripts, bundles, sink } = made
+      const { calls, receipts } = archive.decoder
+      archive.tickStarts = [{ tick: 0, beganAt: 1050 }]
+      archive.rotations = SELECTIONS.map((selection, i) => ({
+        tick: 0,
+        index: i + 1,
+        selection,
+        readback: selection,
+        requestedAt: 1096 + i,
+        setAt: 1096.5 + i,
+        readbackAt: 1097 + i,
+      }))
+      archive.stages = []
+      for (const kind of churnModule.KINDS) {
+        const facts = archive.workers[kind]
+        const { uuid } = facts
+        const clientId = `${STEM}-${kind}`
+        const name = (n) => `${kind}-lc-${n}`
+        const share = kind === 'shareConsumer'
+        const request = (index, apiKey, writeAt, responseAt, over) => ({
+          type: 'request',
+          apiKey,
+          apiVersion: 0,
+          index,
+          requestKey: `r${index}`,
+          socketId: 4,
+          uuid,
+          clientId,
+          node: NODE,
+          writeAt,
+          ...over,
+          response: { responseAt, ...over.response },
+        })
+        const get = (index, writeAt, responseAt, subscriptionId, requestedMetrics) =>
+          request(index, 71, writeAt, responseAt, {
+            response: {
+              errorCode: 0,
+              uuid,
+              subscriptionId,
+              pushIntervalMs: 1000,
+              telemetryMaxBytes: 4096,
+              requestedMetrics,
+            },
+          })
+        const lines = []
+        const push = (index, writeAt, responseAt, subscriptionId, errorCode) => {
+          const raw = Buffer.from(`${kind} reopened metrics ${index}`)
+          lines.push({
+            t: 'push',
+            key: `r${index}`,
+            b64: raw.toString('base64'),
+            bytes: raw.length,
+            sha256: sha(raw),
+          })
+          if (errorCode === 0) {
+            sink.push({
+              v: 1,
+              node: NODE,
+              seq: sink.length + 1,
+              clientInstanceId: uuid,
+              clientId,
+              dataSha256: sha(raw),
+              dataBytes: raw.length,
+              terminating: false,
+              pushIntervalMs: 1000,
+              parse: 'ok',
+            })
+            const body = {
+              dataSha256: sha(raw),
+              dataBytes: raw.length,
+              parse: 'ok',
+              truncated: false,
+              metrics: [
+                { name: 'org.apache.kafka.producer.count', points: [{ attrs: [], asInt: 1 }] },
+              ],
+            }
+            lines.push({
+              t: 'proof',
+              key: `r${index}`,
+              rawB64: raw.toString('base64'),
+              rawSha256: sha(raw),
+              receipts: [],
+              decoded: {
+                requestKey: `r${index}`,
+                uuid,
+                node: NODE,
+                compressionType: 0,
+                transmittedSha256: sha(raw),
+                transmittedBytes: raw.length,
+                rawSha256: sha(raw),
+                rawBytes: raw.length,
+                decoded: body,
+                exportIdentity: { node: NODE, seq: sink.length },
+              },
+            })
+            calls.push({ kind, rawSha256: sha(raw) })
+            receipts.push({
+              rawSha256: sha(raw),
+              bodySha256: sha(JSON.stringify(body)),
+              line: LINE,
+              code: 0,
+              signal: null,
+              identity: { verified: true, line: LINE },
+              memory: MEMORY,
+            })
+          }
+          return request(index, 72, writeAt, responseAt, {
+            subscriptionId,
+            terminating: false,
+            compressionType: 0,
+            metricsBytes: raw.length,
+            metricsSha256: sha(raw),
+            response: { errorCode },
+          })
+        }
+        const final = ['org.apache.kafka.']
+        const records = share
+          ? [
+              get(1, 144, 145.6, STALE, ['com.example.']),
+              push(2, 1503.4, 1504.4, STALE, 117),
+              get(3, 1505.8, 1506.2, FRESH, final),
+              push(4, 2118.7, 2119.8, FRESH, 89),
+              get(5, 3121, 3121.6, FRESH, final),
+              push(6, 4389.3, 4391.4, FRESH, 0),
+              get(7, 4400, 4401, 5, []),
+            ]
+          : [
+              get(1, 144, 145.6, FRESH, final),
+              push(2, 1144, 1146, FRESH, 0),
+              get(3, 1200, 1201, 5, []),
+            ]
+        transcripts[name(2)] = {
+          owner: name(2),
+          records: [{ type: 'connect', socketId: 4, node: NODE, at: 102 }, ...records],
+          sockets: [{ id: 4, kind: 'telemetry', node: NODE, closedAt: 4410 }],
+          faults: [],
+          cancellations: [],
+          failures: [],
+          cleanup: { children: 0, timers: 0, stillOpen: [], attached: 0 },
+          closures: [{ at: 4402, end: 4405, pending: [] }],
+        }
+        bundles[name(2)] = lines
+        const recovery = share ? 'r3' : 'r1'
+        const proof = share ? 'r6' : 'r2'
+        facts.claims.reopens = [
+          {
+            tick: 0,
+            from: name(1),
+            to: name(2),
+            observedAt: 82,
+            closedAt: 96,
+            cachedUuid: uuid,
+            pause: { pausedAt: 81, idleAt: 81.5, confirmedAt: 82 },
+            get: recovery,
+          },
+        ]
+        facts.claims.transitions = [
+          {
+            tick: 0,
+            index: 3,
+            selection: 'org.apache.kafka.',
+            segment: name(2),
+            receivedAt: 80,
+            releasedAt: 100,
+            after: 0,
+            get: recovery,
+            subscriptionId: FRESH,
+            proof: { get: 'r1', push: proof, owedBy: ['reopen'] },
+          },
+        ]
+        facts.claims.proofs = [{ tick: 0, segment: name(2), push: proof, owedBy: ['reopen'] }]
+        facts.journal[1].at = 84
+        facts.journal.push(
+          { seq: 7, type: 'disconnect-resolved', from: name(1), to: name(2), at: 96 },
+          { seq: 8, type: 'connect-called', from: name(1), to: name(2), at: 101 }
+        )
+        facts.stages = [{ tick: 0, stage: 'confirm', startedAt: 80, doneAt: 5000 }]
+        archive.stages.push({
+          tick: 0,
+          stage: 'confirm',
+          kind,
+          sentAt: 1060,
+          releasedAt: 1100,
+          fence: { parentAt: 1096, receivedAt: 80, after: 0, segment: name(2) },
+          parentAt: 6100,
+          workerStartedAt: 80,
+          workerDoneAt: 5000,
+        })
+      }
+      archive.inputs.shareConsumer.closures[2] = { at: 4402, end: 4405 }
+      return made
+    }
+    const replay = (change = () => {}) =>
+      verify((made) => {
+        staleReopen(made)
+        change(made)
+      })
+    const shareRecord = (made, key) =>
+      made.transcripts['shareConsumer-lc-2'].records.find((r) => r.requestKey === key)
+
+    test('accepts the archived stale-broker 117 and its 89 through the whole churn verifier', () => {
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay()).not.toThrow()
+      expect(log).toHaveBeenCalledWith(
+        'Churn stale-broker 117 refreshes accepted: 1 shareConsumer-lc-2/r2+r4 node 1 at most +45 ms after the readback'
+      )
+    })
+
+    test('rounds the maximum stale Get lag up in the report', () => {
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay((made) => (shareRecord(made, 'r1').writeAt = 144.22))).not.toThrow()
+      expect(log).toHaveBeenCalledWith(
+        'Churn stale-broker 117 refreshes accepted: 1 shareConsumer-lc-2/r2+r4 node 1 at most +46 ms after the readback'
+      )
+    })
+
+    test('still refuses the same 117 when the reconnect Get set another push interval', () => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay((made) => (shareRecord(made, 'r1').response.pushIntervalMs = 5000))).toThrow(
+        'Undeclared error 117 for r2 of shareConsumer-lc-2: the reconnect Get did not set the 1000 ms interval'
+      )
+    })
+
+    test.each([
+      [
+        'a stale Get answered after the 117',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 1504.6
+          shareRecord(made, 'r1').response.responseAt = 1505
+        },
+      ],
+      [
+        'a stale Get written before reconnect',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 100.5
+        },
+      ],
+      [
+        'missing refresh node identities',
+        (made) => {
+          for (const key of ['r1', 'r2', 'r3', 'r4', 'r5']) delete shareRecord(made, key).node
+        },
+      ],
+      [
+        'a contradictory socket node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].node = '2'
+        },
+      ],
+      [
+        'a contradictory connect node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].records[0].node = '2'
+        },
+      ],
+      [
+        'a refresh after the socket closed',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 103
+        },
+      ],
+    ])('refuses %s through the whole churn verifier', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Undeclared error 117 for r2 of shareConsumer-lc-2')
+    })
+
+    test.each([
+      [
+        'an 89 before its Push',
+        (made) => {
+          shareRecord(made, 'r4').writeAt = 2400
+        },
+      ],
+      [
+        'an answer before the Get following the 89',
+        (made) => {
+          shareRecord(made, 'r5').response.responseAt = 3120
+        },
+      ],
+      [
+        'a socket closed before the Get following the 89 answered',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].closedAt = 3121.2
+        },
+      ],
+    ])('refuses %s', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Unqualified broker throttle for r4 of shareConsumer-lc-2')
+    })
+
+    test('still counts a rejected Push outside the refresh against the correction budget', () => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(
+        replay((made) => {
+          const records = made.transcripts['producer-lc-2'].records
+          const accepted = records.find((r) => r.requestKey === 'r2')
+          records.splice(records.indexOf(accepted), 0, {
+            ...accepted,
+            index: 9,
+            requestKey: 'r9',
+            writeAt: 1000,
+            response: { errorCode: 42, responseAt: 1001 },
+          })
+          const line = made.bundles['producer-lc-2'].find((l) => l.t === 'push' && l.key === 'r2')
+          made.bundles['producer-lc-2'].push({ ...line, key: 'r9' })
+        })
+      ).toThrow('Corrective Push budget exceeded')
+    })
+  })
 
   test('replays an archive whose journal resolves every compressed Push and whose share capture is kept once', () => {
     const made = world()

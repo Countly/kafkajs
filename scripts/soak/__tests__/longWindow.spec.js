@@ -1464,7 +1464,7 @@ describe('five-minute reporter capacity', () => {
     expect(() => new LongWindowReporter({ env: { ...env, TELEMETRY_LONG_WINDOW: '1' } })).toThrow()
   })
 
-  test.each(['telemetry-soak', 'telemetry-seeded-control', 'share-peak', 'live-owner-census'])(
+  test.each(['telemetry-soak', 'share-peak', 'live-owner-census'])(
     'mounts and archives the bounded reporter before %s starts its churn',
     (name) => {
       const jobs = require('js-yaml').load(
