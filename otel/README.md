@@ -13,10 +13,22 @@ below 3. Replace it with this one; spans and metrics keep their names.
 
 ## Installation
 
-The instrumentation package is first published to npm with the final `@countly/kafkajs` 3.0.0 release. During release-candidate testing, install the already built OTel tarball for the same candidate (the `otel-tarball` CI artifact); see [RELEASING.md](../RELEASING.md) for the artifact procedure.
+The GitHub-only tag `3.0.0-rc.0` does not run the npm release workflow. Download the checked client
+archive from GitHub Releases and verify its integrity against the release notes. From your application
+directory, with the archive there and the repository checked out at the same commit in `../kafkajs`,
+pack the instrumentation locally and install both archives. Keep them for repeat installs.
 
 ```bash
-npm install ./<downloaded-otel-tarball>.tgz @opentelemetry/api
+npm pack ../kafkajs/otel
+npm install ./countly-kafkajs-3.0.0-rc.0.tgz ./countly-opentelemetry-instrumentation-kafkajs-0.1.1.tgz '@opentelemetry/api@^1.3.0'
+```
+
+For a future candidate published by the `v*` npm workflow, install the exact client version from npm.
+Download the `otel-tarball` artifact from that same run and extract the archive into your application
+directory (see [RELEASING.md](../RELEASING.md)). For instrumentation version `0.1.1`, run
+
+```bash
+npm install ./countly-opentelemetry-instrumentation-kafkajs-0.1.1.tgz '@opentelemetry/api@^1.3.0'
 ```
 
 After the final release:
