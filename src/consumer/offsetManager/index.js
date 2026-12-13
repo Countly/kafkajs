@@ -9,6 +9,7 @@ const { isStaleBatch } = require('../handlerContext')
 const GroupOwnership = require('../groupOwnership')
 const ResetObligations = require('./resetObligations')
 const { ResetResolver } = require('../offsetReset')
+const { JoinWindowDeferral } = require('../joinWindow')
 const {
   KafkaJSError,
   KafkaJSCommitFailedError,
@@ -441,8 +442,11 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} payload the `Broker#offsetCommit` payload
    * @param {{guard?: Function, fence?: import('../../producer/generation'), since?: number,
-   *   attempt?: CommitAttempt, onAccepted?: Function, onWrite?: () => void}} [options] an
-   *   immutable caller identity, checked through
+   *   attempt?: CommitAttempt, onAccepted?: Function, onWrite?: () => void,
+   *   origin?: import('../joinWindow').RequestOrigin, claim?: { token: number }}} [options] the
+   *   origin the join window admits the request as (`CoordinatorLookup#send`); the membership
+   *   identity the request is checked and stamped under, as it stands (`commitOffsets`), the one
+   *   current at the call by default; an immutable caller identity, checked through
    *   transmission and settlement; the terminal fence that binds the coordinator discovery and
    *   the metadata refresh a refused topic id starts; for a default selection, the seek clock it
    *   was selected at, so a cell no longer authorized refuses the request before it is written
@@ -466,16 +470,27 @@ module.exports = class OffsetManager {
    */
   async sendOffsetCommit(
     payload,
-    { guard = null, callerGuard = guard, fence, since, attempt, onAccepted, onWrite } = {}
+    {
+      guard = null,
+      callerGuard = guard,
+      fence,
+      since,
+      attempt,
+      onAccepted,
+      onWrite,
+      origin,
+      claim,
+    } = {}
   ) {
     const token = this.ownership?.token()
+    const owner = claim ?? { token }
     const { revision } = this.membership()
     const release = this.ownership?.retain(token)
     let beforeWrite = true
     let decoded = null
     let answered = false
     const check = () =>
-      this.ownership?.refusal(token) ||
+      this.ownership?.refusal(owner.token) ||
       guard?.() ||
       (beforeWrite &&
         ((since !== undefined && this.seekRefusal(payload.topics, since)) ||
@@ -520,7 +535,7 @@ module.exports = class OffsetManager {
         },
         // Once written, the answer is read even after the fence closed: an ownership loss it
         // carries is learned and, with `onAccepted`, its accepted cells are recorded.
-        { fence, guard: check, observesReply: true }
+        { fence, guard: check, observesReply: true, origin }
       )
       onWrite?.()
       beforeWrite = false
@@ -534,12 +549,12 @@ module.exports = class OffsetManager {
       const stampRefusal = (refusal) =>
         stampOwnership(
           stampGeneration(stampOffsetCommit(refusal, this.ownership), payload.groupGenerationId),
-          token
+          owner.token
         )
       const stamped = stampMembership(
         stampOwnership(
           stampGeneration(stampOffsetCommit(error, this.ownership), payload.groupGenerationId),
-          token
+          owner.token
         ),
         revision
       )
@@ -622,12 +637,14 @@ module.exports = class OffsetManager {
    * @private
    * @template T
    * @param {(coordinator: import("../../../types").Broker, binding: object) => Promise<T>} work
-   * @param {{ fence?: object, guard?: () => Error|null, observesReply?: boolean }} [options]
+   * @param {{ fence?: object, guard?: () => Error|null, observesReply?: boolean,
+   *   origin?: import('../joinWindow').RequestOrigin }} [options]
    *   `observesReply`: the work records its reply even after `fence` closed, so the caller waits
-   *   for it and the connection's close waits for it as for any awaited call
+   *   for it and the connection's close waits for it as for any awaited call; `origin`: what the
+   *   membership's join window admits the request as
    * @returns {Promise<T>}
    */
-  async sendWithCoordinatorLease(work, { fence, guard, observesReply = false } = {}) {
+  async sendWithCoordinatorLease(work, { fence, guard, observesReply = false, origin } = {}) {
     const observing = observesReply ? { observesReply } : null
     if (this.coordinatorLookup) {
       let usedBinding = null
@@ -637,7 +654,7 @@ module.exports = class OffsetManager {
             usedBinding = binding
             return await work(broker, binding)
           },
-          { fence, guard, ...observing }
+          { fence, guard, ...observing, origin }
         )
       } catch (error) {
         if (!guard?.() && losesCoordinator(error)) {
@@ -958,7 +975,8 @@ module.exports = class OffsetManager {
    * @returns {Promise<boolean>} false when superseded, including a commit refused at its write
    *   because the reset stopped being current (a seek overtook it); otherwise the actual position
    *   installed
-   * @throws {Error} lookup or identity-valid commit failure, or the preparation's refusal
+   * @throws {Error} lookup or identity-valid commit failure, the preparation's refusal, or
+   *   `JoinWindowDeferral` with the commit unwritten while a join window is open
    */
   async resetByDuration({ topic, partition }, preparation) {
     this.refuse(preparation)
@@ -1004,6 +1022,7 @@ module.exports = class OffsetManager {
         try {
           await this.sendOffsetCommit(payload, {
             guard,
+            origin: preparation?.origin ?? 'loop',
             ...(preparation && { fence: preparation.fence }),
           })
         } catch (error) {
@@ -1085,16 +1104,7 @@ module.exports = class OffsetManager {
     }
 
     if (offset === '-2' || offset === '-1') {
-      const ticket = this.operations.begin([{ topic, partition }], { mutation: true })
-      this.clearOffsets({ topic, partition })
-      this.operations.fence(ticket, topic, partition)
-      let partitions = this.pendingSeeks.get(topic)
-      if (!partitions) {
-        partitions = new Map()
-        this.pendingSeeks.set(topic, partitions)
-      }
-      partitions.set(partition, { timestamp: Number(offset), ticket })
-      this.retireResetRefusals(topic, partition)
+      this.holdPendingSeek(topic, partition, Number(offset))
       return true
     }
 
@@ -1104,42 +1114,58 @@ module.exports = class OffsetManager {
   }
 
   /**
-   * Moves an assigned partition to a concrete offset as request-bound reset work (a log
-   * truncation's divergence point), not as a user seek: with auto-commit the offset is committed
-   * and the cell cleared, so the position is read again (`commitAndClear`); without, it is applied
-   * locally as a seek is.
-   * @param {import("../../../types").TopicPartitionOffset} topicPartitionOffset
-   * @param {{guard: () => Error|null, fence: object}} [preparation] the request's identity
-   * @returns {Promise<boolean>} whether it was applied; `false` for a partition not assigned to
-   *   this member, after a lost membership, or when a newer operation superseded it
-   * @throws {Error} whatever the commit raised, or the preparation's refusal
+   * Drops a partition's position for a reset that the next offset resolution resolves by the
+   * topic's reset policy (earliest, latest, or a duration with its latest fallback), ignoring the
+   * coordinator's committed offset, as a pending `'-1'`/`'-2'` seek does. Commits nothing and
+   * fences this manager's older work on the cell at once. Used by position validation when the
+   * divergence point is unknown; the caller has checked that it owns the partition.
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {void}
    */
-  async reposition({ topic, partition, offset }, preparation) {
-    this.refuse(preparation)
-    if (this.ownership?.refusal(this.ownership.token())) return false
-    if (!this.memberAssignment[topic]?.includes(partition)) return false
-    if (!this.autoCommit || this.groupId === undefined)
-      return this.seekLocally(topic, partition, offset)
-    const applied = await this.commitAndClear({ topic, partition, offset }, preparation)
-    if (applied) this.retireResetRefusals(topic, partition)
-    return applied
+  resetLocally(topic, partition) {
+    this.holdPendingSeek(topic, partition, null)
   }
 
   /**
-   * Applies a concrete offset without a commit: the position and its private fallback, with an
-   * unknown epoch; the pending sentinel and reset refusal of the cell end. It writes nothing
-   * shared, so it fences only this manager's own older work on the cell (an owner barrier: its
-   * resolutions and duration resets), never another participant's or a commit, whose accepted
-   * value still reaches the committed cache.
+   * Replaces a cell's position with a pending reset intent under a mutation ticket that stays open
+   * until the intent is resolved, cancelled or replaced: the committed offset, position and epoch
+   * are forgotten, older work on the cell is fenced, and its held reset refusal ends.
    * @private
    * @param {string} topic
    * @param {number} partition
+   * @param {number|null} timestamp `-2` (earliest), `-1` (latest), or `null` for the topic's policy
+   * @returns {void}
+   */
+  holdPendingSeek(topic, partition, timestamp) {
+    const ticket = this.operations.begin([{ topic, partition }], { mutation: true })
+    this.clearOffsets({ topic, partition })
+    this.operations.fence(ticket, topic, partition)
+    let partitions = this.pendingSeeks.get(topic)
+    if (!partitions) {
+      partitions = new Map()
+      this.pendingSeeks.set(topic, partitions)
+    }
+    partitions.set(partition, { timestamp, ticket })
+    this.retireResetRefusals(topic, partition)
+  }
+
+  /**
+   * Applies a concrete offset without a commit: the position and its private fallback, with the
+   * given epoch; the pending sentinel and reset refusal of the cell end. It writes nothing shared,
+   * so it fences only this manager's own older work on the cell (an owner barrier: its resolutions
+   * and duration resets), never another participant's or a commit, whose accepted value still
+   * reaches the committed cache.
+   * @param {string} topic
+   * @param {number} partition
    * @param {string} offset
+   * @param {number} [epoch=-1] the tracked epoch of the new position: -1 for a seek, the epoch the
+   *   leader answered for a position validation rewind
    * @returns {true}
    */
-  seekLocally(topic, partition, offset) {
+  seekLocally(topic, partition, offset, epoch = -1) {
     this.clearPendingSeek(topic, partition)
-    this.installSeekPosition(topic, partition, offset, { local: true })
+    this.installSeekPosition(topic, partition, offset, { local: true, epoch })
     this.operations.touchOwned(this, topic, partition)
     this.retireResetRefusals(topic, partition)
     return true
@@ -1161,8 +1187,8 @@ module.exports = class OffsetManager {
    *   conjoined with this manager's own ownership guard; its refusal is thrown
    * @param {CommitAttempt} attempt filled with what the commit did on the wire
    * @returns {Promise<boolean>} whether the broker accepted the seek and it was published here
-   * @throws {Error} whatever the commit raised, or `KafkaJSNonRetriableError` for a reply that did
-   *   not accept the cell
+   * @throws {Error} whatever the commit raised, `KafkaJSNonRetriableError` for a reply that did
+   *   not accept the cell, or `JoinWindowDeferral` unwritten while a join window is open
    */
   async commitSeek({ topic, partition, offset }, preparation, attempt) {
     const { groupId, generationId, memberId, groupInstanceId } = this
@@ -1189,6 +1215,7 @@ module.exports = class OffsetManager {
         {
           guard,
           attempt,
+          origin: preparation?.origin ?? 'loop',
           ...(preparation && { fence: preparation.fence }),
           onAccepted: (cells) => {
             if (!cells.some((cell) => cell.topic === topic)) return
@@ -1262,25 +1289,26 @@ module.exports = class OffsetManager {
   }
 
   /**
-   * Makes a sought offset this manager's position, with an unknown epoch, and its private
-   * fallback baseline: `heldOffsetAt` reads it while the shared cell holds no valid commit, so an
-   * eviction alone neither loses the position nor makes it look uncommitted. Replaced or dropped
-   * by this manager's own later commit, read fill, reset, seek or retirement. A local seek's
-   * fallback (`local`) is no commit: a default commit still sends its position.
+   * Makes a sought offset this manager's position, with the given epoch (unknown by default), and
+   * its private fallback baseline: `heldOffsetAt` reads it while the shared cell holds no valid
+   * commit, so an eviction alone neither loses the position nor makes it look uncommitted.
+   * Replaced or dropped by this manager's own later commit, read fill, reset, seek or retirement.
+   * A local seek's fallback (`local`) is no commit: a default commit still sends its position.
    * @private
    * @param {string} topic
    * @param {number} partition
    * @param {string} offset the sought offset
-   * @param {{local?: boolean}} [options] whether the seek was applied without a commit
+   * @param {{local?: boolean, epoch?: number}} [options] whether the seek was applied without a
+   *   commit, and the position's tracked epoch: -1 for a seek, which names a position rather than
+   *   a consumed record; a position validation rewind keeps the epoch the leader answered
    * @returns {void}
    */
-  installSeekPosition(topic, partition, offset, { local = false } = {}) {
+  installSeekPosition(topic, partition, offset, { local = false, epoch = -1 } = {}) {
     this.resolveOffset({
       topic,
       partition,
       offset: Long.fromValue(offset).subtract(1).toString(),
-      // A seek names a position, not a record: nothing has been consumed at it yet.
-      leaderEpoch: -1,
+      leaderEpoch: epoch,
     })
     const positions = this.resetPositions[topic]
     if (positions && this.owns(topic, partition)) {
@@ -1292,8 +1320,9 @@ module.exports = class OffsetManager {
   /**
    * One OffsetCommit for a single partition followed by the clear of its cached offset, position
    * and epoch, under a mutation ticket: the inline reset's commit. The clear is a post-await write,
-   * so it is applied only while the ticket is still current. A concrete offset settles a
-   * recreation reset only when the topic is provably the incarnation the commit was sent for.
+   * so it is applied only while the ticket is still current. The offset is always the topic's
+   * default sentinel (`Cluster#defaultOffset`), so the clear fences the partition and never settles
+   * a recreation reset.
    *
    * A commit failure ends it with `false`; one that was written and did not clear forgets the
    * cached offset, so the position is read back.
@@ -1302,7 +1331,8 @@ module.exports = class OffsetManager {
    * @param {{guard: () => Error|null}} [preparation] the caller's identity, conjoined with this
    *   manager's own ownership guard; its refusal is thrown, not reported as `false`
    * @returns {Promise<boolean>} whether the clear was applied
-   * @throws {Error} whatever the commit raised
+   * @throws {Error} whatever the commit raised, or `JoinWindowDeferral` unwritten while a join
+   *   window is open
    */
   async commitAndClear({ topic, partition, offset }, preparation) {
     let written = false
@@ -1314,7 +1344,6 @@ module.exports = class OffsetManager {
         : null
     this.refuse(preparation)
     const ticket = this.operations.begin([{ topic, partition }], { mutation: true })
-    const requestedId = this.cluster.topicId(topic)
     const release = this.ownership?.retain(token)
     let cleared = false
 
@@ -1330,6 +1359,7 @@ module.exports = class OffsetManager {
           },
           {
             guard,
+            origin: preparation?.origin ?? 'loop',
             onWrite: () => {
               written = true
             },
@@ -1342,13 +1372,7 @@ module.exports = class OffsetManager {
 
       this.clearOffsets({ topic, partition })
       cleared = true
-      if (
-        groupId !== undefined &&
-        !isInvalidOffset(offset) &&
-        this.isConfirmedIncarnation(topic, requestedId)
-      ) {
-        this.operations.apply(ticket, topic, partition)
-      } else this.operations.fence(ticket, topic, partition)
+      this.operations.fence(ticket, topic, partition)
       return true
     } catch (error) {
       if (error instanceof KafkaJSCommitFailedError) return false
@@ -1405,19 +1429,27 @@ module.exports = class OffsetManager {
    *   ownership refusal nor a stale member epoch
    */
   async commitOffsetsIfNecessary(options) {
-    const now = performance.now()
-
-    const timeoutReached =
-      this.autoCommitInterval != null && now >= this.lastCommit + this.autoCommitInterval
-
-    const thresholdReached =
-      this.autoCommitThreshold != null &&
-      this.countResolvedOffsets().gte(Long.fromValue(this.autoCommitThreshold))
-
-    if (timeoutReached || thresholdReached) {
+    if (this.commitDue()) {
       this.resolvedCount = null
       return this.commitOffsets({}, { ...options, auto: true })
     }
+  }
+
+  /**
+   * Whether `commitOffsetsIfNecessary` would commit now: the interval has elapsed or the resolved
+   * offsets reach the threshold.
+   * @returns {boolean}
+   */
+  commitDue() {
+    const timeoutReached =
+      this.autoCommitInterval != null &&
+      performance.now() >= this.lastCommit + this.autoCommitInterval
+
+    return (
+      timeoutReached ||
+      (this.autoCommitThreshold != null &&
+        this.countResolvedOffsets().gte(Long.fromValue(this.autoCommitThreshold)))
+    )
   }
 
   /**
@@ -1543,15 +1575,23 @@ module.exports = class OffsetManager {
    *   deliberate one. A stale member epoch is logged and swallowed for it, because the next
    *   interval carries whatever epoch the heartbeats have installed by then; every other caller
    *   sees the error.
+   * @param {import('../joinWindow').RequestOrigin} [options.origin] what the join window admits
+   *   the commit as: `auto` for an automatic one, `user` otherwise, unless given
+   * @param {{ token: number }} [options.claim] the caller's membership identity, which the caller
+   *   may move to the ownership a round renews while the commit is in flight; checked as it stands
+   *   at each check. The identity current at the call, by default
    * @returns {Promise<void>}
+   * @throws {Error} the commit's failure, or `JoinWindowDeferral`, unwritten, when the join window
+   *   does not admit it
    */
   async commitOffsets(offsets = {}, options = {}) {
     if (this.groupId === undefined) return
     if (!this.ownership && !options.guard) return this.commitWithOwnership(offsets, options)
     const token = this.ownership?.token()
     const release = this.ownership?.retain(token)
+    const owner = options.claim ?? { token }
     const callerGuard = options.guard || null
-    const guard = () => this.ownership?.refusal(token) || callerGuard?.() || null
+    const guard = () => this.ownership?.refusal(owner.token) || callerGuard?.() || null
     try {
       return await this.commitWithOwnership(offsets, { ...options, guard, callerGuard, token })
     } finally {
@@ -1569,15 +1609,26 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} offsets the selected offsets
    * @param {{partitions?: object[], auto?: boolean, guard: Function, fence?: object,
-   *   token?: number}} options the immutable guard and the caller's optional terminal fence,
-   *   retained through recovery so a replaced caller publishes no coordinator to either the
-   *   manager or membership; the membership identity the commit began under
+   *   token?: number, claim?: { token: number }, origin?: import('../joinWindow').RequestOrigin}}
+   *   options the immutable guard and the caller's optional terminal fence, retained through
+   *   recovery so a replaced caller publishes no coordinator to either the manager or membership;
+   *   the membership identity the commit began under, and the one it is checked under (`claim`,
+   *   `commitOffsets`); what the join window admits the commit as (`auto` or `user` by default)
    * @returns {Promise<void>} automatic refusals resolve without publishing
    * @throws {Error} explicit refusals or the original broker error
    */
   async commitWithOwnership(
     offsets,
-    { partitions = null, auto = false, guard, callerGuard, fence, token } = {}
+    {
+      partitions = null,
+      auto = false,
+      guard,
+      callerGuard,
+      fence,
+      token,
+      claim,
+      origin = auto ? 'auto' : 'user',
+    } = {}
   ) {
     const refusal = this.ownership?.refusal(this.ownership.token()) || guard?.()
     if (refusal) {
@@ -1607,11 +1658,21 @@ module.exports = class OffsetManager {
     }
 
     try {
-      await this.sendAndRecordCommit(payload, topics, { guard, callerGuard, fence, since, token })
+      await this.sendAndRecordCommit(payload, topics, {
+        guard,
+        callerGuard,
+        fence,
+        since,
+        token,
+        claim,
+        origin,
+      })
       const refusal = guard?.()
       if (refusal) throw refusal
       this.lastCommit = performance.now()
     } catch (e) {
+      // The join window refused it unsent and owes one flush for it.
+      if (e instanceof JoinWindowDeferral && origin === 'auto') return
       if (e instanceof KafkaJSCommitFailedError) {
         if (auto) {
           this.logger.debug('Skipping a commit without membership ownership')
@@ -1705,10 +1766,11 @@ module.exports = class OffsetManager {
    * @private
    * @param {object} payload the `Broker#offsetCommit` payload
    * @param {{topic: string, partitions: {partition: number|string, offset: string}[]}[]} topics
-   * @param {{guard?: Function, fence?: object, since?: number, token?: number}} [options] the
-   *   guard is checked again before local publication; the fence binds the coordinator discovery;
-   *   `since` is the seek clock of a default selection; `token` is the membership identity the
-   *   commit began under and retains, whose history decides whether the commit is reported
+   * @param {{guard?: Function, fence?: object, since?: number, token?: number,
+   *   claim?: { token: number }}} [options] the guard is checked again before local publication;
+   *   the fence binds the coordinator discovery; `since` is the seek clock of a default selection;
+   *   `token` is the membership identity the commit began under and retains, whose history
+   *   decides whether the commit is reported; `claim`, the one it is sent under (`sendOffsetCommit`)
    * @returns {Promise<void>}
    * @throws {Error} whatever the commit raised; nothing is recorded then
    */
@@ -1848,6 +1910,12 @@ module.exports = class OffsetManager {
    * A cell whose answer was dropped keeps its invalid offset and is resolved again, at once by the
    * caller (`ConsumerGroup#seekOffsets`) and at the latest by the next fetch round.
    *
+   * While a join window is open the coordinator refuses the OffsetFetch unsent
+   * (`JoinWindowDeferral`) and nothing is resolved, whatever cleared the cell, so none waits behind
+   * the round. An unresolved cell is left out of Fetch meanwhile, and the window's end wakes the
+   * fetchers that resolve it. A rebalance callback's read (origin `round`) is let through: it runs
+   * after the round's SyncGroup.
+   *
    * Unresolved cells go through `ResetResolver`, which applies each topic's reset policy. A cell
    * the none policy refuses gets no position and no ListOffsets request: its refusal, carrying the
    * identity captured before the first await, is held for `takeResetRefusals` and the cell is
@@ -1859,7 +1927,8 @@ module.exports = class OffsetManager {
    *   marking and publication, so a refused round leaves no trace; absent, nothing changes
    * @returns {Promise<boolean>} `false` when an answer was dropped because the cell was superseded
    *                              or the topic was recreated while a request was in flight, `true`
-   *                              otherwise (a cell a sibling had already resolved is not a drop)
+   *                              otherwise (a cell a sibling had already resolved is not a drop,
+   *                              nor is one a join window defers)
    * @throws {Error} the preparation's refusal; the ticket ends either way
    */
   async resolveOffsets(preparation) {
@@ -1895,7 +1964,13 @@ module.exports = class OffsetManager {
         pendingPartitions.map(({ topic }) => [topic, this.cluster.topicId(topic)])
       )
       const contexts = this.captureResetContexts(pendingPartitions, preparation)
-      const { responses } = await this.fetchCommittedOffsets(pendingPartitions, preparation)
+      let responses
+      try {
+        ;({ responses } = await this.fetchCommittedOffsets(pendingPartitions, preparation))
+      } catch (error) {
+        if (error instanceof JoinWindowDeferral) return true
+        throw error
+      }
       this.refuse(preparation)
 
       let complete = true
@@ -1932,7 +2007,7 @@ module.exports = class OffsetManager {
           this.topicConfigurations,
           current,
           (topic, partition) => contexts?.get(`${topic}|${partition}`) ?? null,
-          (topic, partition) => this.pendingSeekTimestamp(topic, partition),
+          (topic, partition) => this.pendingSeekTimestamp(topic, partition) ?? undefined,
           preparation
         )
         this.refuse(preparation)
@@ -1956,12 +2031,14 @@ module.exports = class OffsetManager {
   }
 
   /**
-   * The timestamp of a still-current explicit sentinel seek. A retained mutation ticket lets
-   * a newer commit, seek or barrier cancel the intent even between resolution attempts.
+   * The timestamp of a still-current pending reset intent: an explicit sentinel seek, or a local
+   * reset by policy (`resetLocally`). A retained mutation ticket lets a newer commit, seek or
+   * barrier cancel the intent even between resolution attempts.
    * @private
    * @param {string} topic
    * @param {number} partition
-   * @returns {number|undefined} -2 or -1, or undefined when no current seek remains
+   * @returns {number|null|undefined} -2 or -1 for a sentinel seek, null for a reset by the topic's
+   *   policy, or undefined when no current intent remains
    * @throws Never.
    */
   pendingSeekTimestamp(topic, partition) {
@@ -2407,8 +2484,8 @@ module.exports = class OffsetManager {
    *   the request, and the re-send delay is bound to its fence so cancelling clears the timer
    * @returns {Promise<{responses: Array}>}
    * @throws {Error} the last error, once the deadline passes, the consumer is stopping, a
-   *   rebalance is pending, or - for a stale epoch - the member has no epoch; or the
-   *   preparation's refusal
+   *   rebalance is pending, or - for a stale epoch - the member has no epoch; the preparation's
+   *   refusal; or `JoinWindowDeferral`, unsent, once a join window has opened
    */
   async fetchCommittedOffsets(topics, preparation) {
     if (this.groupId === undefined) {
@@ -2453,7 +2530,11 @@ module.exports = class OffsetManager {
               ...(preparation && { guard: preparation.guard }),
             })
           },
-          { fence: preparation?.fence, guard: preparation?.guard }
+          {
+            fence: preparation?.fence,
+            guard: preparation?.guard,
+            origin: preparation?.origin ?? 'loop',
+          }
         )
       } catch (e) {
         this.refuse(preparation)

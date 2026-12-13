@@ -11,7 +11,11 @@ describe('Consumer > ConsumerGroup > recoverFromOffsetOutOfRange', () => {
       logger: newLogger(),
       topics: ['topic-a'],
       topicConfigurations: {},
-      cluster: { getNodeIds: () => [], isConnected: () => true },
+      cluster: {
+        getNodeIds: () => [],
+        isConnected: () => true,
+        onPartitionRouted: () => () => {},
+      },
       groupId: 'g',
       assigners: [],
       instrumentationEmitter: new InstrumentationEventEmitter(),

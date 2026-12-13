@@ -21,7 +21,24 @@ concurrency:
   group: decoder-drift-${{ github.ref }}-${{ github.sha }}-${{ inputs.baseline }}
   cancel-in-progress: false
 jobs:
+  # Resolved once: the partitions are combined only when they ran on the same Node build, and
+  # runners can resolve a bare major to different releases.
+  node:
+    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.node.outputs.version }}
+    steps:
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 26
+      - id: node
+        run: |
+          v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1
+          echo "version=$v" >> "$GITHUB_OUTPUT"
+
   measure:
+    needs: node
     name: decoder-drift-${{ matrix.partition }}
     runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
@@ -37,7 +54,7 @@ jobs:
           fetch-depth: 0
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: ${{ needs.node.outputs.version }}
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Choose the decoder baseline

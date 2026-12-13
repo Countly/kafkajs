@@ -4,7 +4,11 @@ const Connection = require('./connection')
 const { ConnectionSetupPolicy, NodeSetupStates, SetupAttempt } = require('./connectionSetup')
 const { evaluateGuard, throwIfRefused } = require('./evaluateGuard')
 
-/** Fetch and share data use the second slot; coordinator requests use the first. @type {number} */
+/**
+ * Fetch and share data use the second slot, every other request the first, so a long-poll fetch
+ * never holds up the requests queued behind it. Each slot is dialled only when a request needs it.
+ * @type {number}
+ */
 const POOL_SIZE = 2
 const { KafkaJSConnectionError, KafkaJSSASLAuthenticationError } = require('../errors')
 
@@ -61,7 +65,7 @@ module.exports = class ConnectionPool {
    * @param {ConstructorParameters<typeof Connection>[0] & {
    *   authenticationTimeout?: number,
    *   setupGuard?: () => Error|null,
-   *   authenticationBlackout?: Map<string, { until: number, errorMessage: string }>,
+   *   setupStates?: NodeSetupStates,
    *   drainTimeout?: number,
    *   generation?: number,
    *   poolSize?: number,
@@ -91,13 +95,7 @@ module.exports = class ConnectionPool {
     this.generationBase = options.generation ?? 0
     this.brokerAddress = `${this.host}:${this.port}`
     this.setupPolicy = options.setupPolicy || ConnectionSetupPolicy.resolve(options)
-    this.setupStates = options.setupStates || new NodeSetupStates(this.setupPolicy)
-    if (!options.setupStates) this.setupStates.retain([this.brokerAddress])
-
-    // Broker address -> blackout entry. Defaults to a pool-local map, but a BrokerPool
-    // rebuilding this pool after a connection error injects its own long-lived map instead
-    // (see BrokerPool#buildConnectionPool), so the blackout survives the rebuild.
-    this.authenticationBlackout = options.authenticationBlackout || new Map()
+    if (options.setupStates) this.setupStates = options.setupStates
 
     this.pool = new Array(this.poolSize).fill().map(
       () =>
@@ -110,12 +108,44 @@ module.exports = class ConnectionPool {
     )
   }
 
+  #setupStates = null
+  #releaseSetupStates = null
+  #ownsSetupStates = false
+
+  /**
+   * Setup backoff and authentication blackout for this pool's address. An owner assigns its
+   * shared state, so both carry across rebuilt pools and roles; assigning moves this pool's
+   * reference, and the address stays protected in the assigned state until this pool's final
+   * close (`destroy()` of a retired pool). A pool nobody assigned one to creates a private state
+   * on first use, so a pool that is given its shared state first allocates none. A private state
+   * is cleared when it is replaced or the pool closes finally: nothing else can read it.
+   * @public
+   * @type {NodeSetupStates}
+   */
+  get setupStates() {
+    if (!this.#setupStates) {
+      this.setupStates = new NodeSetupStates(this.setupPolicy)
+      this.#ownsSetupStates = true
+    }
+    return this.#setupStates
+  }
+
+  set setupStates(states) {
+    const previous = this.#setupStates
+    if (states === previous) return
+    const release = this.#releaseSetupStates
+    const owned = this.#ownsSetupStates
+    this.#setupStates = states
+    this.#ownsSetupStates = false
+    this.#releaseSetupStates = states.reference(this.brokerAddress)
+    release?.()
+    if (owned) previous.clear()
+  }
+
   /**
    * Called when a Connection reports SASL_AUTHENTICATION_FAILED (code 58). Blacks this
-   * broker out for `max(authenticationTimeout, 1000ms)`, so getConnection() refuses to
-   * (re)authenticate immediately and turn a bad credential into a reconnect storm. Entries of
-   * other addresses whose pause has ended are dropped first, so the shared map holds only live
-   * pauses.
+   * address out for `max(authenticationTimeout, 1000ms)` in the shared setup state, so no pool
+   * at it (re)authenticates immediately and turns a bad credential into a reconnect storm.
    * @public
    * @param {string} errorMessage A sanitized description of the failure (mechanism, broker,
    *                              stage), surfaced again if a later attempt is refused during
@@ -123,34 +153,16 @@ module.exports = class ConnectionPool {
    */
   recordAuthenticationFailure(errorMessage) {
     const blackoutMs = Math.max(this.authenticationTimeout || 0, MIN_AUTHENTICATION_BLACKOUT_MS)
-    const now = Date.now()
-    for (const [address, entry] of this.authenticationBlackout) {
-      if (entry.until <= now) this.authenticationBlackout.delete(address)
-    }
-    this.authenticationBlackout.set(this.brokerAddress, {
-      until: now + blackoutMs,
-      errorMessage,
-    })
+    this.setupStates.recordAuthenticationFailure(this.brokerAddress, errorMessage, blackoutMs)
   }
 
   /**
    * @private
    * @returns {{ remainingMs: number, errorMessage: string }|null} the active blackout entry
-   *          for this broker, or null if it isn't blacked out (expired entries are pruned)
+   *          for this address, or null if it isn't blacked out (an ended entry is dropped)
    */
   authenticationBlackoutEntry() {
-    const entry = this.authenticationBlackout.get(this.brokerAddress)
-    if (entry == null) {
-      return null
-    }
-
-    const remainingMs = entry.until - Date.now()
-    if (remainingMs <= 0) {
-      this.authenticationBlackout.delete(this.brokerAddress)
-      return null
-    }
-
-    return { remainingMs, errorMessage: entry.errorMessage }
+    return this.setupStates.blackout(this.brokerAddress)
   }
 
   /** Creates one attempt against the current shared owner. @returns {SetupAttempt} */
@@ -170,15 +182,21 @@ module.exports = class ConnectionPool {
   }
 
   /**
-   * Marks this pool as replaced. From now on it opens no connection and sends nothing: a caller
-   * that held a reference across an await gets a retriable connection error and looks the broker
-   * up again. It stays retired; the connections it holds are closed by `destroy()`.
+   * Marks this pool as replaced. From now on it opens no connection and writes nothing new: a
+   * request still queued unwritten on one of its connections, or reaching one later, is rejected
+   * with the retriable connection error a caller holding a reference gets, so it looks the broker
+   * up again. Requests already written keep their reply and deadline. It stays retired; the
+   * connections it holds are closed by `destroy()`.
    * @public
    * @returns {void}
    */
   retire() {
     this.retired = true
-    this.map((connection) => connection.cancelSetup())
+    const refusal = () => this.replacedError()
+    for (const connection of this.pool) {
+      connection.cancelSetup()
+      connection.revokeAdmission(refusal)
+    }
   }
 
   /**
@@ -187,18 +205,26 @@ module.exports = class ConnectionPool {
    */
   throwIfRetired() {
     if (this.retired) {
-      throw new KafkaJSConnectionError('This broker connection was replaced', {
-        broker: this.brokerAddress,
-      })
+      throw this.replacedError()
     }
   }
 
   /**
-   * Changes whenever any socket in this pool is (re)established. Version information is only
-   * valid for the connection it was learned on (KIP-35), so Broker keys its negotiated table on
-   * this value rather than on one connection. It counts on from `generationBase`, which a
-   * replacement pool inherits. Before its first connection it can equal the old baseline;
-   * an established sending generation advances beyond that baseline.
+   * @private
+   * @returns {KafkaJSConnectionError} the retriable refusal of a request on this retired pool
+   */
+  replacedError() {
+    return new KafkaJSConnectionError('This broker connection was replaced', {
+      broker: this.brokerAddress,
+    })
+  }
+
+  /**
+   * Changes whenever any socket in this pool is (re)established. It identifies the pool's state as
+   * a whole: a failure is attributed to it and a sibling is retired only while it is unchanged.
+   * Version tables are kept per slot instead, on `generationAt`. It counts on from
+   * `generationBase`, which a replacement pool inherits. Before its first connection it can equal
+   * the old baseline; an established sending generation advances beyond that baseline.
    * @returns {number}
    */
   get generation() {
@@ -217,7 +243,18 @@ module.exports = class ConnectionPool {
    * @returns {number} The pool baseline plus the selected connection's generation.
    */
   generationFor(apiKey) {
-    return this.generationBase + this.pool[this.connectionIndexFor(apiKey)].generation
+    return this.generationAt(this.connectionIndexFor(apiKey))
+  }
+
+  /**
+   * Reads the generation of one slot's socket, without opening it. It changes only when that
+   * socket is (re)established, so Broker keys the version table a slot negotiated on its own
+   * socket on it (KIP-35: versions are valid only for the connection they were learned on).
+   * @param {number} index slot index, below `poolSize`
+   * @returns {number} The pool baseline plus that connection's generation.
+   */
+  generationAt(index) {
+    return this.generationBase + this.pool[index].generation
   }
 
   /**
@@ -249,10 +286,6 @@ module.exports = class ConnectionPool {
 
   isAuthenticated() {
     return this.pool.some((c) => c.isAuthenticated())
-  }
-
-  setVersions(versions) {
-    this.map((c) => c.setVersions(versions))
   }
 
   map(callback) {
@@ -355,7 +388,7 @@ module.exports = class ConnectionPool {
   /**
    * @public
    * @param {{ request: { apiKey: number } }} protocolRequest
-   * @param {{ guard?: () => Error|null }} [options] see `getConnection`
+   * @param {{ guard?: () => Error|null, dial?: boolean }} [options] see `getConnection`
    * @returns {Promise<Connection>}
    * @throws {KafkaJSConnectionError} when the pool was retired
    */
@@ -396,17 +429,19 @@ module.exports = class ConnectionPool {
    * @param {() => Error|null} [options.guard] a producer's private check of its lifecycle: asked
    *   immediately before the connection is opened and again once it is, an error it returns is
    *   thrown, so a closed producer opens no socket and goes on to no later stage
+   * @param {boolean} [options.dial=true] false returns the connection as it is, never opening it:
+   *   the Broker sets a socket up itself (dial, ApiVersions, SASL) before it writes on it
    * @returns {Promise<Connection>}
    * @throws {KafkaJSConnectionError} when the pool was retired
    * @throws {Error} the error the guard returned
    */
-  async getConnection(index = 0, { guard } = {}) {
+  async getConnection(index = 0, { guard, dial = true } = {}) {
     this.throwIfRetired()
     const connection = this.pool[index]
 
     this.throwIfAuthenticationBlackedOut(connection)
 
-    if (!connection.isConnected()) {
+    if (dial && !connection.isConnected()) {
       throwIfRefused(guard)
       await connection.connect()
       throwIfRefused(guard)
@@ -427,6 +462,11 @@ module.exports = class ConnectionPool {
    */
   async destroy({ drainTimeout = this.drainTimeout } = {}) {
     const results = await Promise.allSettled(this.map((c) => c.disconnect({ drainTimeout })))
+    // A retired pool's close is final: its address stops being protected in the shared state.
+    if (this.retired) {
+      this.#releaseSetupStates?.()
+      if (this.#ownsSetupStates) this.#setupStates.clear()
+    }
     const failure = results.find(({ status }) => status === 'rejected')
     if (failure) throw failure.reason
   }

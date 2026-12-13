@@ -350,96 +350,247 @@ test('none retries an out-of-range follower once before halting the leader resul
   expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
 })
 
-test('none halts unknown divergence without a reset request', async () => {
+/**
+ * A none group whose partitions are awaiting a validation answer at leader epoch 5, with the round
+ * identity and the request record `validatePositions` would have built for each.
+ * @param {object} [options]
+ * @param {boolean} [options.real] a real `FetchPreparation` instead of a stub round identity
+ * @returns {object} the `noneGroup` fixture plus `preparation` and `attemptFor(partition)`
+ */
+const validatingNoneGroup = ({ real = false } = {}) => {
   const ctx = noneGroup({ committed: '3' })
-  const preparation = {
-    manager: ctx.manager,
-    guard: () => null,
-    check() {},
-    ownershipToken: ctx.group.ownership.token(),
-    assignmentEpoch: ctx.group.assignmentEpoch,
+  const { group } = ctx
+  const preparation = real
+    ? new FetchPreparation(group, group.authority, PARTS, Infinity, group.ownership.token())
+    : {
+        manager: ctx.manager,
+        guard: () => null,
+        check() {},
+        ownershipToken: group.ownership.token(),
+        assignmentEpoch: group.assignmentEpoch,
+      }
+  const validator = group.positionValidator
+  const attemptFor = (partition) => {
+    const { generation } = validator.request(TOPIC, partition, {
+      offset: '7',
+      trackedEpoch: 3,
+      currentLeaderEpoch: 5,
+    })
+    return {
+      partition,
+      trackedEpoch: 3,
+      currentLeaderEpoch: 5,
+      generation,
+      requestClock: 2,
+      entry: validator.entryOf(TOPIC, partition),
+    }
   }
+  return { ...ctx, preparation, attemptFor }
+}
+
+test('none halts unknown divergence without a reset request', async () => {
+  const ctx = validatingNoneGroup()
   const setDefault = jest.spyOn(ctx.manager, 'setDefaultOffset')
-  const apply = ctx.manager.reposition
-  const refusals = []
-  const seek = jest.spyOn(ctx.manager, 'reposition').mockImplementation(function (entry, bound) {
-    refusals.push(bound.guard())
-    return apply.call(this, entry, bound)
-  })
   const truncations = []
   ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
-  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: 3 }
-  await ctx.group.applyValidationOutcome(TOPIC, 0, '7', unknown, preparation, 2)
+  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
+  const publish = (partition, outcome) =>
+    ctx.group.publishValidationOutcome(
+      TOPIC,
+      ctx.attemptFor(partition),
+      '7',
+      outcome,
+      ctx.preparation
+    )
+
+  expect(publish(0, unknown)).toBe(true)
   expect(ctx.group.haltedPartitions.get(KEY)).toMatchObject({
     offset: '7',
     reason: 'offset-out-of-range',
   })
   expect(ctx.halts).toHaveLength(1)
+  expect(ctx.halts[0].error).toBeInstanceOf(KafkaJSNoOffsetError)
+  expect(ctx.halts[0].error).toMatchObject({
+    topic: TOPIC,
+    partition: 0,
+    reason: 'offset-out-of-range',
+    offset: '7',
+    divergingOffset: null,
+  })
   expect(setDefault).not.toHaveBeenCalled()
   expect(ctx.cluster.fetchTopicsOffset).not.toHaveBeenCalled()
   expect(truncations).toHaveLength(1)
+  expect(ctx.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(5)
+  expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+})
 
-  const known = { action: 'truncated', divergingOffset: '4', leaderEpoch: 3 }
-  await ctx.group.applyValidationOutcome(TOPIC, 1, '7', known, preparation, 2)
-  expect(seek).toHaveBeenCalledWith(
-    { topic: TOPIC, partition: 1, offset: '4' },
-    { guard: expect.any(Function), fence: undefined }
-  )
-  expect(refusals).toEqual([null])
+test('none halts a known divergence with the position and divergence point on its error, and moves and commits nothing', () => {
+  const ctx = validatingNoneGroup()
+  const setDefault = jest.spyOn(ctx.manager, 'setDefaultOffset')
+  const seekLocally = jest.spyOn(ctx.manager, 'seekLocally')
+  const truncations = []
+  ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+  const position = ctx.manager.positionOf(TOPIC, 1)
+  const epoch = ctx.manager.lastConsumedEpoch(TOPIC, 1)
+  const known = { action: 'truncated', divergingOffset: '2', leaderEpoch: 3 }
+
+  expect(
+    ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(1), '7', known, ctx.preparation)
+  ).toBe(true)
+
+  expect(ctx.group.haltedPartitions.get(`${TOPIC}|1`)).toMatchObject({
+    offset: '7',
+    reason: 'offset-out-of-range',
+  })
   expect(ctx.halts).toHaveLength(1)
+  expect(ctx.halts[0]).toMatchObject({ topic: TOPIC, partition: 1, offset: '7' })
+  const { error } = ctx.halts[0]
+  expect(error).toBeInstanceOf(KafkaJSNoOffsetError)
+  expect(error).toMatchObject({
+    topic: TOPIC,
+    partition: 1,
+    reason: 'offset-out-of-range',
+    offset: '7',
+    divergingOffset: '2',
+    retriable: false,
+  })
+  expect(error.message).toBe('Log truncated at offset 2, before offset 7; seek to resume')
+  expect(seekLocally).not.toHaveBeenCalled()
+  expect(ctx.manager.positionOf(TOPIC, 1)).toBe(position)
+  expect(ctx.manager.lastConsumedEpoch(TOPIC, 1)).toBe(epoch)
+  expect(setDefault).not.toHaveBeenCalled()
+  expect(ctx.cluster.fetchTopicsOffset).not.toHaveBeenCalled()
+  expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+  expect(truncations).toHaveLength(1)
+  expect(truncations[0].payload).toMatchObject({ partition: 1, offset: '7', divergingOffset: '2' })
+  expect(ctx.group.positionValidator.validatedAgainst(TOPIC, 1)).toBe(5)
+})
+
+test.each([
+  ['a known', { action: 'truncated', divergingOffset: '4', leaderEpoch: 3 }],
+  ['an unknown', { action: 'reset', divergingOffset: null, leaderEpoch: -1 }],
+])('none halts %s divergence published without a fetch preparation', (_, outcome) => {
+  const ctx = validatingNoneGroup()
+
+  expect(ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(0), '7', outcome)).toBe(true)
+
+  expect(ctx.group.haltedPartitions.get(KEY)).toMatchObject({
+    offset: '7',
+    reason: 'offset-out-of-range',
+  })
+  expect(ctx.halts).toHaveLength(1)
+  expect(ctx.halts[0].error).toMatchObject({
+    offset: '7',
+    divergingOffset: outcome.divergingOffset,
+  })
+  expect(ctx.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(5)
+  expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+})
+
+test.each(['earliest', 'latest'])(
+  'under %s a known divergence still rewinds and an unknown one still resets, halting nothing',
+  (kind) => {
+    const ctx = validatingNoneGroup()
+    ctx.group.topicConfigurations[TOPIC].resetPolicy = { kind }
+    const resetLocally = jest.spyOn(ctx.manager, 'resetLocally')
+    const known = { action: 'truncated', divergingOffset: '2', leaderEpoch: 3 }
+    const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
+
+    expect(
+      ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(1), '7', known, ctx.preparation)
+    ).toBe(true)
+    expect(
+      ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(0), '7', unknown, ctx.preparation)
+    ).toBe(true)
+
+    expect(ctx.manager.positionOf(TOPIC, 1)).toBe('2')
+    expect(ctx.manager.lastConsumedEpoch(TOPIC, 1)).toBe(3)
+    expect(resetLocally).toHaveBeenCalledTimes(1)
+    expect(resetLocally).toHaveBeenCalledWith(TOPIC, 0)
+    expect(ctx.group.haltedPartitions.size).toBe(0)
+    expect(ctx.halts).toEqual([])
+    expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+  }
+)
+
+test('a PARTITION_HALTED listener that seeks a partition halted for an unknown divergence under none replaces the halt', async () => {
+  const ctx = validatingNoneGroup()
+  const truncations = []
+  ctx.group.instrumentationEmitter.addListener(PARTITION_HALTED, () =>
+    ctx.group.seek({ topic: TOPIC, partition: 0, offset: '5' })
+  )
+  ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
+
+  expect(
+    ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(0), '7', unknown, ctx.preparation)
+  ).toBe(true)
+  expect(ctx.halts).toHaveLength(1)
+  expect(truncations).toHaveLength(1)
+  await ctx.group.seekOffsets([{ topic: TOPIC, partitions: [0] }])
+
+  expect(ctx.group.haltedPartitions.has(KEY)).toBe(false)
+  expect(ctx.manager.nextOffset(TOPIC, 0).toString()).toBe('5')
+  expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+})
+
+test('an unknown divergence under none whose fetch round was replaced before it is published changes nothing, and the next round asks again', () => {
+  const ctx = validatingNoneGroup({ real: true })
+  const truncations = []
+  ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
+  const attempt = ctx.attemptFor(0)
+  ctx.group.preparationChanged()
+  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
+
+  expect(ctx.group.publishValidationOutcome(TOPIC, attempt, '7', unknown, ctx.preparation)).toBe(
+    false
+  )
+  expect(truncations).toEqual([])
+  expect(ctx.halts).toEqual([])
+  expect(ctx.group.haltedPartitions.has(KEY)).toBe(false)
+  expect(ctx.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
+  expect(ctx.group.positionValidator.needsValidation(TOPIC, 0, 5)).toBe(true)
 })
 
 test.each([
   [
     'the log sink',
-    0,
     (ctx, withhold) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
-        if (message.startsWith('Log truncation detected but')) withhold()
+        if (message.startsWith('Log truncation detected, halting')) withhold()
         return warn(message, extra)
       })
     },
   ],
   [
     'a PARTITION_HALTED listener',
-    1,
     (ctx, withhold) => ctx.group.instrumentationEmitter.addListener(PARTITION_HALTED, withhold),
   ],
 ])(
-  'none announces no unknown divergence once %s withholds the assignment during it',
-  async (_, halted, arm) => {
-    const ctx = noneGroup({ committed: '3' })
-    const preparation = new FetchPreparation(
-      ctx.group,
-      ctx.group.authority,
-      PARTS,
-      Infinity,
-      ctx.group.ownership.token()
-    )
+  'none halts first and announces no unknown divergence once %s withholds the assignment during it',
+  (_, arm) => {
+    const ctx = validatingNoneGroup({ real: true })
     const truncations = []
     ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
     const cause = new Error('assignment refused')
     arm(ctx, () => ctx.group.withholdAssignment(cause))
-    const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: 3 }
+    const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
 
-    const outcome = await ctx.group
-      .applyValidationOutcome(TOPIC, 0, '7', unknown, preparation, 2)
-      .then(
-        () => 'returned',
-        (error) => error
-      )
+    expect(
+      ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(0), '7', unknown, ctx.preparation)
+    ).toBe(true)
 
     expect(ctx.group.authority.closed).toBe(true)
     expect(truncations).toEqual([])
-    expect(ctx.halts).toHaveLength(halted)
-    expect(outcome).toBe('returned')
+    expect(ctx.halts).toHaveLength(1)
   }
 )
 
 test.each([
   [
     'the partition is already halted',
+    0,
     (ctx) =>
       ctx.group.haltedPartitions.set(KEY, {
         offset: '7',
@@ -449,44 +600,43 @@ test.each([
   ],
   [
     'the log sink seeks the partition',
+    1,
     (ctx) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
-        if (message.startsWith('Log truncation detected but')) {
+        if (message.startsWith('Log truncation detected, halting')) {
           ctx.group.seek({ topic: TOPIC, partition: 0, offset: '3' })
         }
         return warn(message, extra)
       })
     },
   ],
-  ['the preparation was replaced', (ctx) => ctx.group.preparationChanged()],
-])('none still announces an unknown divergence when %s, without a withdrawal', async (_, arm) => {
-  const ctx = noneGroup({ committed: '3' })
-  const preparation = new FetchPreparation(
-    ctx.group,
-    ctx.group.authority,
-    PARTS,
-    Infinity,
-    ctx.group.ownership.token()
-  )
+])('none still announces an unknown divergence when %s, without a withdrawal', (_, halted, arm) => {
+  const ctx = validatingNoneGroup({ real: true })
   const truncations = []
   ctx.group.instrumentationEmitter.addListener(LOG_TRUNCATION, (event) => truncations.push(event))
   arm(ctx)
-  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: 3 }
+  const unknown = { action: 'reset', divergingOffset: null, leaderEpoch: -1 }
 
-  await ctx.group.applyValidationOutcome(TOPIC, 0, '7', unknown, preparation, 2)
+  expect(
+    ctx.group.publishValidationOutcome(TOPIC, ctx.attemptFor(0), '7', unknown, ctx.preparation)
+  ).toBe(true)
 
   expect(truncations).toHaveLength(1)
   expect(truncations[0].payload).toMatchObject({ topic: TOPIC, partition: 0, offset: '7' })
+  expect(ctx.halts).toHaveLength(halted)
+  expect(ctx.group.positionValidator.validatedAgainst(TOPIC, 0)).toBe(5)
 })
 
 /**
  * Wires a `noneGroup` for real `validatePositions` -> `broker.offsetForLeaderEpoch` dispatch and
  * real `applyRebalanceResult` healing.
  * @param {object} ctx a `noneGroup`
+ * @param {{leaderEpoch: number, endOffset: string}} [reply] every partition's answer; unknown
+ *   divergence by default
  * @returns {{ broker: { negotiatedVersion: jest.Mock, offsetForLeaderEpoch: jest.Mock } }}
  */
-const withValidationBroker = (ctx) => {
+const withValidationBroker = (ctx, { leaderEpoch = -1, endOffset = '-1' } = {}) => {
   const broker = {
     negotiatedVersion: jest.fn(() => 4),
     offsetForLeaderEpoch: jest.fn(async ({ topics, guard }) => {
@@ -498,8 +648,8 @@ const withValidationBroker = (ctx) => {
           partitions: partitions.map(({ partition }) => ({
             errorCode: 0,
             partition,
-            leaderEpoch: -1,
-            endOffset: '-1',
+            leaderEpoch,
+            endOffset,
           })),
         })),
       }
@@ -518,13 +668,58 @@ const withValidationBroker = (ctx) => {
 }
 
 test.each([
+  ['a known', 'in a fetch round', { leaderEpoch: 2, endOffset: '4' }, '4'],
+  ['a known', 'without a fetch round', { leaderEpoch: 2, endOffset: '4' }, '4'],
+  ['an unknown', 'in a fetch round', { leaderEpoch: -1, endOffset: '-1' }, null],
+  ['an unknown', 'without a fetch round', { leaderEpoch: -1, endOffset: '-1' }, null],
+])(
+  'a validation reply with %s divergence under none halts the partition %s and leaves its position',
+  async (_, round, reply, divergingOffset) => {
+    const ctx = noneGroup({ committed: '7' })
+    const { broker } = withValidationBroker(ctx, reply)
+    const single = [{ topic: TOPIC, partitions: [0] }]
+    await ctx.group.offsetManager.resolveOffsets()
+    ctx.group.offsetManager.resolveOffset({
+      topic: TOPIC,
+      partition: 0,
+      offset: '6',
+      leaderEpoch: 2,
+    })
+    const preparation =
+      round === 'in a fetch round'
+        ? new FetchPreparation(
+            ctx.group,
+            ctx.group.authority,
+            single,
+            Infinity,
+            ctx.group.ownership.token()
+          )
+        : undefined
+
+    await ctx.group.validatePositions(single, preparation)
+
+    expect(broker.offsetForLeaderEpoch).toHaveBeenCalledTimes(1)
+    expect(ctx.group.haltedPartitions.get(KEY)).toMatchObject({
+      offset: '7',
+      reason: 'offset-out-of-range',
+    })
+    expect(ctx.halts).toHaveLength(1)
+    expect(ctx.halts[0].error).toBeInstanceOf(KafkaJSNoOffsetError)
+    expect(ctx.halts[0].error).toMatchObject({ offset: '7', divergingOffset })
+    expect(ctx.group.offsetManager.positionOf(TOPIC, 0)).toBe('7')
+    expect(ctx.group.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(2)
+    expect(ctx.coordinator.offsetCommit).not.toHaveBeenCalled()
+  }
+)
+
+test.each([
   [
     'the log sink',
-    0,
+    1,
     (ctx, withhold) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
-        if (message.startsWith('Log truncation detected but')) withhold()
+        if (message.startsWith('Log truncation detected, halting')) withhold()
         return warn(message, extra)
       })
     },
@@ -661,12 +856,12 @@ test.each([
   ],
   [
     'the log sink seeks the partition',
-    0,
+    1,
     'resolves',
     (ctx) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
-        if (message.startsWith('Log truncation detected but')) {
+        if (message.startsWith('Log truncation detected, halting')) {
           ctx.group.seek({ topic: TOPIC, partition: 0, offset: '3' })
         }
         return warn(message, extra)
@@ -675,12 +870,12 @@ test.each([
   ],
   [
     'the log sink supersedes the preparation',
-    0,
+    1,
     'superseded',
     (ctx) => {
       const warn = ctx.group.logger.warn.bind(ctx.group.logger)
       jest.spyOn(ctx.group.logger, 'warn').mockImplementation((message, extra) => {
-        if (message.startsWith('Log truncation detected but')) {
+        if (message.startsWith('Log truncation detected, halting')) {
           ctx.group.preparationChanged()
         }
         return warn(message, extra)

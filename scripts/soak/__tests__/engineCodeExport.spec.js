@@ -12,15 +12,15 @@ const canned = () =>
       {"completedAtMs":240000.75,"snapshot":{"memory":{"phase":"settled","at":250000.875,"retainedBytes":10400002}}}
     ],
     "engine": {
-      "version":1,
+      "version":2,
       "readingCount":6,
       "readings":[
-        {"readingIndex":0,"phase":"c0","at":100.125,"code":1000000,"bytecode":500000},
-        {"readingIndex":1,"phase":"settled","at":70000.25,"code":1500000,"bytecode":500000},
-        {"readingIndex":2,"phase":"settled","at":100000.375,"code":1520000,"bytecode":500002},
-        {"readingIndex":3,"phase":"settled","at":160000.625,"code":1560000,"bytecode":500001},
-        {"readingIndex":4,"phase":"settled","at":250000.875,"code":1620000,"bytecode":500004},
-        {"readingIndex":5,"phase":"final","at":300000.125,"code":1630000,"bytecode":500005}
+        {"readingIndex":0,"phase":"c0","at":100.125,"code":1000000,"bytecode":500000,"scripts":300000},
+        {"readingIndex":1,"phase":"settled","at":70000.25,"code":1500000,"bytecode":500000,"scripts":300000},
+        {"readingIndex":2,"phase":"settled","at":100000.375,"code":1520000,"bytecode":500002,"scripts":300000},
+        {"readingIndex":3,"phase":"settled","at":160000.625,"code":1560000,"bytecode":500001,"scripts":300000},
+        {"readingIndex":4,"phase":"settled","at":250000.875,"code":1620000,"bytecode":500004,"scripts":300000},
+        {"readingIndex":5,"phase":"final","at":300000.125,"code":1630000,"bytecode":500005,"scripts":300000}
       ],
       "samples":[
         {"sampleIndex":0,"readingIndex":1,"completedAtMs":60000.125},
@@ -31,16 +31,20 @@ const canned = () =>
     }
   }`)
 
+/** @param {object} reading one canned engine row @returns {object} the statistics V8 would return */
+const statistics = (reading) => ({
+  code_and_metadata_size: reading.code,
+  bytecode_and_metadata_size: reading.bytecode,
+  external_script_source_size: reading.scripts,
+})
+
 /** @param {object} engine canned journal @returns {EngineCodeJournal} recorded fixed storage */
 const record = (engine) => {
   const journal = new EngineCodeJournal({ capacity: engine.readings.length })
   const spy = jest.spyOn(v8, 'getHeapCodeStatistics')
   try {
     for (const reading of engine.readings) {
-      spy.mockReturnValueOnce({
-        code_and_metadata_size: reading.code,
-        bytecode_and_metadata_size: reading.bytecode,
-      })
+      spy.mockReturnValueOnce(statistics(reading))
       journal.record(reading)
     }
   } finally {
@@ -64,6 +68,7 @@ describe('telemetry engine scalar export', () => {
       raw: 10050001,
       code: 1520000,
       bytecode: 500002,
+      scripts: 300000,
     })
     expect(joined.map((row) => row.readingIndex)).toEqual([1, 2, 3, 4])
     expect(JSON.stringify({ samples, engine })).toBe(original)
@@ -91,7 +96,9 @@ describe('telemetry engine scalar export', () => {
       (raw, code) => (code.readings[2].phase = 'c0'),
       (raw, code) => (code.readings[2].at = code.readings[1].at),
       (raw, code) => (code.readings[0].at = code.readings[1].at),
-      (raw, code) => (code.version = 2),
+      (raw, code) => (code.version = 1),
+      (raw, code) => (code.version = 3),
+      (raw, code) => delete code.readings[2].scripts,
     ]
     for (const corrupt of corruptions) {
       const { samples, engine } = canned()
@@ -111,6 +118,7 @@ describe('telemetry engine scalar export', () => {
       (raw, code, value) => (code.readings[2].at = value),
       (raw, code, value) => (code.readings[2].code = value),
       (raw, code, value) => (code.readings[2].bytecode = value),
+      (raw, code, value) => (code.readings[2].scripts = value),
       (raw, code, value) => (code.readings[0].code = value),
     ]
     for (const corrupt of corruptions)
@@ -137,7 +145,6 @@ describe('telemetry engine scalar export', () => {
     for (const [name, bytes] of [
       ['raw', (row) => row.raw],
       ['code', (row) => row.code + row.bytecode],
-      ['data', (row) => row.raw - (row.code + row.bytecode)],
     ]) {
       const points = joined.map((row) => [row.completedAtMs / 60000, bytes(row)])
       expect(archive[name]).toEqual({
@@ -145,11 +152,9 @@ describe('telemetry engine scalar export', () => {
         endpointBytes: points[3][1] - points[0][1],
       })
     }
-    expect([
-      archive.raw.endpointBytes,
-      archive.code.endpointBytes,
-      archive.data.endpointBytes,
-    ]).toEqual([400002, 120004, 279998])
+    expect([archive.raw.endpointBytes, archive.code.endpointBytes]).toEqual([400002, 120004])
+    // Data needs the heap spaces; the engine journal never derives it as raw less code.
+    expect(archive).not.toHaveProperty('data')
   })
 
   test('keeps prefilled storage constant through closed and export and makes caught overflow fatal', () => {
@@ -163,10 +168,7 @@ describe('telemetry engine scalar export', () => {
     const snapshots = []
     try {
       for (const reading of engine.readings) {
-        spy.mockReturnValueOnce({
-          code_and_metadata_size: reading.code,
-          bytecode_and_metadata_size: reading.bytecode,
-        })
+        spy.mockReturnValueOnce(statistics(reading))
         journal.record(reading)
         snapshots.push({ snapshot: { journals: journal.journalState() } })
       }

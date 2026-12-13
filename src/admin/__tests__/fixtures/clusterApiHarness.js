@@ -1,6 +1,8 @@
 const Broker = require('../../../broker')
 const Connection = require('../../../network/connection')
-const { lookup } = require('../../../protocol/requests')
+const ConnectionPool = require('../../../network/connectionPool')
+const setupPool = require('../../../../testHelpers/setupPool')
+const pinVersions = require('../../../../testHelpers/pinVersions')
 const { responseHeaderVersion } = require('../../../protocol/headers')
 const {
   newLogger,
@@ -13,8 +15,9 @@ const {
  * A real `Broker` over a real `Connection` over a fake socket, with a PINNED ApiVersions table.
  *
  * Pinning matters twice: version negotiation cannot drift as the codec inventory grows, and no
- * ApiVersions round trip has to be answered - `versionsGeneration` is set to the pool's constant
- * generation, which is exactly the condition `Broker`'s send path checks before re-negotiating.
+ * ApiVersions round trip has to be answered - the table is recorded for the pool's one slot at its
+ * constant generation, which is exactly the condition `Broker`'s send path checks before
+ * re-negotiating.
  * Setup gets two minutes to tolerate coverage runner delays; Jest still bounds a hung test.
  *
  * @param {object} options
@@ -57,14 +60,13 @@ const createClusterApiBroker = ({ versions, respond }) => {
   }
 
   const pool = {
-    pool: [connection],
-    setupPolicy: { timeoutCeiling: 120000, waitCeiling: 0 },
     host: '127.0.0.1',
     port: 9092,
     sasl: null,
     connectionTimeout: 120000,
     generation: 0,
     isConnected: () => connection.isConnected(),
+    throwIfRetired: () => {},
     isAuthenticated: () => true,
     getConnection: async () => {
       if (!connection.isConnected()) {
@@ -73,9 +75,9 @@ const createClusterApiBroker = ({ versions, respond }) => {
       return connection
     },
     getConnectionByRequest: async () => pool.getConnection(),
-    send: async (protocolRequest) => {
-      const established = await pool.getConnection()
-      const promise = established.send(protocolRequest)
+    // The production send, so the write-time guard and owner `Broker` passes reach the connection.
+    send: async (...args) => {
+      const promise = ConnectionPool.prototype.send.apply(pool, args)
       await new Promise(setImmediate)
       pump()
       return promise
@@ -84,9 +86,8 @@ const createClusterApiBroker = ({ versions, respond }) => {
     destroy: async () => connection.disconnect(),
   }
 
-  const broker = new Broker({ connectionPool: pool, logger: newLogger(), versions })
-  broker.lookupRequest = lookup(versions)
-  broker.versionsGeneration = pool.generation
+  const broker = new Broker({ connectionPool: setupPool(pool), logger: newLogger(), versions })
+  pinVersions(broker, versions)
 
   return { broker, requests, pool }
 }

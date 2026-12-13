@@ -4,7 +4,7 @@ const path = require('path')
 
 jest.mock('testHelpers', () => ({
   ...jest.requireActual('testHelpers'),
-  createTopic: jest.fn(async () => {}),
+  createTopic: jest.fn(async () => ({ durationMs: 5 })),
 }))
 jest.mock('../../../testHelpers/rawLog')
 jest.mock('../../../index', () => ({ ...jest.requireActual('../../../index'), Kafka: jest.fn() }))
@@ -21,6 +21,7 @@ const { batch } = require('../../protocol/requests/fetch/__tests__/fixtures/reco
 const { createChaosSocketFactory } = require('../../../testHelpers/chaosSocket')
 const { BrokerBouncer } = require('../../../testHelpers/leaderElection')
 const rawLog = require('../../../testHelpers/rawLog')
+const { WARM_UP_HEADER } = require('../../../testHelpers/topicWarmUp')
 const { createTopic } = require('testHelpers')
 const { Kafka } = require('../../../index')
 const { waitForCondition } = require('../../consumer/__tests__/fixtures/liveScenario')
@@ -36,6 +37,7 @@ const {
   batchOwnership,
   dataRecords,
   describeError,
+  firstProduceMs,
   probeLayout,
   readUntilCovered,
   retryCoordinator,
@@ -684,9 +686,15 @@ describe('Producer > the live scenarios harness', () => {
         sendPartitioned: async () => [],
       })
       const generation = new Generation()
+      const requests = new EventEmitter()
       const producer = {
         flush: async () => {
           if (accumulator.unsettled().length > 0) throw new Error('Producer flush timed out')
+        },
+        events: { REQUEST: 'request' },
+        on: (name, listener) => {
+          requests.on(name, listener)
+          return () => requests.off(name, listener)
         },
       }
       const probe = new ProducerProbe({
@@ -726,7 +734,7 @@ describe('Producer > the live scenarios harness', () => {
         return { send, end }
       }
       await probe.capture(async () => begin(TOPIC, 100).end())
-      return { admission, cluster, accumulator, generation, probe, begin }
+      return { admission, cluster, accumulator, generation, probe, begin, requests }
     }
 
     /** A tracked send that took nothing, with its flush epoch settled: nothing is retained. */
@@ -1294,6 +1302,7 @@ describe('Producer > the live scenarios harness', () => {
           const { end } = start()
           if (extra)
             Promise.resolve().then(() => world.admission.acquire(10, deadline).releaseAll())
+          world.requests.emit('request', { payload: { apiName: 'Produce', duration: 7 } })
           return new Promise((resolve) => setImmediate(() => resolve(end())))
         },
       })
@@ -1317,6 +1326,8 @@ describe('Producer > the live scenarios harness', () => {
         )
         expect(result.resources.after.retained).toEqual(NOTHING_RETAINED)
         expect(result.records).toBe(result.layout.count)
+        expect(result.warmUp).toEqual({ durationMs: 5, firstProduceMs: 7 })
+        expect(world.requests.listenerCount('request')).toBe(0)
       })
 
       test('creates its topic without time retention, so the fixed old timestamps are not deleted', async () => {
@@ -1333,6 +1344,7 @@ describe('Producer > the live scenarios harness', () => {
         expect(createTopic.mock.calls[0][0].config).toEqual(
           expect.arrayContaining([{ name: 'retention.ms', value: '-1' }])
         )
+        expect(createTopic.mock.calls[0][0].warmUp).toBe(true)
       })
 
       test('a signal that already aborted cancels the probe before any step', async () => {
@@ -3603,6 +3615,39 @@ describe('Producer > the live scenarios harness', () => {
       ])
 
       expect(dataRecords(log).map(({ value }) => value)).toEqual(['p0a', 'p0b', 'p1'])
+    })
+
+    test('dataRecords leaves the warm-up records out by their header and keeps every other record', () => {
+      const data = (value, headers = {}) => ({
+        value,
+        headers,
+        batchContext: { isControlBatch: false },
+      })
+      const log = new Map([
+        [
+          0,
+          {
+            records: [
+              data('warm-up', { [WARM_UP_HEADER]: Buffer.from('1') }),
+              data('a', { other: Buffer.from('1') }),
+              data('b'),
+            ],
+          },
+        ],
+      ])
+
+      expect(dataRecords(log).map(({ value }) => value)).toEqual(['a', 'b'])
+    })
+
+    test('firstProduceMs is the duration of the first Produce request, or null without one', () => {
+      const requests = [
+        { apiName: 'Metadata', duration: 900 },
+        { apiName: 'Produce', duration: 12 },
+        { apiName: 'Produce', duration: 3 },
+      ]
+
+      expect(firstProduceMs(requests)).toBe(12)
+      expect(firstProduceMs(requests.slice(0, 1))).toBeNull()
     })
 
     test('describeError keeps the identifying fields, follows causes and drops the rest', () => {

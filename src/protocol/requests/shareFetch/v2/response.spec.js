@@ -92,6 +92,24 @@ describe('independent Java response bytes', () => {
   })
 })
 
+test('keeps the partition keys in order: header, records result, acquired records', async () => {
+  const vector = require('../fixtures/java/shareFetchResponse-v2-recordsAndErrors.json')
+  const decoded = await codec.decode(Buffer.from(vector.hex, 'hex'))
+  const header = [
+    'partitionIndex',
+    'errorCode',
+    'errorMessage',
+    'acknowledgeErrorCode',
+    'acknowledgeErrorMessage',
+    'currentLeader',
+  ]
+
+  expect(decoded.responses[0].partitions.map((partition) => Object.keys(partition))).toEqual([
+    [...header, 'messages', 'nextBatchOffset', 'acquiredRecords'],
+    [...header, 'messages', 'acquiredRecords'],
+  ])
+})
+
 test('rejects null for a required array', async () => {
   const bytes = Buffer.from(
     require('../fixtures/java/shareFetchResponse-v2-recordsAndErrors.json').hex,

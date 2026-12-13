@@ -4,6 +4,7 @@ const { ConnectionSetupPolicy } = require('../../network/connectionSetup')
 const { KafkaJSConnectionError, KafkaJSProtocolError } = require('../../errors')
 const { createScriptedCluster, NEGOTIATION_MS } = require('../../../testHelpers/scriptedCluster')
 const { createLogger } = require('../../loggers')
+const { hintEndpoints } = require('../../../testHelpers/leaderHint')
 const logger = createLogger({ level: 0, logCreator: () => () => {} })
 let pool, seam, bootstrap
 
@@ -72,9 +73,9 @@ it.each(['seed rotation', 'illegal SASL state', 'hint replacement', 'rebootstrap
     if (path === 'hint replacement') {
       // A hint updates a table a Metadata image already named.
       pool.brokers = { 0: pool.createOrdinaryBroker({ nodeId: 0, host: 'a', port: 9092 }) }
-      await pool.applyNodeEndpoints([{ nodeId: 0, host: 'b', port: 9092, rack: null }])
+      expect(hintEndpoints(pool, [{ nodeId: 0, host: 'b', port: 9092, rack: null }])).toBe(1)
       expect(owner.state('b:9092', 0).failures).toBe(0)
-      await pool.applyNodeEndpoints([{ nodeId: 0, host: 'a', port: 9092, rack: null }])
+      expect(hintEndpoints(pool, [{ nodeId: 0, host: 'a', port: 9092, rack: null }])).toBe(1)
     }
     if (path === 'rebootstrap') await pool.rebootstrap('required')
     expect(pool.seedBroker.connectionPool.setupStates).toBe(owner)
@@ -223,9 +224,6 @@ it('authoritative address replacement bounds retained failures', async () => {
   }))
   for (let n = 0; n < 1000; n++) {
     metadataHost = n === 0 ? '::1' : `node-${n}`
-    bootstrap = ['a:9092', `bootstrap-${n}:9092`]
-    const unused = await pool.buildConnectionPool()
-    await unused.destroy({ drainTimeout: 0 })
     const refresh = pool.refreshMetadata([])
     await jest.advanceTimersByTimeAsync(1)
     await refresh
@@ -238,9 +236,11 @@ it('authoritative address replacement bounds retained failures', async () => {
     const address = `${metadataHost}:9092`
     const token = owner.begin(address)
     owner.failed(address, performance.now(), token)
-    expect(owner.entries.size).toBeLessThanOrEqual(2)
-    expect(owner.endpoints).toEqual(new Set(['a:9092', `bootstrap-${n}:9092`, address]))
+    // Departed addresses keep their failures, at most 256 of them, beside the referenced ones.
+    expect(owner.entries.size).toBeLessThanOrEqual(256 + 3)
+    expect(owner.refs.has(address)).toBe(true)
   }
+  expect(owner.entries.size).toBeGreaterThanOrEqual(256)
   rack = 'changed'
   const refresh = pool.refreshMetadata([])
   await jest.advanceTimersByTimeAsync(1)

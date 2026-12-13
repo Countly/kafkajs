@@ -113,7 +113,10 @@ describe('Kafka 4.4 client fix audit', () => {
     expect(cluster.requests().some(({ api }) => api === 'Fetch')).toBe(true)
 
     failing = true
-    for (let elapsed = 0; elapsed < 4 * BLACKOUT_MS; elapsed += RETRY_MS) {
+    // A crash restart keeps the blackout, so writes are paced by it (about one per BLACKOUT_MS)
+    // while refused attempts still crash at RETRY_MS: six blackouts leave room for three writes.
+    const WINDOW_MS = 6 * BLACKOUT_MS
+    for (let elapsed = 0; elapsed < WINDOW_MS; elapsed += RETRY_MS) {
       await jest.advanceTimersByTimeAsync(RETRY_MS)
       const written = attempts.length
       for (let turn = 0; turn < 20; turn++) await Promise.resolve()
@@ -122,12 +125,12 @@ describe('Kafka 4.4 client fix audit', () => {
     }
 
     expect(attempts.length).toBeGreaterThanOrEqual(3)
-    expect(attempts.length).toBeLessThanOrEqual(1 + (4 * BLACKOUT_MS) / RETRY_MS)
+    expect(attempts.length).toBeLessThanOrEqual(1 + WINDOW_MS / RETRY_MS)
     for (let index = 1; index < attempts.length; index++) {
       expect(attempts[index] - attempts[index - 1]).toBeGreaterThanOrEqual(RETRY_MS)
     }
     expect(crashes.length).toBeGreaterThanOrEqual(2)
-    expect(crashes.length).toBeLessThanOrEqual((4 * BLACKOUT_MS) / RETRY_MS)
+    expect(crashes.length).toBeLessThanOrEqual(WINDOW_MS / RETRY_MS)
     expect(restarts).toHaveLength(crashes.length)
     expect(crashes.every(({ restart }) => restart)).toBe(true)
     for (let index = 1; index < crashes.length; index++) {

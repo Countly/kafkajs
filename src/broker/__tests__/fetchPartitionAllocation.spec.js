@@ -52,6 +52,10 @@ describe('Broker > Fetch', () => {
     broker.lookupRequestWithMax = () => fetchRequestMock
   })
 
+  afterEach(async () => {
+    await broker.disconnect()
+  })
+
   /**
    * When requesting data for topic-partitions with more data than `maxBytes`,
    * the response will be allocated in the order

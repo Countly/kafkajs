@@ -6,6 +6,9 @@ const {
   KafkaJSSASLAuthenticationError,
   KafkaJSInvalidConfigurationError,
   KafkaJSLockTimeout,
+  LOOKUP_OUTCOMES,
+  endedLookupOf,
+  lookupOutcomeOf,
 } = require('../../errors')
 
 /**
@@ -68,6 +71,9 @@ const membershipAction = (error) => {
  *   retriable answers, no coordinator found), which keeps the membership and looks the coordinator
  *   up again under the membership's own backoff, without a deadline.
  *
+ * A lookup that ended carries its outcome, which decides first: `unavailable` and `deadline` are
+ * `coordinator`; `refused` is terminal, classified by its deciding error (the `cause`).
+ *
  * The Java client treats a failed FindCoordinator the same way: a retriable failure backs off and
  * retries, a group authorization or other non-retriable failure is fatal.
  * @see https://github.com/apache/kafka/blob/4.4.0/clients/src/main/java/org/apache/kafka/clients/consumer/internals/CoordinatorRequestManager.java
@@ -78,6 +84,23 @@ const membershipAction = (error) => {
  *   its code; otherwise `error` unchanged.
  */
 const lookupFailure = (error) => {
+  const outcome = lookupOutcomeOf(error)
+  if (outcome === LOOKUP_OUTCOMES.UNAVAILABLE || outcome === LOOKUP_OUTCOMES.DEADLINE) {
+    return { action: 'coordinator', error }
+  }
+  const terminal = terminalLink(error)
+  if (terminal) return terminal
+  if (outcome !== LOOKUP_OUTCOMES.REFUSED) return { action: 'coordinator', error }
+  const ended = endedLookupOf(error)
+  return { action: 'fatal', error: ended.cause ?? ended }
+}
+
+/**
+ * The link of a lookup failure that can never succeed, as `lookupFailure` lists them.
+ * @param {Error} error
+ * @returns {{action: 'unsupported'|'fatal', error: Error}|null}
+ */
+const terminalLink = (error) => {
   const seen = new Set()
   let answer = null
   for (let link = error; link instanceof Error && !seen.has(link); link = link.cause) {
@@ -91,7 +114,7 @@ const lookupFailure = (error) => {
   }
   return answer && createErrorFromCode(answer.code).retriable === false
     ? { action: 'fatal', error: answer }
-    : { action: 'coordinator', error }
+    : null
 }
 
 /**

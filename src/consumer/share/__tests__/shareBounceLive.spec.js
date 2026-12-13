@@ -9672,7 +9672,7 @@ describe('share bounce acquisition and settlement sensitivity', () => {
       session,
       groupId: 'g',
       memberId: 'm',
-      broker: { nodeId: 1 },
+      broker: { nodeId: 1, versionsFor: () => undefined },
       now: () => 1000,
       cluster: { topicName: () => 'topic' },
     })

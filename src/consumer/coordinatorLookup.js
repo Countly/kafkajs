@@ -114,6 +114,21 @@ const markWritten = (call, onWrite) => () => {
 }
 
 /**
+ * Wraps `onWrite` so a heartbeat's join window admission ends once it is on the wire: the round's
+ * JoinGroup then follows it on the connection, and no answer of it is waited for.
+ * @param {(() => (() => void)|void)|null} onWrite
+ * @param {() => void} leave ends the admission; idempotent
+ * @returns {() => () => void}
+ */
+const leaveOnWrite = (onWrite, leave) => () => {
+  const afterWrite = onWrite?.()
+  return () => {
+    leave()
+    if (typeof afterWrite === 'function') afterWrite()
+  }
+}
+
+/**
  * Owns the group coordinator lease for one membership lifecycle; the cluster's coordinator
  * registry shares one lookup among the lease's concurrent callers. The heartbeat, joins, syncs,
  * leaves, and offset operations all borrow guarded coordinator operations from this owner rather
@@ -153,15 +168,19 @@ class CoordinatorLookup {
   #abandoned = 0
   #cluster
   #groupId
+  /** @type {import('./joinWindow')|null} */
+  #gate
 
   /**
    * @param {object} options
    * @param {import('../../types').Cluster} options.cluster
    * @param {string} options.groupId
+   * @param {import('./joinWindow')|null} [options.gate] admits each `send` by its origin
    */
-  constructor({ cluster, groupId }) {
+  constructor({ cluster, groupId, gate = null }) {
     this.#cluster = cluster
     this.#groupId = groupId
+    this.#gate = gate
   }
 
   /** @returns {boolean} whether this membership owner has been terminally released */
@@ -278,9 +297,11 @@ class CoordinatorLookup {
    *   fence waits until it settles
    * @param {boolean} [options.observesReply=false] the work reads its reply even after its fence
    *   closed (an `ON_DECODED` observer), so the caller waits for it as without a fence
+   * @param {import('./joinWindow').RequestOrigin} [options.origin='loop'] what the gate admits it as
    * @returns {Promise<T>}
-   * @throws {Error} the work's failure, the caller's refusal, the stop's error for a heartbeat the
-   *   stop refused or gave up on, or a `KafkaJSConnectionError` for another call it gave up on
+   * @throws {Error} the work's failure, the caller's refusal, the gate's `JoinWindowDeferral`, the
+   *   stop's error for a heartbeat the stop refused or gave up on, or a `KafkaJSConnectionError` for
+   *   another call it gave up on
    */
   async send(
     work,
@@ -293,6 +314,7 @@ class CoordinatorLookup {
       signal,
       untilStop = false,
       observesReply = false,
+      origin = 'loop',
     } = {}
   ) {
     /** @type {StopBound} */
@@ -307,9 +329,13 @@ class CoordinatorLookup {
     const waiter = eitherFence(call.fence, adapted.fence)
     const composedGuard = composeGuards(adapted.guard, guard)
     let admitted = false
+    let leave = null
+    let written = onWrite
     try {
       const refusal = composedGuard?.()
       if (refusal) throw refusal
+      leave = this.#gate?.admit(origin) ?? null
+      if (origin === 'beat' && leave) written = leaveOnWrite(onWrite, leave)
       const lease = this.ensureLease()
       this.#inFlight += 1
       admitted = true
@@ -320,7 +346,7 @@ class CoordinatorLookup {
         force,
         fence: waiter.fence,
         guard: composedGuard,
-        onWrite: call.untilStop ? markWritten(call, onWrite) : onWrite,
+        onWrite: call.untilStop ? markWritten(call, written) : written,
         // A call that reads its reply after its own fence closed still ends at the stop's bound.
         replyFence: observesReply ? call.fence : waiter.fence,
       })
@@ -329,6 +355,7 @@ class CoordinatorLookup {
       this.#calls.delete(call)
       waiter.unlink()
       adapted.cleanup()
+      leave?.()
       if (admitted && !call.abandoned) this.#finishInFlight()
     }
   }

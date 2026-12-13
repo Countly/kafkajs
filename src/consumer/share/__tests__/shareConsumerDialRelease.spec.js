@@ -345,7 +345,8 @@ class InitialDialRig extends DialRig {
     expect(this.h.frames(79)).toHaveLength(0)
     expect(this.acks).toEqual([])
     const initial = this.runs[0].nodes.get(1)
-    expect(initial.session.binding).toBeNull()
+    // The data slot is set up when the node's Broker is found, before its session exists.
+    expect(initial.session).toBeNull()
     expect(initial.operation.error).toBeNull()
     const opening = track(initial.drive)
     await flush()

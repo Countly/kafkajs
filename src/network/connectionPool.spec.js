@@ -7,6 +7,8 @@ const {
   respondWithFrame,
 } = require('testHelpers')
 const ConnectionPool = require('./connectionPool')
+const { KafkaJSConnectionError } = require('../errors')
+const { ConnectionSetupPolicy, NodeSetupStates } = require('./connectionSetup')
 
 describe('ConnectionPool', () => {
   /** @type {ConnectionPool} */
@@ -58,27 +60,33 @@ describe('ConnectionPool authentication blackout', () => {
     jest.useRealTimers()
   })
 
-  it('a new authentication failure drops the expired pauses of other addresses', () => {
+  /** @returns {NodeSetupStates} shared setup state on the fake wall clock */
+  const sharedStates = () =>
+    new NodeSetupStates(ConnectionSetupPolicy.resolve({}), { now: () => Date.now() })
+
+  it('ended pauses of other addresses leave without further access, and a new failure records its own', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
     for (let index = 0; index < 200; index++) {
-      blackout.set(`broker-${index}:9092`, { until: 500, errorMessage: 'x' })
+      setupStates.recordAuthenticationFailure(`broker-${index}:9092`, 'x', 500)
     }
-    const pool = new ConnectionPool(
-      connectionOpts({ host: 'failing', port: 9092, authenticationBlackout: blackout })
-    )
+    const pool = new ConnectionPool(connectionOpts({ host: 'failing', port: 9092, setupStates }))
     jest.advanceTimersByTime(1000)
+    expect(blackout.size).toBe(0)
 
     pool.recordAuthenticationFailure('m')
 
     expect([...blackout.keys()]).toEqual(['failing:9092'])
     expect(blackout.get('failing:9092')).toEqual({ until: 2000, errorMessage: 'm' })
+    setupStates.clear()
   })
 
   it('a pause that has not ended survives another address’s failure and a pool rebuild', () => {
     jest.useFakeTimers({ now: 0 })
-    const blackout = new Map()
-    const options = { port: 9092, authenticationBlackout: blackout }
+    const setupStates = sharedStates()
+    const blackout = setupStates.blackouts
+    const options = { port: 9092, setupStates }
     new ConnectionPool(connectionOpts({ ...options, host: 'first' })).recordAuthenticationFailure(
       'first failed'
     )
@@ -94,6 +102,53 @@ describe('ConnectionPool authentication blackout', () => {
       remainingMs: 500,
       errorMessage: 'first failed',
     })
+    setupStates.clear()
+  })
+})
+
+describe('ConnectionPool private setup state', () => {
+  afterEach(() => {
+    jest.useRealTimers()
+  })
+
+  it('a private state is cleared at the final close, so its retention timer does not outlive the pool', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'private', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(jest.getTimerCount()).toBe(0)
+    expect(pool.setupStates.blackout('private:9092')).toBeNull()
+  })
+
+  it('a private state is cleared when the owner replaces it with its shared state', () => {
+    jest.useFakeTimers({ now: 0 })
+    const pool = new ConnectionPool(connectionOpts({ host: 'moved', port: 9092 }))
+    pool.recordAuthenticationFailure('m')
+    const privateStates = pool.setupStates
+    expect(jest.getTimerCount()).toBe(1)
+
+    pool.setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+
+    expect(privateStates.blackouts.size).toBe(0)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
+  it('a shared state keeps its blackout and its timer after the pool closes finally', async () => {
+    jest.useFakeTimers({ now: 0 })
+    const setupStates = new NodeSetupStates(ConnectionSetupPolicy.resolve({}))
+    const pool = new ConnectionPool(connectionOpts({ host: 'shared', port: 9092, setupStates }))
+    pool.recordAuthenticationFailure('m')
+
+    pool.retire()
+    await pool.destroy()
+
+    expect(setupStates.blackout('shared:9092')).not.toBeNull()
+    expect(jest.getTimerCount()).toBe(1)
+    setupStates.clear()
   })
 })
 
@@ -359,6 +414,71 @@ describe('ConnectionPool structural invariant', () => {
       const headerH1 = readRequestHeader(sockets[1].writes[1])
       respondWithFrame(sockets[1], headerH1.correlationId, 0, Buffer.alloc(0))
       await Promise.all([h0, h1])
+    } finally {
+      await widthTwo.destroy({ drainTimeout: 0 })
+    }
+  })
+
+  it('retiring refuses what is queued unwritten on both slots and what reaches a connection later, each with its own error before any reply, and still answers the written requests', async () => {
+    const sockets = []
+    const factory = (opts) => {
+      const created = createFakeSocketFactory()
+      sockets.push(created.state)
+      return created.factory(opts)
+    }
+    const widthTwo = new ConnectionPool(
+      connectionOpts({ socketFactory: factory, poolSize: 2, maxInFlightRequests: 1 })
+    )
+    const protocolOf = (apiKey, apiName) => ({
+      request: { apiKey, apiVersion: 0, apiName, encode: async () => new Encoder().writeInt32(1) },
+      response: { decode: async () => ({ ok: true }), parse: async (data) => data },
+    })
+    const heartbeat = () => protocolOf(apiKeys.Heartbeat, 'Heartbeat')
+    const fetch = () => protocolOf(apiKeys.Fetch, 'Fetch')
+    const settled = (promise) => {
+      const state = { done: false, value: undefined }
+      const record = (value) => Object.assign(state, { done: true, value })
+      promise.then(record, record)
+      return state
+    }
+
+    try {
+      const control = await widthTwo.getConnectionByRequest({
+        request: { apiKey: apiKeys.Heartbeat },
+      })
+      const fetching = await widthTwo.getConnectionByRequest({ request: { apiKey: apiKeys.Fetch } })
+      const written = [widthTwo.send(heartbeat(), control), widthTwo.send(fetch(), fetching)]
+      await new Promise(setImmediate)
+      const queued = [
+        settled(widthTwo.send(heartbeat(), control)),
+        settled(widthTwo.send(fetch(), fetching)),
+      ]
+      await new Promise(setImmediate)
+      expect(control.requestQueue.pending).toHaveLength(1)
+      expect(fetching.requestQueue.pending).toHaveLength(1)
+
+      widthTwo.retire()
+
+      const late = [settled(control.send(heartbeat())), settled(control.send(heartbeat()))]
+      await new Promise(setImmediate)
+      const outcomes = [...queued, ...late]
+      expect(outcomes.map(({ done }) => done)).toEqual([true, true, true, true])
+      const refused = outcomes.map(({ value }) => value)
+      for (const error of refused) {
+        expect(error.constructor).toBe(KafkaJSConnectionError)
+        expect(error.message).toBe('This broker connection was replaced')
+      }
+      expect(new Set(refused).size).toBe(refused.length)
+      expect(control.requestQueue.pending).toHaveLength(0)
+      expect(fetching.requestQueue.pending).toHaveLength(0)
+
+      for (const socket of sockets) {
+        const { correlationId } = readRequestHeader(socket.writes[0])
+        respondWithFrame(socket, correlationId, 0, Buffer.alloc(0))
+      }
+      await expect(Promise.all(written)).resolves.toEqual([{ ok: true }, { ok: true }])
+      await new Promise(setImmediate)
+      expect(sockets.map(({ writes }) => writes.length)).toEqual([1, 1])
     } finally {
       await widthTwo.destroy({ drainTimeout: 0 })
     }

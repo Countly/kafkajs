@@ -88,6 +88,65 @@ describe('socket owner diagnostics', () => {
     }
   )
 
+  test('the spec environment closes and reports only live client sockets of the ending file at run_finish; a socket the client already ended is closed but not reported', async () => {
+    const SpecEnvironment = require('../environment')
+    const file = expect.getState().testPath
+    const environment = Object.assign(Object.create(SpecEnvironment.prototype), { testPath: file })
+    const server = net.createServer()
+    const peers = []
+    server.on('connection', (peer) => peers.push(peer))
+    let own
+    let foreign
+    let ended
+    try {
+      server.listen(0, '127.0.0.1')
+      await once(server, 'listening')
+      const options = { host: '127.0.0.1', port: server.address().port }
+      own = net.connect(options)
+      await once(own, 'connect')
+      foreign = net.connect(options)
+      await once(foreign, 'connect')
+      workerProcess[registryKey].owners.get(foreign).file = path.join(__dirname, 'other.spec.js')
+      ended = net.connect(options)
+      await once(ended, 'connect')
+      ended.end()
+      const ownPort = own.localPort
+
+      const early = { unhandledErrors: [] }
+      environment.handleTestEvent({ name: 'run_start' }, early)
+      expect(early.unhandledErrors).toEqual([])
+      expect(own.destroyed).toBe(false)
+
+      const state = { unhandledErrors: [] }
+      environment.handleTestEvent({ name: 'run_finish' }, state)
+      expect(state.unhandledErrors).toHaveLength(1)
+      const [heading, ...lines] = state.unhandledErrors[0].message.split('\n')
+      expect(heading).toBe('Client sockets left open by this file')
+      expect(lines).toHaveLength(1)
+      expect(lines[0]).toContain(
+        `local=127.0.0.1:${ownPort} remote=127.0.0.1:${options.port} destroyed=false readyState=open`
+      )
+      expect(lines[0]).toContain('file="testHelpers/__tests__/socketOwners.spec.js"')
+      expect(lines[0]).toContain(`test=${JSON.stringify(expect.getState().currentTestName)}`)
+      expect(own.destroyed).toBe(true)
+      expect(ended.destroyed).toBe(true)
+      expect(foreign.destroyed).toBe(false)
+      expect(peers.every((peer) => !peer.destroyed)).toBe(true)
+
+      const after = { unhandledErrors: [] }
+      environment.handleTestEvent({ name: 'run_finish' }, after)
+      expect(after.unhandledErrors).toEqual([])
+    } finally {
+      const closed = [own, foreign, ended, ...peers].filter(Boolean).map((socket) => {
+        const done = once(socket, 'close')
+        socket.destroy()
+        return socket.closed ? null : done
+      })
+      await Promise.all(closed)
+      if (server.listening) await new Promise((resolve) => server.close(resolve))
+    }
+  })
+
   test('keeps one connect hook across Jest module registries', () => {
     const connect = net.Socket.prototype.connect
     jest.isolateModules(() => require('../socketOwners').installSocketOwners(expect.getState))

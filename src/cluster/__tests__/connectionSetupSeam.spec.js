@@ -1,6 +1,7 @@
 const Broker = require('../../broker')
 const ConnectionPool = require('../../network/connectionPool')
 const { requests } = require('../../protocol/requests')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { KafkaJSConnectionError } = require('../../errors')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
@@ -60,7 +61,7 @@ afterEach(async () => {
   jest.useRealTimers()
 })
 
-it.each(['direct Fetch', 'periodic reauthentication'])(
+it.each(['Fetch-slot setup', 'periodic reauthentication'])(
   'caps %s through the common authentication entry',
   async (mode) => {
     let held = false
@@ -78,23 +79,27 @@ it.each(['direct Fetch', 'periodic reauthentication'])(
     const initial = broker.connect()
     await jest.advanceTimersByTimeAsync(10)
     await initial
-    const acquiring = broker.connectionPool.getConnection(1)
-    await jest.advanceTimersByTimeAsync(5)
-    const connection = await acquiring
-    if (mode === 'periodic reauthentication') {
-      const authentication = connection.authenticate()
-      await jest.advanceTimersByTimeAsync(5)
-      await authentication
-      connection.sessionLifetime = Long.fromValue(1)
-    }
-    held = true
+    const connection = broker.connectionPool.pool[1]
     let error
-    const sending = connection.send(fetchRequest()).catch((e) => {
+    const fail = (e) => {
       error = e
-    })
+    }
+    let sending
+    if (mode === 'periodic reauthentication') {
+      const setup = broker.connect({ apiKey: apiKeys.Fetch })
+      await jest.advanceTimersByTimeAsync(10)
+      await setup
+      connection.sessionLifetime = Long.fromValue(1)
+      held = true
+      sending = connection.send(fetchRequest()).catch(fail)
+    } else {
+      // The Fetch slot sets up its own socket: dial, ApiVersions on it, then SASL.
+      held = true
+      sending = broker.connect({ apiKey: apiKeys.Fetch }).catch(fail)
+    }
     await jest.advanceTimersByTimeAsync(399)
     expect(error).toBeUndefined()
-    await jest.advanceTimersByTimeAsync(1)
+    await jest.advanceTimersByTimeAsync(20)
     await sending
     expect(error).toBeInstanceOf(KafkaJSConnectionError)
     expect(error.message).toMatch(/SASL/)

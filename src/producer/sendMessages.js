@@ -1,5 +1,5 @@
 const { failureSourceOf } = require('../broker/failureSource')
-const { OWNER } = require('../broker/privateOptions')
+const { OWNER, ON_WRITE, ON_QUEUED } = require('../broker/privateOptions')
 const describeThrown = require('../network/describeThrown')
 const createRetry = require('../retry')
 const {
@@ -78,22 +78,72 @@ const refreshesMetadata = (e) =>
     describeThrown(e, 'retriable') === 'true')
 
 /**
- * The topic ids of a produce request, when every topic in it has one: the request can then be
- * negotiated at v13, which keys topics by id (KIP-516).
- * @param {import("../../types").Cluster} cluster
- * @param {Iterable<string>} topics
- * @returns {Map<string, string>|undefined} undefined when any topic's id is unknown
+ * What the leader hints of a Produce answer are judged against.
+ * @typedef {object} HintedRequest
+ * @property {Map<string, string|null>} topicIds each topic's id when the request was handed to
+ *   the broker, null when unknown
+ * @property {import('../cluster/brokerPool').HintWrite|null} write captured at the physical write;
+ *   null until then
  */
-const topicIdsOf = (cluster, topics) => {
+
+/**
+ * Captures the topic ids of a request about to be handed to its broker, for its answer's hints.
+ * @param {import("../../types").Cluster} cluster
+ * @param {{ topic: string }[]} topicData the request's topics or batches; a topic may repeat
+ * @returns {HintedRequest}
+ */
+const hintedRequestOf = (cluster, topicData) => {
   const topicIds = new Map()
-  for (const topic of topics) {
-    const topicId = cluster.topicId(topic)
-    if (topicId === undefined) {
-      return undefined
-    }
-    topicIds.set(topic, topicId)
+  for (const { topic } of topicData) {
+    if (!topicIds.has(topic)) topicIds.set(topic, cluster.topicId(topic) ?? null)
+  }
+  return { topicIds, write: null }
+}
+
+/**
+ * The topic ids a request can be negotiated at v13 with (KIP-516).
+ * @param {Map<string, string|null>} topicIds
+ * @returns {Map<string, string>|undefined} the same map when every topic has an id
+ */
+const knownTopicIds = (topicIds) => {
+  for (const topicId of topicIds.values()) {
+    if (topicId === null) return undefined
   }
   return topicIds
+}
+
+/**
+ * Publishes the KIP-951 leader hints a Produce answer's failing partitions carry, as one commit
+ * judged against the attempt that carried the request (`HintedRequest`): its topic ids, keyed by
+ * the name each answer row resolves to through that same request, and its write. Callers publish
+ * before any batch of the answer settles, a batch whose delivery already ended included, so a batch
+ * sent again routes by them. Best effort: a failure is logged and never changes how the batches
+ * settle.
+ * @param {import("../../types").Cluster} cluster
+ * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} results the answer
+ * @param {HintedRequest} request
+ * @param {import('./generation')} [fence] the producer lifecycle the request was sent under
+ * @param {import('../../types').Logger} logger
+ * @returns {void}
+ */
+const publishAnswerHints = (cluster, results, request, fence, logger) => {
+  let hints = null
+  let nodeEndpoints
+  for (const { error } of results) {
+    if (!error?.currentLeader) continue
+    const { leaderId, leaderEpoch } = error.currentLeader
+    ;(hints ??= []).push({ topic: error.topic, partition: error.partition, leaderId, leaderEpoch })
+    nodeEndpoints = error.nodeEndpoints
+  }
+  if (hints === null) return
+  try {
+    cluster.publishLeaderHints(
+      { hints, nodeEndpoints },
+      { write: request.write, topicIds: request.topicIds, fence }
+    )
+  } catch (error) {
+    logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
+  }
 }
 
 /**
@@ -475,6 +525,7 @@ class ProduceAttempt {
   revoke(error) {
     if (this.written || this.revoked) return
     this.revoked = error ?? new ProduceAttemptRefused('The Produce attempt was revoked')
+    for (const delivery of this.deliveries) this.partitionOrder?.withdraw(delivery.order, this)
     const transport = this.transport
     this.transport = null
     this.cancelCodec?.(this.revoked)
@@ -890,8 +941,6 @@ class DrainLoop {
   #outstanding = new Map()
   /** @type {Map<string, Promise<void>>} per broker with a hand-off not yet settled; an entry leaves when its last hand-off settles */
   #handoffs = new Map()
-  /** @type {Promise<void>[]} leader hints to apply before the next drain */
-  #hints = []
   #nextId = 0
   #running = false
   #dirty = false
@@ -1245,13 +1294,15 @@ class DrainLoop {
 
   /**
    * One pass. While the producer is not connected it rejects every queued batch with the error
-   * `send()` raises for that status and does nothing else - checked again after the leader hints
-   * and the metadata refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
+   * `send()` raises for that status and does nothing else - checked again after the metadata
+   * refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
    * the cluster nor sends anything new. Otherwise it settles the queued batches
    * whose deadline passed, then drains every broker that leads a partition whose first queued
    * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
    * the broker holds `MAX_REQUESTS_PER_BROKER` requests. Arming an error state rejects the queued
-   * batches itself, and the manager drains nothing while one is armed.
+   * batches itself, and the manager drains nothing while one is armed. When no producer id is
+   * held after the drains - none yet, or a sequence reclaim gave it up at the epoch ceiling - it
+   * starts acquiring one and passes again once that settles.
    * @returns {Promise<void>}
    */
   async #pass() {
@@ -1262,19 +1313,12 @@ class DrainLoop {
       return
     }
 
-    if (this.#hints.length > 0) {
-      await Promise.all(this.#hints.splice(0))
-    }
     if (this.#refresh) {
       this.#refresh = false
       await this.#refreshMetadata()
     }
     if (this.#abandonIfNotConnected(manager)) {
       return
-    }
-
-    if (!manager.isInitialized()) {
-      this.#watch(manager.ensureProducerId())
     }
 
     const now = Date.now()
@@ -1325,6 +1369,10 @@ class DrainLoop {
         }
         this.#dispatch(nodeId, drained)
       }
+    }
+
+    if (!manager.isInitialized()) {
+      this.#watch(manager.ensureProducerId())
     }
   }
 
@@ -1597,12 +1645,16 @@ class DrainLoop {
     tail.then(() => {
       if (this.#handoffs.get(nodeId) === tail) this.#handoffs.delete(nodeId)
     })
+    let written = null
     handed
-      .then(({ answer }) => answer)
+      .then(({ answer, request }) => {
+        written = request
+        return answer
+      })
       .then(
         (results) => {
           attempt.transport = null
-          this.#answered(nodeId, batches, results)
+          this.#answered(nodeId, batches, results, written)
         },
         (error) => {
           attempt.transport = null
@@ -1620,9 +1672,10 @@ class DrainLoop {
    * @param {ProduceAttempt} attempt fixed request membership and transmission right
    * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned the
    *   batches' records, taken over
-   * @returns {Promise<{ answer: Promise<import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined> }>}
+   * @returns {Promise<{ answer: Promise<import('../protocol/requests/produce/partitionResults').PartitionResult[]|undefined>, request: HintedRequest }>}
    *   once the request is handed to the broker; `answer` settles with its answer, and is wrapped so
-   *   that waiting for the hand-off does not wait for the answer
+   *   that waiting for the hand-off does not wait for the answer; `request` is what the answer's
+   *   leader hints are judged against
    */
   async #handOff(nodeId, batches, attempt, owned) {
     const refusal = attempt.guard()
@@ -1640,6 +1693,7 @@ class DrainLoop {
       batchCodecs(codec, compression, attempt, this.#callbacks)
     )
     const transactional = this.#eosManager.isTransactional()
+    const request = hintedRequestOf(this.#cluster, topicData)
 
     attempt.bindTransport(broker)
     const answer = broker.produce({
@@ -1657,18 +1711,16 @@ class DrainLoop {
             ? this.#compressionLevels?.zstd
             : undefined,
       topicData,
-      topicIds: transactional
-        ? undefined
-        : topicIdsOf(
-            this.#cluster,
-            topicData.map(({ topic }) => topic)
-          ),
+      topicIds: transactional ? undefined : knownTopicIds(request.topicIds),
       transactionVersion: this.#eosManager.stateManager.transactionVersion(),
       perPartitionResults: true,
       guard: attempt.guard,
       [OWNER]: attempt.owner,
+      [ON_WRITE]: () => {
+        request.write = this.#cluster.hintWrite()
+      },
     })
-    return { answer }
+    return { answer, request }
   }
 
   /**
@@ -1690,14 +1742,16 @@ class DrainLoop {
    * Settles each batch of a request from its partition's result. A partition the response does
    * not carry - or carries under a topic id the request did not ask for - failed retriably. At the
    * first failing result every partition error of the response is recorded (`seeAnswers`), before
-   * any failing batch settles, so an error object the response reuses is never projected.
+   * any failing batch settles, so an error object the response reuses is never projected. The
+   * response's leader hints are published first, together, so a batch sent again routes by them.
    * @param {string} nodeId
    * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
    * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} answer
    *   anything else - an `acks: 0` request has no answer - carries no partition
+   * @param {HintedRequest} request what the response's leader hints are judged against
    * @returns {void}
    */
-  #answered(nodeId, batches, answer) {
+  #answered(nodeId, batches, answer, request) {
     this.#answeredBy(nodeId)
     if (this.#generation?.closed) {
       for (const batch of batches) {
@@ -1709,6 +1763,7 @@ class DrainLoop {
     }
     const manager = this.#eosManager.stateManager
     const results = Array.isArray(answer) ? answer : []
+    publishAnswerHints(this.#cluster, results, request, this.#generation, this.#logger)
     for (const batch of batches) {
       deliveryOf(batch).dispatched = false
     }
@@ -1945,33 +2000,15 @@ class DrainLoop {
 
   /**
    * Routing work a failure asks for before the next drain: a closed connection's broker is
-   * dropped, a KIP-951 leader hint is applied, and stale metadata is refreshed. All best effort.
-   * Its callers run it only while the loop's lifecycle is open, in the turn they check it.
+   * dropped, and stale metadata is refreshed. Leader hints are published with their whole
+   * response (`publishAnswerHints`). All best effort. Its callers run it only while the loop's
+   * lifecycle is open, in the turn they check it.
    * @param {Error} e
    * @returns {void}
    */
   #sideChannels(e) {
     if (e.name === 'KafkaJSConnectionClosedError') {
       this.#cluster.removeBroker({ host: e.host, port: e.port, source: failureSourceOf(e) })
-    }
-
-    if (e.currentLeader) {
-      this.#hints.push(
-        Promise.resolve(
-          this.#cluster.applyLeaderHint(
-            {
-              topic: e.topic,
-              partition: e.partition,
-              leaderId: e.currentLeader.leaderId,
-              leaderEpoch: e.currentLeader.leaderEpoch,
-              nodeEndpoints: e.nodeEndpoints,
-            },
-            ...fenceArgs(this.#generation)
-          )
-        ).catch((hintError) => {
-          this.#logger.debug(`Best-effort leader hint application failed: ${hintError.message}`)
-        })
-      )
     }
 
     if (refreshesMetadata(e)) {
@@ -2261,8 +2298,9 @@ const createSendMessages = ({
 
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
-   * always has: a closed connection's broker is dropped, a leader hint is applied, a disconnected
-   * cluster reconnects and refreshes its metadata, and stale metadata is refreshed.
+   * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
+   * refreshes its metadata, and stale metadata is refreshed. Leader hints were published with
+   * their whole answer (`publishAnswerHints`), before any of its batches settled.
    * @param {Error} e the attempt's error
    * @param {(error: Error) => void} bail the retrier's bail
    * @param {number} retryCount
@@ -2277,33 +2315,6 @@ const createSendMessages = ({
     generation?.check()
     if (e.name === 'KafkaJSConnectionClosedError') {
       cluster.removeBroker({ host: e.host, port: e.port, source: failureSourceOf(e) })
-    }
-
-    // KIP-951: the broker told us which node now leads this partition. Applying it updates
-    // the leader-epoch cache and the broker table, so the next attempt - scheduled by the
-    // retrier below, on its normal backoff - routes there. Nothing about the retry unit or
-    // the backoff changes. Best-effort, same reasoning as the other side channels below: a
-    // rejection here (e.g. a bad address in `nodeEndpoints`) must not replace the original
-    // produce error's `type`/`code`/`retriable` and skip the `staleMetadata` fall-through
-    // below.
-    if (e.name === 'KafkaJSProtocolError' && e.currentLeader) {
-      await cluster
-        .applyLeaderHint(
-          {
-            topic: e.topic,
-            partition: e.partition,
-            leaderId: e.currentLeader.leaderId,
-            leaderEpoch: e.currentLeader.leaderEpoch,
-            nodeEndpoints: e.nodeEndpoints,
-          },
-          ...fenceArgs(generation)
-        )
-        .catch((hintError) => {
-          logger.debug(
-            `Best-effort leader hint application failed, continuing with the original error: ${hintError.message}`
-          )
-        })
-      generation?.check()
     }
 
     if (!cluster.isConnected()) {
@@ -2360,26 +2371,21 @@ const createSendMessages = ({
   /**
    * The produce arguments of one non-idempotent request to `broker`, past its topic data.
    * Topic ids are decided per broker request, not per send(): a global rule would downgrade one
-   * broker's request because a *different* broker's topic had an unknown id.
-   * @param {string[]} topics the request's topics
+   * broker's request because a *different* broker's topic had an unknown id. They are the ids the
+   * request's answer hints are judged against.
+   * @param {HintedRequest} request the request's captured topic ids
    * @returns {object}
    */
-  const plainRequestOf = (topics) => {
+  const plainRequestOf = ({ topicIds }) => {
     const isTransactional = eosManager.isTransactional()
-    let topicIds
-    let maxVersion = PRODUCE_TOPIC_NAMES_MAX_VERSION
-
-    if (!isTransactional) {
-      topicIds = topicIdsOf(cluster, topics)
-      maxVersion = topicIds === undefined ? PRODUCE_TOPIC_NAMES_MAX_VERSION : undefined
-    }
+    const known = isTransactional ? undefined : knownTopicIds(topicIds)
 
     return {
       transactionalId: isTransactional ? eosManager.getTransactionalId() : undefined,
       producerId: eosManager.getProducerId(),
       producerEpoch: eosManager.getProducerEpoch(),
-      topicIds,
-      maxVersion,
+      topicIds: known,
+      maxVersion: known === undefined ? PRODUCE_TOPIC_NAMES_MAX_VERSION : undefined,
     }
   }
 
@@ -2637,9 +2643,15 @@ const createSendMessages = ({
    *
    * A partition's batches go out in order, one per request: the first one not settled, so a batch
    * that waits for a retry stays ahead of the later ones and one that failed for good lets the next
-   * go. A broker's batches go out in as many requests as the plan of `maxRequestSize` needs, each
-   * within it; a request refused at its write as too large is divided as the idempotent path
-   * divides one (see `DrainLoop#repartition`), and the attempt costs no retry.
+   * go. A batch of a later call goes out once every earlier batch on its partition is written or
+   * took its place, unwritten, ahead of it in the same broker connection's write order, which a
+   * connection takes before it encodes a request and pushes its frames in, so one partition keeps
+   * up to `maxInFlightRequests` requests in flight. The write guard refuses a frame that would still
+   * go ahead of an earlier batch. A batch that cannot go yet does not wait for the
+   * answers of its attempt's requests: it goes in the same attempt once it may. A broker's batches
+   * go out in as many requests as the plan of `maxRequestSize` needs, each within it; a request
+   * refused at its write as too large is divided as the idempotent path divides one (see
+   * `DrainLoop#repartition`), and the attempt costs no retry.
    *
    * Every await of the call (the metadata, the broker lookups, the requests, the recovery and the
    * side channels of a late error) can hold the batches it routes. So a batch that has settled
@@ -2764,6 +2776,7 @@ const createSendMessages = ({
         carried: false,
         lastError: undefined,
         order: null,
+        waitsForHead: false,
       }
       delivery.order = partitionOrder.enqueue(delivery)
       deliveries.set(batch, delivery)
@@ -2776,26 +2789,15 @@ const createSendMessages = ({
       else timer.arm(delivery.deadline)
     }
 
-    /** Routing side effects also apply to late errors. @param {Error} error @returns {Promise<void>} */
+    /**
+     * Routing side effects also apply to late errors; leader hints were published with their whole
+     * answer. @param {Error} error @returns {Promise<void>}
+     */
     const sideChannels = async (error) => {
       if (generation?.closed) return
       if (error.name === 'KafkaJSConnectionClosedError')
         cluster.removeBroker({ host: error.host, port: error.port, source: failureSourceOf(error) })
-      if (error.currentLeader) {
-        await Promise.resolve(
-          cluster.applyLeaderHint(
-            {
-              topic: error.topic,
-              partition: error.partition,
-              leaderId: error.currentLeader.leaderId,
-              leaderEpoch: error.currentLeader.leaderEpoch,
-              nodeEndpoints: error.nodeEndpoints,
-            },
-            ...fenceArgs(generation)
-          )
-        ).catch(() => {})
-      }
-      if (!generation?.closed && refreshesMetadata(error))
+      if (refreshesMetadata(error))
         await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(() => {})
     }
 
@@ -2806,16 +2808,20 @@ const createSendMessages = ({
      * @param {ProduceAttempt} attempt
      * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned the
      *   batches' records, taken over
+     * @param {HintedRequest} hinted the request's topic ids; its write is captured at the
+     *   physical write
+     * @param {object} broker the broker the request goes to; marks its batches as holding their
+     *   place in its connection's write order once the request takes one
      * @returns {object}
      */
-    const requestOf = (sent, attempt, owned) => {
+    const requestOf = (sent, attempt, owned, hinted, broker) => {
       const topicData = topicDataOf(
         sent,
         owned,
         batchCodecs(codec, compression, attempt, callbacks)
       )
       return {
-        ...plainRequestOf(topicData.map(({ topic }) => topic)),
+        ...plainRequestOf(hinted),
         acks,
         timeout,
         compression,
@@ -2830,8 +2836,40 @@ const createSendMessages = ({
         perPartitionResults: true,
         guard: attempt.guard,
         [OWNER]: attempt.owner,
+        [ON_WRITE]: () => {
+          hinted.write = cluster.hintWrite()
+        },
+        [ON_QUEUED]: () => {
+          if (attempt.revoked) return
+          for (const delivery of attempt.deliveries)
+            partitionOrder.queued(delivery.order, attempt, broker)
+        },
       }
     }
+
+    /**
+     * Whether `batch` may go out now (to `broker` when given): it is the head of its partition's
+     * unwritten order, or every batch ahead of it took its place, in order, in one connection's
+     * write order (`broker`'s when given), so it can take the next place. O(1). After a refusal as
+     * out of order it waits to be the head.
+     * @param {object} batch
+     * @param {object} [broker]
+     * @returns {boolean}
+     */
+    const mayGo = (batch, broker) => {
+      const { order, waitsForHead } = deliveries.get(batch)
+      return waitsForHead ? partitionOrder.isHead(order) : partitionOrder.mayFollow(order, broker)
+    }
+
+    /**
+     * `mayGo` for a batch whose broker is not known yet; a batch `deferred` behind batches in
+     * another broker's write order waits to be the head.
+     * @param {object} batch
+     * @param {Set<object>} deferred
+     * @returns {boolean}
+     */
+    const mayGoNow = (batch, deferred) =>
+      deferred.has(batch) ? partitionOrder.isHead(deliveries.get(batch).order) : mayGo(batch)
 
     /**
      * The first batch of each of a topic's partitions that is not settled yet, in partition order.
@@ -2940,11 +2978,39 @@ const createSendMessages = ({
     }
 
     /**
+     * Fails each live batch of an `acks: 0` request that was written, so the retriable `error` it
+     * ended with resends only the unwritten ones: `acks: 0` delivers at most once, and the broker
+     * may already have a written batch. The send rejects with `KafkaJSDeliveryTimeout`,
+     * `outcome: 'unknown'`, `error` as `cause`.
+     * @param {object[]} sent the request's batches
+     * @param {Error} error what ended the request
+     * @returns {void}
+     */
+    const settleWritten = (sent, error) => {
+      for (const batch of sent) {
+        const delivery = deliveries.get(batch)
+        if (!unsettled.has(batch) || !delivery.everWritten) continue
+        settle(
+          batch,
+          undefined,
+          new KafkaJSDeliveryTimeout(
+            `Gave up on ${batch.topic} partition ${batch.partition}: its acks 0 request was written and may have reached the broker, so it is not sent again`,
+            { cause: error, outcome: 'unknown' }
+          )
+        )
+      }
+    }
+
+    /**
      * Builds one request with fixed membership after filtering all prior awaits. Each batch's
      * records are taken over first; a batch whose records cannot be read any more fails alone,
      * unwritten, and the request carries the others. Every candidate is the head of its
-     * partition's unwritten order, and no entry is ever placed ahead of a head, so the write
-     * guard never refuses it as out of order.
+     * partition's unwritten order or follows every batch ahead of it in this broker connection's
+     * write order (`mayGo`). If one of those does not write first (revoked, failed, sent on
+     * another connection, or overtaken in the request queue), the write guard refuses this one
+     * unwritten as out of order, and its batches then wait to be the head.
+     * With `acks: 0`, a batch whose request was written is never sent again: the broker may have
+     * it (see `settleWritten`).
      * @param {object} broker the broker already looked up
      * @param {object[]} candidates batches proposed for this broker
      * @returns {Promise<Error|null>} a genuine retriable failure, a private refusal, or no failure
@@ -2971,6 +3037,7 @@ const createSendMessages = ({
         attempt.transport = null
         for (const delivery of carried) {
           delivery.carried = false
+          partitionOrder.withdraw(delivery.order, attempt)
           if (delivery.settled) delivery.batch.detach?.()
         }
       }
@@ -2978,9 +3045,12 @@ const createSendMessages = ({
         delivery.carried = true
       })
       let results
+      /** @type {HintedRequest} */
+      let hinted
       try {
+        hinted = hintedRequestOf(cluster, sent)
         attempt.bindTransport(broker)
-        const answer = broker.produce(requestOf(sent, attempt, owned))
+        const answer = broker.produce(requestOf(sent, attempt, owned, hinted, broker))
         owned = null
         results = await answer
       } catch (error) {
@@ -2992,6 +3062,10 @@ const createSendMessages = ({
           return null
         }
         if (error instanceof ProduceAttemptTooLarge) repartition(sent, error)
+        if (error instanceof ProduceAttemptOutOfOrder)
+          carried.forEach((delivery) => {
+            delivery.waitsForHead = true
+          })
         // Only the batch whose codec failed settles, with the caller's own error; the others go
         // out again in a request of their own.
         if (error instanceof CodecFailure) {
@@ -3005,6 +3079,7 @@ const createSendMessages = ({
         }
         if (refused) return error
         for (const delivery of carried) delivery.lastError = error
+        if (acks === 0 && error.retriable) settleWritten(sent, error)
         if (sent.every((batch) => !unsettled.has(batch))) {
           await sideChannels(error)
           return null
@@ -3019,6 +3094,7 @@ const createSendMessages = ({
         sent.forEach((batch) => settle(batch, undefined))
         return null
       }
+      publishAnswerHints(cluster, results, hinted, generation, logger)
       let retriable = null
       let seen = false
       for (let index = 0; index < sent.length; index += 1) {
@@ -3085,6 +3161,7 @@ const createSendMessages = ({
             let waiting = 0
             let liveLeft = null
             let errors = null
+            const requests = []
             try {
               await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })
               generation?.check()
@@ -3093,6 +3170,7 @@ const createSendMessages = ({
               const left = []
               const perBroker = new Map()
               const attempted = new Set()
+              const deferred = new Set()
               liveLeft = () =>
                 left.filter(({ batches }) => batches.some((batch) => unsettled.has(batch)))
               const leave = (lost, error) => {
@@ -3104,13 +3182,17 @@ const createSendMessages = ({
                 if (error.retriable) left.push({ error, batches: live })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
-              for (const topic of topics) {
-                const own = headsOf(topic)
-                if (own.length === 0) continue
-                const eligible = own.filter((batch) =>
-                  partitionOrder.isHead(deliveries.get(batch).order)
-                )
-                if (eligible.length === 0) continue
+              /**
+               * Looks up the brokers of one topic's `eligible` batches and adds each batch that may
+               * go to its broker to `into`; one that must wait for a batch ahead of it on another
+               * broker is deferred, and one whose lookup failed is left (`leave`).
+               * @param {string} topic
+               * @param {object[]} eligible
+               * @param {Map<object, object[]>} into
+               * @returns {Promise<object[]>} the batches it deferred
+               */
+              const route = async (topic, eligible, into) => {
+                const behind = []
                 eligible.forEach((batch) => attempted.add(batch))
                 let lookup
                 try {
@@ -3120,7 +3202,7 @@ const createSendMessages = ({
                   )
                 } catch (error) {
                   leave(eligible, error)
-                  continue
+                  return behind
                 }
                 for (const { partition, error } of lookup.failed)
                   leave(
@@ -3144,10 +3226,27 @@ const createSendMessages = ({
                     leave(candidates, error)
                     continue
                   }
-                  const live = candidates.filter((batch) => unsettled.has(batch))
-                  if (live.length > 0)
-                    perBroker.set(broker, [...(perBroker.get(broker) || []), ...live])
+                  const live = []
+                  for (const batch of candidates) {
+                    if (!unsettled.has(batch)) continue
+                    if (mayGo(batch, broker)) live.push(batch)
+                    else {
+                      deferred.add(batch)
+                      behind.push(batch)
+                    }
+                  }
+                  if (live.length > 0) into.set(broker, [...(into.get(broker) || []), ...live])
                 }
+                return behind
+              }
+              /** Heads that could not go yet: they follow in this round once they may. */
+              const held = []
+              for (const topic of topics) {
+                const own = headsOf(topic)
+                if (own.length === 0) continue
+                const eligible = []
+                for (const batch of own) (mayGo(batch) ? eligible : held).push(batch)
+                if (eligible.length > 0) await route(topic, eligible, perBroker)
               }
               if (perBroker.size === 0 && liveLeft().length === 0) {
                 if (unsettled.size === 0) return
@@ -3157,9 +3256,9 @@ const createSendMessages = ({
                 let unattemptedEligible = false
                 for (const topic of liveTopics) {
                   for (const batch of headsOf(topic)) {
-                    if (partitionOrder.isHead(deliveries.get(batch).order)) {
+                    if (mayGoNow(batch, deferred)) {
                       liveEligible += 1
-                      if (!attempted.has(batch)) unattemptedEligible = true
+                      if (!attempted.has(batch) || deferred.has(batch)) unattemptedEligible = true
                     } else {
                       liveBlocked.push(batch)
                     }
@@ -3174,12 +3273,57 @@ const createSendMessages = ({
                 if (unattemptedEligible) continue
                 throw new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
               }
-              errors = await Promise.all(
-                [...perBroker].flatMap(([broker, owned]) =>
-                  requestsOf(owned).map((request) => produceTo(broker, request))
-                )
-              )
+              /** @param {Map<object, object[]>} byBroker @returns {void} */
+              const dispatch = (byBroker) => {
+                for (const [broker, owned] of byBroker) {
+                  for (const request of requestsOf(owned)) {
+                    const sent = produceTo(broker, request)
+                    // Awaited after the follow loop, which may await lookups first.
+                    sent.catch(() => {})
+                    requests.push(sent)
+                  }
+                }
+              }
+              dispatch(perBroker)
+              // While the round's requests are out, a held head goes as soon as the batches ahead
+              // of it hold their place in a write order, not after this round's answers.
+              let waiters = requests.length > 0 ? [...held, ...deferred] : []
+              while (waiters.length > 0) {
+                const ready = []
+                const still = []
+                for (const batch of waiters) {
+                  if (!unsettled.has(batch)) continue
+                  ;(mayGoNow(batch, deferred) ? ready : still).push(batch)
+                }
+                waiters = still
+                if (ready.length > 0) {
+                  const followers = new Map()
+                  for (const topic of new Set(ready.map(({ topic }) => topic))) {
+                    const own = ready.filter((batch) => batch.topic === topic)
+                    waiters.push(...(await route(topic, own, followers)))
+                  }
+                  dispatch(followers)
+                  continue
+                }
+                const turned = await Promise.race([
+                  Promise.all(requests).then(
+                    () => false,
+                    () => false
+                  ),
+                  ...waiters.map((batch) =>
+                    deliveries
+                      .get(batch)
+                      .order.wait()
+                      .then(() => true)
+                  ),
+                ])
+                generation?.check()
+                if (!turned) break
+              }
+              errors = await Promise.all(requests)
             } catch (error) {
+              // A request still out holds its batches, so the round, and their retirement, waits.
+              if (requests.length > 0) await Promise.allSettled(requests)
               if (unsettled.size === 0) {
                 await sideChannels(error)
                 return

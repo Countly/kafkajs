@@ -713,6 +713,30 @@ describe('Benchmarks > clientCompare', () => {
       }
     })
 
+    test('parseArgs reads --tls on, which defaults the brokers to their TLS listeners, and refuses any other mode', () => {
+      const parse = (...extra) =>
+        parseArgs([
+          '--client',
+          '/c',
+          '--package',
+          'kafkajs',
+          '--workload',
+          'produce-throughput',
+          ...extra,
+        ])
+
+      expect(parse('--tls', 'on')).toMatchObject({
+        tls: 'on',
+        brokers: ['localhost:9093', 'localhost:9096', 'localhost:9099'],
+      })
+      expect(parse('--tls', 'on', '--brokers', 'a:1')).toMatchObject({
+        tls: 'on',
+        brokers: ['a:1'],
+      })
+      expect(parse().tls).toBeUndefined()
+      expect(() => parse('--tls', 'off')).toThrow(/usage/)
+    })
+
     test('parseArgs reads --fork-linger as an integer from 0 to 2147483647 and --fork-idempotent as true or false on produce-throughput, and leaves them unset otherwise', () => {
       const parse = (...extra) =>
         parseArgs([
@@ -968,6 +992,23 @@ describe('Benchmarks > clientCompare', () => {
       expect(state.consumerGroups[0]).toContain(topic)
       expect(state.configs[0].brokers).toEqual(BROKERS)
       expect(state.configs[0].logLevel).toBe(0)
+      expect(state.configs[0].ssl).toBeUndefined()
+    })
+
+    test('connects over TLS with the test certificate authority when tls is on', async () => {
+      const kafka = fakeKafka()
+      await runWorkload(
+        kafka.client,
+        'produce-latency',
+        { messages: 5, size: 8, brokers: BROKERS, tls: 'on' },
+        kafka.timing
+      )
+
+      expect(kafka.state.configs[0].ssl).toEqual({
+        servername: 'localhost',
+        rejectUnauthorized: false,
+        ca: [expect.stringContaining('BEGIN CERTIFICATE')],
+      })
     })
 
     test('deletes its topic and disconnects every client when the workload fails', async () => {

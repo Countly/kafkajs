@@ -6,16 +6,17 @@ const { ExpansionBudget } = require('../../../message/compression/expansionBudge
 /**
  * @param {Decoder} decoder
  * @param {object} options Record decoder options, with the answer's `expansion` budget.
- * @returns {Promise<object>} Validated compact Records envelope with inherited messages,
+ * @param {object} into The partition the records result is set on.
+ * @returns {Promise<object>} `into`, with the validated compact Records envelope's messages,
  *   corruption and deferral result (`deferred` and the undecoded `rest`).
  */
-const readRecords = async (decoder, options) => {
+const readRecords = async (decoder, options, into) => {
   const start = decoder.offset
   const length = decoder.readUVarInt()
   if (length === 0) throw new KafkaJSPartialMessageError('Null required Records')
   decoder.ensureReadable(length - 1, 'compact Records')
   decoder.offset = start
-  return decodeMessages(decoder, { ...options, compact: true, keepRest: true })
+  return decodeMessages(decoder, { ...options, compact: true, keepRest: true }, into)
 }
 
 /** @param {Decoder} decoder @param {object} [options] @returns {object} Decoded structure. */
@@ -43,16 +44,17 @@ const decodeAcquiredRecords = (decoder, options) => {
 
 /** @param {Decoder} decoder @param {object} [options] @returns {Promise<object>} Decoded structure. */
 const decodePartitions = async (decoder, options) => {
-  const value = {
+  const value = await readRecords(decoder, options, {
     partitionIndex: decoder.readInt32(),
     errorCode: decoder.readInt16(),
     errorMessage: decoder.readCompactString(true),
     acknowledgeErrorCode: decoder.readInt16(),
     acknowledgeErrorMessage: decoder.readCompactString(true),
     currentLeader: decodeCurrentLeader(decoder, options),
-    ...(await readRecords(decoder, options)),
-    acquiredRecords: decoder.readCompactArray((decoder) => decodeAcquiredRecords(decoder, options)),
-  }
+  })
+  value.acquiredRecords = decoder.readCompactArray((decoder) =>
+    decodeAcquiredRecords(decoder, options)
+  )
   decoder.readTaggedFields()
   return value
 }

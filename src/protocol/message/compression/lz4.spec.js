@@ -662,15 +662,13 @@ describe('Protocol > Compression > LZ4', () => {
 
   describe('the audited release', () => {
     const root = path.join(__dirname, '..', '..', '..', '..')
-    const lock = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8')).packages[
-      ''
-    ]
+    const { packages } = JSON.parse(fs.readFileSync(path.join(root, 'package-lock.json'), 'utf8'))
     const manifest = JSON.parse(fs.readFileSync(path.join(root, 'package.json'), 'utf8'))
 
     it('is the exact release the bound was checked against, in the manifest and the lock', () => {
       expect(manifest.optionalDependencies['lz4-napi']).toBe('2.10.0')
-      expect(lock.optionalDependencies['lz4-napi']).toBe('2.10.0')
-      expect(lock.dependencies['lz4-napi']).toBe('2.10.0')
+      expect(packages[''].optionalDependencies['lz4-napi']).toBe('2.10.0')
+      expect(packages['node_modules/lz4-napi'].version).toBe('2.10.0')
     })
 
     describeIfLz4('when it is installed', () => {

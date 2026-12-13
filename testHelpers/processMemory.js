@@ -12,28 +12,55 @@
  */
 const fs = require('node:fs')
 const { FixedJournal } = require('./fixedJournal')
+const { readHeap, splitCheckpoint, usedBySpace } = require('./heapSpaces')
 const os = require('node:os')
 const v8 = require('node:v8')
 const { performance, PerformanceObserver } = require('node:perf_hooks')
 
 const KIB = 1024
 
+/** Runs V8 without background threads: compilation and collection happen on the main thread. */
+const SINGLE_THREADED = '--single-threaded'
+
 /**
- * Pin both semi-space sizes to 1 MiB and request eager bytecode and feedback allocation.
- * Execution can still grow compiled code and metadata; these flags do not establish retained stability.
+ * Pin both semi-space sizes to 1 MiB, request eager bytecode and feedback allocation, and keep
+ * bytecode from being flushed, so bytecode only grows when new source is compiled. Execution can
+ * still grow compiled code and metadata; these flags do not establish retained stability.
+ *
+ * `--single-threaded` on every Node keeps resident size in step with the heap: with background
+ * threads, V8's page pool and lazily counted thread pages make a reading's RSS depend on timing,
+ * which left Node 26 RSS checks inconclusive. The data trend does not need the flag.
  */
 const MEMORY_FLAGS = Object.freeze([
   '--expose-gc',
   '--no-lazy',
   '--no-lazy-feedback-allocation',
+  '--no-flush-bytecode',
   '--min-semi-space-size=1',
   '--max-semi-space-size=1',
+  SINGLE_THREADED,
 ])
+
+/**
+ * @param {readonly string[]} flags the exact node flags a measured process must run with
+ * @param {readonly string[]} [execArgv] the flags it runs with, `process.execArgv` by default
+ * @returns {string|null} why the process may not take a gated reading, or null when it may
+ */
+const flagsProblem = (flags, execArgv = process.execArgv) =>
+  execArgv.length === flags.length && flags.every((flag, i) => execArgv[i] === flag)
+    ? null
+    : `node ran with [${execArgv.join(' ')}], not [${flags.join(' ')}]`
 
 /** Collection convergence is stricter than any retained gate; it never changes an acceptance value. */
 const SETTLE = Object.freeze({ rounds: 6, bytes: 16384 })
-/** Only the resource control c0/c1 may spend this many collection pairs reaching convergence. */
+/** Only resource control readings (c0, between, c1) may spend this many collection pairs settling. */
 const CONTROL_SETTLE_ROUNDS = 12
+
+/**
+ * The data trend of a resource arm: one point after each of `lifecycles` public lifecycles that
+ * follow the measured pass, each point the median of `reads` stable reads.
+ */
+const TREND = Object.freeze({ lifecycles: 40, reads: 3 })
 
 /**
  * @param {object|undefined} before preceding post-GC reading
@@ -47,18 +74,35 @@ const collectionsSettled = (before, after) =>
   )
 
 /**
- * The quantity the closed-ceiling, first-use and control-stability gates judge: the bytes the
- * heap and external memory hold, without what V8 spends on bytecode and compiled code. It is read
- * from the final checkpoint of a settled reading, so it is the same moment as `retained`. It never
- * feeds the RSS, external or peak gates.
- * @param {{heapUsed: number, external: number, gc: {checkpoints: Array<{engine: {bytecode: number,
- *   code: number}}>}}} reading a settled reading with its collection checkpoints
- * @returns {number} `heapUsed + external - (bytecode + code)` at the final checkpoint
+ * The quantity the first-use gate judges and the closed and control figures report: the used bytes of
+ * V8's object spaces plus external memory, so compiled code and its metadata never count as data.
+ * It is read from the final checkpoint of a settled reading, the same moment as `retained`. It
+ * never feeds the RSS, external or peak gates.
+ * @param {{gc: {checkpoints: Array<{heapUsed: number, heapUsedAfter: number, external: number,
+ *   spaces: Record<string, number>}>}}} reading a settled reading with its collection checkpoints
+ * @returns {number} object-space bytes plus `external` at the final checkpoint
+ * @throws {Error} when that checkpoint's spaces are invalid (see `splitHeap`); there is no fallback
  */
-const dataBytes = (reading) => {
-  const { bytecode, code } = reading.gc.checkpoints.at(-1).engine
-  return reading.heapUsed + reading.external - (bytecode + code)
+const dataBytes = (reading) => checkpointData(reading.gc.checkpoints.at(-1))
+
+/**
+ * @param {{external: number, heapUsed: number, heapUsedAfter: number,
+ *   spaces: Record<string, number>}} point one collection checkpoint
+ * @returns {number} its object-space bytes plus `external`
+ * @throws {Error} when its spaces are invalid (see `splitHeap`)
+ */
+const checkpointData = (point) => {
+  const { object, problem } = splitCheckpoint(point)
+  if (problem) throw new Error(`Invalid memory reading: ${problem}`)
+  return object + point.external
 }
+
+/**
+ * @param {{engine: {bytecode: number, scripts: number}}} point one settled checkpoint
+ * @returns {number} bytecode and external script source bytes, which grow only when new source is
+ *   compiled (bytecode is never flushed under `MEMORY_FLAGS`)
+ */
+const sourceBytes = (point) => point.engine.bytecode + point.engine.scripts
 
 /**
  * Records adjacent decreases of valid peak counters without changing the readings. A rebound
@@ -183,6 +227,11 @@ class ProcessMemory {
    * @param {(ms: number) => Promise<void>} [sources.sleep] the pause between collections
    * @param {() => Promise<void>} [sources.settleTurn] one turn after the second collection, in
    *   which the engine's collection callbacks run; a settled reading waits for two
+   * @param {() => Array<{space_name: string, space_used_size: number}>} [sources.spaces] the
+   *   engine's heap space statistics
+   * @param {readonly string[]|null} [sources.flags] the exact node flags a settled reading needs;
+   *   null for an ungated process
+   * @param {readonly string[]} [sources.execArgv] the flags this process runs with
    * @returns {ProcessMemory} an observer with no marks yet
    */
   constructor({
@@ -194,8 +243,12 @@ class ProcessMemory {
     modules = () => Object.keys(require.cache),
     sleep = pause,
     settleTurn = turn,
+    spaces = v8.getHeapSpaceStatistics,
+    flags = null,
+    execArgv = process.execArgv,
   } = {}) {
-    Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn })
+    Object.assign(this, { read, gc, usage, maxRss, now, modules, sleep, settleTurn, spaces })
+    this.flagsProblem = flags && flagsProblem(flags, execArgv)
     this.loadedModules = null
     this.source = selectPeakSource(read)
     this.marks = []
@@ -222,11 +275,11 @@ class ProcessMemory {
   /**
    * Takes one current reading and folds it into what the next mark covers. `arrayBuffers` is part
    * of `external`, so `retained` does not add it again.
+   * @param {object} [usage] a memory reading just taken, instead of a new one
    * @returns {{at:number, rss:number, heapUsed:number, external:number, arrayBuffers:number,
    *   retained:number}} the reading
    */
-  current() {
-    const usage = this.usage()
+  current(usage = this.usage()) {
     const rss = usage.rss
     this.covered = Math.max(this.covered, rss)
     this.coveredExternal = Math.max(this.coveredExternal, usage.external)
@@ -275,20 +328,28 @@ class ProcessMemory {
 
   /**
    * Repeats the two-collection/100 ms protocol until two successive readings converge, with at
-   * most six pairs by default, or twelve for resource control c0/c1. Every reading remains in the
+   * most six pairs by default, or twelve for resource control readings. Every reading remains in the
    * evidence and contributes to peak coverage. The last reading is returned even when convergence
    * fails; no minimum or favourable endpoint is
-   * selected. Every checkpoint records the engine's bytecode and compiled-code sizes; only
-   * `dataBytes` subtracts them, and only for the gates that name it.
+   * selected. Every checkpoint records one `readHeap` reading (the memory reading, the used size
+   * of every heap space, `heapUsedAfter`, and, only when it took more than one attempt or failed,
+   * `heapRead` with its attempts and any problem, which makes the checkpoint invalid; the child
+   * output bound leaves no room for it on every checkpoint), then the engine's bytecode,
+   * compiled-code and external script source sizes. After the two settlement turns a third
+   * collection runs in the same tick as the reading, and again before each torn-read retry, so
+   * what the turns allocated is not data.
    * @param {Function|null} [observe] diagnostic-only synchronous (round, stage) scalar observer;
    *   omitted in acceptance, with no additional reads, collections or turns
    * @param {Function|null} [completed] diagnostic-only synchronous observer of the final reading
-   * @param {number} [rounds=SETTLE.rounds] collection-pair budget; only resource control c0/c1 use
+   * @param {number} [rounds=SETTLE.rounds] collection-pair budget; only resource control readings
+   *   (c0, the lifecycles between, c1) use
    *   `CONTROL_SETTLE_ROUNDS`, with the same convergence rule
    * @returns {Promise<object>} the final reading and all GC admission/completion/engine facts
-   * @throws {Error} when no collection function exists
+   * @throws {Error} when no collection function exists, or when the process runs without the
+   *   flags it was constructed to require (an invalid reading)
    */
   async settled(observe = null, completed = null, rounds = SETTLE.rounds) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
     if (typeof this.gc !== 'function') throw new Error('A settled reading needs node --expose-gc')
     const admittedAt = this.now()
     const before = this.collections
@@ -306,13 +367,23 @@ class ProcessMemory {
       if (observe) observe(round, 'before-turn-2')
       await this.settleTurn()
       if (observe) observe(round, 'after-turn-2')
+      const heap = await readHeap({ usage: this.usage, statistics: this.spaces, collect: this.gc })
+      const reading = this.current(heap.usage)
       const code = v8.getHeapCodeStatistics()
-      const reading = this.current()
       const checkpoint = {
         ...reading,
         admittedAt: started,
         observed: this.collections - observed,
-        engine: { bytecode: code.bytecode_and_metadata_size, code: code.code_and_metadata_size },
+        spaces: usedBySpace(heap.statistics),
+        heapUsedAfter: heap.heapUsedAfter,
+        ...((heap.attempts > 1 || heap.problem) && {
+          heapRead: { attempts: heap.attempts, problem: heap.problem },
+        }),
+        engine: {
+          bytecode: code.bytecode_and_metadata_size,
+          code: code.code_and_metadata_size,
+          scripts: code.external_script_source_size,
+        },
       }
       const previous = checkpoints.at(-1)
       checkpoints.push(checkpoint)
@@ -331,6 +402,44 @@ class ProcessMemory {
     }
     if (completed) completed(result)
     return result
+  }
+
+  /**
+   * Takes one point of a data trend: a collection, the 100 ms pause, a second collection and two
+   * turns, as a settled round does; then `beforeRead`, if given, synchronously; then `TREND.reads`
+   * stable reads, each in the same tick as its own full collection and one turn apart. Each read
+   * folds into peak coverage.
+   * @param {(() => void)|null} [beforeRead] seeded-control hook that runs just before the reads
+   * @returns {Promise<{at: number, reads: object[], engine: {bytecode: number, scripts: number}}>}
+   *   the reads as `readHeap` returned them, and the bytecode and external script source after them
+   * @throws {Error} when no collection function exists, or when the process runs without the
+   *   flags it was constructed to require (an invalid reading)
+   */
+  async trendPoint(beforeRead = null) {
+    if (this.flagsProblem) throw new Error(`Invalid memory reading: ${this.flagsProblem}`)
+    if (typeof this.gc !== 'function') throw new Error('A trend point needs node --expose-gc')
+    this.gc()
+    await this.sleep(GC_PAUSE_MS)
+    this.gc()
+    await this.settleTurn()
+    await this.settleTurn()
+    if (beforeRead) beforeRead()
+    const reads = []
+    for (let read = 0; read < TREND.reads; read++) {
+      if (read > 0) await this.settleTurn()
+      const heap = await readHeap({ usage: this.usage, statistics: this.spaces, collect: this.gc })
+      this.current(heap.usage)
+      reads.push(heap)
+    }
+    const code = v8.getHeapCodeStatistics()
+    return {
+      at: this.now(),
+      reads,
+      engine: {
+        bytecode: code.bytecode_and_metadata_size,
+        scripts: code.external_script_source_size,
+      },
+    }
   }
 
   /** @returns {void} stops watching collections */
@@ -672,11 +781,16 @@ class BoundaryWitness {
 }
 
 module.exports = {
+  SINGLE_THREADED,
   MEMORY_FLAGS,
+  flagsProblem,
   SETTLE,
   CONTROL_SETTLE_ROUNDS,
+  TREND,
   collectionsSettled,
   dataBytes,
+  checkpointData,
+  sourceBytes,
   peakReadingDecreases,
   PEAK_SOURCE,
   SAMPLE_MS,

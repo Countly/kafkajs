@@ -58,6 +58,7 @@ jobs:
       decoder: ${{ steps.plan.outputs.decoder }}
       run: ${{ steps.scope.outputs.run }}
       telemetry: ${{ steps.scope.outputs.telemetry }}
+      node: ${{ steps.node.outputs.version }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -65,6 +66,12 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 26
+      # Resolved once: the decoder partitions are combined only when they ran on the same Node
+      # build, and runners can resolve a bare major to different releases.
+      - id: node
+        run: |
+          v=$(node -p process.versions.node) && [ -n "$v" ] || exit 1
+          echo "version=$v" >> "$GITHUB_OUTPUT"
       # A draft pull request runs coverage-frozen alone, and only when it changes code or tests; a
       # push to a branch other than master runs coverage-frozen and the coordinator cache check; a
       # push skips the decoder rows; telemetry runs only with the full gate or a dispatch. A full
@@ -184,7 +191,7 @@ jobs:
           fetch-tags: true
       - uses: actions/setup-node@v4
         with:
-          node-version: 26
+          node-version: ${{ needs.plan.outputs.node }}
           cache: npm
       - run: npm ci --ignore-scripts
       - name: Read check

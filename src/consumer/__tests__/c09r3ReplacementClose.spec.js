@@ -31,6 +31,7 @@ const scriptedCluster = () => {
     }),
     refreshMetadataIfNecessary: jest.fn(async () => {}),
     refreshMetadata: jest.fn(async () => {}),
+    onPartitionRouted: () => () => {},
     resetTargetTopics: jest.fn(async () => true),
     removeBroker: jest.fn(),
     isConnected: () => state.connected,

@@ -25,4 +25,16 @@ const installSocketOwners = (getState) => {
  */
 const describeSocketOwners = () => workerProcess[registryKey]?.describe() ?? ''
 
-module.exports = { installSocketOwners, describeSocketOwners }
+/**
+ * Destroys the client sockets a finished file left open and fails that file with their owners.
+ * Without this, a later file of the same worker inherits them and its resource checks never settle.
+ * @param {string} file Jest test path of the file that is ending.
+ * @returns {void}
+ * @throws {Error} naming each socket, its test and connect stack, when any was still open
+ */
+const closeFileSockets = (file) => {
+  const left = workerProcess[registryKey]?.closeLeftovers(file) ?? []
+  if (left.length > 0) throw new Error(`Client sockets left open by this file\n${left.join('\n')}`)
+}
+
+module.exports = { installSocketOwners, describeSocketOwners, closeFileSockets }

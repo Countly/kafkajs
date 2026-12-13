@@ -279,6 +279,7 @@ const buildPattern = (script, { literal = false } = {}) => {
       [...known.keys()].find((topic) => TOPIC_IDS[topic] === topicId) || undefined,
     topicId: (topic) => (known.has(topic) ? TOPIC_IDS[topic] : undefined),
     leaderEpoch: () => -1,
+    onPartitionRouted: () => () => {},
     findTopicPartitionMetadata: (topic) =>
       (known.get(topic) || []).map((partitionId) => ({ partitionId, leader: 0 })),
     findBroker: jest.fn(async () => ({
@@ -1076,6 +1077,52 @@ describe('Consumer > the consumer protocol reconciliation', () => {
     }
   })
 
+  it.each([
+    ['a lower epoch', 2],
+    ['epoch 0', 0],
+  ])(
+    'a code-0 answer at %s that the member ignores neither cancels a held lookup refusal nor ends its log episode; the next answer it takes does',
+    async (_, ignoredEpoch) => {
+      let now = Date.now()
+      const clock = jest.spyOn(Date, 'now').mockImplementation(() => now)
+      try {
+        const { runner, group, log, trip } = build({
+          script: [assignment(5, [0, 1]), idle(ignoredEpoch), idle(5)],
+        })
+        const sent = () => log.filter(({ kind }) => kind === 'heartbeat').length
+        await trip()
+        expect(group.memberEpoch).toEqual(5)
+        const sentUnder = runner.membershipIdentity()
+        const refused = new Error('a refused coordinator lookup')
+        runner.lookupRefusals.hold(refused, sentUnder)
+        runner.lookupRefusals.logs(sentUnder)
+        const onAccepted = jest.fn((authority, applied) =>
+          runner.heartbeatAccepted(authority, applied)
+        )
+
+        await group.heartbeat({ interval: 0, onAccepted })
+
+        expect(sent()).toBe(2)
+        expect(onAccepted.mock.calls).toEqual([[sentUnder, false]])
+        expect(group.memberEpoch).toEqual(5)
+        expect(runner.lookupRefusals.pending).toEqual({ error: refused, identity: sentUnder })
+        expect(runner.lookupRefusals.episode).not.toBeNull()
+
+        const resumed = jest.spyOn(group.idleWait, 'resume')
+        now += 5000
+        await group.heartbeat({ interval: 0, onAccepted })
+
+        expect(sent()).toBe(3)
+        expect(onAccepted.mock.calls[1]).toEqual([sentUnder, true])
+        expect(runner.lookupRefusals.pending).toBeNull()
+        expect(runner.lookupRefusals.episode).toBeNull()
+        expect(resumed).toHaveBeenCalledTimes(1)
+      } finally {
+        clock.mockRestore()
+      }
+    }
+  )
+
   it('adopts the epoch of a rejoin after a fencing, also when it is lower than the epoch the member was fenced at', async () => {
     const { runner, group, joinArmed, trip } = build({
       script: [assignment(5, [0, 1]), assignment(2, [0, 1]), idle(2)],
@@ -1292,6 +1339,7 @@ const buildConsumer = (options = {}) => {
     topicId: (name) => (known(name) ? FULL_IDS[name] : undefined),
     topicName: (id) => (known(FULL_NAMES[id]) ? FULL_NAMES[id] : undefined),
     leaderEpoch: () => -1,
+    onPartitionRouted: () => () => {},
     getNodeIds: () => [0],
     findTopicPartitionMetadata: (topic) =>
       (!known(topic) ? [] : state.partial.has(topic) ? [0] : [0, 1]).map((partitionId) => ({

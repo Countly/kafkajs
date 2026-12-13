@@ -146,14 +146,14 @@ describe('Broker > finalized features', () => {
   test('replaces them, with the version table, when the pool generation changes', async () => {
     const { broker, pool, answerWith } = build(() => flexibleBody({ epoch: 7, features: [TV1] }))
     await broker.connect()
-    const firstGeneration = broker.versionsGeneration
+    const firstGeneration = broker.slotTables[0].generation
 
     answerWith(() => flexibleBody({ epoch: 9, features: [TV2] }))
     await broker.disconnect()
     await broker.connect()
 
-    expect(broker.versionsGeneration).toBeGreaterThan(firstGeneration)
-    expect(broker.versionsGeneration).toEqual(pool.generation)
+    expect(broker.slotTables[0].generation).toBeGreaterThan(firstGeneration)
+    expect(broker.slotTables[0].generation).toEqual(pool.generationAt(0))
     expect(broker.finalizedFeatures).toEqual({
       'transaction.version': { minVersionLevel: 0, maxVersionLevel: 2 },
     })

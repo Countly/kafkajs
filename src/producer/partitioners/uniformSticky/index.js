@@ -4,14 +4,10 @@ const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('
 const { wire } = require('../../state/recordSize')
 const { register } = require('../builtIn')
 const RackPreference = require('../rackPreference')
+const IdleTopics = require('../idleTopics')
 
 /** Kafka's `Utils.toPositive`: clears the sign bit, so a negative hash still maps to a partition. */
 const toPositive = (x) => x & 0x7fffffff
-
-/** How long a topic's sticky state lives without a keyless record, in ms. */
-const IDLE_MS = 300000
-/** How many topics may hold sticky state before creating one sweeps the idle ones. */
-const SWEEP_AT = 64
 
 /**
  * Picks the partition a topic's keyless records stick to next: uniformly at random among the
@@ -44,7 +40,8 @@ const pickPartition = (racks, partitionMetadata) => {
  *   sticky partition the topic no longer has, or that lost its leader while another partition has
  *   one, is picked again - checked once for each partition list the producer's metadata hands it.
  *   The state lives as long as the producer's partitioner, one entry per topic; creating a topic's
- *   entry while 64 or more are held drops those idle for longer than 300000 ms.
+ *   entry once the entries have doubled since the last sweep (at least 64) drops those idle for
+ *   longer than 300000 ms.
  *
  * With `adaptive` (KIP-794's adaptive partitioning), each pick weighs the eligible partitions by
  * the batches waiting for them, as the producer reports them through `attach`: a partition is
@@ -85,24 +82,13 @@ const UniformStickyPartitioner = ({
 
   /** @returns {ReturnType<import('../../../../types').ICustomPartitioner>} */
   const createPartitioner = () => {
-    /** @type {Map<string, { partition: number, bytes: number, usedAt: number, checked: object|null }>} */
-    const sticky = new Map()
+    /** @type {IdleTopics<{ partition: number, bytes: number, usedAt: number, checked: object|null }>} */
+    const sticky = new IdleTopics()
     /** @type {((topic: string, partition: number) => number)|null} */
     let loadOf = null
     const racks = new RackPreference()
     /** The running sum of the weights of a weighted pick, reused from one pick to the next. */
     let cumulative = new Float64Array(0)
-
-    /**
-     * Drops the sticky state of every topic idle for longer than `IDLE_MS`.
-     * @param {number} now
-     * @returns {void}
-     */
-    const sweep = (now) => {
-      for (const [topic, { usedAt }] of sticky) {
-        if (now - usedAt > IDLE_MS) sticky.delete(topic)
-      }
-    }
 
     /**
      * The adaptive pick (`BuiltInPartitioner.nextPartition`): a cumulative table of
@@ -158,12 +144,9 @@ const UniformStickyPartitioner = ({
       }
 
       const now = Date.now()
-      let current = sticky.get(topic)
-      if (current === undefined) {
-        if (sticky.size >= SWEEP_AT) sweep(now)
-        current = { partition: -1, bytes: 0, usedAt: now, checked: null }
-        sticky.set(topic, current)
-      }
+      const current =
+        sticky.get(topic) ??
+        sticky.add(topic, { partition: -1, bytes: 0, usedAt: now, checked: null }, now)
       if (current.partition >= 0 && (racks.enabled || current.checked !== partitionMetadata)) {
         if (!racks.allows(partitionMetadata, current.partition)) current.partition = -1
       }

@@ -252,13 +252,7 @@ const validateEvents = (events, expected, exit) => {
     }
     if (expected.arm === 'public')
       fail(
-        block.ops?.length === 15 &&
-          block.ops.every(
-            (op, index) =>
-              op.ok === true &&
-              op.op === foregroundCatalogue(expected.kind, 5).ops[index].op &&
-              op.bytes === 256
-          ) &&
+        JSON.stringify(block.ops) === JSON.stringify(foregroundCatalogue(expected.kind, 5).ops) &&
           block.registry?.descriptors === 128 &&
           block.uuid === block.registry?.uuid &&
           block.decoded?.length === 2 &&
