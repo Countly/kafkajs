@@ -165,7 +165,7 @@ const sized = (bytes) => (bytes < 0 ? 1 : varintSize(bytes) + bytes)
 
 /**
  * Reads a record's key, value and headers once, as the record encoder writes them: each own key
- * of its headers, and an array value as one header per element, a hole none.
+ * of its headers, and an array value as one header per own element, a hole none.
  * @param {object} record one the encoder accepts
  * @param {{ headers: number, payload: number, buffer(view: Buffer): void }} tally told about each
  *   Buffer among the fields, in that order, then given the record's header count and the bytes of
@@ -187,7 +187,7 @@ const walk = ({ key, value, headers }, tally) => {
         continue
       }
       for (let i = 0; i < header.length; i++) {
-        if (i in header) {
+        if (Object.hasOwn(header, i)) {
           count += 1
           size += nameSize + sized(bytesOf(header[i], tally))
         }
@@ -419,7 +419,18 @@ class SendCopy {
     if (!isGenuineBuffer(view)) {
       return
     }
-    const owned = ownedBuffer(view)
+    this.keep(container, key, ownedBuffer(view))
+  }
+
+  /**
+   * As `note`, for a view `ownedBuffer` already made of `container[key]`: its extent is the one it
+   * had then, and a store that shrank since is refused by `copy`.
+   * @param {object} container
+   * @param {string|number} key
+   * @param {Buffer} owned
+   * @returns {void}
+   */
+  keep(container, key, owned) {
     if (!lengthCanChange(bufferOf.call(owned)) && !pinsStore(owned)) {
       container[key] = owned
       return
