@@ -3136,69 +3136,86 @@ describe('complete telemetry evidence controls', () => {
       }
     )
 
-    test.each(['valid', 'early exit', 'source timeout', 'malformed row', 'wrong ready UUID'])(
-      'joins the parent handshake for %s',
-      async (mode) => {
-        const a = archive()
-        const writes = []
-        let pending = 0
-        try {
-          const childRecord = a.record.results.children.admin
-          const marker = (key) =>
-            childRecord.markers
-              .map((r) => ({ ...r, fields: JSON.parse(r.line) }))
-              .find((m) => (key === 'clientInstanceId' ? m.fields.closed === false : m.fields[key]))
-          if (mode === 'wrong ready UUID')
-            marker('closeReady').fields.clientInstanceId = 'x'.repeat(22)
-          const ready = marker('closeReady')
-          if (mode === 'wrong ready UUID') ready.fields.clientInstanceId = 'x'.repeat(22)
-          const handshake = new JavaAdminHandshake({
-            child: {
-              marker: (key) => (key === 'closeReady' ? ready : marker(key)),
-              done: mode === 'early exit' ? Promise.resolve({ code: 0 }) : new Promise(() => {}),
-            },
-            signal: new AbortController().signal,
-            clientId: 'case-java-admin',
-            now: () => 261,
-            find: async (signal, _label, _ms, lookup) => {
-              pending++
-              try {
-                await Promise.resolve()
-                if (signal.aborted) throw signal.reason
-                if (mode === 'source timeout') throw new Error('source timeout')
-                const found = lookup()
-                if (!found) throw new Error('checkpoint timeout')
-                return found
-              } finally {
-                pending--
-              }
-            },
-            capture: () => a.capture(260, true),
-            rowsOf: (id) => {
-              expect(id).toBe(canonicalUuid(ready.fields.clientInstanceId))
-              const rows = clone(a.rows.admin)
-              if (mode === 'malformed row') rows[1].metrics.pop()
-              return rows
-            },
-            send: async (raw) => {
-              writes.push(raw)
-            },
+    test.each([
+      'valid',
+      'early exit',
+      'exit during capture',
+      'source timeout',
+      'malformed row',
+      'wrong ready UUID',
+    ])('joins the parent handshake for %s', async (mode) => {
+      const a = archive()
+      const writes = []
+      let exit
+      const done = new Promise((resolve) => {
+        exit = resolve
+      })
+      let captureCancelled = false
+      let pending = 0
+      try {
+        const childRecord = a.record.results.children.admin
+        const marker = (key) =>
+          childRecord.markers
+            .map((r) => ({ ...r, fields: JSON.parse(r.line) }))
+            .find((m) => (key === 'clientInstanceId' ? m.fields.closed === false : m.fields[key]))
+        if (mode === 'wrong ready UUID')
+          marker('closeReady').fields.clientInstanceId = 'x'.repeat(22)
+        const ready = marker('closeReady')
+        if (mode === 'wrong ready UUID') ready.fields.clientInstanceId = 'x'.repeat(22)
+        const handshake = new JavaAdminHandshake({
+          child: {
+            marker: (key) => (key === 'closeReady' ? ready : marker(key)),
+            done: mode === 'early exit' ? Promise.resolve({ code: 0 }) : done,
+          },
+          signal: new AbortController().signal,
+          clientId: 'case-java-admin',
+          now: () => 261,
+          find: async (signal, _label, _ms, lookup) => {
+            pending++
+            try {
+              await Promise.resolve()
+              if (signal.aborted) throw signal.reason
+              if (mode === 'source timeout') throw new Error('source timeout')
+              const found = await lookup(signal)
+              if (!found) throw new Error('checkpoint timeout')
+              return found
+            } finally {
+              pending--
+            }
+          },
+          capture: async (signal) => {
+            if (mode === 'exit during capture') {
+              exit({ code: 0 })
+              await Promise.resolve()
+              captureCancelled = signal.aborted
+            }
+            return a.capture(260, true)
+          },
+          rowsOf: (id) => {
+            expect(id).toBe(canonicalUuid(ready.fields.clientInstanceId))
+            const rows = clone(a.rows.admin)
+            if (mode === 'malformed row') rows[1].metrics.pop()
+            return rows
+          },
+          send: async (raw) => {
+            writes.push(raw)
+          },
+        })
+        if (mode === 'valid') {
+          await expect(handshake.run()).resolves.toMatchObject({
+            command: { raw: a.record.results.java.admin.checkpoint.command.raw },
           })
-          if (mode === 'valid') {
-            await expect(handshake.run()).resolves.toMatchObject({
-              command: { raw: a.record.results.java.admin.checkpoint.command.raw },
-            })
-            expect(writes).toHaveLength(1)
-          } else {
-            await expect(handshake.run()).rejects.toThrow()
-            expect(writes).toHaveLength(0)
-          }
-          expect(pending).toBe(0)
-        } finally {
-          a.close()
+          expect(writes).toHaveLength(1)
+        } else {
+          await expect(handshake.run()).rejects.toThrow()
+          expect(writes).toHaveLength(0)
         }
+        if (mode === 'exit during capture') expect(captureCancelled).toBe(true)
+        expect(pending).toBe(0)
+      } finally {
+        a.close()
       }
-    )
+    })
   })
 })
 
@@ -3752,7 +3769,13 @@ describe('subscription deletion final telemetry outcome', () => {
 
 describe('Java node export capture', () => {
   const crypto = require('crypto')
-  const { assertJavaCaptures, readNodeExports } = require('../telemetry/semantics')
+  const {
+    assertJavaCaptures,
+    captureJavaExports,
+    readNodeExports,
+  } = require('../telemetry/semantics')
+  const { TelemetryExportReader } = require('../../../testHelpers/telemetryFixtures')
+  const { createJavaInteropArchive } = require('../../../testHelpers/javaTelemetryArchive')
   const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex')
   const line = (node, seq) => JSON.stringify({ node, seq }) + '\n'
   /** @returns {string} an evidence directory where node 3 has not exported yet */
@@ -3799,6 +3822,122 @@ describe('Java node export capture', () => {
       3: Buffer.from(line(3, 1)),
     }
     expect(() => assertJavaCaptures([receipt(prefixes)], dir)).toThrow('Invalid capture length')
+  })
+
+  describe('live reads', () => {
+    let archive, file, full, scope, options
+    beforeEach(() => {
+      archive = createJavaInteropArchive()
+      file = path.join(archive.directory, 'exports-2.jsonl')
+      full = fs.readFileSync(file)
+      fs.truncateSync(file, full.length - 1)
+      scope = new AbortController()
+      options = {
+        reader: new TelemetryExportReader(archive.directory),
+        signal: scope.signal,
+        now: jest.fn(() => 100),
+        delay: jest.fn(),
+        deadline: 500,
+      }
+    })
+    afterEach(() => archive.close())
+
+    test('captures the exact completed append on every node', async () => {
+      options.delay.mockImplementationOnce(() => {
+        fs.appendFileSync(file, '\n')
+        options.now.mockReturnValue(110)
+      })
+      const result = await captureJavaExports(options)
+      expect(options.delay).toHaveBeenCalledTimes(1)
+      expect(result).toEqual(archive.capture(110))
+      expect(() => assertJavaCaptures([result], archive.directory)).not.toThrow()
+    })
+
+    test('bounds an unfinished append and identifies its node', async () => {
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Partial Java node capture on node 2'
+      )
+      expect(options.delay).toHaveBeenCalledTimes(5)
+    })
+
+    test('rejects a valid replacement of the observed prefix', async () => {
+      options.delay.mockImplementationOnce(() => {
+        // Change only the last observed byte. The completed record still parses identically.
+        const replacement = full.toString().replace(/}\n$/, ' }\n')
+        fs.writeFileSync(file, replacement)
+      })
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Changed Java capture prefix on node 2'
+      )
+      expect(options.delay).toHaveBeenCalledTimes(1)
+    })
+
+    test('rejects truncation back to a complete row', async () => {
+      options.delay.mockImplementationOnce(() => fs.truncateSync(file, full.indexOf(10) + 1))
+      await expect(captureJavaExports(options)).rejects.toThrow(
+        'Changed Java capture prefix on node 2'
+      )
+    })
+
+    test('stops before rereading on cancellation', async () => {
+      options.delay.mockImplementationOnce((signal) => {
+        expect(signal).toBe(scope.signal)
+        scope.abort(new Error('capture cancelled'))
+      })
+      const reads = jest.spyOn(options.reader, 'readExports')
+      await expect(captureJavaExports(options)).rejects.toThrow('capture cancelled')
+      expect(reads).toHaveBeenCalledTimes(1)
+    })
+
+    test('rejects an append completed after the sample deadline', async () => {
+      options.delay.mockImplementationOnce(() => {
+        fs.appendFileSync(file, '\n')
+        options.now.mockReturnValue(501)
+      })
+      await expect(captureJavaExports(options)).rejects.toThrow('Late Java node capture')
+    })
+
+    test('does not retry malformed complete JSON', async () => {
+      fs.appendFileSync(file, '\n{broken}\n')
+      await expect(captureJavaExports(options)).rejects.toThrow(SyntaxError)
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('does not retry a duplicate sequence', async () => {
+      fs.appendFileSync(file, '\n' + JSON.stringify(archive.rows.consumer[0]) + '\n')
+      await expect(captureJavaExports(options)).rejects.toThrow('sequence or node mismatch')
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('does not retry overflow even with a partial tail', async () => {
+      fs.writeFileSync(path.join(archive.directory, 'OVERFLOW-2.json'), '{}')
+      await expect(captureJavaExports(options)).rejects.toThrow('Telemetry fixture overflow')
+      expect(options.delay).not.toHaveBeenCalled()
+    })
+
+    test('replay rejects a matching hash over a partial prefix', () => {
+      const proof = archive.capture(100)
+      const partial = fs.readFileSync(file)
+      proof.nodes[2] = { bytes: partial.length, sha256: sha256(partial) }
+      fs.appendFileSync(file, '\n')
+      expect(() => assertJavaCaptures([proof], archive.directory)).toThrow(
+        'Partial Java node capture'
+      )
+    })
+
+    test('replay rejects changed hashes and forged cursors', () => {
+      fs.appendFileSync(file, '\n')
+      const changed = archive.capture(100)
+      changed.nodes[2].sha256 = sha256(full.subarray(0, -1))
+      expect(() => assertJavaCaptures([changed], archive.directory)).toThrow(
+        'Changed Java capture prefix'
+      )
+      const forged = archive.capture(100)
+      forged.cursors[2]--
+      expect(() => assertJavaCaptures([forged], archive.directory)).toThrow(
+        'Forged Java capture cursor'
+      )
+    })
   })
 })
 
