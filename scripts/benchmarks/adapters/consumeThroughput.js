@@ -54,16 +54,22 @@ const controls = (session, row) => {
     )
   }
   if (row.controls.includes('data on every partition')) {
-    for (const [label, tree] of Object.entries(session.trees)) {
-      if (tree.error) continue
+    for (const label of row.trees) {
+      const tree = session.trees[label]
       const c = session.controls[label] ?? { error: 'no coverage run' }
+      const missing = [
+        !tree?.driverDigest && row.driver,
+        !tree?.controlDigest && row.controlDriver,
+        ...row.driverDependencies.filter((file) => !tree?.dependencyDigests?.[file]),
+      ].filter(Boolean)
+      const error = tree?.error ?? (missing.length ? `no driver ${missing.join(', ')}` : c.error)
       list.push({
         arm: label,
         name: 'data on every partition',
         fatal: true,
-        passed: c.populatedPartitions === 1000 && c.partitionsWithData === 1000,
+        passed: !error && c.populatedPartitions === 1000 && c.partitionsWithData === 1000,
         detail:
-          c.error ??
+          error ??
           `${c.populatedPartitions} populated and ${c.partitionsWithData} consumed of 1000 partitions`,
       })
     }

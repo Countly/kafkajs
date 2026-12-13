@@ -165,7 +165,7 @@ describe('measure', () => {
         measure(driver, { ...collecting([1, 2, 3]), attempts: WINDOW_ATTEMPTS })
       ).rejects.toThrow(
         'Void no-GC window in 3 attempt(s): the last saw 1 collection(s) and 0 allocated bytes; ' +
-          'run with --expose-gc --max-semi-space-size=256'
+          'run with --expose-gc --max-semi-space-size=512 --min-semi-space-size=512'
       )
     } finally {
       driver.close()

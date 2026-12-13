@@ -18,7 +18,7 @@
 const fs = require('node:fs')
 const path = require('node:path')
 const defaultManifest = require('../benchmarks/manifest.json')
-const { renderMarkdown } = require('../benchmarks/report')
+const { finalize, renderMarkdown } = require('../benchmarks/report')
 const { ROWS: CONSUMER_ROWS, HEAD } = require('../benchmarks/adapters/consumerSession')
 
 /** The job that runs a manifest command's script; every other script runs in `bench`. */
@@ -148,10 +148,58 @@ const outputs = (planned) =>
  */
 const readReport = (file) => {
   try {
-    return JSON.parse(fs.readFileSync(file, 'utf8'))
+    const report = JSON.parse(fs.readFileSync(file, 'utf8'))
+    if (!Array.isArray(report?.rows) || report.rows.some((r) => typeof r?.benchmark !== 'string'))
+      return undefined
+    return report
   } catch {
     return undefined
   }
+}
+
+/**
+ * The audit has one manifest entry and one detail, but its table contains one result per
+ * inherited contract row, including omissions outside a partial dispatch. Only a failure
+ * or omission of the whole audit is reported directly under the manifest name.
+ * @param {Unit} unit job that owns the report
+ * @param {object[]} rows table from that report
+ * @returns {string[]} exact benchmark names the table must account for
+ */
+const expectedRows = (unit, rows) => {
+  if (unit.job !== 'consumer-audit') return unit.rows
+  const [audit] = unit.rows
+  if (rows.some((r) => r.benchmark === audit && ['error', 'omitted'].includes(r.status)))
+    return unit.rows
+  return Object.keys(CONSUMER_ROWS)
+    .filter((name) => CONSUMER_ROWS[name].contracts.length)
+    .map((name) => `${audit}/${name}`)
+}
+
+/**
+ * The audit reports a single A/A spread per measured child, with no inter-client ratio.
+ * Only rows outside the dispatch scope may be omitted.
+ * @param {object} row one owned table entry
+ * @param {string} audit manifest name
+ * @param {string[]} selected manifest rows selected by this dispatch
+ * @returns {object} a checked entry or an error in its place
+ */
+const auditResult = (row, audit, selected) => {
+  const checked = finalize(row)
+  if (row.benchmark === audit) return checked
+  const name = row.benchmark.slice(audit.length + 1)
+  const failure = (reason) => finalize({ ...row, status: 'error', reason })
+  if (selected.includes(name) === (row.status === 'omitted'))
+    return failure('consumer audit result disagrees with the dispatch scope')
+  if (row.ratio !== undefined) return failure('unexpected ratio in consumer audit')
+  if (
+    ['valid', 'inconclusive'].includes(row.status) &&
+    (!Number.isFinite(row.median) ||
+      row.median < 0 ||
+      row.min !== row.median ||
+      row.max !== row.median)
+  )
+    return failure('invalid consumer audit A/A spread')
+  return checked
 }
 
 /**
@@ -172,7 +220,10 @@ const readReports = (reports, units) => {
   const lone = readReport(path.join(reports, 'bench-report.json'))
   if (!Array.isArray(lone?.rows)) return found
   const ran = lone.rows.filter((r) => r.status !== 'not selected').map((r) => r.benchmark)
-  const owners = units.filter((unit) => ran.every((row) => unit.rows.includes(row)))
+  const owners = units.filter((unit) => {
+    const expected = expectedRows(unit, lone.rows)
+    return ran.every((row) => expected.includes(row))
+  })
   if (owners.length === 1 && !found.has(owners[0].key)) found.set(owners[0].key, lone)
   return found
 }
@@ -214,19 +265,27 @@ const collect = (
       rows.push(...unit.rows.map((row) => error(row, why)))
       return { key: unit.key, job: unit.job, result, reported: false }
     }
-    for (const row of unit.rows) {
+    const expected = expectedRows(unit, report.rows)
+    for (const row of expected) {
       const own = report.rows.filter((r) => r.benchmark === row && r.status !== 'not selected')
       if (!own.length) rows.push(error(row, `the report of its ${unit.job} job has no row for it`))
-      for (const r of own)
+      if (unit.job === 'consumer-audit' && own.length > 1) {
+        rows.push(error(row, 'duplicate consumer audit result'))
+        continue
+      }
+      for (const entry of own) {
+        const r =
+          unit.job === 'consumer-audit' ? auditResult(entry, unit.rows[0], planned.selected) : entry
         rows.push({
           ...r,
           ...(unit.label && { arm: `${r.arm} (${unit.label})` }),
           source: unit.key,
         })
+      }
     }
     const strays = new Set(
       report.rows
-        .filter((r) => !unit.rows.includes(r.benchmark) && r.status !== 'not selected')
+        .filter((r) => !expected.includes(r.benchmark) && r.status !== 'not selected')
         .map((r) => r.benchmark)
     )
     for (const row of strays)

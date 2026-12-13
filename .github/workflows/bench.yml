@@ -428,7 +428,15 @@ jobs:
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/bench/bench-raw"
           shopt -s nullglob
-          for raw in "$RUNNER_TEMP"/rows/*/bench-raw; do cp -R "$raw"/. "$RUNNER_TEMP/bench/bench-raw/"; done
+          receipts=("$RUNNER_TEMP"/rows/*/bench-raw)
+          if [[ -d "$RUNNER_TEMP/rows/bench-raw" ]]; then
+            if (( ${#receipts[@]} )); then
+              echo 'Mixed single and per-row receipt layouts' >&2
+              exit 1
+            fi
+            receipts=("$RUNNER_TEMP/rows/bench-raw")
+          fi
+          for raw in "${receipts[@]}"; do cp -R "$raw"/. "$RUNNER_TEMP/bench/bench-raw/"; done
       - name: Audit the A/A arms, warm-ups and frozen repeat of the selected rows
         if: ${{ !cancelled() }}
         env:

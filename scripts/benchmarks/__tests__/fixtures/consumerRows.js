@@ -45,7 +45,7 @@ const output = (args, n) => {
       partitionsWithData: partitions,
     }
   }
-  if (driver === 'consumeThroughput.js') {
+  if (driver === 'consumeThroughput.js' || driver === 'consumePartitioned.js') {
     const handler = flag(args, '--handler', 'eachBatch')
     const messages = Number(flag(args, '--messages', '200000'))
     const partitions = Number(flag(args, '--partitions', '6'))

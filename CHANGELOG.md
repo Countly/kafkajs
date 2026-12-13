@@ -7,6 +7,14 @@ The 3.0.0 alpha tags are internal. The `3.0.0-rc.0` package is distributed throu
 
 ## 3.0.0-rc.0 — 2026-12-13
 
+### Test and benchmark reliability
+
+- The simulated reconnect and coordinator timeout tests now control the clock while preserving the connection deadlines. The coordinator test also checks that the held connection expires exactly at its 50 ms deadline.
+- The benchmark report now keeps each consumer audit result under its audited workload and flags missing, duplicate and unexpected entries.
+- The 1,000-partition throughput benchmark and its coverage check now distribute records evenly before timing starts. Both use the same consumer code as before.
+- The fetch-round benchmark uses the same 512 MiB V8 semi-space settings for every client version and rejects any measurement window with a garbage collection.
+- Consumer tests now check that a group scope survives nested admin calls, a queued SyncGroup respects its original deadline and a retired membership cannot reuse a late member ID.
+
 ### Final audit fixes
 
 #### Behavior changes

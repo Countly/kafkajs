@@ -205,6 +205,14 @@ describe('admin registry operation lifetime', () => {
           partitions: [{ partition: 0, offset: '0' }],
         })
       }
+
+      // A caller can also hold a group scope across an admin operation.
+      const groupId = 'scoped'
+      await cluster.withGroup(groupId, async () => {
+        await admin.fetchOffsets({ groupId, topics: ['orders'] })
+        expect(operations.has(groupId)).toBe(true)
+      })
+      expect(cluster.groupScopes.size).toBe(0)
       expect(cluster.groupEntries.size).toBe(0)
       expect(cluster.groupRegistry.entries.size).toBe(0)
       expect(offsets.size).toBe(0)

@@ -285,21 +285,36 @@ describe('Connection > reconnect safety', () => {
 
 describe('ConnectionPool > send', () => {
   test('reconnects a caller-supplied connection that died since the caller resolved it', async () => {
-    const { factory } = createTrackingSocketFactory()
+    const { factory, sockets } = createTrackingSocketFactory()
     const pool = new ConnectionPool(connectionOptsWith(factory))
-    const connection = await pool.getConnection(0)
-    const send = jest.spyOn(connection, 'send').mockResolvedValue('response')
+    jest.useFakeTimers()
+    try {
+      // Deliver each asynchronous onConnect without spending any of the setup budget.
+      const opening = pool.getConnection(0)
+      await jest.advanceTimersByTimeAsync(0)
+      const connection = await opening
+      const generation = connection.generation
+      const send = jest.spyOn(connection, 'send').mockImplementation(async () => {
+        expect(connection.isConnected()).toBe(true)
+        expect(connection.generation).toBe(generation + 1)
+        return 'response'
+      })
 
-    // The window `Broker[SEND_REQUEST]` opens: the connection is resolved, then an ApiVersions
-    // round trip is awaited, and the socket can die before the request is dispatched.
-    await connection.disconnect()
-    expect(connection.isConnected()).toBe(false)
+      // The pool receives a previously resolved connection whose socket has since closed.
+      await connection.disconnect()
+      expect(connection.isConnected()).toBe(false)
 
-    await expect(pool.send({ request: { apiKey: 1 } }, connection)).resolves.toEqual('response')
-    expect(connection.isConnected()).toBe(true)
-    expect(send).toHaveBeenCalledTimes(1)
-
-    await pool.destroy()
+      const response = pool.send({ request: { apiKey: 1 } }, connection)
+      expect(send).not.toHaveBeenCalled()
+      await jest.advanceTimersByTimeAsync(0)
+      await expect(response).resolves.toEqual('response')
+      expect(connection.isConnected()).toBe(true)
+      expect(connection.generation).toBe(generation + 1)
+      expect(sockets).toHaveLength(2)
+      expect(send).toHaveBeenCalledTimes(1)
+    } finally {
+      await pool.destroy().finally(() => jest.useRealTimers())
+    }
   })
 })
 

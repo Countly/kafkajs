@@ -441,7 +441,7 @@ describe('Admin > coordinator batching', () => {
       f.scripted.answer('SaslHandshake', () =>
         state.blackout ? { errorCode: 34, enabledMechanisms: [] } : {}
       )
-      await run(f, async () => {
+      const check = async () => {
         await f.cluster.refreshMetadata()
         const ordinary = await f.cluster.findBroker({ nodeId: 1 })
         const generations = new Set(f.scripted.requests().map(({ generation }) => generation))
@@ -449,8 +449,28 @@ describe('Admin > coordinator batching', () => {
         if (blackout === 'timeout') f.scripted.blackhole(1)
         state.blackout = true
 
-        const outcome = await settle(f.admin.fetchOffsetsForGroups({ groups: offsetGroups([G]) }))
+        const pending = settle(f.admin.fetchOffsetsForGroups({ groups: offsetGroups([G]) }))
+        if (blackout === 'timeout') {
+          const finished = jest.fn()
+          pending.then(finished)
+          for (let turn = 0; turn < 50 && !f.scripted.heldDialsTo(1); turn++) {
+            await new Promise(setImmediate)
+          }
+          expect(f.scripted.heldDialsTo(1)).toBe(1)
+          await jest.advanceTimersByTimeAsync(49)
+          expect(finished).not.toHaveBeenCalled()
+          expect(f.scripted.heldDialsTo(1)).toBe(1)
+          await jest.advanceTimersByTimeAsync(1)
+          expect(f.scripted.heldDialsTo(1)).toBe(0)
+        }
+        const outcome = await pending
         const causes = chain(failureOf(outcome, (rows) => rows))
+        if (blackout === 'timeout') {
+          expect(causes.find((error) => error instanceof KafkaJSConnectionError)).toMatchObject({
+            phase: 'TCP/TLS',
+            timeout: 50,
+          })
+        }
         if (blackout === 'auth') {
           // The handshake's own answer, as the broker sent it.
           expect(
@@ -471,7 +491,16 @@ describe('Admin > coordinator batching', () => {
           .filter(({ api }) => api === 'Metadata')
         expect(metadata).toHaveLength(1)
         expect(generations.has(metadata[0].generation)).toBe(true)
-      })
+      }
+      if (blackout !== 'timeout') return run(f, check)
+
+      // Scripted dials and replies use real turns. Only the held dial spends fake time.
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      try {
+        await run(f, check)
+      } finally {
+        jest.useRealTimers()
+      }
     }
   )
 
