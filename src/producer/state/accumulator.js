@@ -448,8 +448,7 @@ const ownHeaders = (record, topic, index) => {
   if (record.headers == null) return undefined
   const copy = ownedObject(record.headers)
   const names = Object.keys(copy)
-  for (let i = 0; i < names.length; i++) {
-    const name = names[i]
+  for (const name of names) {
     const header = copy[name]
     if (Array.isArray(header)) {
       copy[name] = ownedList(
@@ -473,8 +472,7 @@ const ownHeaders = (record, topic, index) => {
  * @returns {void}
  */
 const noteHeaders = (headers, buffers, names = Object.keys(headers)) => {
-  for (let j = 0; j < names.length; j++) {
-    const name = names[j]
+  for (const name of names) {
     const header = headers[name]
     if (!Array.isArray(header)) {
       buffers.note(headers, name)
