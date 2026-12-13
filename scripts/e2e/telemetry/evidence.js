@@ -1011,9 +1011,9 @@ const isInt32 = (value) => Number.isInteger(value) && value >= -2147483648 && va
  * not the proof.
  * @param {object} transcript one churn segment
  * @param {object} push Push answered with 117
- * @param {{batch:string[], releasedAt:number, readbackAt:number, clock:{lo:number, hi:number},
+ * @param {{batch:string[], releasedAt:number, calledAt:number, readbackAt:number, clock:{lo:number, hi:number},
  *   get:string, proofPush?:string}|undefined} reopen the scheduled selections of the boundary
- *   before this segment, last one final; the worker's release (worker clock); the parent's readback
+ *   before this segment, last one final; the worker's release and reconnect call (worker clock); the parent's readback
  *   of the final selection (parent clock); the worker-to-parent offset range; the keys of the
  *   worker's confirmation Get and proving Push
  * @returns {string|null} the first condition that fails, or null when the trace proves the refresh
@@ -1061,6 +1061,34 @@ const staleRefreshFault = (transcript, push, reopen) => {
     return 'the Push carried another ID than the reconnect Get'
   const recovery = refreshGetOf(telemetry, push, CHURN_PUSH_INTERVAL_MS)
   if (!recovery || recovery !== telemetry[2]) return 'no immediate recovery Get'
+  const sockets = transcript.sockets.filter((s) => s.id === push.socketId)
+  const connects = transcript.records.filter(
+    (r) => r.type === 'connect' && r.socketId === push.socketId
+  )
+  if (
+    !Number.isSafeInteger(push.socketId) ||
+    push.socketId <= 0 ||
+    typeof push.node !== 'string' ||
+    !push.node.trim() ||
+    sockets.length !== 1 ||
+    sockets[0].kind !== 'telemetry' ||
+    sockets[0].node !== push.node ||
+    connects.length !== 1 ||
+    connects[0].node !== push.node
+  )
+    return 'the refresh does not join a telemetry socket and connect on a present node'
+  const times = [
+    reopen.calledAt,
+    connects[0].at,
+    stale.writeAt,
+    stale.response.responseAt,
+    push.writeAt,
+    push.response.responseAt,
+    recovery.writeAt,
+    recovery.response.responseAt,
+  ]
+  if (!times.every((at, i) => Number.isFinite(at) && (i === 0 || at >= times[i - 1])))
+    return 'the reconnect and refresh times are missing or out of order'
   if (!isInt32(recovery.response.subscriptionId))
     return 'the recovery Get carries no signed 32-bit subscription ID'
   if (JSON.stringify(recovery.response.requestedMetrics) !== finalList)
@@ -3183,7 +3211,7 @@ const verifyChurnSegments = (record, directory, manifest, archive, timeline) => 
  * and proving Push.
  * @param {object} archive the parent's replay inputs
  * @param {{epochAt:number, boundaryAt:number}} timeline the verdict's timeline
- * @returns {Object<string,{batch:string[], releasedAt:number, readbackAt:number,
+ * @returns {Object<string,{batch:string[], releasedAt:number, calledAt:number, readbackAt:number,
  *   clock:{lo:number, hi:number}, get:string, proofPush?:string}>} by the reopened segment's ID
  */
 const churnReopens = (archive, timeline) => {
@@ -3199,9 +3227,13 @@ const churnReopens = (archive, timeline) => {
       )
       if (!tick?.transitions?.length || !transition) continue
       const last = tick.transitions.at(-1)
+      const called = (archive.workers[kind].journal ?? []).filter(
+        (n) => n.type === 'connect-called' && n.from === reopen.from && n.to === reopen.to
+      )
       reopens[reopen.to] = {
         batch: tick.transitions.map((index) => table.selection(index)),
         releasedAt: transition.releasedAt,
+        calledAt: called.length === 1 ? called[0].at : undefined,
         readbackAt: (archive.rotations ?? []).find(
           (r) => r.tick === reopen.tick && r.index === last
         )?.readbackAt,
@@ -4119,7 +4151,7 @@ const verifyChurn = (record, directory, manifest, read) => {
       .map(
         (r) =>
           ` ${r.segment}/${r.push}${r.throttle ? `+${r.throttle}` : ''} node ${r.node}` +
-          ` at most +${Math.round(r.lagMs)} ms after the readback`
+          ` at most +${Math.ceil(r.lagMs)} ms after the readback`
       )
       .join(',')}`
   )

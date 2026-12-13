@@ -4328,7 +4328,7 @@ describe('telemetry churn stale-broker 117 refresh', () => {
   const UUID = '32c730ef-4ce1-4b35-836e-a639ad93228a'
   const STALE = 1773105284
   const FRESH = -1552415973
-  /** The archived telemetry requests of this segment in a Kafka 4.3.1 run, trimmed to their fields. */
+  /** Archived requests, trimmed to their fields; the connect timestamp is a fixture for the join. */
   const real = () => {
     const base = (key, apiKey, writeAt, over) => ({
       type: 'request',
@@ -4376,6 +4376,7 @@ describe('telemetry churn stale-broker 117 refresh', () => {
           terminating: true,
           metricsBytes: 233,
         }),
+        { type: 'connect', socketId: 4, node: '3', at: 209440 },
       ],
       sockets: [
         { id: 4, kind: 'telemetry', node: '3', closedAt: 224728.50487 },
@@ -4410,6 +4411,7 @@ describe('telemetry churn stale-broker 117 refresh', () => {
     ],
     workers: {
       shareConsumer: {
+        journal: [{ type: 'connect-called', from: 'shareConsumer-lc-3', to: ID, at: 209430 }],
         timing: { phaseAt: 13810.473941, goAt: 13823.784215, boundaryAt: 373824.489096 },
         claims: {
           reopens: [{ tick: 8, from: 'shareConsumer-lc-3', to: ID }],
@@ -4446,6 +4448,7 @@ describe('telemetry churn stale-broker 117 refresh', () => {
       [ID]: {
         batch: ['com.example.', '', 'org.apache.kafka.', 'com.example.', '', 'org.apache.kafka.'],
         releasedAt: 209408.273907,
+        calledAt: 209430,
         readbackAt: 224932.698521,
         clock: { lo: 29350.587946 - 13823.784215, hi: HI },
         get: 'r40',
@@ -4496,6 +4499,62 @@ describe('telemetry churn stale-broker 117 refresh', () => {
   })
 
   test.each([
+    [
+      'a stale Get answered after the 117',
+      (t) => (key(t, 'r16').response.responseAt = 210813),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a stale Get before its socket connected',
+      (t) => (key(t, 'r16').writeAt = 209439),
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'missing node identities throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.node),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a connect on a contradictory node',
+      (t) => (t.records.find((r) => r.type === 'connect').node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a socket on a contradictory node',
+      (t) => (t.sockets[0].node = '1'),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing socket identity throughout the refresh',
+      (t) => t.records.filter((r) => r.type === 'request').forEach((r) => delete r.socketId),
+      undefined,
+      'r39',
+      'the refresh does not join a telemetry socket and connect on a present node',
+    ],
+    [
+      'a missing recovery answer time',
+      (t) => delete key(t, 'r40').response.responseAt,
+      undefined,
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
+    [
+      'a missing reconnect call time',
+      () => {},
+      (r) => ({ ...r, calledAt: undefined }),
+      'r39',
+      'the reconnect and refresh times are missing or out of order',
+    ],
     [
       'a segment without a preceding batch',
       () => {},
@@ -6363,8 +6422,8 @@ describe('telemetry churn archive replay', () => {
             ]
         transcripts[name(2)] = {
           owner: name(2),
-          records: [{ type: 'connect', socketId: 4, at: 102 }, ...records],
-          sockets: [{ id: 4, kind: 'telemetry', closedAt: 4410 }],
+          records: [{ type: 'connect', socketId: 4, node: NODE, at: 102 }, ...records],
+          sockets: [{ id: 4, kind: 'telemetry', node: NODE, closedAt: 4410 }],
           faults: [],
           cancellations: [],
           failures: [],
@@ -6438,11 +6497,56 @@ describe('telemetry churn archive replay', () => {
       )
     })
 
+    test('rounds the maximum stale Get lag up in the report', () => {
+      const log = jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay((made) => (shareRecord(made, 'r1').writeAt = 144.22))).not.toThrow()
+      expect(log).toHaveBeenCalledWith(
+        'Churn stale-broker 117 refreshes accepted: 1 shareConsumer-lc-2/r2+r4 node 1 at most +46 ms after the readback'
+      )
+    })
+
     test('still refuses the same 117 when the reconnect Get set another push interval', () => {
       jest.spyOn(console, 'log').mockImplementation(() => {})
       expect(replay((made) => (shareRecord(made, 'r1').response.pushIntervalMs = 5000))).toThrow(
         'Undeclared error 117 for r2 of shareConsumer-lc-2: the reconnect Get did not set the 1000 ms interval'
       )
+    })
+
+    test.each([
+      [
+        'a stale Get answered after the 117',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 1504.6
+          shareRecord(made, 'r1').response.responseAt = 1505
+        },
+      ],
+      [
+        'a stale Get written before reconnect',
+        (made) => {
+          shareRecord(made, 'r1').writeAt = 100.5
+        },
+      ],
+      [
+        'missing refresh node identities',
+        (made) => {
+          for (const key of ['r1', 'r2', 'r3', 'r4', 'r5']) delete shareRecord(made, key).node
+        },
+      ],
+      [
+        'a contradictory socket node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].sockets[0].node = '2'
+        },
+      ],
+      [
+        'a contradictory connect node',
+        (made) => {
+          made.transcripts['shareConsumer-lc-2'].records[0].node = '2'
+        },
+      ],
+    ])('refuses %s through the whole churn verifier', (_name, change) => {
+      jest.spyOn(console, 'log').mockImplementation(() => {})
+      expect(replay(change)).toThrow('Undeclared error 117 for r2 of shareConsumer-lc-2')
     })
 
     test('still counts a rejected Push outside the refresh against the correction budget', () => {
