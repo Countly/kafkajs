@@ -44,8 +44,47 @@ const {
   isUnknownMemberId,
   isStaleCoordinator,
   isPollIntervalExceeded,
+  KafkaJSGroupCoordinatorNotFound,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
 } = require('../../errors')
 const { createErrorFromCode, errorCodes } = require('../../protocol/error')
+
+describe('Consumer > rebalance error contract and a coordinator lookup that ended', () => {
+  const refusedLookup = () =>
+    markLookupOutcome(
+      new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
+        cause: createErrorFromCode(30),
+      }),
+      LOOKUP_OUTCOMES.REFUSED
+    )
+  const spentLookup = () =>
+    markLookupOutcome(
+      new KafkaJSNumberOfRetriesExceeded(createErrorFromCode(16), { retryCount: 2, retryTime: 1 }),
+      LOOKUP_OUTCOMES.UNAVAILABLE
+    )
+
+  test('a FindCoordinator GROUP_AUTHORIZATION_FAILED behind a refused lookup is no group answer: nothing is attributed and nothing is fatal', () => {
+    const error = refusedLookup()
+    const wrapped = new KafkaJSNonRetriableError(error, { cause: error })
+
+    for (const path of Object.values(REBALANCE_PATHS)) {
+      expect(resolveRebalanceAction(error, path, { kind: 'consumer' })).toBeNull()
+      expect(resolveRebalanceAction(wrapped, path, { kind: 'consumer' })).toBeNull()
+    }
+    expect(isConsumerProtocolFatal(error)).toBe(false)
+    expect(isConsumerProtocolFatal(wrapped)).toBe(false)
+    expect(isConsumerProtocolFatal(createErrorFromCode(30))).toBe(true)
+  })
+
+  test('a lookup that spent its retries on NOT_COORDINATOR answers is no rebalance, whatever type it copied', () => {
+    const error = spentLookup()
+
+    expect(error.type).toBe('NOT_COORDINATOR_FOR_GROUP')
+    expect(rebalanceReason(error, { kind: 'classic' })).toBeNull()
+    expect(resolveRebalanceAction(error, REBALANCE_PATHS.HEARTBEAT)).toBeNull()
+  })
+})
 
 const PATHS = Object.values(REBALANCE_PATHS)
 

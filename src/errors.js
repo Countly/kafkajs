@@ -1,4 +1,4 @@
-const { isNativeError } = require('util').types
+const { isNativeError, isProxy } = require('util').types
 const pkgJson = require('../package.json')
 const { bugs } = pkgJson
 
@@ -941,15 +941,164 @@ const COORDINATOR_LOAD_IN_PROGRESS_CODE = 14
 const COORDINATOR_NOT_AVAILABLE_CODE = 15
 const NOT_COORDINATOR_CODE = 16
 
-/** The cached group coordinator is wrong or gone: re-run FindCoordinator before retrying. */
-const isStaleCoordinator = (e) =>
-  e.code === COORDINATOR_NOT_AVAILABLE_CODE || e.code === NOT_COORDINATOR_CODE
+/**
+ * How a coordinator lookup ended without a coordinator. Set only where the lookup ends (the
+ * coordinator registry and the cluster's lookups) and kept by error identity, so a wrapper that
+ * copies `code` or `type` never carries it; only `nonRetriableOver` passes it on.
+ * - `unavailable`: its retries were spent on lost connections or retriable answers, or no broker
+ *   answered and none refused
+ * - `deadline`: `retry.maxTotalTime` ended it on such failures
+ * - `refused`: a permanent failure decided it (an error answer, a rejected login, an unsupported API)
+ * @enum {string}
+ */
+const LOOKUP_OUTCOMES = Object.freeze({
+  UNAVAILABLE: 'unavailable',
+  DEADLINE: 'deadline',
+  REFUSED: 'refused',
+})
 
+const lookupOutcomes = new WeakMap()
+
+/**
+ * Marks `error` as the end of a coordinator lookup.
+ * @template {Error} E
+ * @param {E} error
+ * @param {string} outcome one of `LOOKUP_OUTCOMES`
+ * @returns {E} the same error
+ */
+const markLookupOutcome = (error, outcome) => {
+  lookupOutcomes.set(error, outcome)
+  return error
+}
+
+const LOOKUP_CAUSE_DEPTH = 32
+
+/**
+ * The own data property `key` of `link`, never running an accessor or a proxy trap.
+ * @param {object} link
+ * @param {string} key
+ * @returns {*} the value, else undefined
+ */
+const ownData = (link, key) => {
+  if (isProxy(link)) return undefined
+  const descriptor = Object.getOwnPropertyDescriptor(link, key)
+  return descriptor !== undefined && Object.hasOwn(descriptor, 'value')
+    ? descriptor.value
+    : undefined
+}
+
+/**
+ * @param {object} link
+ * @returns {*} the own data `cause` of `link`, else undefined
+ */
+const ownDataCause = (link) => ownData(link, 'cause')
+
+/**
+ * Walks at most 32 links of own data causes, so it never throws, runs no getter and ends on a
+ * cycle or an endless chain.
+ * @param {*} error
+ * @returns {Error|null} the first link of `error`'s cause chain that ended a coordinator lookup,
+ *   else null
+ */
+const endedLookupOf = (error) => {
+  let link = error
+  for (let depth = 0; depth < LOOKUP_CAUSE_DEPTH; depth++) {
+    if (link === null || (typeof link !== 'object' && typeof link !== 'function')) return null
+    if (lookupOutcomes.has(link)) return link
+    link = ownDataCause(link)
+  }
+  return null
+}
+
+/**
+ * @param {*} error
+ * @returns {string|null} the outcome of `endedLookupOf(error)`, else null
+ */
+const lookupOutcomeOf = (error) => {
+  const ended = endedLookupOf(error)
+  return ended === null ? null : lookupOutcomes.get(ended)
+}
+
+/**
+ * Marks what a coordinator lookup's own retrier rejected with: `unavailable` once its retries
+ * were spent, `deadline` once `retry.maxTotalTime` ended it. An error that already carries an
+ * outcome, and any other error (a refusal the retrier bailed with, a cancellation), is left as is.
+ * @param {*} error what the lookup's retrier rejected with
+ * @returns {*} the same error
+ */
+const spentLookup = (error) => {
+  if (lookupOutcomeOf(error) !== null) return error
+  if (error instanceof KafkaJSNumberOfRetriesExceeded) {
+    return markLookupOutcome(error, LOOKUP_OUTCOMES.UNAVAILABLE)
+  }
+  if (error instanceof KafkaJSDeliveryTimeout) {
+    return markLookupOutcome(error, LOOKUP_OUTCOMES.DEADLINE)
+  }
+  return error
+}
+
+/**
+ * Whether a retrier gave up on a failure that asking again could cure: its retries were spent
+ * (`KafkaJSNumberOfRetriesExceeded`) or `retry.maxTotalTime` was reached (`KafkaJSDeliveryTimeout`)
+ * on a retriable failure or a broker lock that timed out. Reads own data properties only, as
+ * `endedLookupOf` does.
+ * @param {*} error
+ * @returns {{ outcome: string, cause: Error }|null} the lookup outcome the outermost budget error
+ *   maps to and the failure the budget was spent on, else null
+ */
+const spentBudgetOf = (error) => {
+  let outcome = null
+  let link = error
+  for (let depth = 0; depth < LOOKUP_CAUSE_DEPTH; depth++) {
+    if (link === null || typeof link !== 'object' || isProxy(link)) return null
+    const budget =
+      link instanceof KafkaJSNumberOfRetriesExceeded
+        ? LOOKUP_OUTCOMES.UNAVAILABLE
+        : link instanceof KafkaJSDeliveryTimeout
+          ? LOOKUP_OUTCOMES.DEADLINE
+          : null
+    if (budget === null) {
+      const transient = ownData(link, 'retriable') === true || link instanceof KafkaJSLockTimeout
+      return outcome !== null && transient ? { outcome, cause: link } : null
+    }
+    outcome ??= budget
+    link = ownDataCause(link)
+  }
+  return null
+}
+
+/**
+ * The non-retriable error a retrier ends with for a non-retriable `error`: `cause` the error an
+ * `Error` wraps, else `error` itself, and the lookup outcome `error` carries. A rejected value that
+ * is no `Error` (a plain object, a primitive, null) is kept whole: its `cause` is data, not a link.
+ * @param {*} error
+ * @returns {KafkaJSNonRetriableError}
+ */
+const nonRetriableOver = (error) => {
+  const cause = error instanceof Error ? error.cause || error : error
+  const flattened = new KafkaJSNonRetriableError(error, { cause })
+  const outcome = lookupOutcomeOf(error)
+  return outcome === null ? flattened : markLookupOutcome(flattened, outcome)
+}
+
+/**
+ * The cached group coordinator is wrong or gone: re-run FindCoordinator before retrying. Only a
+ * request's answer says so; a coordinator lookup that ended, whatever code it copied, does not.
+ */
+const isStaleCoordinator = (e) =>
+  (e.code === COORDINATOR_NOT_AVAILABLE_CODE || e.code === NOT_COORDINATOR_CODE) &&
+  lookupOutcomeOf(e) === null
+
+/**
+ * A group answer that asks the member to rebalance or rejoin, or says the coordinator moved or is
+ * still loading. A coordinator lookup that ended is no such answer, whatever it copied.
+ */
 const isRebalancing = (e) =>
-  e.type === 'REBALANCE_IN_PROGRESS' ||
-  e.type === 'NOT_COORDINATOR_FOR_GROUP' ||
-  e.type === 'ILLEGAL_GENERATION' ||
-  e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE
+  (e.type === 'REBALANCE_IN_PROGRESS' ||
+    e.type === 'NOT_COORDINATOR_FOR_GROUP' ||
+    e.type === 'ILLEGAL_GENERATION' ||
+    e.code === COORDINATOR_LOAD_IN_PROGRESS_CODE) &&
+  lookupOutcomeOf(e) === null
 
 const ILLEGAL_GENERATION_CODE = 22
 const UNKNOWN_MEMBER_ID_CODE = 25
@@ -1118,6 +1267,13 @@ module.exports = {
   KafkaJSRecordTooLargeError,
   isRebalancing,
   isStaleCoordinator,
+  LOOKUP_OUTCOMES,
+  markLookupOutcome,
+  endedLookupOf,
+  lookupOutcomeOf,
+  spentLookup,
+  spentBudgetOf,
+  nonRetriableOver,
   COORDINATOR_LOAD_IN_PROGRESS_CODE,
   isLostMember,
   isRevoked,

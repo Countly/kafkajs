@@ -8,7 +8,11 @@ const MetadataCache = require('./metadataCache')
 const { joinDeadlineError, isFatalTopicError } = require('../consumer/rebalanceErrorContract')
 const { CLUSTER_TOPIC_RECREATED } = require('./instrumentationEvents')
 const Lock = require('../utils/lock')
-const { isConnectionFailure, isRetriableSetupFailure } = require('../network/connectionFailure')
+const {
+  isConnectionFailure,
+  isConnectionLoss,
+  isRetriableSetupFailure,
+} = require('../network/connectionFailure')
 const createRetry = require('../retry')
 const CancellableDelays = require('../retry/cancellableDelays')
 const connectionPoolBuilder = require('./connectionPoolBuilder')
@@ -22,11 +26,11 @@ const {
   KafkaJSRequestTimeoutError,
   KafkaJSMetadataNotLoaded,
   KafkaJSTopicMetadataNotLoaded,
-  KafkaJSGroupCoordinatorNotFound,
-  KafkaJSProtocolError,
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSNonRetriableError,
+  spentLookup,
 } = require('../errors')
+const LookupFailures = require('./lookupFailures')
 const COORDINATOR_TYPES = require('../protocol/coordinatorTypes')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { requests } = require('../protocol/requests')
@@ -1811,7 +1815,12 @@ module.exports = class Cluster {
             `The cluster disconnected while looking up the coordinator of "${groupId}"`
           )
         : null
-    return this.retryFor(fence)(async (bail) => {
+    let forwarded
+    const retried = this.retryFor(fence)(async (bailWith) => {
+      const bail = (error) => {
+        forwarded = error
+        return bailWith(error)
+      }
       const before = ended()
       if (before) return bail(before)
       const lease = registry.acquireLease({ coordinatorType, key: groupId })
@@ -1833,6 +1842,13 @@ module.exports = class Cluster {
       } finally {
         lease.release()
       }
+    })
+    // Only what this retrier spent is marked; a bailed error, and the lifecycle's own close error,
+    // keep their own outcome or none.
+    return retried.catch((error) => {
+      throw error === forwarded || (fence != null && error === fence.error)
+        ? error
+        : spentLookup(error)
     })
   }
 
@@ -1905,15 +1921,15 @@ module.exports = class Cluster {
    *   it closed, no broker is asked and no socket opens
    * @returns {Promise<Object>}
    * @throws {KafkaJSBrokerNotFound} when the seed broker's connection failed or timed out
-   * @throws {KafkaJSGroupCoordinatorNotFound} when no broker answered; its `lastError` is the
-   *   last failure a broker's FindCoordinator request ended with, and its `cause` the first
-   *   non-retriable error answer (an authorization refusal, for example), which also replaces a
-   *   later broker's connection failure
+   * @throws {Error} when no broker answered, as `LookupFailures#end` says: the last transient
+   *   failure (a lost connection, else COORDINATOR_NOT_AVAILABLE after its retries), or
+   *   `KafkaJSGroupCoordinatorNotFound` when a permanent failure (an error answer, a rejected
+   *   login, also on a broker's dial) decided the lookup; a dial whose connection retrier gave up
+   *   on a transient failure rejects with that retrier's error
    * @throws {Error} the lifecycle's close error
    */
   async findGroupCoordinatorMetadata({ groupId, coordinatorType, fence }) {
-    let lastError
-    let refusal
+    const failures = new LookupFailures()
     const findCoordinator = async ({ nodeId, broker }) => {
       return await this.retryFor(fence)(async (bail, retryCount, retryTime) => {
         try {
@@ -1939,22 +1955,19 @@ module.exports = class Cluster {
             groupId,
             error: e,
           })
-          lastError = e
-          if (refusal === undefined && e instanceof KafkaJSProtocolError && e.retriable === false) {
-            refusal = e
-          }
+          const failure = failures.record(e, nodeId)
 
-          if (e.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
+          if (failure.type === 'GROUP_COORDINATOR_NOT_AVAILABLE') {
             this.logger.debug('Group coordinator not available, retrying...', {
               nodeId,
               retryCount,
               retryTime,
             })
 
-            throw e
+            throw failure
           }
 
-          bail(e)
+          bail(failure)
         }
       })
     }
@@ -1964,11 +1977,19 @@ module.exports = class Cluster {
       brokerMetadata = await this.brokerPool
         .withBroker(findCoordinator, ...fenceArgs(fence))
         .catch((e) => {
-          if (refusal === undefined || !isConnectionFailure(e)) throw e
+          fence?.check()
+          checked(null)
+          failures.recordDial(e)
           return null
         })
     } else {
-      const broker = await this.brokerPool.findConnectedBroker(...fenceArgs(fence))
+      const broker = await this.brokerPool.findConnectedBroker(...fenceArgs(fence)).catch((e) => {
+        fence?.check()
+        checked(null)
+        if (isConnectionLoss(e)) throw e
+        failures.recordDial(e)
+        failures.end()
+      })
       brokerMetadata = await findCoordinator({
         nodeId: broker.nodeId,
         broker,
@@ -1987,12 +2008,7 @@ module.exports = class Cluster {
     if (brokerMetadata) {
       return brokerMetadata
     }
-
-    const notFound = new KafkaJSGroupCoordinatorNotFound('Failed to find group coordinator', {
-      cause: refusal,
-    })
-    notFound.lastError = lastError
-    throw notFound
+    failures.end()
   }
 
   /**
