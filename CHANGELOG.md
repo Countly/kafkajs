@@ -15,6 +15,7 @@ The 3.0.0 alpha tags are internal. The `3.0.0-rc.0` package is distributed throu
 - The fetch-round benchmark uses the same 512 MiB V8 semi-space settings for every client version and rejects any measurement window with a garbage collection.
 - Consumer tests now check that a group scope survives nested admin calls, a queued SyncGroup respects its original deadline and a retired membership cannot reuse a late member ID.
 - Producer tests now cover disconnect deadlines, transaction aborts, invalid acknowledgements and batches that expire before a write. They also check that aborting a retry preserves the sequence number used by the first write.
+- The telemetry benchmark tracks clients across connection changes and rejects traffic on retired connections. It checks each Push against its subscription and matches each successful nonempty Push to a separate broker export.
 
 ### Final audit fixes
 
