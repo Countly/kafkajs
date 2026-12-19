@@ -49,7 +49,7 @@
   },
   "devDependencies": {
     "@opentelemetry/api": "^1.10.0",
-    "@opentelemetry/contrib-test-utils": "^0.73.1",
+    "@opentelemetry/contrib-test-utils": "^0.74.0",
     "@opentelemetry/core": "^3.1.2",
     "@opentelemetry/sdk-metrics": "^3.1.2",
     "@opentelemetry/sdk-trace": "^3.1.2"
