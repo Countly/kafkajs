@@ -714,8 +714,9 @@ readback before the telemetry manager), so a reopened client's first Get can sti
 that answers a value set earlier in the same batch. Kafka then rejects the first Push with 117, and
 the client gets the new subscription at once, as the Java client does. The verifier accepts that one
 117 per reopened segment only when the segment's first three telemetry requests are that Get, the
-Push under its ID, and the recovery Get on the same socket, node and instance, each with a signed
-32-bit subscription ID. The Get must be written after the worker's release and at most 2 s after the
+Push under its ID, and the recovery Get, all for the same instance with signed 32-bit subscription IDs.
+The Push and recovery Get must share a socket and node. If the first Get used another broker,
+its telemetry socket must have closed after the reply and before the new socket connected. The Get must be written after the worker's release and at most 2 s after the
 parent's readback of the batch's final selection, measured on the parent's clock: the worker's write
 time plus the largest worker-to-parent clock offset the stage receipts, fences and epoch stamps
 allow. It must set the configured 1000 ms interval and answer a nonempty value set earlier in the
@@ -765,7 +766,7 @@ takes no reading without them.
 
 Memory is judged per worker against its own telemetry-disabled control of the same kind in the same
 process. In this five-minute lane the control first runs its catalogue and idle window once before C0:
-10 s (5 × the 2 s control idle) for the share consumer, 2 s for the other kinds, with early timers
+10 s for both consumers to exercise heartbeats, 2 s for producer and admin, with early timers
 topped up against the monotonic clock. This precedes both control readings; the validator still
 requires at least 2 s, complete fulfilled outcomes and completion before C0. The RSS and retained
 drift limits stay 2 MiB and 256 KiB. The long-window lane keeps its frozen control without this warm-up.
