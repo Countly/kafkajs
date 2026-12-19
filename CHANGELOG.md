@@ -5,6 +5,8 @@ The 3.0.0 alpha tags are internal. The `3.0.0-rc.0` package is distributed throu
 
 ## Unreleased — 3.0.0
 
+- Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
+
 ## 3.0.0-rc.0 — 2026-12-13
 
 ### Final audit fixes
