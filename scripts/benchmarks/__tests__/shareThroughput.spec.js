@@ -1188,6 +1188,26 @@ describe('Share throughput terminal proof', () => {
     ]
   }
 
+  test('aborts a stalled terminal read at the verification deadline', async () => {
+    const { driver, deadline } = fixture()
+    await driver.captureEnds('t', deadline)
+    let observed
+    driver.terminalHelpers = {
+      awaitTerminalSharePosition: (_, __, { signal }) => {
+        observed = signal
+        return new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason))
+        )
+      },
+    }
+    await Promise.all([
+      expect(driver.verifyTerminal('t', deadline)).rejects.toThrow('deadline'),
+      jest.advanceTimersByTimeAsync(100000),
+    ])
+    expect(observed.aborted).toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+  })
+
   test('captures ends before consumption and archives both terminal reads after an active quiet window', async () => {
     const setup = fixture()
     const { driver, steps, listing, deadline, cleanupDeadline } = setup
@@ -1250,6 +1270,7 @@ describe('Share throughput terminal proof', () => {
       'archive',
     ])
     expect(steps.at(-1)).toBe('snapshot')
+    expect(jest.getTimerCount()).toBe(0)
     expect(archive).toHaveBeenCalledTimes(1)
     expect(driver.terminal).toEqual([
       expect.objectContaining({

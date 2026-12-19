@@ -1594,7 +1594,13 @@ class ShareThroughput {
     assert(this.partitions, 'Independent log ends were not captured')
     const { awaitTerminalSharePosition, assertQuietTerminalGroup } = this.terminalHelpers
     const admin = this.kafka.admin()
-    const signal = AbortSignal.timeout(remainingMs(due))
+    const controller = new AbortController()
+    const { signal } = controller
+    const timer = setTimeout(
+      () => controller.abort(new DOMException('Verification deadline exceeded', 'TimeoutError')),
+      remainingMs(due)
+    )
+    timer.unref()
     try {
       await bounded(() => admin.connect(), due)
       await bounded(
@@ -1658,6 +1664,7 @@ class ShareThroughput {
         due
       )
     } finally {
+      clearTimeout(timer)
       await bounded(() => admin.disconnect(), due)
     }
   }
