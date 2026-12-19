@@ -26,7 +26,7 @@ describe('telemetry protocol documentation', () => {
     expect(guide).toContain('working broker exporter')
     expect(read('docs/Testing.md')).toContain('### Telemetry wire evidence')
     expect(read('docs/Testing.md')).toContain(
-      'Add independent telemetry request/response vectors and strict wire fixtures.'
+      'Check independent telemetry request/response vectors and strict wire fixtures.'
     )
   })
   test.each(['test:unit', 'test:coverage:unit'])('%s registers its creator check', (lane) => {
@@ -60,7 +60,7 @@ describe('numeric telemetry documentation', () => {
     expect(read('docs/InstrumentationEvents.md')).toContain('### Private numeric observation')
     expect(read('docs/Testing.md')).toContain('### Numeric telemetry evidence')
     expect(read('docs/Testing.md')).toContain(
-      'Add bounded numeric Gauge and monotonic BigInt Sum collection and snapshot registration internally.'
+      'Verify bounded numeric Gauge and monotonic BigInt Sum collection and internal snapshot registration.'
     )
     expect(read('docs/Testing.md')).toContain(
       'Verify normal physical connections and completed-request observations independently.'
@@ -102,7 +102,7 @@ describe('bounded telemetry payload documentation', () => {
     expect(read('docs/Testing.md')).toContain(bullet)
     expect(read('docs/MigrationGuide-3-0-0.md')).toContain(bullet)
     expect(read('docs/Testing.md')).toContain(
-      'Add independently generated and decoded OTLP metric vectors.'
+      'Check independently generated and decoded OTLP metric vectors.'
     )
   })
   test.each(['test:unit', 'test:coverage:unit'])(
@@ -257,7 +257,7 @@ describe('broker telemetry fixture documentation', () => {
     expect(testing).toContain('`telemetry-reporter`')
     expect(testing).toContain('`telemetry-base`')
     expect(read('docs/Testing.md')).toContain(
-      'Add a pinned broker metrics reporter fixture with independent OTLP export and push-interval verification.'
+      'Use the pinned broker metrics reporter fixture to verify OTLP export and push intervals independently.'
     )
     expect(read('docs/ClientTelemetry.md')).toContain(
       'no client runtime dependency or behavior when telemetry is disabled'
@@ -294,7 +294,7 @@ describe('telemetry lifecycle documentation', () => {
   })
   test('lifecycle verification is documented', () => {
     expect(read('docs/Testing.md')).toContain(
-      'Add deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.'
+      'Run deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.'
     )
   })
 })

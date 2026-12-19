@@ -96,7 +96,6 @@ src/consumer/share/__tests__/shareIsolationDocs.spec.js:    expect(guide).not.to
 LIST
 )")
 NEW_LABELS=$(printf '%b\n' "$(cat <<'LIST'
-CHANGELOG.md:### \x50hase \x39C — Consumer parity
 src/__tests__/equivalentApis.spec.js:it('R1\u00a7B1:currentLag', async () => {
 src/__tests__/equivalentApis.spec.js:it('R1\u00a7B1:seek', async () => {
 src/__tests__/equivalentApis.spec.js:it('R1\u00a7B2:default.api.timeout.ms', async () => {
@@ -104,7 +103,6 @@ src/__tests__/equivalentApis.spec.js:it('R1\u00a7B2:enable.auto.commit', async (
 src/__tests__/equivalentApis.spec.js:it('R1\u00a7B2:max.poll.records', async () => {
 src/__tests__/equivalentApis.spec.js:it('R2\u00a73:MaxConcurrentFetches', async () => {
 src/__tests__/equivalentApis.spec.js:it('R2\u00a73:OnOffsetsFetched', async () => {
-CHANGELOG.md:### \x50hase \x39D — Client, security and admin breadth
 docs/OAuth.md:With `clientAssertion` in place of the secret, the client authenticates with a signed JWT (RFC 7523 \u00a72.2): the body carries `client_assertion_type`, `client_assertion` and `client_id`, and there is no Authorization header. The supplier is called once for each token request; it may return the assertion or a promise of it.
 docs/OAuth.md:`clientCredentials` sends the OAuth 2.0 client-credentials grant (RFC 6749 \u00a74.4). With `clientSecret`, the client id and secret are form-encoded and sent as HTTP Basic authentication; the body is `grant_type=client_credentials`, plus `scope` when given.
 docs/OAuth.md:`jwtBearer` sends the JWT-bearer grant (RFC 7523 \u00a72.1): the assertion is the grant, as `grant_type=urn:ietf:params:oauth:grant-type:jwt-bearer&assertion=…`, plus `scope` when given.
@@ -130,10 +128,6 @@ src/oauth/signAssertion.js:   *   key needs at least 2048 bits (RFC 7518 \u00a73
 src/oauth/signAssertion.js: * Builds an assertion supplier that signs a new JWT on every call (RFC 7523 \u00a73), for the
 src/oauth/signAssertion.js:/** The JOSE algorithms of RFC 7518 \u00a73.3 and \u00a73.4 a signer accepts, with the key each needs. */
 types/index.d.ts:  /** SASL extensions sent with the token (RFC 7628 \u00a73.1). */
-CHANGELOG.md:### \x50hase \x39E — Share groups
-CHANGELOG.md:### \x50hase \x39F — Client telemetry
-CHANGELOG.md:### \x50hase \x39G — Kafka 4.4 support
-CHANGELOG.md:### \x50hase 10 — Release, CI and benchmarks
 scripts/benchmarks/__tests__/telemetry.spec.js:      milestone: '\x39E',
 scripts/benchmarks/__tests__/adapters.telemetry.spec.js:      milestone: '\x39E',
 scripts/benchmarks/adapters/telemetrySession.js:  milestone: '\x39E',

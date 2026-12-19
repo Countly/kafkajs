@@ -55,13 +55,13 @@ Benchmark controls count batch callbacks separately from messages and compare co
 
 ### Telemetry verification checklist
 
-- Add independent telemetry request/response vectors and strict wire fixtures.
-- Add bounded numeric Gauge and monotonic BigInt Sum collection and snapshot registration internally.
+- Check independent telemetry request/response vectors and strict wire fixtures.
+- Verify bounded numeric Gauge and monotonic BigInt Sum collection and internal snapshot registration.
 - Verify normal physical connections and completed-request observations independently.
 - Telemetry payloads over 1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.
-- Add independently generated and decoded OTLP metric vectors.
-- Add a pinned broker metrics reporter fixture with independent OTLP export and push-interval verification.
-- Add deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.
+- Check independently generated and decoded OTLP metric vectors.
+- Use the pinned broker metrics reporter fixture to verify OTLP export and push intervals independently.
+- Run deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.
 - Measure telemetry observation, bounded serialization and end-to-end overhead with independent work and identity controls.
 - Verify client telemetry updates, custom metrics, payload limits, Java interoperability, unsupported brokers and unchanged foreground outcomes.
 - Verify bounded telemetry resources, repeated reopen and natural shutdown under subscription and connection churn.
