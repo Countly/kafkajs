@@ -636,6 +636,7 @@ const validateEnvelope = (result, declaration) => {
  * @param {'requests'|'payload'|'delivery'} mode measured path
  * @param {number} enabled explicit 0 or 1 @param {Function} now monotonic bigint clock
  * @param {Function} wait awaited millisecond timer, replaceable with a virtual waiter in tests
+ * @param {number} records records delivered by this callback
  * @returns {number|Promise<number>} declared nanoseconds; virtual controls test placement without timing
  * @throws {AssertionError} invalid mode or flag
  */
@@ -643,12 +644,17 @@ const samePathControl = (
   mode,
   enabled,
   now = process.hrtime.bigint,
-  wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds))
+  wait = (milliseconds) => new Promise((resolve) => setTimeout(resolve, milliseconds)),
+  records = 1
 ) => {
   const delay = { requests: 10000n, payload: 100000000n, delivery: 1000000n }[mode]
   assert(delay !== undefined && [0, 1].includes(enabled))
   if (!enabled) return 0
-  if (mode === 'delivery') return wait(1).then(() => Number(delay))
+  if (mode === 'delivery') {
+    // Charge per 32 records so a large batch cannot amortize the whole control away.
+    const milliseconds = Math.max(1, Math.ceil(records / 32))
+    return wait(milliseconds).then(() => milliseconds * Number(delay))
+  }
   const end = now() + delay
   while (now() < end) {
     continue
@@ -1902,7 +1908,10 @@ class PayloadWorkload {
           reading.heapUsed + reading.external
         )
       }
+      // Release the independent decoder and codec scratch space between snapshots,
+      // outside the serializer timing and after the unforced per-sample reading.
       if (k === warmup) afterWarmup = probe.settled()
+      else if (k < warmup + snapshots) probe.gc()
     }
     this.#builder.retire()
     const after = probe.settled()
@@ -3057,7 +3066,7 @@ class DeliveryWorkload {
       }),
       eachBatch: guard(async ({ batch, resolveOffset }) => {
         const entryMs = now()
-        await control('delivery', this.#control)
+        await control('delivery', this.#control, undefined, undefined, batch.messages.length)
         const measured =
           batch.messages.length > 0 && batch.messages[0].key.toString().startsWith('m')
         if (measured)
@@ -3923,16 +3932,26 @@ const childCount = (jobName) => {
 const minimumBudget = (jobName) => childCount(jobName) * CHILD_SECONDS + RESERVE_SECONDS
 
 /** Verifies a frozen input file without following a substituted symbolic link.
- * @param {{path:string,sha256:string}} asset manifest file identity @returns {Buffer} checked bytes
+ * @param {{path:string,sha256:string}} asset manifest file identity @param {boolean} [retain] return checked bytes for JSON parsing
+ * @returns {Buffer|undefined} checked bytes when requested
  * @throws {AssertionError|Error} for a missing file, link or digest mismatch
  */
-const frozenAsset = (asset) => {
+const frozenAsset = (asset, retain = false) => {
   assert(path.isAbsolute(asset.path) && /^[a-f0-9]{64}$/.test(asset.sha256))
   const fd = fs.openSync(asset.path, fs.constants.O_RDONLY | NOFOLLOW)
   try {
     assert(fs.fstatSync(fd).isFile())
-    const bytes = fs.readFileSync(fd)
-    assert.equal(sha256(bytes), asset.sha256, `frozen asset differs: ${asset.path}`)
+    // Whole runtime and archive buffers would set the worker RSS peak before sampling.
+    const hash = crypto.createHash('sha256')
+    const bytes = retain ? fs.readFileSync(fd) : undefined
+    if (bytes) hash.update(bytes)
+    else {
+      const chunk = Buffer.allocUnsafe(64 * 1024)
+      let count
+      while ((count = fs.readSync(fd, chunk, 0, chunk.length, null)) > 0)
+        hash.update(chunk.subarray(0, count))
+    }
+    assert.equal(hash.digest('hex'), asset.sha256, `frozen asset differs: ${asset.path}`)
     return bytes
   } finally {
     fs.closeSync(fd)
@@ -3947,7 +3966,7 @@ const frozenAsset = (asset) => {
  * @throws {AssertionError|Error} for changed bytes, unlisted source, links or archive identity drift
  */
 const frozenSource = (arm, consumeSha256) => {
-  const source = JSON.parse(frozenAsset(arm.source))
+  const source = JSON.parse(frozenAsset(arm.source, true))
   frozenAsset(arm.tarball)
   assert.equal(source.tarballSha256, arm.tarball.sha256)
   assert.equal(source.tree, arm.tree)
@@ -4014,7 +4033,7 @@ const verifyProvenance = (manifest) => {
   if (previous) {
     assert.notEqual(previous.root, candidate[0].root)
     assert.notEqual(previous.tree, candidate[0].tree)
-    const accepted = JSON.parse(frozenAsset(manifest.acceptedBaseline))
+    const accepted = JSON.parse(frozenAsset(manifest.acceptedBaseline, true))
     assert.equal(accepted.milestone, '9E')
     assert.equal(accepted.status, 'accepted')
     assert.equal(accepted.tree, previous.tree)
@@ -4429,6 +4448,11 @@ class TelemetrySession {
         '600s',
         this.#manifest.node.binary,
         '--expose-gc',
+        // Match the telemetry memory probes so transient oracle allocations cannot
+        // grow the young generation differently across payload arms.
+        ...(this.#job.mode === 'payload'
+          ? ['--min-semi-space-size=1', '--max-semi-space-size=1']
+          : []),
         this.#manifest.driver.path,
         ...arm.argv.map(String),
       ],
