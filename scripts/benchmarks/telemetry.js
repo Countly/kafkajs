@@ -330,8 +330,10 @@ const otlpFields = (bytes, schema) => {
  * @param {Buffer} bytes actual MetricsData @returns {object[]} semantic points with decimal scalars
  * @throws {AssertionError} for invalid framing, cardinality, wire types or duplicate point identities
  */
-const decodePoints = (bytes) =>
-  decodeMetricsData(bytes).points.map(({ start, time, temporality, monotonic, ...point }) => point)
+const decodePoints = (bytes) => semanticPoints(decodeMetricsData(bytes))
+
+const semanticPoints = (decoded) =>
+  decoded.points.map(({ start, time, temporality, monotonic, ...point }) => point)
 
 /** Reads one resource/scope of numeric MetricsData with the pinned field map and protobuf defaults.
  * @param {Buffer} bytes actual raw MetricsData @returns {object} full supported semantic data
@@ -420,7 +422,7 @@ const decodeMetricsData = (bytes) => {
 
 /** Validates actual raw and transmitted buffers against independently decoded expected point values.
  * @param {object} result encoded payload metadata @param {object} evidence raw/transmitted/expected/omissions
- * @returns {void} @throws {AssertionError} invented bytes, omissions, points, values or fit counts
+ * @returns {object} decoded metrics @throws {AssertionError} invented bytes, omissions, points, values or fit counts
  */
 const validatePayload = (result, evidence) => {
   assert(Buffer.isBuffer(evidence.raw) && Buffer.isBuffer(evidence.transmitted))
@@ -428,13 +430,15 @@ const validatePayload = (result, evidence) => {
   assert.equal(result.transmittedBytes, evidence.transmitted.length)
   assert(result.rawBytes <= evidence.cap && result.transmittedBytes <= evidence.cap)
   assert(integer(result.fittingPasses, 1) && result.fittingPasses <= 8)
-  const actual = decodePoints(evidence.raw)
+  const decoded = decodeMetricsData(evidence.raw)
+  const actual = semanticPoints(decoded)
   const key = ({ name, attributes }) => JSON.stringify([name, attributes])
   exactSet(evidence.expected.map(key), [...actual.map(key), ...evidence.omitted])
   exactSet(evidence.expectedOmitted, evidence.omitted)
   exactSet(evidence.included, actual.map(key))
   const byKey = new Map(evidence.expected.map((expected) => [key(expected), expected]))
   for (const point of actual) assert.deepEqual(point, byKey.get(key(point)))
+  return decoded
 }
 
 /** @param {number} i custom series ordinal @param {'compressible'|'poor'} attributes value workload
@@ -1722,7 +1726,7 @@ const validatePayloadSample = (config, k, scopeVersion, sample) => {
   assert.equal(sample.codecAttempts, compressed ? 1 : 0)
   const expected = expectedSample(config, k, scopeVersion)
   const key = ({ name, attributes }) => JSON.stringify([name, attributes])
-  validatePayload(
+  const decoded = validatePayload(
     {
       rawBytes: sample.rawBytes,
       transmittedBytes: sample.transmittedBytes,
@@ -1738,7 +1742,7 @@ const validatePayloadSample = (config, k, scopeVersion, sample) => {
       expectedOmitted: [],
     }
   )
-  validateFacts(decodeMetricsData(raw), expected)
+  validateFacts(decoded, expected)
   return raw
 }
 
@@ -1776,7 +1780,7 @@ class PayloadWorkload {
 
   /** Builds, times and validates one sample; a failure abandons its snapshot exactly once.
    * @param {number} k sample ordinal @param {object} context collaborators and options
-   * @returns {Promise<{built:object,cpuMs:number,wallMs:number,sliceMs:number}>} timed, validated sample
+   * @returns {Promise<{built:object,validatedRaw:Buffer,cpuMs:number,wallMs:number,sliceMs:number}>} timed, validated sample
    * @throws {Error} serialization or validation failure
    */
   async #sample(k, { accepted, scopeVersion, control, now, monitor }) {
@@ -1809,10 +1813,11 @@ class PayloadWorkload {
     } finally {
       slices = monitor.end()
     }
+    let validatedRaw
     try {
       assert(built !== null, 'serializer returned no payload')
       assert.deepEqual(built.omittedIdentities, [])
-      validatePayloadSample(this.#config, k, scopeVersion, {
+      validatedRaw = validatePayloadSample(this.#config, k, scopeVersion, {
         ...built,
         includedKeys: built.includedIdentities.map(({ key }) => key),
         omittedKeys: [],
@@ -1826,6 +1831,7 @@ class PayloadWorkload {
     this.#pending = null
     return {
       built,
+      validatedRaw,
       cpuMs: (cpu.user + cpu.system) / 1000,
       wallMs: Number(wallNs) / 1e6,
       sliceMs: slices.maxSliceMs,
@@ -1868,9 +1874,9 @@ class PayloadWorkload {
     const rows = new Table(PAYLOAD_ROWS, snapshots)
     let afterWarmup = null
     for (let k = 1; k <= warmup + snapshots; k += 1) {
-      const { built, cpuMs, wallMs, sliceMs } = await this.#sample(k, context)
+      const { built, validatedRaw, cpuMs, wallMs, sliceMs } = await this.#sample(k, context)
       if (k > warmup) {
-        raw.append(inflate(built.compressionType, built.metrics))
+        raw.append(validatedRaw)
         transmitted.append(built.metrics)
         const reading = probe.raw()
         rows.add(

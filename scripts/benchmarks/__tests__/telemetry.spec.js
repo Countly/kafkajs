@@ -777,6 +777,20 @@ describe('telemetry payload workload', () => {
     }
   }
 
+  test('raw evidence reuses the validated inflation of each measured sample', async () => {
+    const decoder = jest.spyOn(zlib, 'gunzipSync')
+    try {
+      const cfg = config({ codec: 'gzip', snapshots: 1, warmup: 0 })
+      const { evidence } = await execute({ config: cfg })
+      expect(decoder).toHaveBeenCalledTimes(1)
+      expect(fs.readFileSync(path.join(evidence.directory, 'payload-raw.bin'))).toEqual(
+        decoder.mock.results[0].value
+      )
+    } finally {
+      decoder.mockRestore()
+    }
+  })
+
   test('maximal sender input is admitted before serialization', () => {
     const fixture = new PayloadFixture(Metrics, dims)
     const snapshot = fixture.next(1)
