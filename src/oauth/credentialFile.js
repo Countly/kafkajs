@@ -6,7 +6,8 @@ const flags = fs.constants.O_RDONLY | fs.constants.O_NONBLOCK
 
 // Match the opened file to the cache identity. Probe one extra byte for growth.
 const allocate = (stat, version, stage) => {
-  if (!stat.isFile() || stat.size > limit) throw failure(stage, {}, true)
+  if (!stat.isFile()) throw failure(stage)
+  if (stat.size > limit) throw failure(stage === 'file' ? 'file-token' : stage, {}, true)
   if (fileVersion(stat) !== version) throw failure(stage)
   return Buffer.alloc(Number(stat.size) + 1)
 }

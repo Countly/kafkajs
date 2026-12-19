@@ -66,8 +66,9 @@ const fileToken = (input) => {
         check()
         version = fileVersion(stat)
         if (!forceRead && previous.version === version) return previous
+        if (!stat.isFile()) throw failure('file')
         if (stat.size > FILE_LIMIT) throw failure('file-token', {}, true)
-        raw = (await credentialFile.readFile(path, version, 'file-token')).toString('utf8')
+        raw = (await credentialFile.readFile(path, version, 'file')).toString('utf8')
       } catch (error) {
         throw safe(error, 'file')
       }

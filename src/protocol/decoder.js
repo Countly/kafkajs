@@ -113,7 +113,7 @@ module.exports = class Decoder {
     return value
   }
 
-  constructor(buffer, budget = { remaining: MAX_ARRAY_COUNT }) {
+  constructor(buffer, budget = { remaining: buffer.length }) {
     this.arrayBudget = budget
     this.buffer = buffer
     this.offset = 0
@@ -135,7 +135,8 @@ module.exports = class Decoder {
   }
 
   /**
-   * Limits all arrays sharing a decoder and its slices to 1,000,000 entries before anything is allocated or read for it.
+   * Allow one array entry per frame byte across this decoder and its slices.
+   * Keep the separate one-million-entry cap on each individual allocation.
    * Complements `ensureReadable`, which only checks that the bytes exist: a large buffer could
    * otherwise make a hostile count allocate and decode millions of elements. Call it after the
    * reader's null and negative-length handling; compact readers pass the wire value minus one.

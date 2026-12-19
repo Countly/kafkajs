@@ -223,10 +223,38 @@ describe('Protocol > Decoder', () => {
   })
 })
 
-test('nested arrays share the remaining entry budget across slices', () => {
-  const decoder = new Decoder(Buffer.from([2, 2, 0]))
-  decoder.assertCount(999999, 'previous arrays')
+test('nested arrays cannot reuse the same bytes to allocate empty elements', () => {
+  const decoder = new Decoder(Buffer.from([4, 4, 0, 0, 0]))
   expect(() =>
-    decoder.readUVarIntArray((reader) => reader.slice(2).readUVarIntArray(() => 0))
-  ).toThrow(KafkaJSPartialMessageError)
+    decoder.readUVarIntArray((reader) => reader.slice(4).readUVarIntArray(() => 0))
+  ).toThrow('count 3 is above the limit of 2')
+})
+
+test('Metadata v12 accepts 150000 partitions with three replicas and three in sync', async () => {
+  const Encoder = require('./encoder')
+  const metadata = require('./requests/metadata/v12/response')
+  const count = 150000
+  const header = new Encoder()
+    .writeInt32(0)
+    .writeUVarInt(1)
+    .writeUVarIntString(null)
+    .writeInt32(1)
+    .writeUVarInt(2)
+    .writeInt16(0)
+    .writeUVarIntString('t')
+    .writeBuffer(Buffer.alloc(16))
+    .writeBoolean(false)
+    .writeUVarInt(count + 1)
+  const partition = Buffer.alloc(42)
+  for (const offset of [14, 27]) {
+    partition[offset] = 4
+    for (let i = 0; i < 3; i++) partition.writeInt32BE(i + 1, offset + 1 + i * 4)
+  }
+  partition[40] = 1
+  const partitions = Buffer.alloc(count * partition.length, partition)
+  for (let i = 0; i < count; i++) partitions.writeInt32BE(i, i * partition.length + 2)
+  const frame = Buffer.concat([header.buffer, partitions, Buffer.alloc(6)])
+  const { topicMetadata } = await metadata.decode(frame)
+  expect(topicMetadata[0].partitionMetadata).toHaveLength(count)
+  expect(topicMetadata[0].partitionMetadata[count - 1].isr).toEqual([1, 2, 3])
 })
