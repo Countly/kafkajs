@@ -16,6 +16,11 @@ describe('Client', () => {
   // The factories are automocks shared by every case: calls must not leak from one to the next.
   beforeEach(() => jest.clearAllMocks())
 
+  it('preserves zero client retries when consumer retry is omitted', () => {
+    new Client({ brokers: [], retry: { retries: 0 } }).consumer({})
+    expect(createConsumer.mock.calls[0][0].retry.retries).toBe(0)
+  })
+
   it('gives access to its logger', () => {
     expect(new Client({ brokers: [] }).logger()).toMatchSnapshot()
   })
@@ -288,7 +293,7 @@ describe('Client', () => {
 
       expect(createConsumer).toHaveBeenCalledWith(
         expect.objectContaining({
-          retry: { initialRetryTime: 100, multiplier: 3 },
+          retry: { retries: 5, initialRetryTime: 100, multiplier: 3 },
         })
       )
     })

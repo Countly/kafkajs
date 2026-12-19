@@ -23,6 +23,7 @@ class NetemDelay {
    * @param {(file: string, args: string[]) => Promise<{ stdout: string }>} [options.run]
    */
   constructor({ container, port, delayMs, run = execFileAsync }) {
+    this.ownsRoot = false
     Object.assign(this, { container, port, delayMs, run })
   }
 
@@ -50,23 +51,29 @@ class NetemDelay {
    */
   async apply(delayMs = this.delayMs) {
     const tc = await this.#tc()
+    // Everything unfiltered goes to band 1:2 whatever its TOS; only the client port reaches 1:3.
+    await tc(`qdisc add dev eth0 root handle 1: prio bands 3 priomap ${'1 '.repeat(16).trim()}`)
+    this.ownsRoot = true
     try {
-      // Everything unfiltered goes to band 1:2 whatever its TOS; only the client port reaches 1:3.
-      await tc(`qdisc add dev eth0 root handle 1: prio bands 3 priomap ${'1 '.repeat(16).trim()}`)
       await tc(`qdisc add dev eth0 parent 1:3 handle 30: netem delay ${delayMs}ms`)
       await tc(
         `filter add dev eth0 parent 1: protocol ip prio 1 u32 match ip sport ${this.port} 0xffff flowid 1:3`
       )
     } catch (error) {
-      await tc('qdisc del dev eth0 root').catch(() => {})
+      await this.#removeRoot(tc).catch(() => {})
       throw error
     }
   }
 
   /** @returns {Promise<void>} removes the rule @throws {Error} the failed command */
   async clear() {
-    const tc = await this.#tc()
+    if (this.ownsRoot) await this.#removeRoot(await this.#tc())
+  }
+
+  /** @param {Function} tc Command runner for the broker namespace. @returns {Promise<void>} */
+  async #removeRoot(tc) {
     await tc('qdisc del dev eth0 root')
+    this.ownsRoot = false
   }
 
   /**

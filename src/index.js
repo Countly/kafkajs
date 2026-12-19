@@ -760,7 +760,7 @@ module.exports = class Client {
       minBytes,
       maxBytes = 10485760,
       maxWaitTimeInMs,
-      retry = { retries: 5 },
+      retry,
       allowAutoTopicCreation,
       maxInFlightRequests,
       readUncommitted = false,
@@ -825,7 +825,7 @@ module.exports = class Client {
     telemetry.bind(cluster)
     return createConsumer({
       telemetry,
-      retry: { ...this[PRIVATE.CLUSTER_RETRY], ...retry },
+      retry: { retries: 5, ...this[PRIVATE.CLUSTER_RETRY], ...retry },
       logger: this[PRIVATE.LOGGER],
       cluster,
       groupId,

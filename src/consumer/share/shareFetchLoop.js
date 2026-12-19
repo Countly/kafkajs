@@ -666,7 +666,7 @@ class ShareFetchLoop {
    * @param {'fetch'|'flush'|'renew'|'final'} options.kind Request purpose.
    * @param {Array<{topicId: string, partition: number}>} [options.wanted] Overrides the wanted provider.
    * @param {Cohort[]} [options.cohorts] Restricts a flush to these acquisitions.
-   * @param {Array<{cohort: Cohort, offsets: string[]}>} [options.renew] Held offsets to renew.
+   * @param {Array<{cohort: Cohort, offsets: string[], reserved?: WeakSet<object>}>} [options.renew] Held offsets to renew.
    * @param {symbol} open The open identity captured when the request was queued.
    * @returns {Promise<object>} `{reply, sentAt, answeredAt, empty, backoff, minDelay, reset, closed,
    *   results, lockDuration, effects, error}`. A transport failure or a reset answer resolves with
@@ -922,7 +922,7 @@ class ShareFetchLoop {
   /**
    * Prepares selected renewals and records ticket ownership for the active FIFO caller.
    * @private
-   * @param {Array<{cohort: Cohort, offsets: string[]}>} [renew] Held offsets per acquisition.
+   * @param {Array<{cohort: Cohort, offsets: string[], reserved?: WeakSet<object>}>} [renew] Held offsets per acquisition.
    * @returns {Array<{ledger: ShareAckLedger, ticket: object, row: Cohort}>} Prepared renewal tickets.
    * @throws {KafkaJSNonRetriableError} For an acquisition this node no longer holds, or what the
    *   ledger refuses (a renewal already pending, a non-held offset).
@@ -930,12 +930,13 @@ class ShareFetchLoop {
   prepareRenewals(renew = []) {
     const prepared = []
     try {
-      for (const { cohort, offsets } of renew) {
+      for (const { cohort, offsets, reserved } of renew) {
         if (!this.isLive(cohort))
           throw new KafkaJSNonRetriableError('Renewal targets a retired acquisition')
         const { ticket, results } = cohort.ledger.prepare({
           token: cohort.token,
           renewOffsets: offsets,
+          reserved,
         })
         this.emit(results, cohort)
         if (ticket) {
@@ -1204,7 +1205,7 @@ class ShareFetchLoop {
       }
       const results = ledger.settle(ticket, { token: row.token, ...outcome })
       this.emit(results, row)
-      all.push(...results)
+      for (const result of results) all.push(result)
     }
     this.prune()
     return all
@@ -1625,6 +1626,11 @@ class ShareFetchLoop {
     let pending
     const outcome = new Promise((resolve, reject) => {
       if (renew) {
+        renew = renew.map(({ cohort, offsets }) => ({
+          cohort,
+          offsets,
+          reserved: cohort.ledger.reserveRenewal(offsets),
+        }))
         pending = { renew, reject, prepared: new Set(), error: null }
         this.renewals.add(pending)
       }

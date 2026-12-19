@@ -32,6 +32,12 @@ describe('netem delay on one broker', () => {
     ])
   })
 
+  it('leaves an existing root alone when adding the root fails', async () => {
+    const { commands, run } = scripted({ fail: (line) => line.includes('root handle') && 'exists' })
+    await expect(new NetemDelay({ container: 'kafka2', run }).apply()).rejects.toThrow('exists')
+    expect(commands).not.toContain(`${TC} qdisc del dev eth0 root`)
+  })
+
   it('checks the mechanism with a real rule that it removes again', async () => {
     const { commands, run } = scripted()
     await new NetemDelay({ container: 'kafka2', port: 9095, delayMs: 300, run }).check()
