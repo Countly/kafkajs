@@ -2718,7 +2718,7 @@ export interface ShareConsumerConfig extends ClientTelemetryConfig {
   acquireMode?: ShareAcquireMode
   /** Most records one fetch may acquire, an integer from 1 to 2147483647. Default 500. */
   maxRecords?: number
-  /** Per-batch decompression limit and per-node decode budget in bytes. Default 67108864. */
+  /** Per-batch decompression limit and per-node decode budget in bytes, an integer from 1 to 2147483647. Default 67108864. */
   maxDecompressedBatchBytes?: number
   /** Default 1. */
   minBytes?: number

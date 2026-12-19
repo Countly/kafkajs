@@ -328,6 +328,23 @@ describe('public share range contract', () => {
       expect(h.seen.crashes).toEqual([])
     })
 
+    test.each([
+      ['record_limit', 2],
+      ['batch_optimized', 1],
+    ])('delivers two records in %s mode with maxRecords %i', async (acquireMode, maxRecords) => {
+      await startWithBudget(BUDGET, { share: { acquireMode, maxRecords } })
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 1)], records: await block(...batches(2)) }),
+        ]),
+      ])
+      const handled = []
+      await run({ eachMessage: async ({ message }) => handled.push(message.offset) })
+      await until(() => h.seen.acks.length === 2, 'both records settled')
+      expect(handled).toEqual(['0', '1'])
+      expect(h.seen.crashes).toEqual([])
+    })
+
     test.each([BUDGET, BUDGET * 4])(
       'rejects an over-limit answer across partitions before dispatch with byte budget %i',
       async (limit) => {

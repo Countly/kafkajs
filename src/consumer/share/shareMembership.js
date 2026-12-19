@@ -77,6 +77,7 @@ class ShareMembership {
     this.targetRevision = Symbol('assignment')
     this.target = []
     this.targetTopics = new Set()
+    this.warnedUnsubscribedRevision = null
     this.assignment = []
     this.unresolved = []
     this.sentTopics = null
@@ -340,7 +341,10 @@ class ShareMembership {
       const topic = this.cluster.topicName(topicId)
       if (topic == null) unresolved.push(topicId)
       else if (!this.targetTopics.has(topic) || !current.has(topic)) {
-        this.logger.warn('Ignoring unsubscribed share coordinator assignment', { topicId })
+        if (this.warnedUnsubscribedRevision !== this.targetRevision) {
+          this.warnedUnsubscribedRevision = this.targetRevision
+          this.logger.warn('Ignoring unsubscribed share coordinator assignment', { topicId })
+        }
       } else assignment.push({ topicId, topic, partitions: partitions.slice() })
     }
     this.unresolved = unresolved
