@@ -291,7 +291,9 @@ const shapeOf = (message, place) => {
     const header = headers[name]
     if (Array.isArray(header)) {
       const parts = []
-      header.forEach((part) => parts.push(place(part)))
+      for (let i = 0; i < header.length; i++) {
+        if (Object.hasOwn(header, i)) parts.push(place(header[i]))
+      }
       placed.push([name, parts])
     } else {
       placed.push([name, place(header)])

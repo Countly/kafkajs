@@ -1028,6 +1028,21 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     )
   })
 
+  test('snapshot captures repeated header Buffers after timestamp conversion', () => {
+    const store = new ArrayBuffer(4, { maxByteLength: 8 })
+    const trace = Object.setPrototypeOf(new Uint8Array(store), Buffer.prototype)
+    const timestamp = {
+      valueOf: () => {
+        store.resize(8)
+        return 1
+      },
+    }
+    const messages = [{ value: 'v', headers: { trace: [trace] }, timestamp }]
+    const [copy] = Accumulator.snapshot([{ topic: TOPIC, messages }])
+
+    expect(copy.messages[0].headers.trace[0]).toHaveLength(8)
+  })
+
   test("a value Buffer that a partition's conversion grows is captured and charged as the conversion left it", async () => {
     const { producer, admission, written, release } = await heldProducer()
     const store = new ArrayBuffer(4, { maxByteLength: 16 })
