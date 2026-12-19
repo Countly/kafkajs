@@ -383,7 +383,7 @@ describe('docs/Testing.md', () => {
       expect(canary).toContain(
         `node -p "require('kafkajs/package.json').name + ' ' + require('kafkajs/package.json').version"`
       )
-      expect(canary).toContain('@countly/kafkajs 3.0.0-alpha')
+      expect(canary).toContain('@countly/kafkajs 3.0.0-rc.0')
       expect(canary).toContain('`kafkajs 2.2.4`, stop')
     })
 

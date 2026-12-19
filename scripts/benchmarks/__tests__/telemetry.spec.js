@@ -2838,6 +2838,12 @@ describe('telemetry review regressions', () => {
     test('requires simultaneous role readiness by the start of measurement', () => {
       const late = [...initial, write, answer].map((r) => ({ ...r, observedMs: 1101 }))
       expect(() => check(late)).toThrow(/simultaneous subscriptions/)
+      const poll = { ...refresh, observedMs: 1099 }
+      const restore = { ...refresh, correlation: 3, observedMs: 1101 }
+      const records = [...initial, poll, replyTo(poll, {}, []), restore, replyTo(restore)]
+      expect(() => check([...records, { ...write, observedMs: 1101 }, answer])).toThrow(
+        /simultaneous subscriptions/
+      )
       const early = { ...write, observedMs: 1099 }
       expect(check([...initial, early, answer])).toEqual({ clients: 1, pushes: 1 })
     })
@@ -2970,7 +2976,11 @@ describe('telemetry review regressions', () => {
       const onPush = { ...refresh, socket: write.socket, node: write.node }
       const noMatch = replyTo(onPush, {}, ['another.namespace.'])
       const normal = [...initial, write, { ...answer, observedMs: 1100 }]
-      const zeroBytes = [...normal, onPush, noMatch, empty, emptyReply]
+      const afterStart = [onPush, noMatch, empty, emptyReply].map((record) => ({
+        ...record,
+        observedMs: 1101,
+      }))
+      const zeroBytes = [...normal, ...afterStart]
       expect(check(zeroBytes)).toEqual({ clients: 1, pushes: 1 })
       const bodyHex = write.bodyHex.slice(0, 40) + '01' + write.bodyHex.slice(42)
       const final = { ...write, bodyHex, correlation: 2, observedMs: 1250 }

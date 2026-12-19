@@ -1,6 +1,8 @@
 # Changelog
 
-## 3.0.0-rc.0 — 2026-12-13
+## Unreleased
+
+## 3.0.0-rc.0 — 2026-12-19
 
 This first release candidate of `@countly/kafkajs` builds on kafkajs 2.2.4. The alpha tags are internal.
 See [Pre-releases](docs/PreReleases.md) for the GitHub package and the [migration guide](docs/MigrationGuide-3-0-0.md) for the full upgrade checklist and [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
@@ -38,7 +40,7 @@ See [Pre-releases](docs/PreReleases.md) for the GitHub package and the [migratio
 ### Share groups
 
 - Share groups require Kafka 4.2+ with share groups enabled. [`kafka.shareConsumer()`](docs/ShareConsumer.md) supports message and batch handlers, implicit or explicit acknowledgements, lock renewal and delivery counts. Accept, release or reject individual records. In implicit mode, a successful return accepts undecided records and a thrown error releases them.
-- Share consumers filter assignments to subscribed topics (UJJ-26), enforce `record_limit` and lower the per-node `maxDecompressedBatchBytes` default from 1 GiB to 64 MiB (UJJ-42).
+- Share consumers filter assignments to subscribed topics, enforce `record_limit` and lower the per-node `maxDecompressedBatchBytes` default from 1 GiB to 64 MiB.
 - Large responses decode in parts. Records whose locks expire before decoding are skipped for redelivery. Admin APIs describe share groups and list, alter or delete their offsets.
 
 ### Connections and authentication

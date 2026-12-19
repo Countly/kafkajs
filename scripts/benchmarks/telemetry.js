@@ -2752,7 +2752,7 @@ const telemetryEvidence = (records, { active, intervalMs, exports, clients = 2, 
       current.set(uuid, get)
       if (get.interval === intervalMs && deliveryMetrics(roles.get(uuid)).some(get.selects))
         ids.add(uuid)
-      if (!ready && observedMs <= window.startMs)
+      if (observedMs <= window.startMs)
         ready = [...roles].every(([id, role]) => {
           const activeGet = current.get(id)
           return activeGet?.interval === intervalMs && deliveryMetrics(role).some(activeGet.selects)

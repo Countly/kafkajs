@@ -60,7 +60,7 @@ const controls = (session, row) => {
       const missing = [
         !tree?.driverDigest && row.driver,
         !tree?.controlDigest && row.controlDriver,
-        ...row.driverDependencies.filter((file) => !tree?.dependencyDigests?.[file]),
+        ...(row.driverDependencies ?? []).filter((file) => !tree?.dependencyDigests?.[file]),
       ].filter(Boolean)
       const error = tree?.error ?? (missing.length ? `no driver ${missing.join(', ')}` : c.error)
       list.push({

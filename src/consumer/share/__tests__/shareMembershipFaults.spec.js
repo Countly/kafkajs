@@ -2501,6 +2501,7 @@ class MembershipFaultCase extends FaultCase {
   async startClient() {
     const { enforce } = this.row.expected
     await this.start({
+      recreatedTopic: this.row.fault === 'unknown assignment' ? 'late-topic' : undefined,
       requestTimeout: this.transport === 'timeout' || this.family === 'guard' ? 1000 : 30000,
       retry: { initialRetryTime: 250, factor: 0, multiplier: 1, maxRetryTime: 250 },
       enforce: enforce ?? true,

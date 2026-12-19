@@ -301,7 +301,7 @@ On 2026-12-19, all four audits reported zero vulnerabilities across production a
 
 The `audit` check of `gate.yml` and the `audit` job of `weekly.yml` (`scripts/ci/audit.sh`) fail on a high or critical production advisory in either lockfile and only print development advisories; Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for both packages and the workflows. They do not replace the manual check below, which stays as the second gate and also covers lower severities.
 
-Before a release candidate, run `npm audit --package-lock-only` and `npm audit --package-lock-only --omit=dev` at the root and in `otel/`. A production advisory blocks the release. A new development advisory is fixed by a lockfile refresh or a scoped override when a compatible release exists, or listed in this section with its reachability.
+Before a release candidate, run `npm audit --package-lock-only` and `npm audit --package-lock-only --omit=dev` at the root and in `otel/`. A production advisory blocks the release. A new development advisory is fixed by a lockfile refresh or a scoped override when a compatible release exists, or documented under Dependency advisories with the affected package, reachability and reason for deferral.
 
 ## Benchmarks
 

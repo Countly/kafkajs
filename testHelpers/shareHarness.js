@@ -719,7 +719,24 @@ const shareClient = ({
   }
 }
 
+/**
+ * Subscribe before the broker recreates a topic with a new, initially unknown ID.
+ * @param {object} h Scripted share client.
+ * @param {string} known Existing topic.
+ * @param {string} name Topic to recreate.
+ * @returns {Promise<void>}
+ */
+const subscribeBeforeRecreation = async (h, known, name) => {
+  h.table.set(name, {
+    topicId: 'deadbeef-1234-4567-abcd-123456789abc',
+    partitions: [{ leader: 0, epoch: 1 }],
+  })
+  await h.consumer.subscribe({ topics: [known, name] })
+  h.table.delete(name)
+}
+
 module.exports = {
+  subscribeBeforeRecreation,
   A,
   B,
   acquired,
