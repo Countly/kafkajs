@@ -195,14 +195,17 @@ LIST
 )
 check ambient-store "$AMBIENT_STORE"
 stale_exceptions ambient-store "$AMBIENT_STORE" "$out/ambient-store.hits"
-hits focused-or-failing -n -E '\b(it|test|describe)\.(failing|only)\(|\bf(it|describe)\(' -- src scripts testHelpers otel/test
-# Private JavaScript methods are not focused Jest calls.
-PRIVATE_METHODS=$(printf '%b\n' "$(cat <<'LIST'
+hits focused-or-failing -n -E '(^|[^[:alnum:]_$.])((it|test|describe)\.(failing|only|skip)|f(it|describe)|x(it|test|describe))([[:space:]]*\(|\.each[[:space:]]*[(`])' -- src scripts testHelpers otel/test
+# Allow only the intentional shard fixture skip, both environment gates and the private methods.
+TEST_EXCEPTIONS=$(cat <<'LIST'
+scripts/ci/__tests__/fixtures/soakShard.js:  test.\x73kip\x28'must remain skipped', () => {
+testHelpers/index.js:      : describe.\x73kip(description, callback)
+testHelpers/index.js:      : describe.\x73kip(description, callback)
 src/telemetry/payload.js:      ...this.#\x66it(snapshot, cap),
 src/telemetry/payload.js:  #\x66it(snapshot, cap) {
 LIST
-)")
-check focused-or-failing "$PRIVATE_METHODS"
+)
+check focused-or-failing "$(printf '%b\n' "$TEST_EXCEPTIONS")"
 hits host-path -n -E "$(printf '\057var\057tmp|\057home\057uj|(^|[^-])p[9][a-f]-')" -- . ':!.gitignore' ':!.npmignore'
 # Pinned fixture identities and the tarball path guard are not machine-local paths.
 FIXTURE_IDENTITIES=$(printf '%b\n' "$(cat <<'LIST'
