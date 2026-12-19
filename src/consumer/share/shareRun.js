@@ -601,6 +601,7 @@ class ShareRun {
       minBytes: options.minBytes,
       maxBytes: options.maxBytes,
       maxRecords: options.maxRecords,
+      maxDecompressedBatchBytes: options.maxDecompressedBatchBytes,
       acquireMode: options.acquireMode,
       broker,
       cluster: options.cluster,
