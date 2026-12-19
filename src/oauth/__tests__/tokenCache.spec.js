@@ -1,7 +1,7 @@
 const http = require('node:http')
 const { ReadableStream } = require('node:stream/web')
 const { setTimeout: realDelay } = require('node:timers/promises')
-const { optionsOf, providerOf } = require('../tokenCache')
+const { optionsOf, providerOf, invalidatorOf } = require('../tokenCache')
 const { clientCredentials } = require('../clientCredentials')
 const { KafkaJSSASLAuthenticationError, KafkaJSInvalidConfigurationError } = require('../../errors')
 
@@ -133,20 +133,54 @@ describe('OAuth token cache', () => {
     expect(source).toHaveBeenCalledTimes(2)
   })
 
-  test('long token lifetimes cannot overflow the refresh timer', async () => {
-    const timeouts = jest.spyOn(global, 'setTimeout')
-    const source = jest.fn(async () => ({ value: jwt(4000000) }))
-    const provider = make(source, { refreshBuffer: 0 })
-    await provider()
-    expect(timeouts.mock.calls.at(-1)[1]).toBe(2147483647)
-    await jest.advanceTimersByTimeAsync(2147483647)
-    expect(source).toHaveBeenCalledTimes(1)
-    expect(jest.getTimerCount()).toBe(1)
-    await jest.advanceTimersByTimeAsync(3199999999 - 2147483647)
-    expect(source).toHaveBeenCalledTimes(1)
-    await jest.advanceTimersByTimeAsync(1)
+  test.each([{ value: jwt(4000000) }, { value: 'opaque', expiresIn: 4000000 }])(
+    'caps refresh scheduling at a one-day lifetime for %j',
+    async (token) => {
+      const source = jest.fn(async () => token)
+      const provider = make(source, { refreshBuffer: 0 })
+      await provider()
+      await jest.advanceTimersByTimeAsync(86400000 * 0.8 - 1)
+      expect(source).toHaveBeenCalledTimes(1)
+      await jest.advanceTimersByTimeAsync(1)
+      expect(source).toHaveBeenCalledTimes(2)
+    }
+  )
+
+  test('re-reads a file invalidated during a version check', async () => {
+    const source = jest.fn(async ({ previous, forceRead }) =>
+      forceRead ? { value: 'opaque', expiresIn: 3600 } : previous
+    )
+    const provider = make(source, {}, true)
+    const first = await provider()
+    const checking = provider()
+    invalidatorOf(first)()
+    await checking
+    expect(source).toHaveBeenCalledTimes(3)
+  })
+
+  test('a late broker rejection cannot evict a replacement with the same value', async () => {
+    const source = jest.fn(async () => ({ value: 'opaque', expiresIn: 3600 }))
+    const oauthBearerProvider = make(source)
+    const exchange = deferred()
+    const started = deferred()
+    const authenticate = require('../../broker/saslAuthenticator/oauthBearer')({
+      oauthBearerProvider,
+    })
+    const attempt = (saslAuthenticate) =>
+      authenticate({ logger: { debug() {}, error() {} }, saslAuthenticate }).authenticate()
+    const late = attempt(() => {
+      started.resolve()
+      return exchange.promise
+    })
+    await started.promise
+    const refusal = Object.assign(new Error(), { code: 58 })
+    await expect(attempt(() => Promise.reject(refusal))).rejects.toThrow()
+    await oauthBearerProvider()
     expect(source).toHaveBeenCalledTimes(2)
-    expect(timeouts.mock.calls.every(([, delay]) => delay <= 2147483647)).toBe(true)
+    exchange.reject(refusal)
+    await expect(late).rejects.toThrow()
+    await oauthBearerProvider()
+    expect(source).toHaveBeenCalledTimes(2)
   })
 
   test('refresh buffer can precede the fractional window', async () => {

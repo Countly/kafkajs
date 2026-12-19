@@ -35,6 +35,32 @@ describe('Network > RequestQueue', () => {
     requestQueue.destroy()
   })
 
+  it('limits pending requests even when frames are built at write time', () => {
+    requestQueue.maybeThrottle(60000)
+    const reject = jest.fn()
+    for (let id = 0; id <= 10000; id++) {
+      requestQueue.push({ entry: { correlationId: id, reject }, sendRequest: () => {} })
+    }
+    expect(requestQueue.pending).toHaveLength(10000)
+    expect(reject).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds throttle and restores pending byte capacity on revocation', () => {
+    const owner = {}
+    const push = () => {
+      const entry = createEntry()
+      requestQueue.push({ entry, owner, frameLength: 128 * 1024 * 1024, sendRequest: jest.fn() })
+      return entry
+    }
+    requestQueue.maybeThrottle(2147483647)
+    expect(requestQueue.throttledUntil).toBeLessThanOrEqual(Date.now() + 60000)
+    push()
+    expect(push().reject).toHaveBeenCalledWith(expect.objectContaining({ retriable: false }))
+    expect(requestQueue.revokePending(owner, new Error())).toBe(1)
+    expect(push().reject).not.toHaveBeenCalled()
+    expect(requestQueue.pending).toHaveLength(1)
+  })
+
   describe('#waitForPendingRequests', () => {
     let request, send, size, payload
 

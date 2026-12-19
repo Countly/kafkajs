@@ -3,7 +3,7 @@ const { EventEmitter } = require('events')
 const SocketRequest = require('./socketRequest')
 const describeThrown = require('../describeThrown')
 const events = require('../instrumentationEvents')
-const { KafkaJSInvariantViolation } = require('../../errors')
+const { KafkaJSInvariantViolation, KafkaJSNonRetriableError } = require('../../errors')
 
 const PRIVATE = {
   EMIT_QUEUE_SIZE_EVENT: Symbol('private:RequestQueue:emitQueueSizeEvent'),
@@ -12,6 +12,9 @@ const PRIVATE = {
 
 const REQUEST_QUEUE_EMPTY = 'requestQueueEmpty'
 const CHECK_PENDING_REQUESTS_INTERVAL = 10
+const MAX_THROTTLE_MS = 60000
+const MAX_PENDING_REQUESTS = 10000
+const MAX_PENDING_BYTES = 128 * 1024 * 1024
 
 /**
  * Manages in-flight and queued requests for a single broker connection, enforcing
@@ -85,6 +88,7 @@ module.exports = class RequestQueue extends EventEmitter {
 
     this.inflight = new Map()
     this.pending = []
+    this.pendingBytes = 0
     this.lastActivityAt = Date.now()
 
     /**
@@ -219,9 +223,10 @@ module.exports = class RequestQueue extends EventEmitter {
    */
   maybeThrottle(clientSideThrottleTime) {
     if (clientSideThrottleTime !== null && clientSideThrottleTime > 0) {
-      const minimumThrottledUntil = Date.now() + clientSideThrottleTime
+      const delay = Math.min(clientSideThrottleTime, MAX_THROTTLE_MS)
+      const minimumThrottledUntil = Date.now() + delay
       this.throttledUntil = Math.max(minimumThrottledUntil, this.throttledUntil)
-      this.debugContained(`Client side throttling in effect for ${clientSideThrottleTime}ms`)
+      this.debugContained(`Client side throttling in effect for ${delay}ms`)
     }
   }
 
@@ -343,7 +348,10 @@ module.exports = class RequestQueue extends EventEmitter {
         const index = this.pending.indexOf(socketRequest)
         if (index < 0 && !enrolling) return
         refused = true
-        if (index >= 0) this.pending.splice(index, 1)
+        if (index >= 0) {
+          this.pending.splice(index, 1)
+          this.pendingBytes -= socketRequest.frameLength || 0
+        }
         this.settleDetachedRequests([socketRequest], error)
         this.emitQueueState()
       })
@@ -361,6 +369,20 @@ module.exports = class RequestQueue extends EventEmitter {
     }
 
     operation?.check()
+    const bytes = socketRequest.frameLength || 0
+    if (
+      this.pending.length >= MAX_PENDING_REQUESTS ||
+      this.pendingBytes + bytes > MAX_PENDING_BYTES
+    ) {
+      enrolling = false
+      this.settleDetachedRequests(
+        [socketRequest],
+        new KafkaJSNonRetriableError('Pending request queue limit exceeded')
+      )
+      this.emitQueueState()
+      return
+    }
+    this.pendingBytes += bytes
     this.pending.push(socketRequest)
     enrolling = false
     this.scheduleCheckPendingRequests()
@@ -702,6 +724,7 @@ module.exports = class RequestQueue extends EventEmitter {
   settleAll(error) {
     const requests = [...this.inflight.values(), ...this.pending]
     this.pending = []
+    this.pendingBytes = 0
     this.inflight.clear()
     this.clearDrainWait()
 
@@ -753,6 +776,7 @@ module.exports = class RequestQueue extends EventEmitter {
     }
 
     this.pending = remaining
+    for (const request of matched) this.pendingBytes -= request.frameLength || 0
     this.settleDetachedRequests(matched, error)
     this.emitQueueState()
     return matched.length
@@ -777,6 +801,7 @@ module.exports = class RequestQueue extends EventEmitter {
 
     const detached = this.pending
     this.pending = []
+    this.pendingBytes = 0
     this.settleDetachedRequests(detached, createError)
     this.emitQueueState()
     return detached.length
@@ -963,6 +988,7 @@ module.exports = class RequestQueue extends EventEmitter {
   checkPendingRequests() {
     while (this.pending.length > 0 && this.canSendSocketRequestImmediately()) {
       const pendingRequest = this.pending.shift() // first in first out
+      this.pendingBytes -= pendingRequest.frameLength || 0
       const startEpoch = this.emptyPublishEpoch
       let threw = false
       this.settlingCount += 1

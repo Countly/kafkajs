@@ -3,6 +3,8 @@ const { readExtensions, validateExtensions } = require('../protocol/sasl/oauthBe
 
 /** The longest delay a Node timer accepts, and the upper bound of every integral option. */
 const MAX_INTEGER = 2147483647
+const MAX_RETENTION_MS = 24 * 60 * 60 * 1000
+const invalidators = new WeakMap()
 
 /** What each retrieval stage reports. A helper error carries only these local texts. */
 const STAGES = {
@@ -409,9 +411,16 @@ class TokenCache {
    */
   response(record) {
     const { extensions } = this.options
-    return extensions === undefined
-      ? { value: record.value }
-      : { value: record.value, extensions: { ...extensions } }
+    const response =
+      extensions === undefined
+        ? { value: record.value }
+        : { value: record.value, extensions: { ...extensions } }
+    invalidators.set(response, () => {
+      if (this.token !== record) return
+      this.token = null
+      clearTimeout(this.timer)
+    })
+    return response
   }
 
   /**
@@ -457,6 +466,12 @@ class TokenCache {
       try {
         const result = await this.source(context)
         flight.check()
+        // A file version check may have overlapped a broker rejection.
+        if (context.previous && result === context.previous && result !== this.token) {
+          context.previous = null
+          context.forceRead = true
+          continue
+        }
         return this.apply(result)
       } catch (error) {
         flight.check()
@@ -485,7 +500,8 @@ class TokenCache {
     const now = Date.now()
     const claimed = expiryOf(result.value)
     if (claimed <= now) throw failure('expired', {}, true)
-    const exp = claimed === undefined ? lifetimeOf(result.expiresIn, now) : claimed
+    const expiry = claimed ?? lifetimeOf(result.expiresIn, now)
+    const exp = expiry === undefined ? undefined : Math.min(expiry, now + MAX_RETENTION_MS)
     const record = { value: result.value, version: result.version, exp, fetched: now, refreshAt: 0 }
     this.delay = this.options.retry.initial
     this.token = exp - this.options.clockSkew > now ? record : null
@@ -576,4 +592,5 @@ module.exports = {
   safe,
   fileVersion,
   providerOf,
+  invalidatorOf: (response) => invalidators.get(response),
 }
