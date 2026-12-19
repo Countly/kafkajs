@@ -222,3 +222,11 @@ describe('Protocol > Decoder', () => {
     })
   })
 })
+
+test('nested arrays share the remaining entry budget across slices', () => {
+  const decoder = new Decoder(Buffer.from([2, 2, 0]))
+  decoder.assertCount(999999, 'previous arrays')
+  expect(() =>
+    decoder.readUVarIntArray((reader) => reader.slice(2).readUVarIntArray(() => 0))
+  ).toThrow(KafkaJSPartialMessageError)
+})

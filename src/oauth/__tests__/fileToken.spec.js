@@ -1,3 +1,4 @@
+const credentialFile = require('../credentialFile')
 const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
@@ -71,7 +72,7 @@ describe('OAuth file token', () => {
   }
   const spies = () => ({
     stat: jest.spyOn(fs.promises, 'stat'),
-    read: jest.spyOn(fs.promises, 'readFile'),
+    read: jest.spyOn(credentialFile, 'readFile'),
   })
 
   test('unchanged file is read once and a changed file is used immediately', async () => {
@@ -94,10 +95,10 @@ describe('OAuth file token', () => {
   test('fifty file callers share one validation read', async () => {
     const token = jwt(NOW / 1000 + 3600)
     write(token, 0)
-    const original = fs.promises.readFile
+    const original = credentialFile.readFile
     const reading = deferred()
     const held = deferred()
-    const read = jest.spyOn(fs.promises, 'readFile').mockImplementation(async (...args) => {
+    const read = jest.spyOn(credentialFile, 'readFile').mockImplementation(async (...args) => {
       reading.resolve()
       await held.promise
       return original(...args)
@@ -197,7 +198,7 @@ describe('OAuth file token', () => {
     write(token, 0)
     const denial = new Error(`EACCES: permission denied, open '${file}' ${MARKER}`)
     jest
-      .spyOn(fs.promises, 'readFile')
+      .spyOn(credentialFile, 'readFile')
       .mockRejectedValueOnce(Object.assign(denial, { code: 'EACCES' }))
     const denied = await provider().catch((caught) => caught)
     expect(denied.message).toContain('file: the token file could not be read')
@@ -335,7 +336,7 @@ describe('OAuth file token', () => {
   test('failed reads do not consume a modification stamp', async () => {
     const token = jwt(NOW / 1000 + 3600)
     write(token, 0)
-    const read = jest.spyOn(fs.promises, 'readFile').mockRejectedValueOnce(new Error(MARKER))
+    const read = jest.spyOn(credentialFile, 'readFile').mockRejectedValueOnce(new Error(MARKER))
     const provider = make()
     await expect(provider()).rejects.toThrow('file')
     expect((await provider()).value).toBe(token)
@@ -346,10 +347,11 @@ describe('OAuth file token', () => {
     'a late file completion cannot publish after close: %s held',
     async (stage) => {
       write(jwt(NOW / 1000 + 3600), 0)
-      const original = fs.promises[stage]
+      const source = stage === 'stat' ? fs.promises : credentialFile
+      const original = source[stage]
       const held = deferred()
       const reached = deferred()
-      jest.spyOn(fs.promises, stage).mockImplementation(async (...args) => {
+      jest.spyOn(source, stage).mockImplementation(async (...args) => {
         reached.resolve()
         await held.promise
         return original(...args)
@@ -373,8 +375,8 @@ describe('OAuth file token', () => {
     const first = jwt(NOW / 1000 + 3600, { sub: 'one' })
     const second = jwt(NOW / 1000 + 3600, { sub: 'two' })
     write(first, 0)
-    const original = fs.promises.readFile
-    jest.spyOn(fs.promises, 'readFile').mockImplementationOnce(async (...args) => {
+    const original = credentialFile.readFile
+    jest.spyOn(credentialFile, 'readFile').mockImplementationOnce(async (...args) => {
       const content = await original(...args)
       write(second, 10)
       return content
@@ -382,6 +384,16 @@ describe('OAuth file token', () => {
     const provider = make()
     expect((await provider()).value).toBe(first)
     expect((await provider()).value).toBe(second)
+  })
+
+  test('refuses a replacement between the cache check and open', async () => {
+    write(jwt(NOW / 1000 + 3600), 0)
+    const open = fs.promises.open
+    jest.spyOn(fs.promises, 'open').mockImplementationOnce(async (...args) => {
+      fs.truncateSync(file, 1048577)
+      return open(...args)
+    })
+    await expect(make()()).rejects.toThrow('file-token')
   })
 
   test('a token file larger than one MiB is refused unread', async () => {

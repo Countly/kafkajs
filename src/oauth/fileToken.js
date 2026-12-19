@@ -1,3 +1,4 @@
+const credentialFile = require('./credentialFile')
 const fs = require('node:fs/promises')
 const {
   isRecord,
@@ -12,7 +13,7 @@ const {
 /** Three base64url segments; the third may be empty, as in an unsecured JWT. */
 const JWT_SHAPE = /^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$/
 /** The largest token file read, in bytes. */
-const FILE_LIMIT = 1048576n
+const FILE_LIMIT = credentialFile.limit
 
 /**
  * @param {string} segment
@@ -66,7 +67,7 @@ const fileToken = (input) => {
         version = fileVersion(stat)
         if (!forceRead && previous.version === version) return previous
         if (stat.size > FILE_LIMIT) throw failure('file-token', {}, true)
-        raw = await fs.readFile(path, 'utf8')
+        raw = (await credentialFile.readFile(path, version, 'file-token')).toString('utf8')
       } catch (error) {
         throw safe(error, 'file')
       }
