@@ -138,7 +138,7 @@ class ShareRecordWalk {
   static normalize(acquiredRecords, logger) {
     const rows = acquiredRecords.map(({ firstOffset, lastOffset, deliveryCount }) => {
       const first = parseOffset(firstOffset)
-      const last = parseOffset(lastOffset)
+      const last = firstOffset === lastOffset ? first : parseOffset(lastOffset)
       if (
         first > last ||
         !Number.isInteger(deliveryCount) ||
