@@ -565,6 +565,31 @@ describe('Share throughput acknowledgement matching', () => {
 })
 
 describe('Share throughput driver', () => {
+  test('restores warm-up hooks before measuring a fresh driver under the same deadline', async () => {
+    const steps = []
+    const corpus = {}
+    const create = (output) => {
+      steps.push(output)
+      return {
+        run: async (input, due) => {
+          expect(input).toBe(corpus)
+          steps.push(due)
+          return output
+        },
+        resources: { restore: () => steps.push('restore') },
+      }
+    }
+    await expect(ShareThroughput.measure(create, corpus, 'trace')).resolves.toBe('trace')
+    expect(steps).toEqual([
+      expect.any(Symbol),
+      expect.any(Number),
+      'restore',
+      'trace',
+      steps[1],
+      'restore',
+    ])
+  })
+
   afterEach(() => jest.restoreAllMocks())
 
   test('reconciles answered ShareFetch frame counts with emitted events', () => {

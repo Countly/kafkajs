@@ -279,6 +279,15 @@ const assertIdle = (snapshot, { share }) => {
   assert.equal(reading(snapshot, 'shareRanges'), 0, 'Compact ranges remain at idle')
 }
 
+const assertDrained = (after, share) => {
+  if (share) {
+    assert.equal(reading(after, 'shareSessions'), 0, 'Retained share session')
+    assert.equal(reading(after, 'shareRecords'), 0, 'Retained delivered entry')
+    assert.equal(reading(after, 'shareRanges'), 0, 'Retained compact range')
+  }
+  assert.equal(reading(after, 'queueDepth'), 0, 'Retained request')
+}
+
 /**
  * Checks that the client released everything after disconnect and bounds its retained heap.
  * @param {{heapUsed:number}} before Reading before the client existed.
@@ -289,12 +298,7 @@ const assertIdle = (snapshot, { share }) => {
  *   increase above the ceiling.
  */
 const assertReleased = (before, after, { share }) => {
-  if (share) {
-    assert.equal(reading(after, 'shareSessions'), 0, 'Retained share session')
-    assert.equal(reading(after, 'shareRecords'), 0, 'Retained delivered entry')
-    assert.equal(reading(after, 'shareRanges'), 0, 'Retained compact range')
-  }
-  assert.equal(reading(after, 'queueDepth'), 0, 'Retained request')
+  assertDrained(after, share)
   assert(
     Number.isFinite(before?.heapUsed) && Number.isFinite(after?.heapUsed),
     'Missing heap measurement'
@@ -932,17 +936,20 @@ const loadTerminalHelpers = () => {
   }
 }
 
+// Exercise trace serialization and hashing without publishing a warm-up artifact.
+const WARMUP = Symbol('warmup')
+
 /**
  * Appends JSON lines to an exclusive trace file and hashes exactly what it writes, so a large trace
  * is never held in memory.
  */
 class TraceWriter {
   /**
-   * @param {string} file Fresh absolute path.
+   * @param {string|symbol} file Fresh absolute path or WARMUP.
    * @throws {Error} When the file exists or cannot be created.
    */
   constructor(file) {
-    this.fd = fs.openSync(file, 'wx', 0o600)
+    this.fd = file === WARMUP ? null : fs.openSync(file, 'wx', 0o600)
     this.hash = createHash('sha256')
   }
 
@@ -954,7 +961,7 @@ class TraceWriter {
   write(row) {
     const line = `${JSON.stringify(row)}\n`
     this.hash.update(line)
-    fs.writeSync(this.fd, line)
+    if (this.fd !== null) fs.writeSync(this.fd, line)
   }
 
   /**
@@ -963,8 +970,10 @@ class TraceWriter {
    * @throws {Error} On a filesystem failure.
    */
   close() {
-    fs.fsyncSync(this.fd)
-    fs.closeSync(this.fd)
+    if (this.fd !== null) {
+      fs.fsyncSync(this.fd)
+      fs.closeSync(this.fd)
+    }
     return this.hash.digest('hex')
   }
 }
@@ -1392,13 +1401,33 @@ class ShareCloseWitness {
  */
 class ShareThroughput {
   /**
+   * @param {Function} createDriver Installs independent instrumentation for one pass.
+   * @param {object} corpus Same prepared records for both fresh groups.
+   * @param {string} trace Exclusive output path for the measured pass.
+   * @returns {Promise<object>} The warm observation only.
+   */
+  static async measure(createDriver, corpus, trace) {
+    const due = performance.now() + LIMITS.timeout
+    const pass = async (output) => {
+      const driver = createDriver(output)
+      try {
+        return await driver.run(corpus, due)
+      } finally {
+        driver.resources.restore()
+      }
+    }
+    await pass(WARMUP)
+    return pass(trace)
+  }
+
+  /**
    * @param {object} config Validated CLI configuration.
    * @param {object} dependencies Collaborators.
    * @param {object} dependencies.kafka Public client whose sockets pass through `frames`.
    * @param {Frames} dependencies.frames The written-header observer wired into that client.
    * @param {{track:(client:object)=>void,snapshot:()=>Promise<object>}} dependencies.resources
    *   Real retained-state source; it only observes and never alters acquisition or acknowledgement.
-   * @param {string} dependencies.trace Fresh path of the exclusive trace file.
+   * @param {string|symbol} dependencies.trace Fresh exclusive trace path or WARMUP.
    */
   constructor(config, { kafka, frames, resources, trace }) {
     this.config = config
@@ -1460,14 +1489,14 @@ class ShareThroughput {
    * failures invalidate the observation and keep the primary failure.
    * @param {{topic:string,expected:string[],leaders:Map<number,string>}} corpus Prepared corpus,
    *   loaded before the baseline reading so it is never counted as retained.
-   * @returns {Promise<object>} Metrics, post-GC resource readings and the trace hash.
+   * @param {number} [cleanupDeadline] Shared deadline including warm-up and cleanup.
+   * @returns {Promise<object|void>} Metrics and trace hash for the measured pass.
    * @throws {Error} For a missing source, a runtime or cleanup failure, or a broken gate.
    */
-  async run(corpus) {
+  async run(corpus, cleanupDeadline = performance.now() + LIMITS.timeout) {
     assert(typeof globalThis.gc === 'function', 'Use --expose-gc')
     assert(!this.used, 'A driver runs one observation')
     this.used = true
-    const cleanupDeadline = performance.now() + LIMITS.timeout
     this.log = new AcquisitionLog(this.frames, corpus.leaders)
     let result
     let primary = null
@@ -1496,7 +1525,7 @@ class ShareThroughput {
   async observe({ topic, expected, leaders }, deadline, cleanupDeadline) {
     await this.admit(topic, leaders, deadline)
     if (this.share) await this.captureEnds(topic, deadline)
-    const before = await this.resources.snapshot()
+    const before = this.trace === WARMUP ? null : await this.resources.snapshot()
     await this.consume(topic, expected.length, deadline)
     const idle = await this.resources.snapshot()
     assertIdle(idle, { share: this.share })
@@ -1505,6 +1534,10 @@ class ShareThroughput {
     const traceHash = this.archive(metrics, delivered)
     await this.disconnect(cleanupDeadline)
     const after = await this.resources.snapshot()
+    if (this.trace === WARMUP) {
+      assertDrained(after, this.share)
+      return
+    }
     const heapDelta = assertReleased(before, after, { share: this.share })
     return {
       ...metrics,
@@ -2754,20 +2787,24 @@ const main = async (argv) => {
   const corpus = readCorpus(path.resolve(manifest), config)
   const { instrumentShare } = require('../soak/soak')
   assert(typeof instrumentShare === 'function', 'The share resource observer is not available')
-  const frames = new Frames(defaultSocketFactory())
-  const observed = instrumentShare({
-    brokers: corpus.brokers,
-    clientId: `share-bench-${randomUUID()}`,
-    logLevel: logLevel.NOTHING,
-    socketFactory: (args) => frames.socket(args),
-  })
-  const driver = new ShareThroughput(config, {
-    kafka: observed.kafka,
-    frames,
-    resources: observed.shareResources,
-    trace: path.resolve(trace),
-  })
-  const result = await driver.run(corpus)
+  // Each CLI process starts cold. Complete the same workload and cleanup on
+  // independent clients before measuring a fresh group under the same deadline.
+  const createDriver = (trace) => {
+    const frames = new Frames(defaultSocketFactory())
+    const observed = instrumentShare({
+      brokers: corpus.brokers,
+      clientId: `share-bench-${randomUUID()}`,
+      logLevel: logLevel.NOTHING,
+      socketFactory: (args) => frames.socket(args),
+    })
+    return new ShareThroughput(config, {
+      kafka: observed.kafka,
+      frames,
+      resources: observed.shareResources,
+      trace,
+    })
+  }
+  const result = await ShareThroughput.measure(createDriver, corpus, path.resolve(trace))
   process.stdout.write(`${JSON.stringify({ ...result, config, checks, schema: 1 })}\n`)
   if (result.status !== 'valid') process.exitCode = 2
 }
