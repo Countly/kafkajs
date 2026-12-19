@@ -339,7 +339,11 @@ const semanticPoints = (decoded) =>
  * @param {Buffer} bytes actual raw MetricsData @returns {object} full supported semantic data
  * @throws {AssertionError} for unsupported fields, malformed framing or ambiguous scalar values
  */
-const decodeMetricsData = (bytes) => {
+const decodeMetricsData = (bytes) => decodeWithKeys(bytes).decoded
+
+const pointKey = ({ name, attributes }) => JSON.stringify([name, attributes])
+
+const decodeWithKeys = (bytes) => {
   const text = (value) => value?.toString('utf8') ?? ''
   const attrs = (buffers) => {
     const values = buffers
@@ -351,10 +355,8 @@ const decodeMetricsData = (bytes) => {
         return { key: text(field(1)), value: text(value(1)) }
       })
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    exactSet(
-      values.map(({ key }) => key),
-      values.map(({ key }) => key)
-    )
+    for (let i = 1; i < values.length; i += 1)
+      assert.notEqual(values[i - 1].key, values[i].key, 'duplicate attribute')
     return values
   }
   const top = otlpFields(bytes, { 1: [2, true] })
@@ -410,35 +412,38 @@ const decodeMetricsData = (bytes) => {
       })
     }
   }
-  const identities = points.map(({ name, attributes }) => JSON.stringify([name, attributes]))
-  exactSet(identities, identities)
-  return {
+  const identities = points.map(pointKey)
+  assert.equal(new Set(identities).size, points.length, 'duplicate point')
+  const decoded = {
     resource: attrs(resource(1)),
     dropped: String(resource(2) ?? 0n),
     scope: { name: text(scope(1)), version: text(scope(2)) },
     points,
   }
+  return { decoded, identities }
 }
 
 /** Validates actual raw and transmitted buffers against independently decoded expected point values.
  * @param {object} result encoded payload metadata @param {object} evidence raw/transmitted/expected/omissions
  * @returns {object} decoded metrics @throws {AssertionError} invented bytes, omissions, points, values or fit counts
  */
-const validatePayload = (result, evidence) => {
+const validatePayload = (result, evidence) =>
+  checkPayload(result, evidence, evidence.expected.map(pointKey)).decoded
+
+// Reuse the large attribute strings already serialized for uniqueness and temporal checks.
+const checkPayload = (result, evidence, expectedKeys) => {
   assert(Buffer.isBuffer(evidence.raw) && Buffer.isBuffer(evidence.transmitted))
   assert.equal(result.rawBytes, evidence.raw.length)
   assert.equal(result.transmittedBytes, evidence.transmitted.length)
   assert(result.rawBytes <= evidence.cap && result.transmittedBytes <= evidence.cap)
   assert(integer(result.fittingPasses, 1) && result.fittingPasses <= 8)
-  const decoded = decodeMetricsData(evidence.raw)
-  const actual = semanticPoints(decoded)
-  const key = ({ name, attributes }) => JSON.stringify([name, attributes])
-  exactSet(evidence.expected.map(key), [...actual.map(key), ...evidence.omitted])
+  const { decoded, identities } = decodeWithKeys(evidence.raw)
+  exactSet(expectedKeys, [...identities, ...evidence.omitted])
   exactSet(evidence.expectedOmitted, evidence.omitted)
-  exactSet(evidence.included, actual.map(key))
-  const byKey = new Map(evidence.expected.map((expected) => [key(expected), expected]))
-  for (const point of actual) assert.deepEqual(point, byKey.get(key(point)))
-  return decoded
+  exactSet(evidence.included, identities)
+  const byKey = new Map(expectedKeys.map((key, i) => [key, evidence.expected[i]]))
+  semanticPoints(decoded).forEach((point, i) => assert.deepEqual(point, byKey.get(identities[i])))
+  return { decoded, identities }
 }
 
 /** @param {number} i custom series ordinal @param {'compressible'|'poor'} attributes value workload
@@ -1109,7 +1114,7 @@ const expectedSample = ({ points, attributes, temporality }, k, scopeVersion) =>
   const list = []
   const facts = new Map()
   const add = (point, sum) => {
-    const key = JSON.stringify([point.name, point.attributes])
+    const key = pointKey(point)
     list.push(point)
     facts.set(key, {
       start: sum ? String(instant(delta ? k - 1 : 0)) : '0',
@@ -1158,16 +1163,16 @@ const expectedSample = ({ points, attributes, temporality }, k, scopeVersion) =>
 }
 
 /** Checks timestamps, temporality, monotonic flags, resource and scope of a fully decoded body.
- * @param {object} decoded `decodeMetricsData` output @param {object} expected `expectedSample` output
+ * @param {object} checked decoded metrics and identities @param {object} expected `expectedSample` output
  * @returns {void} @throws {AssertionError} on any temporal, resource or scope difference
  */
-const validateFacts = (decoded, expected) => {
+const validateFacts = ({ decoded, identities }, expected) => {
   assert.deepEqual(decoded.resource, expected.resource)
   assert.equal(decoded.dropped, expected.dropped)
   assert.deepEqual(decoded.scope, expected.scope)
   assert.equal(decoded.points.length, expected.facts.size)
-  for (const point of decoded.points) {
-    const fact = expected.facts.get(JSON.stringify([point.name, point.attributes]))
+  for (const [i, point] of decoded.points.entries()) {
+    const fact = expected.facts.get(identities[i])
     assert(fact, `unexpected point ${point.name}`)
     assert.equal(point.start, fact.start)
     assert.equal(point.time, fact.time)
@@ -1178,12 +1183,15 @@ const validateFacts = (decoded, expected) => {
 
 /** Decompresses an actual transmitted body with built-in zlib, capped at the 1 MiB protocol bound.
  * @param {number} type compression type 0 none, 1 gzip, 4 zstd @param {Buffer} body transmitted bytes
+ * @param {number} rawBytes declared uncompressed length
  * @returns {Buffer} raw bytes @throws {CodecUnavailableError|Error} for an unsupported type or corrupt body
  */
 /* eslint-disable n/no-unsupported-features/node-builtins -- guarded by the typeof check below */
-const inflate = (type, body) => {
-  const options = { maxOutputLength: MIB }
+const inflate = (type, body, rawBytes) => {
   if (type === 0) return body
+  assert(integer(rawBytes, 1) && rawBytes <= MIB)
+  // Leave one byte free so the codec can finish without allocating a second chunk.
+  const options = { maxOutputLength: rawBytes, chunkSize: Math.max(64, rawBytes + 1) }
   if (type === 1) return zlib.gunzipSync(body, options)
   assert.equal(type, 4, 'unknown compression type')
   if (typeof zlib.zstdDecompressSync !== 'function')
@@ -1720,13 +1728,14 @@ const COMPRESSION = { none: [], gzip: [1], zstd: [4] }
  * @throws {AssertionError|CodecUnavailableError} on any difference from the literal expectation
  */
 const validatePayloadSample = (config, k, scopeVersion, sample) => {
-  const raw = inflate(sample.compressionType, sample.metrics)
+  const raw = inflate(sample.compressionType, sample.metrics, sample.rawBytes)
   const compressed = config.codec !== 'none' && sample.rawBytes > 1000
   assert.equal(sample.compressionType, compressed ? COMPRESSION[config.codec][0] : 0)
   assert.equal(sample.codecAttempts, compressed ? 1 : 0)
   const expected = expectedSample(config, k, scopeVersion)
-  const key = ({ name, attributes }) => JSON.stringify([name, attributes])
-  const decoded = validatePayload(
+  const expectedKeys = [...expected.facts.keys()]
+  assert.equal(expectedKeys.length, expected.points.length)
+  const checked = checkPayload(
     {
       rawBytes: sample.rawBytes,
       transmittedBytes: sample.transmittedBytes,
@@ -1737,12 +1746,13 @@ const validatePayloadSample = (config, k, scopeVersion, sample) => {
       transmitted: sample.metrics,
       cap: config.telemetryMaxBytes,
       expected: expected.points,
-      included: sample.includedKeys ?? expected.points.map(key),
+      included: sample.includedKeys ?? expectedKeys,
       omitted: sample.omittedKeys ?? [],
       expectedOmitted: [],
-    }
+    },
+    expectedKeys
   )
-  validateFacts(decoded, expected)
+  validateFacts(checked, expected)
   return raw
 }
 

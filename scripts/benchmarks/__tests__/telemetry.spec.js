@@ -783,9 +783,12 @@ describe('telemetry payload workload', () => {
       const cfg = config({ codec: 'gzip', snapshots: 1, warmup: 0 })
       const { evidence } = await execute({ config: cfg })
       expect(decoder).toHaveBeenCalledTimes(1)
-      expect(fs.readFileSync(path.join(evidence.directory, 'payload-raw.bin'))).toEqual(
-        decoder.mock.results[0].value
-      )
+      const raw = decoder.mock.results[0].value
+      expect(decoder.mock.calls[0][1]).toEqual({
+        maxOutputLength: raw.length,
+        chunkSize: raw.length + 1,
+      })
+      expect(fs.readFileSync(path.join(evidence.directory, 'payload-raw.bin'))).toEqual(raw)
     } finally {
       decoder.mockRestore()
     }
@@ -849,6 +852,7 @@ describe('telemetry payload workload', () => {
     expect(small.rawBytes).toBeLessThanOrEqual(1000)
     expect(() => judge(small, cfg(1, 'gzip'))).not.toThrow()
     expect(() => judge({ ...gzip, rawBytes: gzip.rawBytes + 1 }, cfg(257, 'gzip'))).toThrow()
+    expect(() => judge({ ...gzip, rawBytes: gzip.rawBytes - 1 }, cfg(257, 'gzip'))).toThrow()
     expect(() =>
       judge({ ...gzip, transmittedBytes: gzip.transmittedBytes + 1 }, cfg(257, 'gzip'))
     ).toThrow()
