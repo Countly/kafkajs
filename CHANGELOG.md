@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
+
 ## 3.0.0-rc.0 — 2026-12-19
 
 This first release candidate of `@countly/kafkajs` builds on kafkajs 2.2.4. The alpha tags are internal.
