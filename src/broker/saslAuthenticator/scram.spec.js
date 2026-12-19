@@ -56,7 +56,7 @@ describe('Broker > SASL Authenticator > SCRAM', () => {
         s: 'enBxNzV4aGphMjJmbnZ0ejF5M2o4Y3JjdA==',
         i: '4096',
       }
-      const clientKey = await scram.clientKey(clientMessageResponse)
+      const clientKey = scram.clientKey(await scram.saltPassword(clientMessageResponse))
       expect(clientKey.toString('hex')).toEqual(
         '21819e176123554b9cec1dc1799b25ba112ae3c1d80e2b693476d28d99a15193'
       )
@@ -68,7 +68,7 @@ describe('Broker > SASL Authenticator > SCRAM', () => {
         s: 'enBxNzV4aGphMjJmbnZ0ejF5M2o4Y3JjdA==',
         i: '4096',
       }
-      const clientKey = await scram.clientKey(clientMessageResponse)
+      const clientKey = scram.clientKey(await scram.saltPassword(clientMessageResponse))
       const storedKey = scram.H(clientKey)
       expect(storedKey.toString('hex')).toEqual(
         '228713ebcc6a14f44503e9a0ecfe01d9e6b88adb39b890ade8b222fa4c323fd9'
@@ -130,7 +130,8 @@ describe('Broker > SASL Authenticator > SCRAM', () => {
           i: '4096',
         }
 
-        await scram.sendClientFinalMessage(clientMessageResponse)
+        const saltedPassword = await scram.saltPassword(clientMessageResponse)
+        await scram.sendClientFinalMessage(clientMessageResponse, saltedPassword)
         expect(saslAuthenticate).toHaveBeenCalledWith({
           request: expect.any(Object),
           response: expect.any(Object),

@@ -69,7 +69,7 @@ The request timeout mechanism can be disabled like so:
 new Kafka({ enforceRequestTimeout: false })
 ```
 
-See [Request Timeout](/docs/2.0.0/configuration#request-timeout) for more details.
+See [Request Timeout](Configuration.md#request-timeout) for more details.
 
 ## Consumer: Supporting duplicate header keys
 
@@ -121,7 +121,7 @@ const participants = Array.isArray(message.headers["participants"])
 
 The `getTopicMetadata` method of the admin client has been replaced by `fetchTopicMetadata`. `getTopicMetadata` had limitations that did not allow it to get metadata for all topics in the cluster.
 
-See [Fetch Topic Metadata](/docs/2.0.0/admin#a-name-fetch-topic-metadata-a-fetch-topic-metadata) for details.
+See [Fetch Topic Metadata](Admin.md#fetch-topic-metadata) for details.
 
 ## Admin: `fetchOffsets` accepts `topics` instead of `topic`
 

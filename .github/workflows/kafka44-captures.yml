@@ -28,7 +28,7 @@ concurrency:
 jobs:
   capture:
     name: capture-${{ matrix.kafka }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     # Longest observed job: 99s; 1.5x rounded to 5m, minimum 10m.
     timeout-minutes: 10
     strategy:

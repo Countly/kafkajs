@@ -24,7 +24,7 @@ jobs:
   # Resolved once: the partitions are combined only when they ran on the same Node build, and
   # runners can resolve a bare major to different releases.
   node:
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     outputs:
       version: ${{ steps.node.outputs.version }}
@@ -40,7 +40,7 @@ jobs:
   measure:
     needs: node
     name: decoder-drift-${{ matrix.partition }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -78,7 +78,7 @@ jobs:
     needs: measure
     if: always()
     name: decoder-release-drift
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7

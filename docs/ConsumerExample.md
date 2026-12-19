@@ -154,7 +154,7 @@ The following example assumes a valid SSL certificate and SASL authentication us
 ```javascript
 const os = require('os')
 
-const { Kafka, logLevel } = require('../index')
+const { Kafka, logLevel } = require('@countly/kafkajs')
 
 const findIPv4 = () => {
   const iface = Object.values(os.networkInterfaces())

@@ -98,7 +98,7 @@ describe('Broker > SASL Authenticator > SCRAM server message checks', () => {
     ['SHA-256', DIGESTS.SHA256],
     ['SHA-512', DIGESTS.SHA512],
   ])(
-    'authenticates a %s server that extends the nonce, comparing its signature in constant time',
+    'derives the password once and authenticates a %s server that extends the nonce, comparing its signature in constant time',
     async (_, digest) => {
       const timingSafeEqual = jest.spyOn(crypto, 'timingSafeEqual')
       const salted = saltedOf(digest.length)
@@ -114,7 +114,6 @@ describe('Broker > SASL Authenticator > SCRAM server message checks', () => {
 
       await expect(scram.authenticate()).resolves.toBeUndefined()
       expect(pbkdf2.mock.calls.map((call) => call.slice(0, 5))).toEqual([
-        [PASSWORD, SALT, 4096, digest.length, digest.type],
         [PASSWORD, SALT, 4096, digest.length, digest.type],
       ])
       expect(timingSafeEqual).toHaveBeenCalledTimes(1)
@@ -190,7 +189,7 @@ describe('Broker > SASL Authenticator > SCRAM server message checks', () => {
     })
 
     await expect(scram.authenticate()).resolves.toBeUndefined()
-    expect(pbkdf2.mock.calls.map((call) => call[2])).toEqual([1048576, 1048576])
+    expect(pbkdf2.mock.calls.map((call) => call[2])).toEqual([1048576])
   })
 
   test.each([
@@ -355,7 +354,7 @@ describe('SASL diagnostic provenance', () => {
       first: (nonce) => `r=${nonce}x,s=c2FsdA==,i=4096`,
       final: () => '',
     })
-    scram.clientKey = async () => Buffer.alloc(1)
+    scram.clientKey = () => Buffer.alloc(1)
     scram.clientSignature = () => Buffer.alloc(2)
     await expect(scram.authenticate()).rejects.toThrow(
       'SASL SCRAM SHA256 authentication failed: Buffers must be of the same length'

@@ -169,7 +169,9 @@ class SCRAM {
       const clientMessageResponse = await this.sendClientFirstMessage()
 
       this.logger.debug('Sending final message', { broker })
-      const finalResponse = await this.sendClientFinalMessage(clientMessageResponse)
+      this.serverFirst(clientMessageResponse)
+      const saltedPassword = await this.saltPassword(clientMessageResponse)
+      const finalResponse = await this.sendClientFinalMessage(clientMessageResponse, saltedPassword)
 
       if (finalResponse.e !== undefined) {
         throw trustedError(
@@ -178,7 +180,7 @@ class SCRAM {
         )
       }
 
-      const serverKey = await this.serverKey(clientMessageResponse)
+      const serverKey = this.serverKey(saltedPassword)
       const expected = this.serverSignature(serverKey, clientMessageResponse)
       const verifier = finalResponse.v
       const received = Buffer.from(typeof verifier === 'string' ? verifier : '', 'base64')
@@ -298,10 +300,9 @@ class SCRAM {
   /**
    * @private
    */
-  async sendClientFinalMessage(clientMessageResponse) {
-    this.serverFirst(clientMessageResponse)
+  async sendClientFinalMessage(clientMessageResponse, saltedPassword) {
     const finalMessageWithoutProof = this.finalMessageWithoutProof(clientMessageResponse)
-    const clientProof = await this.clientProof(clientMessageResponse)
+    const clientProof = this.clientProof(clientMessageResponse, saltedPassword)
     const finalMessage = `${finalMessageWithoutProof},p=${clientProof}`
     const request = scram.finalMessage.request({ finalMessage })
     const response = scram.finalMessage.response
@@ -315,8 +316,8 @@ class SCRAM {
   /**
    * @private
    */
-  async clientProof(clientMessageResponse) {
-    const clientKey = await this.clientKey(clientMessageResponse)
+  clientProof(clientMessageResponse, saltedPassword) {
+    const clientKey = this.clientKey(saltedPassword)
     const storedKey = this.H(clientKey)
     const clientSignature = this.clientSignature(storedKey, clientMessageResponse)
     return encode64(SCRAM.xor(clientKey, clientSignature))
@@ -325,16 +326,14 @@ class SCRAM {
   /**
    * @private
    */
-  async clientKey(clientMessageResponse) {
-    const saltedPassword = await this.saltPassword(clientMessageResponse)
+  clientKey(saltedPassword) {
     return this.HMAC(saltedPassword, HMAC_CLIENT_KEY)
   }
 
   /**
    * @private
    */
-  async serverKey(clientMessageResponse) {
-    const saltedPassword = await this.saltPassword(clientMessageResponse)
+  serverKey(saltedPassword) {
     return this.HMAC(saltedPassword, HMAC_SERVER_KEY)
   }
 
