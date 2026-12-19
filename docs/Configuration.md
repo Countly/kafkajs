@@ -117,13 +117,15 @@ new Kafka({
   clientId: 'my-app',
   brokers: ['kafka1:9092', 'kafka2:9092'],
   ssl: {
-    rejectUnauthorized: false,
+    rejectUnauthorized: true,
     ca: [fs.readFileSync('/my/custom/ca.crt', 'utf-8')],
     key: fs.readFileSync('/my/custom/client-key.pem', 'utf-8'),
     cert: fs.readFileSync('/my/custom/client-cert.pem', 'utf-8')
   },
 })
 ```
+
+Keep certificate verification enabled in production. Setting `rejectUnauthorized: false` lets an untrusted server impersonate a broker. Use the CA that signed the broker certificate and a broker address covered by that certificate. The client `key` and `cert` are needed only for mutual TLS.
 
 Refer to [TLS create secure context](https://nodejs.org/dist/latest-v8.x/docs/api/tls.html#tls_tls_createsecurecontext_options) for more information. `NODE_EXTRA_CA_CERTS` can be used to add custom CAs. Use `ssl: true` if you don't have any extra configurations and want to enable SSL.
 

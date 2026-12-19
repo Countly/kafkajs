@@ -5,7 +5,7 @@ title: Pre-releases
 
 ## 3.0.0-rc.0
 
-This release candidate is distributed through GitHub Releases only. Download the
+This release candidate is distributed through GitHub Releases only. Once the pre-release is published, download the
 `countly-kafkajs-3.0.0-rc.0.tgz` asset from the
 [GitHub pre-release](https://github.com/Countly/kafkajs/releases/tag/3.0.0-rc.0).
 The source archives that GitHub generates contain the repository. The `.tgz` asset
