@@ -854,7 +854,23 @@ describe('leader union over the real transport', () => {
           )
         })
         await heartbeat.arrived()
+        // The coordinator lease also guards the leader's send. Queue a direct request
+        // behind the same heartbeat so only the broker can enforce its round guard.
+        const direct = watch(
+          protocol.coordinator.syncGroup(
+            {
+              groupId: protocol.groupId,
+              generationId: protocol.generationId,
+              memberId: protocol.memberId,
+              protocolType: protocol.protocolType,
+              protocolName: protocol.groupProtocol,
+              groupAssignment: [],
+            },
+            { guard: round.guard }
+          )
+        )
         await drain()
+        expect(direct.state).toBe('pending')
         expect(env.frames('SyncGroup')).toEqual([])
 
         await elapse(1001, { timers: false })
@@ -862,6 +878,7 @@ describe('leader union over the real transport', () => {
         await drain()
 
         expect(sync.value).toMatchObject(EXPIRED)
+        expect(direct).toMatchObject({ state: 'rejected', value: EXPIRED })
         expect(env.frames('SyncGroup')).toEqual([])
         expect(ahead.state).toBe('fulfilled')
         round.retire()

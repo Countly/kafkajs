@@ -2206,6 +2206,10 @@
       "reason": "The untimed coverage control of the consumer-partitions-1000 row, run on each tree through adapters/consumerSession.js; not a measurement."
     },
     {
+      "file": "consumePartitioned.js",
+      "reason": "The consumer-partitions-1000 measurement driver is run through adapters/consumerSession.js with a separate untimed coverage control."
+    },
+    {
       "file": "fetchSessions.js",
       "reason": "Run by the consumer-sessions-* rows through adapters/consumerSession.js, which supplies BENCH_NODES, the evidence directory, the topics and the L2 producer; never a plain entry."
     },

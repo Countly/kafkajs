@@ -76,6 +76,8 @@ class ShareMembership {
     this.token = Symbol('membership')
     this.targetRevision = Symbol('assignment')
     this.target = []
+    this.targetTopics = new Set()
+    this.warnedUnsubscribedRevision = null
     this.assignment = []
     this.unresolved = []
     this.sentTopics = null
@@ -270,7 +272,14 @@ class ShareMembership {
         partitions: [...new Set(partitions)].sort((a, b) => a - b),
       }))
       .sort((a, b) => a.topicId.localeCompare(b.topicId))
-    if (JSON.stringify(target) === JSON.stringify(this.target)) return
+    const topics = new Set(this.sentTopics)
+    if (
+      topics.size === this.targetTopics.size &&
+      this.sentTopics.every((topic) => this.targetTopics.has(topic)) &&
+      JSON.stringify(target) === JSON.stringify(this.target)
+    )
+      return
+    this.targetTopics = topics
     this.targetRevision = Symbol('assignment')
     this.target = target
     this.resolution = null
@@ -327,10 +336,16 @@ class ShareMembership {
   publishAssignment() {
     const assignment = []
     const unresolved = []
+    const current = new Set(this.topics)
     for (const { topicId, partitions } of this.target) {
       const topic = this.cluster.topicName(topicId)
       if (topic == null) unresolved.push(topicId)
-      else assignment.push({ topicId, topic, partitions: partitions.slice() })
+      else if (!this.targetTopics.has(topic) || !current.has(topic)) {
+        if (this.warnedUnsubscribedRevision !== this.targetRevision) {
+          this.warnedUnsubscribedRevision = this.targetRevision
+          this.logger.warn('Ignoring unsubscribed share coordinator assignment', { topicId })
+        }
+      } else assignment.push({ topicId, topic, partitions: partitions.slice() })
     }
     this.unresolved = unresolved
     for (const topicId of this.unresolvedMisses.keys()) {

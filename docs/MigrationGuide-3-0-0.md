@@ -2314,7 +2314,7 @@ blob. Metrics are best effort: a sample already written can be lost without late
 delta replay. `telemetryMaxBytes` lowers the local cap on each client, and disabling
 telemetry removes the traffic.
 
-Telemetry payloads over1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.
+Telemetry payloads over 1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.
 
 Snappy, native LZ4 and custom codec callbacks are outside this telemetry sender's
 supported subset. Broker accepted codecs can exclude an unwanted built-in; runtime

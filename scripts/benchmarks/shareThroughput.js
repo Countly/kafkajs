@@ -2,8 +2,8 @@
  * Share-consumer throughput probe. It consumes a prepared, fixed corpus through the public client
  * factory and reports delivered records per second, ShareFetch frames per 1000 records,
  * ShareAcknowledge frames, acknowledgement latency and retained state. Its only protocol
- * observation is the header of each written request and each complete response, read through the
- * `socketFactory`. It never reaches into the share runner, session or ledger.
+ * observation during measurement is the header of each written request and complete response.
+ * After the measured work, an instance-only close witness checks captured finals and the leave.
  *
  * Usage:
  *   node --expose-gc scripts/benchmarks/shareThroughput.js --messages 200000 --size 100
@@ -279,6 +279,15 @@ const assertIdle = (snapshot, { share }) => {
   assert.equal(reading(snapshot, 'shareRanges'), 0, 'Compact ranges remain at idle')
 }
 
+const assertDrained = (after, share) => {
+  if (share) {
+    assert.equal(reading(after, 'shareSessions'), 0, 'Retained share session')
+    assert.equal(reading(after, 'shareRecords'), 0, 'Retained delivered entry')
+    assert.equal(reading(after, 'shareRanges'), 0, 'Retained compact range')
+  }
+  assert.equal(reading(after, 'queueDepth'), 0, 'Retained request')
+}
+
 /**
  * Checks that the client released everything after disconnect and bounds its retained heap.
  * @param {{heapUsed:number}} before Reading before the client existed.
@@ -289,12 +298,7 @@ const assertIdle = (snapshot, { share }) => {
  *   increase above the ceiling.
  */
 const assertReleased = (before, after, { share }) => {
-  if (share) {
-    assert.equal(reading(after, 'shareSessions'), 0, 'Retained share session')
-    assert.equal(reading(after, 'shareRecords'), 0, 'Retained delivered entry')
-    assert.equal(reading(after, 'shareRanges'), 0, 'Retained compact range')
-  }
-  assert.equal(reading(after, 'queueDepth'), 0, 'Retained request')
+  assertDrained(after, share)
   assert(
     Number.isFinite(before?.heapUsed) && Number.isFinite(after?.heapUsed),
     'Missing heap measurement'
@@ -932,17 +936,20 @@ const loadTerminalHelpers = () => {
   }
 }
 
+// Exercise trace serialization and hashing without publishing a warm-up artifact.
+const WARMUP = Symbol('warmup')
+
 /**
  * Appends JSON lines to an exclusive trace file and hashes exactly what it writes, so a large trace
  * is never held in memory.
  */
 class TraceWriter {
   /**
-   * @param {string} file Fresh absolute path.
+   * @param {string|symbol} file Fresh absolute path or WARMUP.
    * @throws {Error} When the file exists or cannot be created.
    */
   constructor(file) {
-    this.fd = fs.openSync(file, 'wx', 0o600)
+    this.fd = file === WARMUP ? null : fs.openSync(file, 'wx', 0o600)
     this.hash = createHash('sha256')
   }
 
@@ -954,7 +961,7 @@ class TraceWriter {
   write(row) {
     const line = `${JSON.stringify(row)}\n`
     this.hash.update(line)
-    fs.writeSync(this.fd, line)
+    if (this.fd !== null) fs.writeSync(this.fd, line)
   }
 
   /**
@@ -963,8 +970,10 @@ class TraceWriter {
    * @throws {Error} On a filesystem failure.
    */
   close() {
-    fs.fsyncSync(this.fd)
-    fs.closeSync(this.fd)
+    if (this.fd !== null) {
+      fs.fsyncSync(this.fd)
+      fs.closeSync(this.fd)
+    }
     return this.hash.digest('hex')
   }
 }
@@ -1035,10 +1044,382 @@ const produceCorpus = async (producer, topic, { messages: total }) => {
 }
 
 /**
+ * A node can be withdrawn and re-added without a new GROUP_JOIN. Only the last
+ * session can be observed at disconnect, so require a single opening fetch per
+ * node. Acknowledgements can advance the epoch between fetches.
+ * @param {object[]} events Emitted workload FETCH events in observation order. An event does not
+ *   prove the broker returned a successful verdict.
+ * @returns {Set<number>} Nodes with one observed workload session.
+ * @throws {Error} For missing opening fetches or a replacement session.
+ */
+const workloadSessions = (events) => {
+  const nodes = new Set()
+  for (const { nodeId, sessionEpoch } of events) {
+    assert(Number.isSafeInteger(nodeId) && nodeId >= 0, 'Invalid workload fetch node')
+    assert(
+      Number.isInteger(sessionEpoch) &&
+        sessionEpoch >= 0 &&
+        sessionEpoch <= 0x7fffffff &&
+        (nodes.has(nodeId) ? sessionEpoch > 0 : sessionEpoch === 0),
+      'Missing or repeated opening share fetch'
+    )
+    nodes.add(nodeId)
+  }
+  return nodes
+}
+
+/** Header-only count check: it does not decode verdicts or pair events to frames. */
+const reconcileShareFetch = (rows, events) => {
+  const requests = rows.filter((row) => row.apiKey === SHARE_FETCH)
+  assert(
+    requests.every(
+      (row) =>
+        Number.isFinite(row.writeAt) &&
+        Number.isFinite(row.responseAt) &&
+        row.responseAt >= row.writeAt
+    ),
+    'Unanswered workload ShareFetch'
+  )
+  assert.equal(requests.length, events.length, 'ShareFetch frame and event counts differ')
+}
+
+/** Benchmark-only, synchronous witness for one planned share disconnect. */
+class ShareCloseWitness {
+  constructor(run, fail, expectedNodes, beforeFreeze = () => {}) {
+    if (!run || run.runner?.current !== run || run.runner.closingRun || run.closing || run.crashed)
+      throw new Error('Missing idle share run for terminal disconnect')
+    this.run = run
+    this.fail = fail
+    this.restores = []
+    this.episode = null
+    this.entered = 0
+    this.disconnects = 0
+    this.depth = 0
+    this.freezes = 0
+    this.resetNode = null
+    this.nodes = new Map()
+    this.seen = new Set()
+    this.broken = false
+    this.expectedNodes = new Set(expectedNodes)
+    this.disconnectCalls = run.runner.disconnectCalls
+    this.leave = null
+    this.outcomes = null
+    if (!this.expectedNodes.size || !Number.isSafeInteger(this.disconnectCalls))
+      throw new Error('Missing established share close evidence')
+    try {
+      this.wrap(run.runner, 'disconnect', (original, args) => {
+        if (++this.disconnects !== 1) this.reject()
+        return original(...args)
+      })
+      this.wrap(run, 'beginClose', (original, args) => {
+        if (++this.entered !== 1 || args[0] !== 'disconnect') this.reject()
+        return original(...args)
+      })
+      this.wrap(run, 'transmit', (original, args) => {
+        const [binding, request] = args
+        const promise = original(...args)
+        if (request.memberEpoch === -1) {
+          if (
+            this.leave ||
+            request.groupId !== run.options.groupId ||
+            request.memberId !== run.membership.memberId ||
+            binding !== run.coordinator?.binding
+          )
+            this.reject()
+          const leave = { binding, memberId: request.memberId, answered: false }
+          this.leave = leave
+          promise.then(
+            (response) => {
+              leave.answered = true
+              leave.errorCode = response?.errorCode
+              leave.epoch = response?.memberEpoch
+              leave.member = response?.memberId
+            },
+            () => {
+              this.reject()
+            }
+          )
+        }
+        return promise
+      })
+      this.wrap(run, 'teardown', (original, args) => {
+        const [episode] = args
+        const outcomes = []
+        if (
+          episode !== this.episode ||
+          episode.revoked ||
+          !episode.leaveClaimed ||
+          !episode.leaveWritten ||
+          episode.leaveReported ||
+          !this.leave?.answered ||
+          this.leave.errorCode !== 0 ||
+          this.leave.epoch !== -1 ||
+          !this.leave.memberId ||
+          (this.leave.member !== null && this.leave.member !== this.leave.memberId) ||
+          this.leave.binding !== run.coordinator?.binding ||
+          !run.coordinator?.current() ||
+          this.seen.size !== this.expectedNodes.size
+        )
+          this.reject()
+        for (const id of this.expectedNodes) {
+          const row = this.nodes.get(id)
+          const captured = row?.captured
+          if (
+            !this.seen.has(id) ||
+            !row ||
+            run.nodes.get(id) !== row.node ||
+            !captured ||
+            row.node.captured !== captured ||
+            captured.confirmed !== true ||
+            captured.descriptor?.apiKey !== 79 ||
+            captured.descriptor?.epoch !== -1 ||
+            episode.finals.get(captured.binding?.connection) !== captured
+          )
+            this.reject()
+          outcomes.push({
+            nodeId: id,
+            finalConfirmed: captured?.confirmed === true,
+            apiKey: captured?.descriptor?.apiKey ?? null,
+            epoch: captured?.descriptor?.epoch ?? null,
+          })
+        }
+        this.outcomes = {
+          nodes: outcomes,
+          leaveErrorCode: this.leave?.errorCode ?? null,
+          leaveEpoch: this.leave?.epoch ?? null,
+          leaveMemberNull: this.leave?.member === null,
+          leaveMemberMatched: Boolean(
+            this.leave?.memberId && this.leave.member === this.leave.memberId
+          ),
+        }
+        return original(...args)
+      })
+      this.wrap(run, 'escalate', (original, args) => {
+        this.reject()
+        return original(...args)
+      })
+      this.wrap(run, 'crash', (original, args) => {
+        this.reject()
+        return original(...args)
+      })
+      this.wrap(run, 'freeze', (original, args) => {
+        const [episode] = args
+        const boundary = this.restores.length
+        this.freezes++
+        this.depth++
+        if (
+          this.depth !== 1 ||
+          episode !== this.episode ||
+          episode?.kind !== 'disconnect' ||
+          episode.forced !== false ||
+          episode.revoked !== false ||
+          episode.frozen ||
+          !Array.isArray(episode.records)
+        )
+          this.reject()
+        else {
+          for (const node of episode.records) {
+            if (this.nodes.has(node.id)) this.reject()
+            if (
+              node.session?.epoch !== 0 &&
+              node.session?.epoch !== undefined &&
+              (!this.expectedNodes.has(node.id) || run.nodes.get(node.id) !== node)
+            )
+              this.reject()
+            const row = {
+              node,
+              loop: node.loop,
+              undisposed: !!node.loop && !node.loop.disposed,
+              disposed: false,
+              captured: null,
+            }
+            this.nodes.set(node.id, row)
+            if (row.undisposed) {
+              try {
+                this.wrap(row.loop, 'dispose', (dispose, call) => {
+                  try {
+                    const result = dispose(...call)
+                    row.disposed = true
+                    return result
+                  } catch (error) {
+                    this.reject()
+                    throw error
+                  }
+                })
+              } catch (_) {
+                this.reject()
+              }
+            }
+          }
+          const now = episode.now()
+          if (
+            now >= episode.handlerBoundary ||
+            (episode.capStartedAt !== null && now >= episode.drainBoundary())
+          )
+            this.reject()
+        }
+        try {
+          try {
+            beforeFreeze(run, episode)
+          } catch (_) {
+            this.reject()
+          }
+          return original(...args)
+        } catch (error) {
+          this.reject()
+          throw error
+        } finally {
+          for (const restore of this.restores.splice(boundary).reverse()) restore()
+          this.depth--
+        }
+      })
+      this.wrap(run, 'onSessionReset', (original, args) => {
+        if (this.resetNode || this.depth !== 1 || args[1] !== 'membership') this.reject()
+        const previous = this.resetNode
+        this.resetNode = args[0]
+        try {
+          return original(...args)
+        } finally {
+          this.resetNode = previous
+        }
+      })
+    } catch (error) {
+      this.restore()
+      throw error
+    }
+  }
+
+  reject() {
+    this.broken = true
+    this.fail(new Error('Unproven share terminal disconnect'))
+  }
+
+  wrap(target, name, observe) {
+    const own = Object.getOwnPropertyDescriptor(target, name)
+    const original = target[name]
+    if (typeof original !== 'function') throw new Error(`Missing share close source: ${name}`)
+    const wrapper = function (...args) {
+      return observe(original.bind(this), args)
+    }
+    Object.defineProperty(target, name, { value: wrapper, configurable: true, writable: true })
+    this.restores.push(() => {
+      if (target[name] !== wrapper) this.reject()
+      if (own) Object.defineProperty(target, name, own)
+      else delete target[name]
+    })
+  }
+
+  bind() {
+    const { run } = this
+    const episode = run.closing
+    if (
+      this.entered !== 1 ||
+      this.disconnects !== 1 ||
+      run.runner.closingRun !== run ||
+      !episode ||
+      episode.run !== run ||
+      typeof episode.identity !== 'symbol' ||
+      episode.kind !== 'disconnect' ||
+      episode.forced !== false ||
+      episode.frozen ||
+      episode.revoked !== false
+    )
+      throw new Error('Could not bind the planned share close')
+    this.episode = episode
+    this.wrap(episode, 'revoke', (original, args) => {
+      this.reject()
+      return original(...args)
+    })
+    this.wrap(episode, 'guard', (original, args) => {
+      const result = original(...args)
+      if (result) this.reject()
+      return result
+    })
+  }
+
+  accepts(payload) {
+    const row = this.nodes.get(payload?.nodeId)
+    if (
+      this.broken ||
+      this.depth !== 1 ||
+      !this.episode ||
+      this.run.closing !== this.episode ||
+      this.run.runner.closingRun !== this.run ||
+      this.episode.kind !== 'disconnect' ||
+      this.episode.forced !== false ||
+      this.episode.revoked !== false ||
+      this.episode.frozen !== true ||
+      payload?.reason !== 'membership' ||
+      payload.recordsDropped !== 0 ||
+      !row ||
+      this.resetNode !== row.node ||
+      !row.undisposed ||
+      !row.disposed ||
+      row.node.loop !== row.loop ||
+      row.loop?.disposed !== true ||
+      row.node.dropped !== 0 ||
+      this.seen.has(payload.nodeId) ||
+      !this.expectedNodes.has(payload.nodeId) ||
+      this.run.nodes.get(payload.nodeId) !== row.node ||
+      !row.node.captured ||
+      this.episode.finals.get(row.node.captured.binding?.connection) !== row.node.captured
+    )
+      return false
+    row.captured = row.node.captured
+    this.seen.add(payload.nodeId)
+    return true
+  }
+
+  complete() {
+    if (
+      !this.episode ||
+      this.freezes !== 1 ||
+      this.depth !== 0 ||
+      this.entered !== 1 ||
+      this.disconnects !== 1 ||
+      this.run.runner.disconnectCalls !== this.disconnectCalls + 1 ||
+      !this.outcomes ||
+      this.seen.size !== this.expectedNodes.size ||
+      this.episode.now() >= Math.min(this.episode.deadlineAt, this.episode.finalDeadline)
+    )
+      this.reject()
+  }
+
+  restore() {
+    for (const restore of this.restores.splice(0).reverse()) restore()
+    this.nodes.clear()
+    this.seen.clear()
+    this.expectedNodes.clear()
+    this.episode = null
+    this.run = null
+  }
+}
+
+/**
  * Measures records delivered once. Share arms and the ordinary reference read the same prepared
  * topic through the public factory with a fresh group, so one instance is one observation.
  */
 class ShareThroughput {
+  /**
+   * @param {Function} createDriver Installs independent instrumentation for one pass.
+   * @param {object} corpus Same prepared records for both fresh groups.
+   * @param {string} trace Exclusive output path for the measured pass.
+   * @returns {Promise<object>} The warm observation only.
+   */
+  static async measure(createDriver, corpus, trace) {
+    const due = performance.now() + LIMITS.timeout
+    const pass = async (output) => {
+      const driver = createDriver(output)
+      try {
+        return await driver.run(corpus, due)
+      } finally {
+        driver.resources.restore()
+      }
+    }
+    await pass(WARMUP)
+    return pass(trace)
+  }
+
   /**
    * @param {object} config Validated CLI configuration.
    * @param {object} dependencies Collaborators.
@@ -1046,7 +1427,7 @@ class ShareThroughput {
    * @param {Frames} dependencies.frames The written-header observer wired into that client.
    * @param {{track:(client:object)=>void,snapshot:()=>Promise<object>}} dependencies.resources
    *   Real retained-state source; it only observes and never alters acquisition or acknowledgement.
-   * @param {string} dependencies.trace Fresh path of the exclusive trace file.
+   * @param {string|symbol} dependencies.trace Fresh exclusive trace path or WARMUP.
    */
   constructor(config, { kafka, frames, resources, trace }) {
     this.config = config
@@ -1060,6 +1441,11 @@ class ShareThroughput {
     this.consumer = null
     this.removers = []
     this.fetchEvents = []
+    this.joins = []
+    this.assignmentTopic = null
+    this.assigned = new Set()
+    this.assignmentFrozen = false
+    this.assignments = []
     this.calls = []
     this.gaps = []
     this.entries = 0
@@ -1074,6 +1460,7 @@ class ShareThroughput {
     this.partitions = null
     this.terminal = []
     this.terminalHelpers = null
+    this.closeWitness = null
     this.handler = async ({ batch }) => {
       try {
         this.handle(batch)
@@ -1102,14 +1489,14 @@ class ShareThroughput {
    * failures invalidate the observation and keep the primary failure.
    * @param {{topic:string,expected:string[],leaders:Map<number,string>}} corpus Prepared corpus,
    *   loaded before the baseline reading so it is never counted as retained.
-   * @returns {Promise<object>} Metrics, post-GC resource readings and the trace hash.
+   * @param {number} [cleanupDeadline] Shared deadline including warm-up and cleanup.
+   * @returns {Promise<object|void>} Metrics and trace hash for the measured pass.
    * @throws {Error} For a missing source, a runtime or cleanup failure, or a broken gate.
    */
-  async run(corpus) {
+  async run(corpus, cleanupDeadline = performance.now() + LIMITS.timeout) {
     assert(typeof globalThis.gc === 'function', 'Use --expose-gc')
     assert(!this.used, 'A driver runs one observation')
     this.used = true
-    const cleanupDeadline = performance.now() + LIMITS.timeout
     this.log = new AcquisitionLog(this.frames, corpus.leaders)
     let result
     let primary = null
@@ -1138,7 +1525,7 @@ class ShareThroughput {
   async observe({ topic, expected, leaders }, deadline, cleanupDeadline) {
     await this.admit(topic, leaders, deadline)
     if (this.share) await this.captureEnds(topic, deadline)
-    const before = await this.resources.snapshot()
+    const before = this.trace === WARMUP ? null : await this.resources.snapshot()
     await this.consume(topic, expected.length, deadline)
     const idle = await this.resources.snapshot()
     assertIdle(idle, { share: this.share })
@@ -1147,6 +1534,10 @@ class ShareThroughput {
     const traceHash = this.archive(metrics, delivered)
     await this.disconnect(cleanupDeadline)
     const after = await this.resources.snapshot()
+    if (this.trace === WARMUP) {
+      assertDrained(after, this.share)
+      return
+    }
     const heapDelta = assertReleased(before, after, { share: this.share })
     return {
       ...metrics,
@@ -1236,7 +1627,13 @@ class ShareThroughput {
     assert(this.partitions, 'Independent log ends were not captured')
     const { awaitTerminalSharePosition, assertQuietTerminalGroup } = this.terminalHelpers
     const admin = this.kafka.admin()
-    const signal = AbortSignal.timeout(remainingMs(due))
+    const controller = new AbortController()
+    const { signal } = controller
+    const timer = setTimeout(
+      () => controller.abort(new DOMException('Verification deadline exceeded', 'TimeoutError')),
+      remainingMs(due)
+    )
+    timer.unref()
     try {
       await bounded(() => admin.connect(), due)
       await bounded(
@@ -1252,7 +1649,39 @@ class ShareThroughput {
           ),
         due
       )
-      await this.disconnect(due)
+      this.check()
+      assert.equal(this.joins.length, 1, 'Unexpected share membership joins')
+      const nodes = workloadSessions(this.fetchEvents)
+      const run = this.resources.uniqueRun(this.groupId)
+      assert(
+        run &&
+          this.joins[0].groupId === this.groupId &&
+          this.joins[0].memberId === run.membership?.memberId &&
+          this.joins[0].memberEpoch > 0,
+        'Unproven workload membership'
+      )
+      const witness = new ShareCloseWitness(
+        run,
+        (error) => this.fail(error),
+        nodes,
+        () => this.freezeAssignment(run)
+      )
+      this.closeWitness = witness
+      try {
+        await this.disconnect(due, { witness, keepListeners: true })
+        witness.complete()
+        assert.deepEqual(
+          workloadSessions(this.fetchEvents),
+          nodes,
+          'Workload fetch nodes changed during disconnect'
+        )
+        reconcileShareFetch(this.frames.rows, this.fetchEvents)
+        this.check()
+        this.terminal.push({ stage: 'workload-close-confirmed', ...witness.outcomes })
+      } finally {
+        this.closeWitness = null
+        witness.restore()
+      }
       await bounded(
         () =>
           assertQuietTerminalGroup({
@@ -1268,6 +1697,7 @@ class ShareThroughput {
         due
       )
     } finally {
+      clearTimeout(timer)
       await bounded(() => admin.disconnect(), due)
     }
   }
@@ -1284,6 +1714,7 @@ class ShareThroughput {
    */
   async consume(topic, count, deadline) {
     const { kafka, config } = this
+    if (this.share) this.assignmentTopic = topic
     this.consumer = this.share
       ? kafka.shareConsumer({
           groupId: this.groupId,
@@ -1313,8 +1744,8 @@ class ShareThroughput {
   }
 
   /**
-   * Registers the event listeners. Any crash, reset, handler error or lock expiry invalidates the
-   * observation; the public fetch and acknowledge events feed the independent checks.
+   * Registers the event listeners. Only an exactly witnessed planned close reset is allowed;
+   * all other resets, crashes, handler errors and lock expiry invalidate the observation.
    * @returns {void}
    */
   listen() {
@@ -1322,6 +1753,14 @@ class ShareThroughput {
     const on = (name, listener) => this.removers.push(consumer.on(consumer.events[name], listener))
     on('CRASH', ({ payload }) => this.fail(payload.error))
     if (!this.share) return
+    on('GROUP_JOIN', ({ payload }) => this.joins.push({ ...payload }))
+    on('ASSIGNMENT_CHANGED', ({ payload }) => {
+      try {
+        this.assignmentChanged(payload)
+      } catch (error) {
+        this.fail(error)
+      }
+    })
     on('FETCH', ({ payload }) => this.fetchEvents.push({ ...payload }))
     on('ACKNOWLEDGE', ({ payload }) => {
       try {
@@ -1330,8 +1769,99 @@ class ShareThroughput {
         this.log.failure ||= error
       }
     })
-    for (const name of ['SESSION_RESET', 'HANDLER_ERROR', 'LOCK_EXPIRED'])
+    on('SESSION_RESET', ({ payload }) => {
+      if (this.closeWitness?.accepts(payload))
+        this.terminal.push({ ...payload, stage: 'workload-disconnect-reset' })
+      else this.fail(new Error('Unexpected SESSION_RESET'))
+    })
+    for (const name of ['HANDLER_ERROR', 'LOCK_EXPIRED'])
       on(name, () => this.fail(new Error(`Unexpected ${name}`)))
+  }
+
+  /** Decode only the fixed workload topic and its three unique partition IDs. */
+  freezeAssignment(run) {
+    this.check()
+    const expected = [0, 1, 2]
+    assert.deepEqual([...this.assigned].sort(), expected, 'Incomplete workload assignment')
+    assert.deepEqual(
+      this.assignmentPartitions(run.assignmentSnapshot()),
+      expected,
+      'Run assignment differs at freeze'
+    )
+    assert.deepEqual(
+      this.assignmentPartitions(this.consumer.assignment()),
+      expected,
+      'Public assignment differs at freeze'
+    )
+    this.assignmentFrozen = true
+    this.assignments.push({ assignment: expected, atFreeze: true })
+  }
+
+  /** Decode only the fixed workload topic and its three unique partition IDs. */
+  assignmentPartitions(rows) {
+    assert(this.assignmentTopic && Array.isArray(rows), 'Invalid workload assignment')
+    const partitions = []
+    for (const row of rows) {
+      assert(
+        row.topic === this.assignmentTopic && Array.isArray(row.partitions),
+        'Unexpected workload assignment topic'
+      )
+      for (const partition of row.partitions) {
+        assert(
+          Number.isInteger(partition) &&
+            partition >= 0 &&
+            partition < LIMITS.partitions &&
+            !partitions.includes(partition),
+          'Invalid workload assignment partition'
+        )
+        partitions.push(partition)
+      }
+    }
+    return partitions.sort((a, b) => a - b)
+  }
+
+  /** Observe every committed change from subscription until the workload has left. */
+  assignmentChanged(payload) {
+    assert(
+      this.joins.length === 1 &&
+        payload.groupId === this.groupId &&
+        payload.memberId === this.joins[0].memberId,
+      'Unexpected assignment identity'
+    )
+    const next = this.assignmentPartitions(payload.assignment)
+    const added = this.assignmentPartitions(payload.added)
+    const removed = this.assignmentPartitions(payload.removed)
+    const previous = [...this.assigned].sort((a, b) => a - b)
+    assert.deepEqual(
+      added,
+      next.filter((id) => !this.assigned.has(id)),
+      'Invalid assignment additions'
+    )
+    assert.deepEqual(
+      removed,
+      previous.filter((id) => !next.includes(id)),
+      'Invalid assignment removals'
+    )
+    if (!this.assignmentFrozen) {
+      assert.equal(removed.length, 0, 'Workload assignment revoked before freeze')
+    } else {
+      const witness = this.closeWitness
+      assert(
+        witness?.episode?.frozen &&
+          witness.episode.kind === 'disconnect' &&
+          witness.episode.forced === false &&
+          witness.episode.revoked === false &&
+          witness.episode.leaveClaimed &&
+          witness.run?.membership?.closed &&
+          witness.run.membership.terminal &&
+          !next.length &&
+          !added.length &&
+          removed.length === previous.length,
+        'Unexpected assignment change after freeze'
+      )
+    }
+    this.assigned = new Set(next)
+    this.assignments.push({ assignment: next, added, removed, afterFreeze: this.assignmentFrozen })
   }
 
   /**
@@ -1428,6 +1958,7 @@ class ShareThroughput {
       this.messages,
       'Public fetch count differs from handler message sum'
     )
+    assert.equal(this.joins.length, 1, 'Unexpected share membership joins')
     assert(
       calls.every((call) => call.lock === LIMITS.lock),
       'Unexpected acquisition lock duration'
@@ -1486,6 +2017,7 @@ class ShareThroughput {
         })
       for (const event of this.log.events) trace.write({ kind: 'acknowledge', ...event })
       for (const event of this.fetchEvents) trace.write({ kind: 'fetch', ...event })
+      for (const event of this.assignments) trace.write({ kind: 'assignment', ...event })
       for (const proof of this.terminal) trace.write({ kind: 'terminal-proof', ...proof })
       if (metrics.identities) trace.write({ kind: 'measured', identities: metrics.identities })
     } finally {
@@ -1496,23 +2028,35 @@ class ShareThroughput {
     this.calls = []
     this.gaps = []
     this.fetchEvents = []
+    this.assignments = []
     this.terminal = []
     this.frames.rows.length = 0
     return traceHash
   }
 
   /**
-   * Disconnects the consumer, observing it until its work has joined, then removes listeners.
+   * Disconnects the consumer, optionally retaining listeners through terminal verification.
    * @param {number} due Original deadline.
+   * @param {{witness?:ShareCloseWitness,keepListeners?:boolean}} [options] Close observation.
    * @returns {Promise<void>}
    * @throws {Error} When the disconnect fails or expires.
    */
-  async disconnect(due) {
+  async disconnect(due, { witness, keepListeners = false } = {}) {
     if (!this.closed && this.consumer) {
-      await bounded(() => this.consumer.disconnect({ timeout: 10000 }), due)
+      await bounded(() => {
+        const closing = this.consumer.disconnect({ timeout: 10000 })
+        if (witness) {
+          try {
+            witness.bind()
+          } catch (error) {
+            this.fail(error)
+          }
+        }
+        return closing
+      }, due)
       this.closed = true
     }
-    for (const remove of this.removers.splice(0)) remove()
+    if (!keepListeners) for (const remove of this.removers.splice(0)) remove()
   }
 
   /**
@@ -1526,6 +2070,13 @@ class ShareThroughput {
     for (const step of [() => this.disconnect(due), () => this.removeGroup(due)]) {
       try {
         await step()
+      } catch (error) {
+        failures.push(error)
+      }
+    }
+    for (const remove of this.removers.splice(0)) {
+      try {
+        remove()
       } catch (error) {
         failures.push(error)
       }
@@ -1819,6 +2370,8 @@ const OUTSIDE = 'runs in its own job of the benchmark workflow (BENCH_SHARE_ROWS
  * @returns {string} SHA-256 of `data` in hex
  */
 const sha256 = (data) => createHash('sha256').update(data).digest('hex')
+const driverDigest = (driver, observer) =>
+  sha256(JSON.stringify([sha256(driver), sha256(observer)]))
 
 /**
  * @param {string|undefined} stdout
@@ -1903,7 +2456,10 @@ class ShareSession {
       node: process.version,
       driver: {
         file: 'scripts/benchmarks/shareThroughput.js',
-        sha256: sha256(fs.readFileSync(__filename)),
+        sha256: driverDigest(
+          fs.readFileSync(__filename),
+          fs.readFileSync(path.resolve(__dirname, '../soak/soak.js'))
+        ),
       },
       guard,
       share,
@@ -2231,20 +2787,24 @@ const main = async (argv) => {
   const corpus = readCorpus(path.resolve(manifest), config)
   const { instrumentShare } = require('../soak/soak')
   assert(typeof instrumentShare === 'function', 'The share resource observer is not available')
-  const frames = new Frames(defaultSocketFactory())
-  const observed = instrumentShare({
-    brokers: corpus.brokers,
-    clientId: `share-bench-${randomUUID()}`,
-    logLevel: logLevel.NOTHING,
-    socketFactory: (args) => frames.socket(args),
-  })
-  const driver = new ShareThroughput(config, {
-    kafka: observed.kafka,
-    frames,
-    resources: observed.shareResources,
-    trace: path.resolve(trace),
-  })
-  const result = await driver.run(corpus)
+  // Each CLI process starts cold. Complete the same workload and cleanup on
+  // independent clients before measuring a fresh group under the same deadline.
+  const createDriver = (trace) => {
+    const frames = new Frames(defaultSocketFactory())
+    const observed = instrumentShare({
+      brokers: corpus.brokers,
+      clientId: `share-bench-${randomUUID()}`,
+      logLevel: logLevel.NOTHING,
+      socketFactory: (args) => frames.socket(args),
+    })
+    return new ShareThroughput(config, {
+      kafka: observed.kafka,
+      frames,
+      resources: observed.shareResources,
+      trace,
+    })
+  }
+  const result = await ShareThroughput.measure(createDriver, corpus, path.resolve(trace))
   process.stdout.write(`${JSON.stringify({ ...result, config, checks, schema: 1 })}\n`)
   if (result.status !== 'valid') process.exitCode = 2
 }
@@ -2271,6 +2831,9 @@ module.exports = {
   evaluateSession,
   controls,
   produceCorpus,
+  reconcileShareFetch,
+  driverDigest,
+  ShareCloseWitness,
   ShareThroughput,
   CorpusFixture,
   SESSIONS,

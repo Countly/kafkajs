@@ -111,6 +111,7 @@ describe('public share event contract', () => {
     recordsHex,
     ShareClock,
     shareClient,
+    subscribeBeforeRecreation,
     until,
   } = require('../../../../testHelpers/shareHarness')
   let h
@@ -180,7 +181,7 @@ describe('public share event contract', () => {
     clock = new ShareClock().install()
     h = shareClient({ interval: 5 })
     const seen = record(['ASSIGNMENT_CHANGED', 'HEARTBEAT'])
-    await h.consumer.subscribe({ topics: ['topic-a'] })
+    await subscribeBeforeRecreation(h, 'topic-a', 'topic-b')
     await h.consumer.run({ eachMessage: async () => {} })
     expect(seen.ASSIGNMENT_CHANGED).toHaveLength(1)
 

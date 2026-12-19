@@ -4676,6 +4676,18 @@ describe('telemetry churn stale-broker 117 refresh', () => {
     })
   })
 
+  test('requires the original telemetry socket to close before the broker handoff', () => {
+    const handoff = (closedAt) => (t) => {
+      Object.assign(key(t, 'r16'), { socketId: 2, node: '2' })
+      t.records.push({ type: 'connect', socketId: 2, node: '2', at: 209440 })
+      t.sockets.push({ id: 2, kind: 'telemetry', node: '2', closedAt })
+      t.records.find((r) => r.type === 'connect' && r.socketId === 4).at = 210000
+    }
+    expect(verify(handoff(209900))().staleRefreshes).toHaveLength(1)
+    for (const at of [209450, 210001, undefined])
+      expect(verify(handoff(at))).toThrow(/out of order/)
+  })
+
   test('reports no throttle when the recovery is followed by an accepted Push', () => {
     const { staleRefreshes } = verify((t) => {
       Object.assign(key(t, 'r44').response, { errorCode: 0 })
@@ -6968,10 +6980,10 @@ describe('telemetry control warm-up', () => {
         true
       )
       expect(result.warmup.completedAt - result.warmup.idleStartedAt).toBeGreaterThanOrEqual(
-        kind === 'shareConsumer' ? 10000 : 2000
+        ['consumer', 'shareConsumer'].includes(kind) ? 10000 : 2000
       )
       expect(result.warmup.completedAt - result.warmup.idleStartedAt).toBeLessThan(
-        (kind === 'shareConsumer' ? 10000 : 2000) + 10
+        (['consumer', 'shareConsumer'].includes(kind) ? 10000 : 2000) + 10
       )
       expect(result.warmup.completedAt).toBeLessThanOrEqual(result.c0.gc.admittedAt)
       expect(result.outcomes).toHaveLength(result.manifest.operations.length)
@@ -7008,7 +7020,7 @@ describe('telemetry control warm-up', () => {
         engine: { record: () => {} },
       }).run()
       expect(result.warmup.completedAt - result.warmup.idleStartedAt).toBeGreaterThanOrEqual(
-        CONTROL.idleMs * (kind === 'shareConsumer' ? 5 : 1)
+        CONTROL.idleMs * 5
       )
       expect(result.warmup.completedAt).toBeLessThanOrEqual(result.c0.gc.admittedAt)
     }

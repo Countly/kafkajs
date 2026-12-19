@@ -20,12 +20,13 @@ describe('telemetry protocol documentation', () => {
   test('records the protocol and capability milestone', () => {
     const guide = read('docs/ClientTelemetry.md')
     expect(guide).toContain('## Protocol codecs')
+    expect(read('CHANGELOG.md')).toContain('[Client telemetry](docs/ClientTelemetry.md)')
     expect(guide).toContain('GetTelemetrySubscriptions (71)')
     expect(guide).toContain('PushTelemetry (72)')
     expect(guide).toContain('working broker exporter')
     expect(read('docs/Testing.md')).toContain('### Telemetry wire evidence')
-    expect(read('CHANGELOG.md')).toContain(
-      'Add independent telemetry request/response vectors and strict wire fixtures.'
+    expect(read('docs/Testing.md')).toContain(
+      'Check independent telemetry request/response vectors and strict wire fixtures.'
     )
   })
   test.each(['test:unit', 'test:coverage:unit'])('%s registers its creator check', (lane) => {
@@ -58,10 +59,10 @@ describe('numeric telemetry documentation', () => {
     expect(read('docs/MigrationGuide-3-0-0.md')).toContain('Unregister before resetting a Sum')
     expect(read('docs/InstrumentationEvents.md')).toContain('### Private numeric observation')
     expect(read('docs/Testing.md')).toContain('### Numeric telemetry evidence')
-    expect(read('CHANGELOG.md')).toContain(
-      'Add bounded numeric Gauge and monotonic BigInt Sum collection and snapshot registration internally.'
+    expect(read('docs/Testing.md')).toContain(
+      'Verify bounded numeric Gauge and monotonic BigInt Sum collection and internal snapshot registration.'
     )
-    expect(read('CHANGELOG.md')).toContain(
+    expect(read('docs/Testing.md')).toContain(
       'Verify normal physical connections and completed-request observations independently.'
     )
     const exclusions = guide
@@ -97,11 +98,11 @@ describe('bounded telemetry payload documentation', () => {
       '## Independent OTLP numeric vectors'
     )
     const bullet =
-      'Telemetry payloads over1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.'
-    expect(read('CHANGELOG.md')).toContain(bullet)
+      'Telemetry payloads over 1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.'
+    expect(read('docs/Testing.md')).toContain(bullet)
     expect(read('docs/MigrationGuide-3-0-0.md')).toContain(bullet)
-    expect(read('CHANGELOG.md')).toContain(
-      'Add independently generated and decoded OTLP metric vectors.'
+    expect(read('docs/Testing.md')).toContain(
+      'Check independently generated and decoded OTLP metric vectors.'
     )
   })
   test.each(['test:unit', 'test:coverage:unit'])(
@@ -255,8 +256,8 @@ describe('broker telemetry fixture documentation', () => {
     const testing = read('docs/Testing.md')
     expect(testing).toContain('`telemetry-reporter`')
     expect(testing).toContain('`telemetry-base`')
-    expect(read('CHANGELOG.md')).toContain(
-      'Add a pinned broker metrics reporter fixture with independent OTLP export and push-interval verification.'
+    expect(read('docs/Testing.md')).toContain(
+      'Use the pinned broker metrics reporter fixture to verify OTLP export and push intervals independently.'
     )
     expect(read('docs/ClientTelemetry.md')).toContain(
       'no client runtime dependency or behavior when telemetry is disabled'
@@ -291,9 +292,9 @@ describe('telemetry lifecycle documentation', () => {
     expect(text).toContain('no checkpoint, read or await in between')
     expect(read('scripts/e2e/telemetry/README.md')).toContain('## Segmented evidence')
   })
-  test('creator changelog is present', () => {
-    expect(read('CHANGELOG.md')).toContain(
-      'Add deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.'
+  test('lifecycle verification is documented', () => {
+    expect(read('docs/Testing.md')).toContain(
+      'Run deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.'
     )
   })
 })
@@ -343,7 +344,7 @@ describe('telemetry benchmark documentation', () => {
     expect(text).toContain(
       'No measured tuning recommendation follows from a broker-free test pass.'
     )
-    expect(read('CHANGELOG.md')).toContain(
+    expect(read('docs/Testing.md')).toContain(
       'Measure telemetry observation, bounded serialization and end-to-end overhead with independent work and identity controls.'
     )
   })
@@ -389,7 +390,7 @@ describe('configured telemetry evidence documentation', () => {
   })
 
   test('lands the interoperability tooling note with no runtime migration item', () => {
-    expect(squeeze('CHANGELOG.md')).toContain(
+    expect(squeeze('docs/Testing.md')).toContain(
       'Verify client telemetry updates, custom metrics, payload limits, Java interoperability, unsupported brokers and unchanged foreground outcomes.'
     )
     expect(squeeze('docs/ClientTelemetry.md')).toContain('Telemetry remains disabled')
@@ -495,14 +496,14 @@ describe('telemetry resource documentation', () => {
     expect(testing).not.toContain('eight public close/reopen cycles')
   })
 
-  test('retains the long-run obligation and the changelog lines', () => {
+  test('retains the long-run obligation and the verification checklist', () => {
     expect(telemetry).toContain('final 12-hour idle/churn obligation')
     expect(testing).toContain('never closes the final 12-hour idle/churn gate')
-    const changelog = read('CHANGELOG.md').replace(/\s+/g, ' ')
-    expect(changelog).toContain(
+    const checklist = read('docs/Testing.md').replace(/\s+/g, ' ')
+    expect(checklist).toContain(
       'Verify bounded telemetry resources, repeated reopen and natural shutdown under subscription and connection churn.'
     )
-    expect(changelog).toContain('resourceArtifact.js')
-    expect(changelog).toContain('parent-coordinated, segmented run')
+    expect(checklist).toContain('resourceArtifact.js')
+    expect(checklist).toContain('parent-coordinated, segmented run')
   })
 })

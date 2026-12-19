@@ -166,14 +166,8 @@ describe('public share range contract', () => {
       'releases a halted undecoded remainder compactly after %s',
       async (_, build, byteLimit) => {
         const logs = []
-        if (byteLimit !== undefined) {
-          const original = ShareFetchLoop.prototype.send
-          jest.spyOn(ShareFetchLoop.prototype, 'send').mockImplementation(function (exchange) {
-            this.decode.maxDecompressedBatchBytes = byteLimit
-            return original.call(this, exchange)
-          })
-        }
         await start({
+          share: { maxDecompressedBatchBytes: byteLimit },
           kafka: {
             logLevel: logLevel.ERROR,
             logCreator:
@@ -256,13 +250,9 @@ describe('public share range contract', () => {
      */
     const startWithBudget = async (limit, options) => {
       const logs = []
-      const original = ShareFetchLoop.prototype.send
-      jest.spyOn(ShareFetchLoop.prototype, 'send').mockImplementation(function (exchange) {
-        this.decode.maxDecompressedBatchBytes = limit
-        return original.call(this, exchange)
-      })
       await start({
         ...options,
+        share: { ...options?.share, maxDecompressedBatchBytes: limit },
         kafka: {
           logLevel: logLevel.DEBUG,
           logCreator:
@@ -337,6 +327,41 @@ describe('public share range contract', () => {
       ])
       expect(h.seen.crashes).toEqual([])
     })
+
+    test.each([
+      ['record_limit', 2],
+      ['batch_optimized', 1],
+    ])('delivers two records in %s mode with maxRecords %i', async (acquireMode, maxRecords) => {
+      await startWithBudget(BUDGET, { share: { acquireMode, maxRecords } })
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({ partition: 0, acquire: [acquired(0, 1)], records: await block(...batches(2)) }),
+        ]),
+      ])
+      const handled = []
+      await run({ eachMessage: async ({ message }) => handled.push(message.offset) })
+      await until(() => h.seen.acks.length === 2, 'both records settled')
+      expect(handled).toEqual(['0', '1'])
+      expect(h.seen.crashes).toEqual([])
+    })
+
+    test.each([BUDGET, BUDGET * 4])(
+      'rejects an over-limit answer across partitions before dispatch with byte budget %i',
+      async (limit) => {
+        await startWithBudget(limit, { topics: TWO_PARTITIONS, share: { maxRecords: 3 } })
+        const records = await block(...batches(2))
+        h.script('ShareFetch', [
+          fetchAnswer(
+            [0, 1].map((partition) => part({ partition, acquire: [acquired(0, 1)], records }))
+          ),
+        ])
+        const eachMessage = jest.fn()
+        await run({ eachMessage })
+        await until(() => h.seen.crashes.length > 0, 'the record limit failure')
+        expect(h.seen.crashes[0].error.message).toContain('maxRecords')
+        expect(eachMessage).not.toHaveBeenCalled()
+      }
+    )
 
     test('shares each part budget across the partitions of the answer, in answer order', async () => {
       await startWithBudget(BUDGET, { topics: TWO_PARTITIONS })

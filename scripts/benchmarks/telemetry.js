@@ -330,14 +330,20 @@ const otlpFields = (bytes, schema) => {
  * @param {Buffer} bytes actual MetricsData @returns {object[]} semantic points with decimal scalars
  * @throws {AssertionError} for invalid framing, cardinality, wire types or duplicate point identities
  */
-const decodePoints = (bytes) =>
-  decodeMetricsData(bytes).points.map(({ start, time, temporality, monotonic, ...point }) => point)
+const decodePoints = (bytes) => semanticPoints(decodeMetricsData(bytes))
+
+const semanticPoints = (decoded) =>
+  decoded.points.map(({ start, time, temporality, monotonic, ...point }) => point)
 
 /** Reads one resource/scope of numeric MetricsData with the pinned field map and protobuf defaults.
  * @param {Buffer} bytes actual raw MetricsData @returns {object} full supported semantic data
  * @throws {AssertionError} for unsupported fields, malformed framing or ambiguous scalar values
  */
-const decodeMetricsData = (bytes) => {
+const decodeMetricsData = (bytes) => decodeWithKeys(bytes).decoded
+
+const pointKey = ({ name, attributes }) => JSON.stringify([name, attributes])
+
+const decodeWithKeys = (bytes) => {
   const text = (value) => value?.toString('utf8') ?? ''
   const attrs = (buffers) => {
     const values = buffers
@@ -349,10 +355,8 @@ const decodeMetricsData = (bytes) => {
         return { key: text(field(1)), value: text(value(1)) }
       })
       .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
-    exactSet(
-      values.map(({ key }) => key),
-      values.map(({ key }) => key)
-    )
+    for (let i = 1; i < values.length; i += 1)
+      assert.notEqual(values[i - 1].key, values[i].key, 'duplicate attribute')
     return values
   }
   const top = otlpFields(bytes, { 1: [2, true] })
@@ -408,33 +412,38 @@ const decodeMetricsData = (bytes) => {
       })
     }
   }
-  const identities = points.map(({ name, attributes }) => JSON.stringify([name, attributes]))
-  exactSet(identities, identities)
-  return {
+  const identities = points.map(pointKey)
+  assert.equal(new Set(identities).size, points.length, 'duplicate point')
+  const decoded = {
     resource: attrs(resource(1)),
     dropped: String(resource(2) ?? 0n),
     scope: { name: text(scope(1)), version: text(scope(2)) },
     points,
   }
+  return { decoded, identities }
 }
 
 /** Validates actual raw and transmitted buffers against independently decoded expected point values.
  * @param {object} result encoded payload metadata @param {object} evidence raw/transmitted/expected/omissions
- * @returns {void} @throws {AssertionError} invented bytes, omissions, points, values or fit counts
+ * @returns {object} decoded metrics @throws {AssertionError} invented bytes, omissions, points, values or fit counts
  */
-const validatePayload = (result, evidence) => {
+const validatePayload = (result, evidence) =>
+  checkPayload(result, evidence, evidence.expected.map(pointKey)).decoded
+
+// Reuse the large attribute strings already serialized for uniqueness and temporal checks.
+const checkPayload = (result, evidence, expectedKeys) => {
   assert(Buffer.isBuffer(evidence.raw) && Buffer.isBuffer(evidence.transmitted))
   assert.equal(result.rawBytes, evidence.raw.length)
   assert.equal(result.transmittedBytes, evidence.transmitted.length)
   assert(result.rawBytes <= evidence.cap && result.transmittedBytes <= evidence.cap)
   assert(integer(result.fittingPasses, 1) && result.fittingPasses <= 8)
-  const actual = decodePoints(evidence.raw)
-  const key = ({ name, attributes }) => JSON.stringify([name, attributes])
-  exactSet(evidence.expected.map(key), [...actual.map(key), ...evidence.omitted])
+  const { decoded, identities } = decodeWithKeys(evidence.raw)
+  exactSet(expectedKeys, [...identities, ...evidence.omitted])
   exactSet(evidence.expectedOmitted, evidence.omitted)
-  exactSet(evidence.included, actual.map(key))
-  const byKey = new Map(evidence.expected.map((expected) => [key(expected), expected]))
-  for (const point of actual) assert.deepEqual(point, byKey.get(key(point)))
+  exactSet(evidence.included, identities)
+  const byKey = new Map(expectedKeys.map((key, i) => [key, evidence.expected[i]]))
+  semanticPoints(decoded).forEach((point, i) => assert.deepEqual(point, byKey.get(identities[i])))
+  return { decoded, identities }
 }
 
 /** @param {number} i custom series ordinal @param {'compressible'|'poor'} attributes value workload
@@ -894,10 +903,25 @@ const readChunks = (directory, artifacts, prefix) => {
     ({ name }) => name.startsWith(`${prefix}.`) && name !== `${prefix}.index`
   )
   assert.equal(extra.length, count)
+  const limit = prefix === 'delivery-exports' ? 65536 : 2 * MIB
+  let total = 0
+  for (const { bytes } of extra) {
+    assert(integer(bytes) && bytes <= limit, 'chunk cap exceeded')
+    total += bytes
+    assert(total <= 32 * MIB, 'series cap exceeded')
+  }
   return Array.from({ length: count }, (_, ordinal) => {
     const artifact = find(`${prefix}.${String(ordinal).padStart(6, '0')}`)
     assert(artifact, `${prefix} is missing chunk ${ordinal}`)
-    return readArtifact(directory, artifact, 2 * MIB)
+    const chunk = readArtifact(directory, artifact, limit)
+    if (prefix === 'delivery-exports') {
+      for (let at = 0; at < chunk.length;) {
+        const end = chunk.indexOf(10, at)
+        assert(end > at && end - at < 4096, 'invalid exporter line')
+        at = end + 1
+      }
+    }
+    return chunk
   })
 }
 
@@ -1090,7 +1114,7 @@ const expectedSample = ({ points, attributes, temporality }, k, scopeVersion) =>
   const list = []
   const facts = new Map()
   const add = (point, sum) => {
-    const key = JSON.stringify([point.name, point.attributes])
+    const key = pointKey(point)
     list.push(point)
     facts.set(key, {
       start: sum ? String(instant(delta ? k - 1 : 0)) : '0',
@@ -1139,16 +1163,16 @@ const expectedSample = ({ points, attributes, temporality }, k, scopeVersion) =>
 }
 
 /** Checks timestamps, temporality, monotonic flags, resource and scope of a fully decoded body.
- * @param {object} decoded `decodeMetricsData` output @param {object} expected `expectedSample` output
+ * @param {object} checked decoded metrics and identities @param {object} expected `expectedSample` output
  * @returns {void} @throws {AssertionError} on any temporal, resource or scope difference
  */
-const validateFacts = (decoded, expected) => {
+const validateFacts = ({ decoded, identities }, expected) => {
   assert.deepEqual(decoded.resource, expected.resource)
   assert.equal(decoded.dropped, expected.dropped)
   assert.deepEqual(decoded.scope, expected.scope)
   assert.equal(decoded.points.length, expected.facts.size)
-  for (const point of decoded.points) {
-    const fact = expected.facts.get(JSON.stringify([point.name, point.attributes]))
+  for (const [i, point] of decoded.points.entries()) {
+    const fact = expected.facts.get(identities[i])
     assert(fact, `unexpected point ${point.name}`)
     assert.equal(point.start, fact.start)
     assert.equal(point.time, fact.time)
@@ -1159,12 +1183,15 @@ const validateFacts = (decoded, expected) => {
 
 /** Decompresses an actual transmitted body with built-in zlib, capped at the 1 MiB protocol bound.
  * @param {number} type compression type 0 none, 1 gzip, 4 zstd @param {Buffer} body transmitted bytes
+ * @param {number} rawBytes declared uncompressed length
  * @returns {Buffer} raw bytes @throws {CodecUnavailableError|Error} for an unsupported type or corrupt body
  */
 /* eslint-disable n/no-unsupported-features/node-builtins -- guarded by the typeof check below */
-const inflate = (type, body) => {
-  const options = { maxOutputLength: MIB }
+const inflate = (type, body, rawBytes) => {
   if (type === 0) return body
+  assert(integer(rawBytes, 1) && rawBytes <= MIB)
+  // Leave one byte free so the codec can finish without allocating a second chunk.
+  const options = { maxOutputLength: rawBytes, chunkSize: Math.max(64, rawBytes + 1) }
   if (type === 1) return zlib.gunzipSync(body, options)
   assert.equal(type, 4, 'unknown compression type')
   if (typeof zlib.zstdDecompressSync !== 'function')
@@ -1701,13 +1728,14 @@ const COMPRESSION = { none: [], gzip: [1], zstd: [4] }
  * @throws {AssertionError|CodecUnavailableError} on any difference from the literal expectation
  */
 const validatePayloadSample = (config, k, scopeVersion, sample) => {
-  const raw = inflate(sample.compressionType, sample.metrics)
+  const raw = inflate(sample.compressionType, sample.metrics, sample.rawBytes)
   const compressed = config.codec !== 'none' && sample.rawBytes > 1000
   assert.equal(sample.compressionType, compressed ? COMPRESSION[config.codec][0] : 0)
   assert.equal(sample.codecAttempts, compressed ? 1 : 0)
   const expected = expectedSample(config, k, scopeVersion)
-  const key = ({ name, attributes }) => JSON.stringify([name, attributes])
-  validatePayload(
+  const expectedKeys = [...expected.facts.keys()]
+  assert.equal(expectedKeys.length, expected.points.length)
+  const checked = checkPayload(
     {
       rawBytes: sample.rawBytes,
       transmittedBytes: sample.transmittedBytes,
@@ -1718,12 +1746,13 @@ const validatePayloadSample = (config, k, scopeVersion, sample) => {
       transmitted: sample.metrics,
       cap: config.telemetryMaxBytes,
       expected: expected.points,
-      included: sample.includedKeys ?? expected.points.map(key),
+      included: sample.includedKeys ?? expectedKeys,
       omitted: sample.omittedKeys ?? [],
       expectedOmitted: [],
-    }
+    },
+    expectedKeys
   )
-  validateFacts(decodeMetricsData(raw), expected)
+  validateFacts(checked, expected)
   return raw
 }
 
@@ -1761,7 +1790,7 @@ class PayloadWorkload {
 
   /** Builds, times and validates one sample; a failure abandons its snapshot exactly once.
    * @param {number} k sample ordinal @param {object} context collaborators and options
-   * @returns {Promise<{built:object,cpuMs:number,wallMs:number,sliceMs:number}>} timed, validated sample
+   * @returns {Promise<{built:object,validatedRaw:Buffer,cpuMs:number,wallMs:number,sliceMs:number}>} timed, validated sample
    * @throws {Error} serialization or validation failure
    */
   async #sample(k, { accepted, scopeVersion, control, now, monitor }) {
@@ -1794,10 +1823,11 @@ class PayloadWorkload {
     } finally {
       slices = monitor.end()
     }
+    let validatedRaw
     try {
       assert(built !== null, 'serializer returned no payload')
       assert.deepEqual(built.omittedIdentities, [])
-      validatePayloadSample(this.#config, k, scopeVersion, {
+      validatedRaw = validatePayloadSample(this.#config, k, scopeVersion, {
         ...built,
         includedKeys: built.includedIdentities.map(({ key }) => key),
         omittedKeys: [],
@@ -1811,6 +1841,7 @@ class PayloadWorkload {
     this.#pending = null
     return {
       built,
+      validatedRaw,
       cpuMs: (cpu.user + cpu.system) / 1000,
       wallMs: Number(wallNs) / 1e6,
       sliceMs: slices.maxSliceMs,
@@ -1853,9 +1884,9 @@ class PayloadWorkload {
     const rows = new Table(PAYLOAD_ROWS, snapshots)
     let afterWarmup = null
     for (let k = 1; k <= warmup + snapshots; k += 1) {
-      const { built, cpuMs, wallMs, sliceMs } = await this.#sample(k, context)
+      const { built, validatedRaw, cpuMs, wallMs, sliceMs } = await this.#sample(k, context)
       if (k > warmup) {
-        raw.append(inflate(built.compressionType, built.metrics))
+        raw.append(validatedRaw)
         transmitted.append(built.metrics)
         const reading = probe.raw()
         rows.add(
@@ -2043,6 +2074,7 @@ const readUVarInt = (buffer, at) => {
   for (let shift = 0; shift < 35; shift += 7) {
     assert(at < buffer.length)
     const byte = buffer[at++]
+    assert(shift < 28 || byte <= 15, 'unsigned varint overflow')
     value += (byte & 127) * 2 ** shift
     if (!(byte & 128)) return [value, at]
   }
@@ -2051,6 +2083,7 @@ const readUVarInt = (buffer, at) => {
 
 /** @param {Buffer} uuid 16 bytes @returns {string} canonical lowercase UUID */
 const uuidText = (uuid) => {
+  assert.equal(uuid.length, 16, 'truncated telemetry UUID')
   const hex = uuid.toString('hex')
   return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20)}`
 }
@@ -2181,7 +2214,8 @@ const decodePush = (body) => {
  */
 const decodePushRecord = (record) => {
   if (record.kind !== 'push') return record
-  assert(typeof record.bodyHex === 'string' && /^(?:[a-f0-9]{2})+$/.test(record.bodyHex))
+  assert(typeof record.bodyHex === 'string' && record.bodyHex.length <= 2 * (23 + 5 + 4096))
+  assert(/^(?:[a-f0-9]{2})+$/.test(record.bodyHex))
   const actual = decodePush(Buffer.from(record.bodyHex, 'hex'))
   for (const key of Object.keys(actual))
     if (Object.hasOwn(record, key))
@@ -2189,7 +2223,7 @@ const decodePushRecord = (record) => {
   return { ...record, ...actual }
 }
 
-/** One socket's two directions: archives outbound Pushes before pairing telemetry requests (APIs 71
+/** One socket's two directions: archives writes before pairing telemetry requests (APIs 71
  * and 72) with their responses. Correlations retire when answered; ordinary frame bodies are discarded.
  */
 class SocketTap {
@@ -2211,10 +2245,11 @@ class SocketTap {
       maxFrame,
       keeps: (head) => head.length === 2 && [71, 72].includes(head.readInt16BE(0)),
       onFrame: guard((frame) => {
-        assert(this.#pending.size < maxPending, 'too many pending telemetry correlations')
         assert.equal(frame.readInt16BE(2), 0)
         const apiKey = frame.readInt16BE(0)
         const correlation = frame.readInt32BE(4)
+        assert(correlation >= 0 && !this.#pending.has(correlation), 'invalid or busy correlation')
+        assert(this.#pending.size < maxPending, 'too many pending telemetry correlations')
         const [tags, afterTags] = readUVarInt(frame, 10 + Math.max(0, frame.readInt16BE(8)))
         assert.equal(tags, 0, 'unsupported request header tags')
         const body = frame.subarray(afterTags)
@@ -2226,9 +2261,12 @@ class SocketTap {
           correlation,
         }
         if (apiKey === 72) request.bodyHex = body.toString('hex')
-        else request.uuid = uuidText(body.subarray(0, 16))
+        else {
+          assert(body.length === 17 && body[16] === 0, 'invalid Get request')
+          request.requestUuid = uuidText(body.subarray(0, 16))
+        }
         this.#pending.set(correlation, request)
-        if (apiKey === 72) emit({ ...request, observedMs: now() })
+        emit({ ...request, observedMs: now() })
       }),
     })
     this.#in = new FrameStream({
@@ -2240,10 +2278,16 @@ class SocketTap {
         const request = this.#pending.get(correlation)
         this.#pending.delete(correlation)
         assert.equal(frame[4], 0, 'unsupported response header tags')
+        assert(frame.length <= 65536, 'oversized telemetry response')
         const body = frame.subarray(5)
-        const record = { ...request, errorCode: body.readInt16BE(4), observedMs: now() }
+        const record = {
+          ...request,
+          errorCode: body.readInt16BE(4),
+          observedMs: now(),
+          responseHex: body.toString('hex'),
+        }
+        if (request.apiKey === 71) record.responseUuid = uuidText(body.subarray(6, 22))
         if (request.apiKey === 71 && record.errorCode === 0) {
-          record.uuid = uuidText(body.subarray(6, 22))
           record.subscriptionId = body.readInt32BE(22)
           const [types, afterTypes] = readUVarInt(body, 26)
           const at = afterTypes + Math.max(0, types - 1)
@@ -2291,18 +2335,19 @@ class TelemetryPushProbe {
 
   /** @param {{evidence:EvidenceWriter,maxSockets?:number,maxPending?:number,maxFrame?:number,
    * maxRecords?:number,now?:Function}} options
-   * bounds: 64 concurrent sockets, 128 pending correlations per socket, 1 MiB retained frame
+   * bounds: 64 concurrent sockets, one in-flight request per dedicated socket, 1 MiB retained frame
    */
   constructor({
     evidence,
     maxSockets = 64,
-    maxPending = 128,
+    maxPending = 1,
     maxFrame = MIB,
     maxRecords = 256,
     now = () => performance.now(),
   }) {
     this.#evidence = evidence
     this.#maxSockets = maxSockets
+    assert.equal(maxPending, 1)
     this.#maxPending = maxPending
     this.#maxFrame = maxFrame
     assert(integer(maxRecords, 1))
@@ -2329,7 +2374,7 @@ class TelemetryPushProbe {
     this.#bytes = 0
   }
 
-  /** @param {object} record outbound Push or completed telemetry request/response tuple @returns {void} */
+  /** @param {object} record outbound request or completed telemetry tuple @returns {void} */
   #emit(record) {
     assert(!this.#finished, 'probe already sealed')
     if (this.#records.length === this.#maxRecords) this.#records.shift()
@@ -2345,16 +2390,34 @@ class TelemetryPushProbe {
     this.#open += 1
     if (this.#open > this.#maxSockets)
       this.#fail(new Error('too many concurrent telemetry sockets'))
+    const socket = this.#sockets++
+    let used = false
+    let closed = false
     const tap = new SocketTap({
-      emit: (record) => this.#emit(record),
+      emit: (record) => {
+        assert(!closed, 'traffic on a closed telemetry socket')
+        used = true
+        this.#emit(record)
+      },
       fail: (error) => this.#fail(error),
-      socket: this.#sockets++,
+      socket,
       node: String(node),
       now: this.#now,
       maxPending: this.#maxPending,
       maxFrame: this.#maxFrame,
     })
-    return Object.assign(tap, { release: () => (this.#open -= 1) })
+    const release = () => {
+      if (closed) return
+      closed = true
+      this.#open -= 1
+      if (!used || this.#finished) return
+      try {
+        this.#emit({ kind: 'socketClose', socket, node: String(node), observedMs: this.#now() })
+      } catch (error) {
+        this.#fail(error)
+      }
+    }
+    return Object.assign(tap, { release })
   }
 
   /** @param {Function} factory a public `socketFactory` @param {Function} [nodeFor] endpoint-to-node lookup
@@ -2387,7 +2450,12 @@ class TelemetryPushProbe {
     }
   }
 
-  /** @returns {object[]} bounded recent outbound Pushes and completed tuples; the full stream is on disk */
+  /** Marks the last installed subscription immediately before the public disconnect call. */
+  closing(role, uuid) {
+    this.#emit({ kind: 'disconnect', role, uuid, observedMs: this.#now() })
+  }
+
+  /** @returns {object[]} bounded recent writes and completed tuples; the full stream is on disk */
   get records() {
     return this.#records
   }
@@ -2423,9 +2491,132 @@ class TelemetryPushProbe {
   }
 }
 
+const ZERO_UUID = '00000000-0000-0000-0000-000000000000'
+const WIRE_UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/
+const wireUuid = (value) => typeof value === 'string' && WIRE_UUID.test(value)
+
+const deliveryMetrics = (role) =>
+  ['connection.creation.total', 'node.request.latency.avg', 'node.request.latency.max'].map(
+    (suffix) => `org.apache.kafka.${role}.${suffix}`
+  )
+
+/** Independently check the complete flexible v0 body, including unsuccessful replies. */
+const decodeReply = (record) => {
+  const hex = record.responseHex
+  assert(typeof hex === 'string' && hex.length <= 2 * (65536 - 5), 'invalid response bytes')
+  const body = Buffer.from(hex, 'hex')
+  assert(body.length >= 7 && body.toString('hex') === hex, 'invalid response bytes')
+  assert.equal(body.readInt16BE(4), record.errorCode, 'response error code differs')
+  let at = 6
+  const uint = () => {
+    const [value, next] = readUVarInt(body, at)
+    at = next
+    return value
+  }
+  const count = (max) => {
+    const size = uint() - 1
+    assert(integer(size) && size <= max, 'invalid compact size')
+    return size
+  }
+  let subscription
+  if (record.kind === 'subscription') {
+    assert.equal(uuidText(body.subarray(6, 22)), record.responseUuid, 'Get response UUID differs')
+    at = 26
+    const codecs = count(128)
+    const accepted = body.subarray(at, at + codecs)
+    at += codecs
+    const interval = body.readInt32BE(at)
+    const cap = body.readInt32BE(at + 4)
+    at += 8
+    assert([0, 1].includes(body[at++]), 'invalid delta temporality')
+    let bytes = 0
+    const prefixes = Array.from({ length: count(256) }, () => {
+      const length = count(256)
+      bytes += length
+      assert(bytes <= 16384 && at + length <= body.length, 'invalid metric prefix')
+      const prefix = body.toString('utf8', at, at + length)
+      at += length
+      return prefix
+    })
+    if (record.errorCode === 0) {
+      const uuid = subscriptionUuid(record)
+      assert.equal(body.readInt32BE(22), record.subscriptionId, 'subscription ID differs')
+      assert.equal(interval, record.pushIntervalMs, 'subscription interval differs')
+      assert.equal(cap, record.telemetryMaxBytes, 'subscription cap differs')
+      assert(cap > 0, 'invalid subscription cap')
+      assert(
+        prefixes.every((p) => Buffer.byteLength(p) <= 256) &&
+          prefixes.reduce((n, p) => n + Buffer.byteLength(p), 0) <= 16384,
+        'invalid decoded metric prefix'
+      )
+      const selects = (name) =>
+        (prefixes.length === 1 && prefixes[0] === '*') || prefixes.some((p) => name.startsWith(p))
+      subscription = {
+        uuid,
+        interval,
+        cap,
+        accepted,
+        selects,
+        polling: prefixes.length === 0,
+        id: record.subscriptionId,
+      }
+    }
+  }
+  const tags = uint()
+  assert(tags <= 10000, 'too many response tags')
+  let previous = -1
+  for (let i = 0; i < tags; i++) {
+    const tag = uint()
+    assert(tag > previous, 'unordered response tags')
+    previous = tag
+    const length = uint()
+    at += length
+    assert(at <= body.length, 'truncated response tag')
+  }
+  assert.equal(at, body.length, 'trailing response bytes')
+  return subscription
+}
+
+/** @param {object} get successful Get tuple @returns {string} assigned or retained instance ID */
+const subscriptionUuid = ({ requestUuid, responseUuid, subscriptionId }) => {
+  assert(wireUuid(requestUuid) && wireUuid(responseUuid), 'missing or invalid Get UUID')
+  assert(
+    integer(subscriptionId, -0x80000000) && subscriptionId <= 0x7fffffff,
+    'invalid subscription ID'
+  )
+  if (requestUuid === ZERO_UUID) {
+    assert.notEqual(responseUuid, ZERO_UUID, 'initial Get did not assign a UUID')
+    return responseUuid
+  }
+  assert(responseUuid === ZERO_UUID || responseUuid === requestUuid, 'Get changed the instance ID')
+  return requestUuid
+}
+
+/** Permission to write is independent of whether the broker ever answers. */
+const validatePushWrite = (record, get, role, intervalMs) => {
+  assert(
+    get && get.interval === intervalMs && get.id === record.subscriptionId,
+    'Push lacks a matching accepted subscription'
+  )
+  assert(!get.polling, 'polling subscription selects no role metrics')
+  assert(record.rawBytes <= get.cap && record.metricsBytes <= get.cap, 'Push exceeds broker cap')
+  assert(
+    !record.compressionType || get.accepted.includes(record.compressionType),
+    'unoffered codec'
+  )
+  if (record.rawBytes === 0) return
+  const names = deliveryMetrics(role)
+  assert(names.some(get.selects), 'subscription selects no role metrics')
+  assert(record.decoded.points.length, 'Push contains no metric points')
+  for (const { name } of record.decoded.points) {
+    assert(names.includes(name), 'metric does not belong to measured role')
+    assert(get.selects(name), 'metric outside subscription')
+  }
+}
+
 /** Decides whether the wire records and exporter records prove the arm's telemetry state.
  * Outbound-only Pushes are decoded but lack response success and cannot prove active clients.
- * @param {object[]} records outbound Pushes and completed 71/72 tuples
+ * @param {object[]} records requests, completed 71/72 tuples, disconnects and socket closes
  * @param {{active:boolean,intervalMs:number,
  * exports:object[],clients?:number,window?:{startMs:number,endMs:number}}} options expected state; exporter records carry `clientInstanceId`
  * and `pushIntervalMs` @returns {{clients:number,pushes:number}} what was proven
@@ -2435,6 +2626,7 @@ class TelemetryPushProbe {
 const telemetryEvidence = (records, { active, intervalMs, exports, clients = 2, window }) => {
   if (!active) {
     assert.equal(records.length, 0, 'opt-out client sent telemetry frames')
+    assert.equal(exports.length, 0, 'opt-out client supplied telemetry exports')
     return { clients: 0, pushes: 0 }
   }
   assert(
@@ -2458,33 +2650,118 @@ const telemetryEvidence = (records, { active, intervalMs, exports, clients = 2, 
       'invalid archived exporter record'
     )
   }
-  for (const record of records) {
-    assert(Number.isFinite(record.observedMs) && integer(record.socket))
-    assert(['1', '2', '3'].includes(record.node), 'missing Push broker-node identity')
+  const roles = new Map()
+  for (const { kind, role, uuid } of records) {
+    if (kind !== 'disconnect') continue
+    assert(wireUuid(uuid) && uuid !== ZERO_UUID && !roles.has(uuid), 'invalid measured client')
+    roles.set(uuid, role)
   }
-  const subscriptions = records.filter(
-    (r) => r.kind === 'subscription' && r.errorCode === 0 && r.pushIntervalMs === intervalMs
-  )
-  const ids = new Set(subscriptions.map(({ uuid }) => uuid))
-  assert.equal(ids.size, clients, 'measured clients did not obtain distinct accepted subscriptions')
+  exactSet(clients === 1 ? ['producer'] : ['producer', 'consumer'], [...roles.values()])
+  // Both clients share the probe. A Metadata move preserves the subscription, but the
+  // response must still answer the exact write on the Push socket. Capture order breaks
+  // clock ties, and a later successful Get replaces even a previously matching interval.
+  const current = new Map()
+  const sockets = new Map()
+  const routes = new Map()
+  const closing = new Map()
+  const ids = new Set()
   const consumed = new Set()
   const proven = new Set()
+  let lastMs = -Infinity
+  let ready = false
   let pushes = 0
-  for (const captured of records.filter((r) => r.kind === 'push')) {
+  for (const captured of records) {
+    const { observedMs, correlation } = captured
+    assert(Number.isFinite(observedMs) && observedMs >= lastMs, 'invalid wire time')
+    lastMs = observedMs
+    if (captured.kind === 'disconnect') {
+      exactSet(['kind', 'role', 'uuid', 'observedMs'], Object.keys(captured))
+      assert(observedMs >= window.endMs, 'disconnect before measured window ended')
+      closing.set(captured.uuid, { get: current.get(captured.uuid), attempted: false })
+      continue
+    }
+    assert(integer(captured.socket))
+    assert(['1', '2', '3'].includes(captured.node), 'missing Push broker-node identity')
+    const route = sockets.get(captured.socket) ?? { node: captured.node }
+    assert.equal(route.node, captured.node, 'broker changed on one telemetry socket')
+    // The socket's close event can follow the next handle's first write.
+    if (captured.kind === 'socketClose') {
+      exactSet(['kind', 'socket', 'node', 'observedMs'], Object.keys(captured))
+      assert(sockets.has(captured.socket) && !route.closed, 'invalid telemetry socket close')
+      route.closed = true
+      continue
+    }
+    assert(!route.closed && !route.retired, 'traffic on a retired telemetry socket')
+    assert(integer(correlation) && correlation <= 0x7fffffff, 'invalid correlation')
+    sockets.set(captured.socket, route)
+    const isGet = captured.kind === 'subscription'
+    assert(isGet || captured.kind === 'push')
+    assert.equal(captured.apiKey, isGet ? 71 : 72)
     const record = decodePushRecord(captured)
-    if (record.errorCode !== 0) continue
+    if (record.errorCode === undefined) {
+      assert(record.responseHex === undefined, 'response lacks error code')
+      if (isGet) assert(record.responseUuid === undefined, 'Get response lacks error code')
+      const uuid = isGet ? record.requestUuid : record.uuid
+      assert(wireUuid(uuid), 'missing or invalid request UUID')
+      route.uuid ??= uuid
+      assert.equal(route.uuid, uuid, 'telemetry socket belongs to another client')
+      assert(!route.pending, 'duplicate pending telemetry request on socket')
+      if (isGet) {
+        if (uuid === ZERO_UUID) assert(current.size < clients, 'duplicate initial Get')
+        else assert(current.has(uuid), 'refresh before assignment')
+      }
+      const final = !isGet && record.terminating
+      const close = closing.get(uuid)
+      assert(final === Boolean(close), 'write on wrong side of disconnect')
+      if (!isGet) {
+        const get = close ? close.get : current.get(uuid)
+        validatePushWrite(record, get, roles.get(uuid), intervalMs)
+        if (close) {
+          assert(!close.attempted, 'duplicate terminating Push')
+          close.attempted = true
+        }
+      }
+      // Zero is shared by unassigned clients. Only an assigned identity can move a route.
+      if (uuid !== ZERO_UUID) {
+        const prior = routes.get(uuid)
+        if (prior && prior !== route) prior.retired = true
+        routes.set(uuid, route)
+      }
+      route.pending = captured
+      continue
+    }
+    assert(integer(record.errorCode, -32768) && record.errorCode <= 32767, 'invalid error code')
+    const write = route.pending
     assert(
-      subscriptions.some(
-        (s) =>
-          s.uuid === record.uuid &&
-          s.node === record.node &&
-          s.socket === record.socket &&
-          s.subscriptionId === record.subscriptionId &&
-          s.observedMs <= record.observedMs
-      ),
-      'Push lacks a matching accepted subscription'
+      write && write.kind === record.kind && write.correlation === correlation,
+      'response lacks its matching write'
     )
-    if (record.rawBytes === 0) continue
+    route.pending = null
+    if (isGet) {
+      assert.equal(write.requestUuid, record.requestUuid, 'Get request UUID differs')
+      assert(wireUuid(record.responseUuid), 'missing or invalid Get response UUID')
+      const get = decodeReply(record)
+      if (!get) continue
+      const { uuid } = get
+      if (record.requestUuid === ZERO_UUID) {
+        assert.equal(route.uuid, ZERO_UUID, 'socket already assigned')
+        assert(!current.has(uuid), 'duplicate initial assignment')
+        route.uuid = uuid
+        routes.set(uuid, route)
+      }
+      current.set(uuid, get)
+      if (get.interval === intervalMs && deliveryMetrics(roles.get(uuid)).some(get.selects))
+        ids.add(uuid)
+      if (observedMs <= window.startMs)
+        ready = [...roles].every(([id, role]) => {
+          const activeGet = current.get(id)
+          return activeGet?.interval === intervalMs && deliveryMetrics(role).some(activeGet.selects)
+        })
+      continue
+    }
+    assert(write.bodyHex === record.bodyHex, 'Push response body differs from write')
+    decodeReply(record)
+    if (record.errorCode !== 0 || record.rawBytes === 0) continue
     const matching = exports.find(
       (e) =>
         e.clientInstanceId === record.uuid &&
@@ -2509,6 +2786,11 @@ const telemetryEvidence = (records, { active, intervalMs, exports, clients = 2, 
       pushes += 1
     }
   }
+  assert.equal(ids.size, clients, 'measured clients did not obtain distinct accepted subscriptions')
+  exactSet([...roles.keys()], [...current.keys()])
+  exactSet([...roles.keys()], [...ids])
+  assert(ready, 'measured roles lacked simultaneous subscriptions before delivery')
+  assert.equal(proven.size, clients, 'missing successful in-window normal Push')
   exactSet([...ids], [...proven])
   return { clients: proven.size, pushes }
 }
@@ -2963,14 +3245,19 @@ class DeliveryWorkload {
    */
   async #awaitSubscriptions(probe, interval) {
     for (let waited = 0; waited < 60000; waited += 250) {
-      const ok = new Set(
-        probe.records
-          .filter(
-            (r) => r.kind === 'subscription' && r.errorCode === 0 && r.pushIntervalMs === interval
-          )
-          .map(({ uuid }) => uuid)
-      )
-      if (ok.size >= 2) return
+      const latest = new Map()
+      for (const record of probe.records) {
+        if (record.kind !== 'subscription' || record.errorCode !== 0) continue
+        const get = decodeReply(record)
+        latest.set(get.uuid, get)
+      }
+      const ready = [...latest.values()].filter((get) => get.interval === interval)
+      for (const producer of ready)
+        if (
+          deliveryMetrics('producer').some(producer.selects) &&
+          ready.some((get) => get !== producer && deliveryMetrics('consumer').some(get.selects))
+        )
+          return
       await this.#fixture.wait(250)
     }
     throw new Error('subscriptions were not accepted before the measured window')
@@ -2988,8 +3275,10 @@ class DeliveryWorkload {
     const { consumer, producer, commitAll } = this.#main
     await commitAll()
     await consumer.stop()
-    await consumer.disconnect()
-    await producer.disconnect()
+    for (const [role, client] of Object.entries({ consumer, producer })) {
+      if (telemetry === 'active') probe.closing(role, await client.clientInstanceId({ timeout: 0 }))
+      await client.disconnect()
+    }
     const ends = await admin.fetchTopicOffsets(topic)
     const durable = await this.#audit(helper, ends)
     const commits = await admin.fetchOffsets({ groupId, topics: [topic], resolveOffsets: false })
@@ -3388,6 +3677,21 @@ const verifyPayload = (result, declaration, read) => {
  */
 const verifyDelivery = (result, declaration, read, chunks) => {
   const { config } = declaration
+  const active = config.telemetry === 'active'
+  // Every allowed file is read below. Off workers seal an empty wire index and no exporter.
+  const files = new Set([
+    'delivery-send.bin',
+    'delivery-handler.bin',
+    'delivery-callbacks.bin',
+    'delivery-durable.bin',
+    'delivery-meta.json',
+    'delivery-telemetry.index',
+  ])
+  for (const { name } of result.artifacts)
+    assert(
+      files.has(name) || (active && /^delivery-(telemetry|exports)\.(index|\d{6})$/.test(name)),
+      `unexpected delivery artifact ${name}`
+    )
   const tables = {
     send: Table.from(read('delivery-send.bin'), SEND_COLUMNS),
     handler: Table.from(read('delivery-handler.bin'), HANDLER_COLUMNS),
@@ -3401,23 +3705,19 @@ const verifyDelivery = (result, declaration, read, chunks) => {
   const derived = deliveryResult(config, tables, meta)
   for (const key of Object.keys(derived)) assert.deepEqual(result[key], derived[key], key)
   validateDelivery(derived, deliveryEvidence(config, tables, meta))
-  const records = chunks('delivery-telemetry')
-    .flatMap((chunk) => chunk.toString('utf8').split('\n'))
-    .filter(Boolean)
-    .map((line) => JSON.parse(line))
-  telemetryEvidence(records, {
-    active: config.telemetry === 'active',
+  const rows = (prefix) =>
+    chunks(prefix).flatMap((chunk) => {
+      assert(chunk.length && chunk.at(-1) === 10, 'invalid delivery chunk')
+      return chunk
+        .subarray(0, -1)
+        .toString('utf8')
+        .split('\n')
+        .map((line) => JSON.parse(line))
+    })
+  telemetryEvidence(rows('delivery-telemetry'), {
+    active,
     intervalMs: config.interval,
-    exports:
-      config.telemetry === 'active'
-        ? chunks('delivery-exports').flatMap((chunk) =>
-            chunk
-              .toString('utf8')
-              .split('\n')
-              .filter(Boolean)
-              .map((line) => JSON.parse(line))
-          )
-        : [],
+    exports: active ? rows('delivery-exports') : [],
     window: meta.window,
   })
   return {}
@@ -3438,6 +3738,11 @@ const verifyWorker = (result, declaration, directory) => {
   for (const key of Object.keys(result)) assert(allowed.has(key), `unexpected field ${key}`)
   assert.deepEqual(result.clean, cleanReport())
   assert(result.artifacts.length <= 1024)
+  if (declaration.mode === 'delivery')
+    assert(
+      result.artifacts.reduce((total, artifact) => total + artifact.bytes, 0) <= 256 * MIB,
+      'delivery artifact cap exceeded'
+    )
   verifyDirectory(directory, result.artifacts)
   const find = (name) => result.artifacts.find((artifact) => artifact.name === name)
   const read = (name, limit) => {

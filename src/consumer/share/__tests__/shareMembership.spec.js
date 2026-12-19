@@ -728,8 +728,35 @@ describe('share membership', () => {
     expect(f.onAssignment).toHaveBeenCalledTimes(2)
     expect(f.onFatal).not.toHaveBeenCalled()
   })
+  test('checks known and late names against the subscription that received the target', async () => {
+    f = await fixture()
+    const warn = jest.spyOn(f.member.logger, 'warn')
+    const warnings = () =>
+      warn.mock.calls.filter(
+        ([message]) => message === 'Ignoring unsubscribed share coordinator assignment'
+      )
+    f.names.set(B, 'foreign')
+    f.response.assignment = {
+      topicPartitions: [A, B, C].map((topicId) => ({ topicId, partitions: [0] })),
+    }
+    await f.member.heartbeat()
+    await settled()
+    f.member.updateSubscription(['__proto__', 'late'])
+    f.names.set(C, 'late')
+    f.response.assignment = null
+    await f.member.heartbeat()
+    expect(f.member.snapshot().assignment).toEqual([
+      { topicId: A, topic: '__proto__', partitions: [0] },
+    ])
+    expect(f.onAssignment).toHaveBeenCalledTimes(1)
+    expect(warnings()).toHaveLength(1)
+    f.response.assignment = { topicPartitions: [{ topicId: B, partitions: [1] }] }
+    await f.member.heartbeat()
+    expect(warnings()).toHaveLength(2)
+  })
   test('keeps retrying unresolved IDs under its own elapsed backoff without blocking heartbeats', async () => {
     f = await fixture({
+      topics: ['__proto__', 'late'],
       retry: { initialRetryTime: 100, multiplier: 2, factor: 0 },
     })
     let now = 0

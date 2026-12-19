@@ -7,6 +7,7 @@ const { events } = require('../instrumentationEvents')
 
 const numeric = [
   ['maxRecords', 1, 500],
+  ['maxDecompressedBatchBytes', 1, 67108864],
   ['minBytes', 0, 1],
   ['maxBytes', 1, 10485760],
   ['maxWaitTimeInMs', 0, 500],
@@ -35,6 +36,7 @@ describe('Share consumer option validation', () => {
       acknowledgementMode: 'implicit',
       acquireMode: 'record_limit',
       maxRecords: 500,
+      maxDecompressedBatchBytes: 67108864,
       minBytes: 1,
       maxBytes: 10485760,
       maxWaitTimeInMs: 500,

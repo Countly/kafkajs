@@ -1019,8 +1019,8 @@ const isInt32 = (value) => Number.isInteger(value) && value >= -2147483648 && va
  * changes of a boundary later than the broker the parent read them back from. Kafka recomputes the
  * subscription on the next request and rejects the old ID; the client then gets the new one at
  * once, as Java does. All must hold: the segment's first three telemetry requests are the
- * reconnect Get, this explicit nonterminating Push and its recovery Get, on one socket, node and
- * instance, each with a signed 32-bit subscription ID; the reconnect Get was written after the
+ * reconnect Get, this explicit nonterminating Push and its recovery Get, on one instance (a proven broker handoff
+ * may precede the Push), each with a signed 32-bit subscription ID; the reconnect Get was written after the
  * worker's release and at most `STALE_GET_MS` after the final readback, on the latest parent time
  * the verified worker clock range allows, set the configured 1000 ms interval and answered a
  * nonempty value the schedule set earlier in the boundary's batch, not its final value; the Push
@@ -1052,11 +1052,29 @@ const staleRefreshFault = (transcript, push, reopen) => {
   )
     return 'not the first Push after the reconnect Get'
   if (stale.response?.errorCode !== 0) return 'the reconnect Get failed'
+  // An advertised broker can replace the bootstrap endpoint between Get and Push.
+  // Require a complete, non-overlapping handoff, never just a matching subscription ID.
+  const moved = stale.socketId !== push.socketId
+  const oldSockets = transcript.sockets.filter((s) => s.id === stale.socketId)
+  const oldConnects = transcript.records.filter(
+    (r) => r.type === 'connect' && r.socketId === stale.socketId
+  )
   if (
-    stale.socketId !== push.socketId ||
-    stale.node !== push.node ||
     stale.uuid !== push.uuid ||
-    stale.response.uuid !== push.uuid
+    stale.response.uuid !== push.uuid ||
+    (moved
+      ? !Number.isSafeInteger(stale.socketId) ||
+        stale.socketId <= 0 ||
+        typeof stale.node !== 'string' ||
+        !stale.node.trim() ||
+        stale.node === push.node ||
+        oldSockets.length !== 1 ||
+        oldSockets[0].kind !== 'telemetry' ||
+        oldSockets[0].node !== stale.node ||
+        oldConnects.length !== 1 ||
+        oldConnects[0].node !== stale.node ||
+        transcript.faults.some((f) => f.socketId === stale.socketId)
+      : stale.node !== push.node)
   )
     return 'the reconnect Get is on another socket, node or instance'
   if (!isInt32(stale.response.subscriptionId) || !isInt32(push.subscriptionId))
@@ -1098,9 +1116,10 @@ const staleRefreshFault = (transcript, push, reopen) => {
   if (
     !orderedTimes(
       reopen.calledAt,
-      connects[0].at,
+      oldConnects[0].at,
       stale.writeAt,
       stale.response.responseAt,
+      ...(moved ? [oldSockets[0].closedAt, connects[0].at] : []),
       push.writeAt,
       push.response.responseAt,
       recovery.writeAt,

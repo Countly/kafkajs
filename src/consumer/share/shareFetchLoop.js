@@ -1281,6 +1281,18 @@ class ShareFetchLoop {
           })
       }
     }
+    if (this.acquireMode === 'record_limit') {
+      // Reserve every still-acquired offset before handing even the first part to handlers.
+      // Already decoded gaps and control records do not count as deliveries.
+      let remaining = BigInt(this.maxRecords)
+      for (const row of result.reply) remaining -= BigInt(row.walk.deliver.records.length)
+      for (const tail of tails.values()) {
+        for (const range of tail.ranges)
+          remaining -= BigInt(range.lastOffset) - BigInt(range.firstOffset) + 1n
+      }
+      if (remaining < 0n)
+        fatal = fatal || new KafkaJSNonRetriableError('Share fetch exceeded maxRecords')
+    }
     if (tails.size)
       this.remainder = {
         sentAt: exchange.sentAt,

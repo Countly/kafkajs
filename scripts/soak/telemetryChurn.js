@@ -3958,7 +3958,9 @@ class ReferenceControl {
           )
           warmup.idleStartedAt = clock.now()
         }
-        const warmupIdleMs = CONTROL.idleMs * (warmup && kind === 'shareConsumer' ? 5 : 1)
+        // Both resident groups need heartbeat cycles before C0. The ordinary
+        // consumer's first 3 s heartbeat otherwise falls between the two readings.
+        const warmupIdleMs = CONTROL.idleMs * (warmup && manifest.joins ? 5 : 1)
         await this.sleep(warmupIdleMs)
         if (warmup) {
           // A timer may fire a fraction of a millisecond early against this clock.

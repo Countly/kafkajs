@@ -21,6 +21,7 @@ const DEFAULTS = Object.freeze({
   acknowledgementMode: 'implicit',
   acquireMode: 'record_limit',
   maxRecords: 500,
+  maxDecompressedBatchBytes: 67108864,
   minBytes: 1,
   maxBytes: 10485760,
   maxWaitTimeInMs: 500,
@@ -35,6 +36,7 @@ const DEFAULTS = Object.freeze({
 const SHARE_CONSUMER_FIELDS = Object.freeze([...Object.keys(REJECTED), ...Object.keys(DEFAULTS)])
 const INTEGER_RANGES = [
   ['maxRecords', 1],
+  ['maxDecompressedBatchBytes', 1],
   ['minBytes', 0],
   ['maxBytes', 1],
   ['maxWaitTimeInMs', 0],

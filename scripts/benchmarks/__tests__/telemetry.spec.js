@@ -777,6 +777,23 @@ describe('telemetry payload workload', () => {
     }
   }
 
+  test('raw evidence reuses the validated inflation of each measured sample', async () => {
+    const decoder = jest.spyOn(zlib, 'gunzipSync')
+    try {
+      const cfg = config({ codec: 'gzip', snapshots: 1, warmup: 0 })
+      const { evidence } = await execute({ config: cfg })
+      expect(decoder).toHaveBeenCalledTimes(1)
+      const raw = decoder.mock.results[0].value
+      expect(decoder.mock.calls[0][1]).toEqual({
+        maxOutputLength: raw.length,
+        chunkSize: raw.length + 1,
+      })
+      expect(fs.readFileSync(path.join(evidence.directory, 'payload-raw.bin'))).toEqual(raw)
+    } finally {
+      decoder.mockRestore()
+    }
+  })
+
   test('maximal sender input is admitted before serialization', () => {
     const fixture = new PayloadFixture(Metrics, dims)
     const snapshot = fixture.next(1)
@@ -835,6 +852,7 @@ describe('telemetry payload workload', () => {
     expect(small.rawBytes).toBeLessThanOrEqual(1000)
     expect(() => judge(small, cfg(1, 'gzip'))).not.toThrow()
     expect(() => judge({ ...gzip, rawBytes: gzip.rawBytes + 1 }, cfg(257, 'gzip'))).toThrow()
+    expect(() => judge({ ...gzip, rawBytes: gzip.rawBytes - 1 }, cfg(257, 'gzip'))).toThrow()
     expect(() =>
       judge({ ...gzip, transmittedBytes: gzip.transmittedBytes + 1 }, cfg(257, 'gzip'))
     ).toThrow()
@@ -1314,6 +1332,37 @@ const literalDelivery = () => {
   return { tables, meta, config: deliveryConfig('eachBatch') }
 }
 
+const producerId = '01010101-0101-0101-0101-010101010101'
+const consumerId = '02020202-0202-0202-0202-020202020202'
+const deliveryPoint = (role, suffix = 'node.request.latency.avg') => {
+  const name = Buffer.from(`org.apache.kafka.${role}.${suffix}`)
+  const field = (tag, bytes) => Buffer.concat([Buffer.from([tag, bytes.length]), bytes])
+  const data =
+    suffix === 'connection.creation.total'
+      ? '3a0f0a0931010000000000000010011801'
+      : '2a0b0a09310100000000000000'
+  const metric = Buffer.concat([field(10, name), Buffer.from(data, 'hex')])
+  return field(10, field(18, field(18, metric)))
+}
+const selection = (prefixes = ['org.apache.kafka.']) =>
+  Buffer.concat([
+    Buffer.from([1, prefixes.length + 1]),
+    ...prefixes.flatMap((p) => [Buffer.from([Buffer.byteLength(p) + 1]), Buffer.from(p)]),
+    Buffer.from([0]),
+  ])
+const pushReply = { errorCode: 0, responseHex: '00000000000000' }
+const refused = { errorCode: 1, responseHex: '00000000000100' }
+
+// These synthetic clients disconnect after measurement, before any final writes.
+const checkDelivery = (records, options, closeAt = records.length) => {
+  const observedMs = Math.max(options.window.endMs, records[closeAt - 1]?.observedMs ?? 0)
+  const close = [{ kind: 'disconnect', role: 'producer', uuid: producerId, observedMs }]
+  if (options.clients !== 1)
+    close.push({ kind: 'disconnect', role: 'consumer', uuid: consumerId, observedMs })
+  const wire = [...records.slice(0, closeAt), ...close, ...records.slice(closeAt)]
+  return telemetryEvidence(wire, options)
+}
+
 describe('telemetry delivery workload', () => {
   test('message and batch handlers retain independent delivery and callback counts', async () => {
     for (const [handler, callbacks] of [
@@ -1450,7 +1499,7 @@ describe('telemetry delivery workload', () => {
       const body = Buffer.concat(parts)
       return Buffer.concat([int32(body.length), body])
     }
-    const raw = Buffer.from('0a14121212100a01612a0b0a09310100000000000000', 'hex')
+    const raw = deliveryPoint('producer')
     const uuid = (n) => Buffer.alloc(16, n)
     const header = (apiKey, correlation) =>
       Buffer.concat([
@@ -1464,8 +1513,8 @@ describe('telemetry delivery workload', () => {
     const send = (tap, buffer) => {
       for (let i = 0; i < buffer.length; i += 5) tap.outbound(buffer.subarray(i, i + 5))
     }
-    const subscribe = (tap, correlation, id, error = 0) => {
-      send(tap, frame(header(71, correlation), uuid(id), Buffer.from([0])))
+    const subscribe = (tap, correlation, id, requestId = 0, error = 0) => {
+      send(tap, frame(header(71, correlation), uuid(requestId), Buffer.from([0])))
       return frame(
         int32(correlation),
         Buffer.from([0]),
@@ -1476,10 +1525,11 @@ describe('telemetry delivery workload', () => {
         Buffer.from([2, 1]),
         int32(1000),
         int32(1048576),
-        Buffer.from([1, 1, 0])
+        selection()
       )
     }
     const push = (tap, correlation, id, error = 0) => {
+      const raw = deliveryPoint(id === 1 ? 'producer' : 'consumer')
       send(
         tap,
         frame(
@@ -1498,27 +1548,35 @@ describe('telemetry delivery workload', () => {
     const dir = tmp()
     const evidence = new EvidenceWriter(dir, { identity: IDENTITY })
     const probe = new TelemetryPushProbe({ evidence, now: () => 1000 })
-    const tap = probe.open('1')
+    const taps = [probe.open('1'), probe.open('1')]
     for (const id of [1, 2]) {
+      const tap = taps[id - 1]
       feed(tap, subscribe(tap, id * 10, id))
       feed(tap, push(tap, id * 10 + 1, id))
     }
+    const [tap] = taps
     tap.outbound(frame(int16(0), int16(0), int32(5), int16(0), Buffer.alloc(10000)))
     feed(tap, frame(int32(5), Buffer.alloc(9000)))
-    expect(tap.pending).toBe(0)
+    expect(taps.map((t) => t.pending)).toEqual([0, 0])
     const records = probe.finish()
-    expect(records.map(({ kind, uuid: id }) => `${kind}:${id.slice(0, 2)}`)).toEqual([
+    const labels = records.map(({ kind, uuid, requestUuid, responseUuid }) => {
+      const id = uuid ?? responseUuid ?? requestUuid
+      return `${kind}:${id.slice(0, 2)}`
+    })
+    expect(labels).toEqual([
+      'subscription:00',
       'subscription:01',
       'push:01',
       'push:01',
+      'subscription:00',
       'subscription:02',
       'push:02',
       'push:02',
     ])
-    expect(records[0]).toMatchObject({ errorCode: 0, subscriptionId: 7, pushIntervalMs: 1000 })
-    expect(records[2]).toMatchObject({ errorCode: 0, metricsBytes: raw.length, subscriptionId: 7 })
+    expect(records[1]).toMatchObject({ errorCode: 0, subscriptionId: 7, pushIntervalMs: 1000 })
+    expect(records[3]).toMatchObject({ errorCode: 0, metricsBytes: raw.length, subscriptionId: 7 })
     const chunks = readChunks(dir, evidence.artifacts(), 'delivery-telemetry')
-    expect(chunks.map((chunk) => chunk.toString().split('\n').filter(Boolean).length)).toEqual([6])
+    expect(chunks.map((chunk) => chunk.toString().split('\n').filter(Boolean).length)).toEqual([8])
     const exports = records
       .filter(({ kind, errorCode }) => kind === 'push' && errorCode === 0)
       .map(({ uuid: id }, i) => ({
@@ -1527,94 +1585,136 @@ describe('telemetry delivery workload', () => {
         node: '1',
         seq: i + 1,
         dataBytes: raw.length,
-        dataSha256: hashBytes(raw),
+        dataSha256: hashBytes(deliveryPoint(i ? 'consumer' : 'producer')),
         terminating: false,
         parse: 'ok',
         v: 1,
       }))
-    const window = { startMs: 999, endMs: 1001 }
-    for (const change of [
-      (r) => ({ ...r, rawSha256: '0'.repeat(64) }),
-      (r) => ({ ...r, terminating: true }),
-      (r) => ({ ...r, observedMs: 998 }),
-      (r) => ({ ...r, errorCode: 1 }),
-      (r) => ({ ...r, node: '2' }),
-      (r) => ({ ...r, decoded: { points: [] } }),
+    const window = { startMs: 1000, endMs: 1001 }
+    for (const [change, reason] of [
+      [(r) => ({ ...r, rawSha256: '0'.repeat(64) }), /Push rawSha256 differs/],
+      [(r) => ({ ...r, terminating: true }), /Push terminating differs/],
+      [(r) => ({ ...r, node: '2' }), /broker changed/],
+      [(r) => ({ ...r, decoded: { points: [] } }), /Push decoded differs/],
+      [(r) => (r.socket === 0 && r.errorCode === 0 ? { ...r, ...refused } : r), /in-window/],
     ]) {
       const changed = records.map((r) => (r.kind === 'push' ? change(r) : r))
       expect(() =>
-        telemetryEvidence(changed, { active: true, intervalMs: 1000, exports, window })
-      ).toThrow()
+        checkDelivery(changed, { active: true, intervalMs: 1000, exports, window })
+      ).toThrow(reason)
     }
-    const warmSuccess = records
     const laterWindow = { startMs: 1001, endMs: 1003 }
+    const later = { active: true, intervalMs: 1000, exports, window: laterWindow }
+    expect(() => checkDelivery(records, later)).toThrow(/in-window normal Push/)
+    const failReply = (r) => (r.kind === 'push' && r.errorCode === 0 ? { ...r, ...refused } : r)
     const failedWindow = records
       .filter((r) => r.kind === 'push')
-      .map((r) => ({ ...r, observedMs: 1002, errorCode: 1 }))
-    expect(() =>
-      telemetryEvidence([...warmSuccess, ...failedWindow], {
-        active: true,
-        intervalMs: 1000,
-        exports,
-        window: laterWindow,
-      })
-    ).toThrow()
+      .map((r) => ({ ...failReply(r), correlation: r.correlation + 1, observedMs: 1002 }))
+    expect(() => checkDelivery([...records, ...failedWindow], later)).toThrow(
+      /in-window normal Push/
+    )
     const finalOnly = records.map((record) => {
       if (record.kind !== 'push') return record
       const body = Buffer.from(record.bodyHex, 'hex')
       body[20] = 1
       return {
         ...record,
+        observedMs: window.endMs,
         terminating: true,
         bodyHex: body.toString('hex'),
         bodySha256: hashBytes(body),
       }
     })
     expect(() =>
-      telemetryEvidence(finalOnly, {
-        active: true,
-        intervalMs: 1000,
-        exports: exports.map((e) => ({ ...e, terminating: true })),
-        window,
-      })
-    ).toThrow()
+      checkDelivery(
+        [
+          ...finalOnly.filter((r) => r.kind === 'subscription'),
+          ...finalOnly.filter((r) => r.kind === 'push'),
+        ],
+        {
+          active: true,
+          intervalMs: 1000,
+          exports: exports.map((e) => ({ ...e, terminating: true })),
+          window,
+        },
+        4
+      )
+    ).toThrow(/in-window normal Push/)
     for (const field of ['node', 'dataSha256']) {
       const changed = exports.map((e) => ({
         ...e,
         [field]: field === 'node' ? '2' : '0'.repeat(64),
       }))
       expect(() =>
-        telemetryEvidence(records, { active: true, intervalMs: 1000, exports: changed, window })
-      ).toThrow()
+        checkDelivery(records, { active: true, intervalMs: 1000, exports: changed, window })
+      ).toThrow(/exporter/)
     }
-    expect(telemetryEvidence(records, { active: true, intervalMs: 1000, exports, window })).toEqual(
-      {
-        clients: 2,
-        pushes: 2,
-      }
+    expect(checkDelivery(records, { active: true, intervalMs: 1000, exports, window })).toEqual({
+      clients: 2,
+      pushes: 2,
+    })
+    expect(() => checkDelivery([], { active: true, intervalMs: 1000, exports, window })).toThrow(
+      /distinct accepted subscriptions/
     )
     expect(() =>
-      telemetryEvidence([], { active: true, intervalMs: 1000, exports, window })
-    ).toThrow()
+      checkDelivery(records, { active: true, intervalMs: 1000, exports: [], window })
+    ).toThrow(/exporter/)
+    const failed = records.map(failReply)
     expect(() =>
-      telemetryEvidence(records, { active: true, intervalMs: 1000, exports: [], window })
-    ).toThrow()
-    const failed = records.map((r) => (r.kind === 'push' ? { ...r, errorCode: 1 } : r))
-    expect(() =>
-      telemetryEvidence(failed, { active: true, intervalMs: 1000, exports, window })
-    ).toThrow()
+      checkDelivery(failed, { active: true, intervalMs: 1000, exports, window })
+    ).toThrow(/in-window normal Push/)
     expect(telemetryEvidence([], { active: false, intervalMs: 1000, exports: [] })).toEqual({
       clients: 0,
       pushes: 0,
     })
     expect(() => telemetryEvidence(records, { active: false, intervalMs: 1000, exports })).toThrow()
+    expect(() => telemetryEvidence([], { active: false, exports })).toThrow(/opt-out.*exports/)
+    const refresh = new TelemetryPushProbe({ evidence: new EvidenceWriter(tmp()), now: () => 1000 })
+    const first = refresh.open('1')
+    feed(first, subscribe(first, 1, 1))
+    const moved = refresh.open('1')
+    feed(moved, subscribe(moved, 1, 0, 1, 89))
+    feed(moved, subscribe(moved, 2, 0, 1))
+    first.release()
+    first.release()
+    feed(moved, push(moved, 3, 1))
+    const replay = refresh.finish()
+    expect(replay.filter((r) => r.kind === 'socketClose')).toEqual([
+      { kind: 'socketClose', socket: 0, node: '1', observedMs: 1000 },
+    ])
+    expect(replay[3]).toMatchObject({ errorCode: 89, requestUuid: exports[0].clientInstanceId })
+    expect(replay[5]).toMatchObject({
+      errorCode: 0,
+      requestUuid: exports[0].clientInstanceId,
+      responseUuid: '00000000-0000-0000-0000-000000000000',
+    })
+    const one = { active: true, intervalMs: 1000, window, clients: 1, exports: [exports[0]] }
+    expect(checkDelivery(replay, one)).toEqual({ clients: 1, pushes: 1 })
+    const closed = new TelemetryPushProbe({ evidence: new EvidenceWriter(tmp()) })
+    const retired = closed.open('1')
+    feed(retired, subscribe(retired, 1, 1))
+    retired.release()
+    push(retired, 2, 1)
+    expect(closed.errors).toEqual(['traffic on a closed telemetry socket'])
+    expect(() => closed.finish()).toThrow(/latched/)
+    const collision = new TelemetryPushProbe({ evidence: new EvidenceWriter(tmp()) })
+    const busy = collision.open('1')
+    const response = push(busy, 1, 1)
+    subscribe(busy, 1, 1)
+    feed(busy, response)
+    expect(collision.errors).toEqual(['invalid or busy correlation'])
+    expect(collision.records.at(-1)).toMatchObject({ kind: 'push', errorCode: 0 })
+    subscribe(busy, -1, 1)
+    expect(busy.pending).toBe(0)
+    expect(collision.errors).toHaveLength(2)
+    expect(() => collision.finish()).toThrow(/latched/)
     const bounded = new TelemetryPushProbe({
       evidence: new EvidenceWriter(tmp()),
       maxRecords: 8,
       now: () => 1000,
     })
     const boundedTap = bounded.open('1')
-    for (let i = 0; i < 20; i += 1) feed(boundedTap, subscribe(boundedTap, i, 1))
+    for (let i = 0; i < 20; i += 1) feed(boundedTap, subscribe(boundedTap, i, 1, i ? 1 : 0))
     expect(bounded.records.length).toBeLessThanOrEqual(8)
     bounded.finish()
     const overflow = new TelemetryPushProbe({ evidence: new EvidenceWriter(tmp()), maxPending: 1 })
@@ -2048,6 +2148,14 @@ describe('telemetry benchmark session', () => {
         .filter(Boolean)
         .map((line) => JSON.parse(line))
       expect(raw).toHaveLength(children)
+      const width = JOBS[jobName].roles.length + 1
+      for (const label of new Set(raw.map((row) => row.label))) {
+        for (let position = 0; position < width; position += 1) {
+          expect(
+            raw.filter((row) => !row.warmup && row.label === label && row.position === position)
+          ).toHaveLength(JOBS[jobName].runs / width)
+        }
+      }
       expect(raw.filter(({ warmup }) => warmup)).toHaveLength(JOBS[jobName].roles.length + 1)
       expect(new Set(raw.map(({ runId }) => runId)).size).toBe(children)
       const reference = makeManifest(jobName).arms.find(
@@ -2463,6 +2571,441 @@ describe('telemetry benchmark session', () => {
 })
 
 describe('telemetry review regressions', () => {
+  describe('subscription moves', () => {
+    const uuid = producerId
+    const other = consumerId
+    const zero = '00000000-0000-0000-0000-000000000000'
+    const raw = deliveryPoint('producer')
+    const request = {
+      kind: 'subscription',
+      apiKey: 71,
+      node: '1',
+      socket: 2,
+      correlation: 1,
+      observedMs: 100,
+      requestUuid: zero,
+    }
+    const replyTo = (write, fields = {}, prefixes) => {
+      const reply = {
+        ...write,
+        responseUuid: uuid,
+        errorCode: 0,
+        subscriptionId: -7,
+        pushIntervalMs: 1000,
+        telemetryMaxBytes: 4096,
+        ...fields,
+      }
+      const head = Buffer.alloc(35)
+      head.writeInt16BE(reply.errorCode, 4)
+      head.write(reply.responseUuid.replaceAll('-', ''), 6, 'hex')
+      head.writeInt32BE(reply.subscriptionId, 22)
+      head[26] = 1
+      head.writeInt32BE(reply.pushIntervalMs, 27)
+      head.writeInt32BE(reply.telemetryMaxBytes, 31)
+      return { ...reply, responseHex: Buffer.concat([head, selection(prefixes)]).toString('hex') }
+    }
+    const get = replyTo(request)
+    const initial = [request, get]
+    const refresh = { ...request, requestUuid: uuid, correlation: 2, observedMs: 1100 }
+    const renewed = replyTo(refresh, { responseUuid: zero })
+    const body = Buffer.alloc(23)
+    body.fill(1, 0, 16)
+    body.writeInt32BE(get.subscriptionId, 16)
+    body[22] = raw.length + 1
+    const write = {
+      kind: 'push',
+      apiKey: 72,
+      node: '2',
+      socket: 11,
+      correlation: 1,
+      observedMs: 1100,
+      bodyHex: Buffer.concat([body, raw, Buffer.from([0])]).toString('hex'),
+    }
+    const answer = { ...write, observedMs: 1101, ...pushReply }
+    const row = {
+      v: 1,
+      node: '2',
+      seq: 1,
+      clientInstanceId: uuid,
+      pushIntervalMs: 1000,
+      dataBytes: raw.length,
+      dataSha256: hashBytes(raw),
+      terminating: false,
+      parse: 'ok',
+    }
+    const window = { startMs: 1100, endMs: 1200 }
+    const check = (records, exports = [row], clients = 1, closeAt) =>
+      checkDelivery(records, { active: true, intervalMs: 1000, window, exports, clients }, closeAt)
+
+    test.each(['1', '2'])('keeps the subscription on a new socket on node %s', (node) => {
+      const records = [...initial, { ...write, node }, { ...answer, node }]
+      expect(check(records, [{ ...row, node }])).toEqual({ clients: 1, pushes: 1 })
+    })
+
+    test('separates clients sharing a subscription ID and concurrent correlation', () => {
+      const peer = { ...request, socket: 5, correlation: 0 }
+      const assigned = replyTo(peer, { responseUuid: other })
+      const consumer = deliveryPoint('consumer')
+      const peerWrite = {
+        ...write,
+        socket: 5,
+        node: '1',
+        bodyHex: '02'.repeat(16) + write.bodyHex.slice(32, 46) + consumer.toString('hex') + '00',
+      }
+      const peerAnswer = { ...peerWrite, observedMs: 1101, ...pushReply }
+      const peerRow = {
+        ...row,
+        node: '1',
+        clientInstanceId: other,
+        dataSha256: hashBytes(consumer),
+      }
+      const rows = [row, peerRow]
+      const records = [request, peer, get, assigned, write, peerWrite, peerAnswer, answer]
+      expect(check(records, rows, 2)).toEqual({ clients: 2, pushes: 2 })
+      const poll = { ...refresh, observedMs: 100 }
+      const delayed = { ...refresh, observedMs: 1101, correlation: 3 }
+      const split = [
+        ...initial,
+        poll,
+        replyTo(poll, {}, []),
+        peer,
+        assigned,
+        delayed,
+        replyTo(delayed),
+        { ...write, observedMs: 1101 },
+        { ...peerWrite, observedMs: 1101 },
+        peerAnswer,
+        answer,
+      ]
+      expect(() => check(split, rows, 2)).toThrow(/simultaneous subscriptions/)
+      for (const suffix of ['connection.creation.total', 'node.request.latency.max']) {
+        const data = deliveryPoint('consumer', suffix)
+        const header = Buffer.from(peerWrite.bodyHex.slice(0, 46), 'hex')
+        header[22] = data.length + 1
+        const bodyHex = Buffer.concat([header, data, Buffer.from([0])]).toString('hex')
+        const wire = records.map((r) => (r.bodyHex === peerWrite.bodyHex ? { ...r, bodyHex } : r))
+        const exported = { ...peerRow, dataBytes: data.length, dataSha256: hashBytes(data) }
+        expect(check(wire, [row, exported], 2)).toEqual({ clients: 2, pushes: 2 })
+      }
+      const duplicate = { ...peerWrite, bodyHex: '02'.repeat(16) + write.bodyHex.slice(32) }
+      const reply = { ...duplicate, ...pushReply }
+      const both = [...initial, peer, assigned, write, duplicate, reply, answer]
+      const matching = [row, { ...peerRow, dataSha256: row.dataSha256 }]
+      expect(() => check(both, matching, 2)).toThrow(/measured role/)
+      const swapped = [
+        ...records,
+        { kind: 'disconnect', uuid, role: 'consumer', observedMs: 1200 },
+        { kind: 'disconnect', uuid: other, role: 'producer', observedMs: 1200 },
+      ]
+      const options = { active: true, intervalMs: 1000, window, exports: rows }
+      expect(() => telemetryEvidence(swapped, options)).toThrow(/measured role/)
+      expect(() => telemetryEvidence(records, options)).toThrow()
+      const wrong = { ...write, socket: 5, node: '1' }
+      expect(() => check([...initial, peer, assigned, wrong], rows, 2)).toThrow(/another client/)
+      expect(() => check([peer, assigned, write, answer])).toThrow(/matching accepted subscription/)
+      const rebound = { ...peerWrite, node: '2', socket: 11, correlation: 2, observedMs: 1101 }
+      expect(() => check([...records, rebound], rows, 2)).toThrow(/another client/)
+      const stray = { ...peerWrite, node: '2', socket: 11, correlation: 2 }
+      const failed = { ...stray, ...refused }
+      for (const replies of [[], [failed]]) {
+        const mixed = [...initial, peer, assigned, stray, ...replies, write, answer]
+        expect(() => check(mixed, rows, 2)).toThrow(/another client/)
+      }
+    })
+
+    test('binds initial assignment and accepts an echoed or zero UUID on a refresh', () => {
+      for (const responseUuid of [zero, uuid]) {
+        const records = [...initial, refresh, replyTo(refresh, { responseUuid }), write, answer]
+        expect(check(records)).toEqual({ clients: 1, pushes: 1 })
+      }
+      const reject = (gets, reason) => expect(() => check([...gets, write, answer])).toThrow(reason)
+      reject([request, replyTo(request, { responseUuid: zero })], /did not assign/)
+      const foreign = replyTo(refresh, { responseUuid: other })
+      reject([...initial, refresh, foreign], /changed the instance/)
+      reject([refresh, renewed], /refresh before assignment/)
+      reject([...initial, request, { ...get, responseUuid: other }], /another client/)
+      reject([...initial, { ...refresh, requestUuid: other }], /another client/)
+      reject([...initial, { ...request, socket: 4 }, { ...get, socket: 4 }], /duplicate initial/)
+      const fresh = { ...request, socket: 4 }
+      reject([request, fresh, get, replyTo(fresh)], /duplicate initial assignment/)
+      const unknown = { ...fresh, observedMs: 1150 }
+      for (const replies of [[], [replyTo(unknown, { errorCode: 89 })]])
+        expect(() => check([...initial, write, answer, unknown, ...replies])).toThrow(
+          /duplicate initial Get/
+        )
+      reject([{ ...request, requestUuid: undefined }, get], /invalid request UUID/)
+      reject([request, { ...get, requestUuid: undefined }], /request UUID differs/)
+      reject([request, { ...get, responseUuid: undefined }], /invalid Get response UUID/)
+      reject([request, { ...get, responseUuid: 'bad' }], /invalid Get response UUID/)
+      reject([request, { ...get, errorCode: null }], /invalid error code/)
+      reject([...initial, { ...renewed, errorCode: undefined }], /lacks error code/)
+      reject([{ ...get, uuid, requestUuid: undefined, responseUuid: undefined }], /matching write/)
+    })
+
+    test('validates signed subscription IDs and nonnegative int32 correlations', () => {
+      for (const subscriptionId of [-0x80000000, 0, 0x7fffffff]) {
+        const bytes = Buffer.from(write.bodyHex, 'hex')
+        bytes.writeInt32BE(subscriptionId, 16)
+        const fields = { bodyHex: bytes.toString('hex'), correlation: 0x7fffffff }
+        const records = [
+          request,
+          replyTo(request, { subscriptionId }),
+          { ...write, ...fields },
+          { ...answer, ...fields },
+        ]
+        expect(check(records)).toEqual({ clients: 1, pushes: 1 })
+      }
+      for (const subscriptionId of [-0x80000001, 0x80000000, 1.5, undefined])
+        expect(() => check([request, { ...get, subscriptionId }, write, answer])).toThrow(
+          /invalid subscription ID/
+        )
+      for (const correlation of [-1, 0x80000000, 1.5, undefined])
+        for (const kind of ['subscription', 'push']) {
+          const changed = [...initial, write, answer].map((r) =>
+            r.kind === kind ? { ...r, correlation } : r
+          )
+          expect(() => check(changed)).toThrow(/invalid correlation/)
+        }
+    })
+
+    test('shares pending correlations between Gets and Pushes only on the same socket', () => {
+      const same = { ...write, socket: refresh.socket, node: refresh.node, correlation: 2 }
+      expect(() => check([...initial, refresh, same])).toThrow(/duplicate pending/)
+      expect(() => check([...initial, same, refresh])).toThrow(/duplicate pending/)
+      expect(() => check([...initial, same, renewed])).toThrow(/matching write/)
+      const success = { ...same, ...pushReply }
+      expect(() => check([...initial, refresh, success])).toThrow(/matching write/)
+      const records = [...initial, refresh, renewed, same, success]
+      expect(check(records, [{ ...row, node: '1' }])).toEqual({ clients: 1, pushes: 1 })
+      const pending = { ...refresh, node: write.node, socket: write.socket, observedMs: 1150 }
+      const valid = [...initial, write, answer, pending]
+      expect(check(valid)).toEqual({ clients: 1, pushes: 1 })
+      expect(() => check([...valid, { ...pending, correlation: 3 }])).toThrow(/duplicate pending/)
+    })
+
+    test('uses the last successful Get at write time, breaking ties in capture order', () => {
+      const replacement = replyTo(refresh, { subscriptionId: 8 })
+      expect(() => check([...initial, refresh, write, replacement, answer])).toThrow(/retired/)
+      expect(check([...initial, refresh, write, answer])).toEqual({
+        clients: 1,
+        pushes: 1,
+      })
+      expect(() => check([request, replyTo(request, { errorCode: 89 }), write, answer])).toThrow(
+        /matching accepted subscription/
+      )
+      for (const changed of [replacement, replyTo(refresh, { pushIntervalMs: 2000 })])
+        expect(() => check([...initial, refresh, changed, write, answer])).toThrow(
+          /matching accepted subscription/
+        )
+      expect(() => check([request, write, { ...get, observedMs: 1100 }, answer])).toThrow(
+        /matching accepted subscription/
+      )
+    })
+
+    test('retires the prior socket on a Get or Push move and permits a fresh return', () => {
+      const moved = { ...refresh, socket: write.socket, node: write.node }
+      const update = replyTo(moved, { subscriptionId: 8 })
+      const header = Buffer.from(write.bodyHex, 'hex')
+      header.writeInt32BE(8, 16)
+      const old = {
+        ...write,
+        socket: 2,
+        node: '1',
+        correlation: 3,
+        bodyHex: header.toString('hex'),
+      }
+      const base = [...initial, moved, update]
+      const rows = [{ ...row, node: '1' }]
+      const on = (socket) => {
+        const next = { ...old, socket }
+        return [...base, next, { ...next, ...pushReply }]
+      }
+      expect(() => check(on(2), rows)).toThrow(/retired/)
+      expect(check(on(13), rows)).toEqual({ clients: 1, pushes: 1 })
+      const abandoned = { ...write, node: '1', socket: 2, correlation: 2 }
+      const live = [...initial, abandoned, write, answer]
+      expect(check(live)).toEqual({ clients: 1, pushes: 1 })
+      for (const stale of [abandoned, { ...abandoned, ...refused }, refresh])
+        expect(() => check([...live, { ...stale, observedMs: 1150 }])).toThrow(/retired/)
+      const close = { kind: 'socketClose', socket: 2, node: '1', observedMs: 1100 }
+      expect(check([...initial, close, write, answer])).toEqual({ clients: 1, pushes: 1 })
+      expect(() => check([...initial, close, abandoned])).toThrow(/retired/)
+      expect(() => check([...initial, close, close])).toThrow(/invalid telemetry socket close/)
+      const hidden = { ...abandoned, kind: 'socketClose', observedMs: 1150 }
+      expect(() => check([...initial, write, answer, hidden])).toThrow()
+    })
+
+    test('requires simultaneous role readiness by the start of measurement', () => {
+      const late = [...initial, write, answer].map((r) => ({ ...r, observedMs: 1101 }))
+      expect(() => check(late)).toThrow(/simultaneous subscriptions/)
+      const poll = { ...refresh, observedMs: 1099 }
+      const restore = { ...refresh, correlation: 3, observedMs: 1101 }
+      const records = [...initial, poll, replyTo(poll, {}, []), restore, replyTo(restore)]
+      expect(() => check([...records, { ...write, observedMs: 1101 }, answer])).toThrow(
+        /simultaneous subscriptions/
+      )
+      const early = { ...write, observedMs: 1099 }
+      expect(check([...initial, early, answer])).toEqual({ clients: 1, pushes: 1 })
+    })
+
+    test('rejects a missing, mismatched or reused write and an export on the old broker', () => {
+      expect(() => check([...initial, answer])).toThrow(/matching write/)
+      expect(() => check([...initial, write, write, answer])).toThrow(/duplicate pending/)
+      for (const [change, reason] of [
+        [{ socket: 12 }, /matching write/],
+        [{ correlation: 2 }, /matching write/],
+        [{ node: '3' }, /broker changed/],
+        [{ bodyHex: '02'.repeat(16) + write.bodyHex.slice(32) }, /body differs/],
+        [{ observedMs: 1099 }, /invalid wire time/],
+      ])
+        expect(() => check([...initial, write, { ...answer, ...change }])).toThrow(reason)
+      const valid = [...initial, write, answer]
+      expect(() => check([...valid, answer], [row, { ...row, seq: 2 }])).toThrow(/matching write/)
+      expect(() => check(valid, [{ ...row, node: '1' }])).toThrow(/exporter/)
+      expect(() => check(valid, [])).toThrow(/exporter/)
+      const next = [
+        { ...write, correlation: 2, observedMs: 1101 },
+        { ...answer, correlation: 2 },
+      ]
+      expect(() => check([...valid, ...next])).toThrow(/exporter/)
+    })
+
+    test('requires complete bounded Get and Push replies and ordered flexible tags', () => {
+      const tagged = (r, tags) => ({ ...r, responseHex: r.responseHex.slice(0, -2) + tags })
+      const ok = '020001ff0200'
+      const proof = [request, tagged(get, ok), write, tagged(answer, ok)]
+      expect(check(proof)).toEqual({ clients: 1, pushes: 1 })
+      for (const tags of ['', '0000', '010001', '0202000200', 'ffffffff10']) {
+        expect(() => check([request, tagged(get, tags), write, answer])).toThrow()
+        expect(() => check([...initial, write, tagged(answer, tags)])).toThrow()
+      }
+      const corrupt = {
+        ...get,
+        responseHex: get.responseHex.slice(0, 70) + '020100',
+      }
+      expect(() => check([request, corrupt, write, answer])).toThrow(/delta temporality/)
+      const wrong = { ...answer, responseHex: refused.responseHex }
+      expect(() => check([...initial, write, wrong])).toThrow(/error code differs/)
+      for (const responseHex of [undefined, '00'.repeat(65536), answer.responseHex.slice(0, -2)])
+        expect(() => check([...initial, write, { ...answer, responseHex }])).toThrow(
+          /invalid response bytes/
+        )
+    })
+
+    test('distinguishes polling from selected metrics and enforces the negotiated cap', () => {
+      const prove = (reply) => check([request, reply, write, answer])
+      const poll = replyTo(request, {}, [])
+      expect(() => prove(poll)).toThrow(/selects no role metrics/)
+      expect(check([request, poll, refresh, renewed, write, answer])).toEqual({
+        clients: 1,
+        pushes: 1,
+      })
+      for (const prefixes of [['*'], [''], ['org.apache.kafka.producer.node.']])
+        expect(prove(replyTo(request, {}, prefixes))).toEqual({ clients: 1, pushes: 1 })
+      expect(() => prove(replyTo(request, {}, ['*', 'other.']))).toThrow(/selects no role/)
+      const onlyMax = replyTo(request, {}, ['org.apache.kafka.producer.node.request.latency.max'])
+      expect(() => prove(onlyMax)).toThrow(/outside subscription/)
+      const limit = (telemetryMaxBytes) => prove(replyTo(request, { telemetryMaxBytes }))
+      for (const cap of [-1, 0]) expect(() => limit(cap)).toThrow(/invalid subscription cap/)
+      expect(limit(raw.length)).toEqual({ clients: 1, pushes: 1 })
+      expect(() => limit(raw.length - 1)).toThrow(/exceeds broker cap/)
+      expect(() => prove({ ...get, telemetryMaxBytes: 1 })).toThrow(/subscription cap differs/)
+      const gzip = zlib.gzipSync(raw)
+      const header = Buffer.from(body)
+      header[21] = 1
+      header[22] = gzip.length + 1
+      const bodyHex = Buffer.concat([header, gzip, Buffer.from([0])]).toString('hex')
+      const pair = [write, answer].map((r) => ({ ...r, bodyHex }))
+      expect(() => check([...initial, ...pair])).toThrow(/unoffered codec/)
+      const pollAgain = replyTo(refresh, { responseUuid: zero }, [])
+      const refreshed = [...initial, refresh, pollAgain, write, answer]
+      expect(() => check(refreshed)).toThrow(/selects no role/)
+    })
+
+    test('checks authorization for refused and unanswered Push writes after valid proof', () => {
+      const next = { ...refresh, socket: write.socket, node: write.node, observedMs: 1120 }
+      const extra = { ...write, correlation: 3, observedMs: 1150 }
+      const base = [...initial, write, answer, next]
+      const gzip = zlib.gzipSync(raw)
+      const header = Buffer.from(body)
+      header[21] = 1
+      header[22] = gzip.length + 1
+      const zipped = Buffer.concat([header, gzip, Buffer.from([0])]).toString('hex')
+      const wrong = write.bodyHex.slice(0, 46) + deliveryPoint('consumer').toString('hex') + '00'
+      for (const answered of [false, true]) {
+        const prove = (reply, bodyHex = extra.bodyHex) => {
+          const push = { ...extra, bodyHex }
+          const records = [...base, reply, push]
+          if (answered) records.push({ ...push, ...refused })
+          return check(records)
+        }
+        expect(prove(replyTo(next))).toEqual({ clients: 1, pushes: 1 })
+        expect(() => prove(replyTo(next, {}, []))).toThrow(/polling subscription/)
+        for (const fields of [{ subscriptionId: 8 }, { pushIntervalMs: 2000 }])
+          expect(() => prove(replyTo(next, fields))).toThrow(/matching accepted subscription/)
+        const cap = replyTo(next, { telemetryMaxBytes: raw.length - 1 })
+        expect(() => prove(cap)).toThrow(/exceeds broker cap/)
+        expect(() => prove(replyTo(next), zipped)).toThrow(/unoffered codec/)
+        expect(() => prove(replyTo(next), wrong)).toThrow(/measured role/)
+        const max = replyTo(next, {}, ['org.apache.kafka.producer.node.request.latency.max'])
+        expect(() => prove(max)).toThrow(/outside subscription/)
+      }
+    })
+
+    test('requires selected role points even when the exporter accepts an empty scope', () => {
+      const prove = (data) => {
+        const header = Buffer.from(body)
+        header[22] = data.length + 1
+        const bodyHex = Buffer.concat([header, data, Buffer.from([0])]).toString('hex')
+        const pair = [write, answer].map((r) => ({ ...r, bodyHex }))
+        const exported = { ...row, dataBytes: data.length, dataSha256: hashBytes(data) }
+        return check([...initial, ...pair], [exported])
+      }
+      expect(() => prove(Buffer.from('0a021200', 'hex'))).toThrow(/no metric points/)
+      expect(() => prove(deliveryPoint('producer', 'unknown'))).toThrow(/measured role/)
+      for (const suffix of ['connection.creation.total', 'node.request.latency.max'])
+        expect(prove(deliveryPoint('producer', suffix))).toEqual({ clients: 1, pushes: 1 })
+    })
+
+    test('checks a moved final against its export without counting it as a normal Push', () => {
+      const late = { ...answer, observedMs: 1201 }
+      expect(() => check([...initial, write, late])).toThrow(/in-window normal Push/)
+      const empty = { ...write, bodyHex: write.bodyHex.slice(0, 44) + '0100' }
+      const emptyReply = { ...empty, ...pushReply }
+      expect(() => check([...initial, empty, emptyReply], [])).toThrow(/in-window normal Push/)
+      const onPush = { ...refresh, socket: write.socket, node: write.node }
+      const noMatch = replyTo(onPush, {}, ['another.namespace.'])
+      const normal = [...initial, write, { ...answer, observedMs: 1100 }]
+      const afterStart = [onPush, noMatch, empty, emptyReply].map((record) => ({
+        ...record,
+        observedMs: 1101,
+      }))
+      const zeroBytes = [...normal, ...afterStart]
+      expect(check(zeroBytes)).toEqual({ clients: 1, pushes: 1 })
+      const bodyHex = write.bodyHex.slice(0, 40) + '01' + write.bodyHex.slice(42)
+      const final = { ...write, bodyHex, correlation: 2, observedMs: 1250 }
+      const done = { ...final, ...pushReply, observedMs: 1251 }
+      const exported = { ...row, terminating: true }
+      const records = [...initial, write, answer, final, done]
+      const rows = [row, { ...exported, seq: 2 }]
+      expect(check(records, rows, 1, 4)).toEqual({ clients: 1, pushes: 1 })
+      expect(() => check(records, [row], 1, 4)).toThrow(/exporter/)
+      const finals = [...initial, final, done]
+      expect(() => check(finals, [exported], 1, 2)).toThrow(/in-window normal Push/)
+      expect(() => check(records, rows)).toThrow(/wrong side of disconnect/)
+      const open = { ...onPush, correlation: 3, observedMs: 1190 }
+      const replacement = replyTo(open, { subscriptionId: 8, observedMs: 1210 })
+      const race = [...initial, write, answer, open, replacement, final, done]
+      expect(check(race, rows, 1, 5)).toEqual({ clients: 1, pushes: 1 })
+      expect(() => check(race, rows, 1, 6)).toThrow(/matching accepted subscription/)
+      const poll = replyTo(open, {}, [])
+      const denied = [...initial, write, answer, open, poll, final]
+      expect(() => check(denied, [row], 1, 6)).toThrow(/polling subscription/)
+      const retry = { ...final, correlation: 4, observedMs: 1252 }
+      expect(() => check([...records, retry], rows, 1, 4)).toThrow(/duplicate terminating/)
+    })
+  })
+
   test('corrupt unanswered Push survives socket close and fails finalization and offline verification', () => {
     const i16 = (n) => {
       const b = Buffer.alloc(2)
@@ -2480,7 +3023,7 @@ describe('telemetry review regressions', () => {
     }
     const header = (api, correlation) =>
       Buffer.concat([i16(api), i16(0), i32(correlation), i16(0), Buffer.from([0])])
-    const raw = Buffer.from('0a14121212100a01612a0b0a09310100000000000000', 'hex')
+    const raw = deliveryPoint('producer')
     const evidence = new EvidenceWriter(tmp())
     const probe = new TelemetryPushProbe({ evidence, now: () => 1000 })
     const exports = []
@@ -2494,10 +3037,11 @@ describe('telemetry review regressions', () => {
       () => '1'
     )
     for (const id of [1, 2]) {
+      const raw = deliveryPoint(id === 1 ? 'producer' : 'consumer')
       const socket = wrap({})
       sockets.push(socket)
       const uuid = Buffer.alloc(16, id)
-      socket.write(frame(header(71, 1), uuid, Buffer.from([0])))
+      socket.write(frame(header(71, 1), Buffer.alloc(16), Buffer.from([0])))
       socket.emit(
         'data',
         frame(
@@ -2510,7 +3054,7 @@ describe('telemetry review regressions', () => {
           Buffer.from([1]),
           i32(1000),
           i32(4096),
-          Buffer.from([1, 1, 0])
+          selection()
         )
       )
       socket.write(
@@ -2542,10 +3086,10 @@ describe('telemetry review regressions', () => {
     const options = {
       active: true,
       intervalMs: 1000,
-      window: { startMs: 999, endMs: 1001 },
+      window: { startMs: 1000, endMs: 1001 },
       exports,
     }
-    expect(telemetryEvidence(probe.records, options)).toEqual({ clients: 2, pushes: 2 })
+    expect(checkDelivery(probe.records, options)).toEqual({ clients: 2, pushes: 2 })
     const socket = sockets[0]
     socket.write(
       frame(
@@ -2557,13 +3101,14 @@ describe('telemetry review regressions', () => {
         Buffer.from([0])
       )
     )
-    expect(telemetryEvidence(probe.records, options)).toEqual({ clients: 2, pushes: 2 })
-    const noResponse = probe.records.map((record) => {
-      const { errorCode, ...unanswered } = record
-      return record.kind === 'push' ? unanswered : record
-    })
-    expect(() => telemetryEvidence(noResponse, options)).toThrow()
-    socket.write(frame(header(72, 4), Buffer.from([0])))
+    expect(checkDelivery(probe.records, options)).toEqual({ clients: 2, pushes: 2 })
+    const noResponse = probe.records.filter(
+      (r) => r.kind !== 'push' || (r.errorCode === undefined && r.correlation === 2)
+    )
+    expect(() => checkDelivery(noResponse, options)).toThrow(/in-window normal Push/)
+    const corrupt = wrap({})
+    sockets.push(corrupt)
+    corrupt.write(frame(header(72, 4), Buffer.from([0])))
     expect(probe.records).toContainEqual(
       expect.objectContaining({ kind: 'push', correlation: 4, bodyHex: '00' })
     )
@@ -2584,13 +3129,14 @@ describe('telemetry review regressions', () => {
     expect(archived).toContainEqual(
       expect.objectContaining({ kind: 'push', correlation: 4, bodyHex: '00' })
     )
-    expect(() => telemetryEvidence(archived, options)).toThrow(assert.AssertionError)
-    expect(
-      telemetryEvidence(
-        archived.filter((record) => record.bodyHex !== '00'),
-        options
-      )
-    ).toEqual({ clients: 2, pushes: 2 })
+    expect(() => checkDelivery(archived, options)).toThrow(assert.AssertionError)
+    const badSocket = archived.find((record) => record.bodyHex === '00').socket
+    expect(archived.filter((r) => r.socket === badSocket).map((r) => r.kind)).toEqual([
+      'push',
+      'socketClose',
+    ])
+    const intact = archived.filter((record) => record.socket !== badSocket)
+    expect(checkDelivery(intact, options)).toEqual({ clients: 2, pushes: 2 })
   })
 
   test('in-window Push capture forwards unchanged bytes before any independent decoding or hashing', () => {
@@ -2612,7 +3158,7 @@ describe('telemetry review regressions', () => {
       Buffer.concat([i16(api), i16(0), i32(correlation), i16(0), Buffer.from([0])])
     const uuid = Buffer.alloc(16, 1)
     const id = '01010101-0101-0101-0101-010101010101'
-    const raw = Buffer.from('0a14121212100a01612a0b0a09310100000000000000', 'hex')
+    const raw = deliveryPoint('producer')
     const gzip = zlib.gzipSync(raw)
     const push = frame(
       header(72, 2),
@@ -2648,7 +3194,7 @@ describe('telemetry review regressions', () => {
       () => socket,
       () => '1'
     )({})
-    tapped.write(frame(header(71, 1), uuid, Buffer.from([0])))
+    tapped.write(frame(header(71, 1), Buffer.alloc(16), Buffer.from([0])))
     tapped.emit(
       'data',
       frame(
@@ -2658,10 +3204,10 @@ describe('telemetry review regressions', () => {
         i16(0),
         uuid,
         i32(7),
-        Buffer.from([1]),
+        Buffer.from([2, 1]),
         i32(1000),
         i32(4096),
-        Buffer.from([1, 1, 0])
+        selection()
       )
     )
     write.mockImplementation(() => {
@@ -2692,6 +3238,7 @@ describe('telemetry review regressions', () => {
         'kind',
         'node',
         'observedMs',
+        'responseHex',
         'socket',
       ])
       const records = probe.finish()
@@ -2702,10 +3249,10 @@ describe('telemetry review regressions', () => {
         active: true,
         intervalMs: 1000,
         clients: 1,
-        window: { startMs: 999, endMs: 1001 },
+        window: { startMs: 1000, endMs: 1001 },
         exports,
       }
-      expect(telemetryEvidence(records, options)).toEqual({ clients: 1, pushes: 1 })
+      expect(checkDelivery(records, options)).toEqual({ clients: 1, pushes: 1 })
       const archived = readChunks(
         evidence.directory,
         evidence.artifacts(),
@@ -2717,16 +3264,16 @@ describe('telemetry review regressions', () => {
           .split('\n')
           .map((line) => JSON.parse(line))
       )
-      expect(telemetryEvidence(archived, options)).toEqual({ clients: 1, pushes: 1 })
+      expect(checkDelivery(archived, options)).toEqual({ clients: 1, pushes: 1 })
       const corrupt = archived.map((record) => {
         if (record.kind !== 'push') return record
         const body = Buffer.from(record.bodyHex, 'hex')
         body[23] ^= 255
         return { ...record, bodyHex: body.toString('hex') }
       })
-      expect(() => telemetryEvidence(corrupt, options)).toThrow()
+      expect(() => checkDelivery(corrupt, options)).toThrow()
       expect(() =>
-        telemetryEvidence(archived, {
+        checkDelivery(archived, {
           ...options,
           exports: exports.map((e) => ({ ...e, dataSha256: '0'.repeat(64) })),
         })
@@ -2774,6 +3321,29 @@ describe('telemetry review regressions', () => {
     }
   })
 
+  test('replay checks series bytes before loading chunks and bounds exporter rows', () => {
+    const evidence = new EvidenceWriter(tmp())
+    const series = 'delivery-telemetry'
+    for (let i = 0; i < 17; i++) evidence.chunk(series, Buffer.from('{}\n'))
+    evidence.sealChunks(series)
+    const files = evidence
+      .artifacts()
+      .map((file) => (file.name.endsWith('.index') ? file : { ...file, bytes: 2 * MIB }))
+    expect(() => readChunks(evidence.directory, files, series)).toThrow(/series cap exceeded/)
+    const read = (bytes) => {
+      const writer = new EvidenceWriter(tmp())
+      const prefix = 'delivery-exports'
+      writer.chunk(prefix, bytes)
+      writer.sealChunks(prefix)
+      return readChunks(writer.directory, writer.artifacts(), prefix)
+    }
+    const line = Buffer.from('x'.repeat(4095) + '\n')
+    const chunk = Buffer.concat(Array(16).fill(line))
+    expect(read(chunk)).toEqual([chunk])
+    expect(() => read(Buffer.concat([chunk, line]))).toThrow(/chunk cap exceeded/)
+    expect(() => read(Buffer.concat([Buffer.from('x'), line]))).toThrow(/invalid exporter line/)
+  })
+
   test('export polling archives full rows with independent node cursors and preserves failures', async () => {
     const evidence = new EvidenceWriter(tmp())
     const requests = []
@@ -2808,12 +3378,35 @@ describe('telemetry review regressions', () => {
     await gap.stop()
   })
 
-  test('active delivery retains wire bytes and offline in-window payload joins for both clients', async () => {
+  test('off delivery rejects declared exports, wire chunks and unrelated artifacts', async () => {
+    const config = deliveryConfig('eachMessage')
+    const decl = declaration({ mode: 'delivery', config })
+    for (const extra of ['index', 'exports', 'wire', 'other']) {
+      const { result, evidence } = await runDelivery(fakeCluster(), config)
+      const verify = () =>
+        verifyWorker(envelopeOf(result, evidence, decl), decl, evidence.directory)
+      expect(verify).not.toThrow()
+      if (extra === 'wire') {
+        evidence.chunk('delivery-telemetry', Buffer.from('\n'))
+        const index = evidence.artifacts().find((a) => a.name === 'delivery-telemetry.index')
+        const bytes = Buffer.from(JSON.stringify({ count: 1 }))
+        fs.writeFileSync(path.join(evidence.directory, index.name), bytes)
+        Object.assign(index, { bytes: bytes.length, sha256: hashBytes(bytes) })
+      } else if (extra === 'other') evidence.write('unused.bin', 'unused')
+      else {
+        if (extra === 'exports')
+          evidence.chunk('delivery-exports', Buffer.from('x'.repeat(4096) + '\n'))
+        evidence.sealChunks('delivery-exports')
+      }
+      expect(verify).toThrow(/unexpected delivery artifact/)
+    }
+  })
+
+  const subscribedDelivery = async (telemetry) => {
     const cluster = fakeCluster()
     const exports = []
     const sockets = []
     const original = cluster.fixture.kafka
-    const raw = Buffer.from('0a14121212100a01612a0b0a09310100000000000000', 'hex')
     const i16 = (n) => {
       const b = Buffer.alloc(2)
       b.writeInt16BE(n)
@@ -2846,11 +3439,15 @@ describe('telemetry review regressions', () => {
           const factory = kafka[kind]
           kafka[kind] = (config) => {
             const client = factory(config)
+            client.clientInstanceId = async (options) => {
+              expect(options).toEqual({ timeout: 0 })
+              return kind === 'producer' ? producerId : consumerId
+            }
             client.connect = async () => {
               const id = sockets.length + 1
               const socket = options.socketFactory({ host: 'localhost', port: 19092 })
               socket.uuid = Buffer.alloc(16, id)
-              socket.write(frame(header(71, id), socket.uuid, Buffer.from([0])))
+              socket.write(frame(header(71, id), Buffer.alloc(16), Buffer.from([0])))
               socket.emit(
                 'data',
                 frame(
@@ -2863,7 +3460,7 @@ describe('telemetry review regressions', () => {
                   Buffer.from([1]),
                   i32(1000),
                   i32(1048576),
-                  Buffer.from([1, 1, 0])
+                  selection()
                 )
               )
             }
@@ -2880,6 +3477,7 @@ describe('telemetry review regressions', () => {
         if (callbacks !== 3) return
         for (let i = 0; i < sockets.length; i += 1) {
           const socket = sockets[i]
+          const raw = deliveryPoint(i ? 'consumer' : 'producer')
           const correlation = 10 + i
           socket.write(
             frame(
@@ -2911,10 +3509,58 @@ describe('telemetry review regressions', () => {
         }
       },
     }
-    const config = deliveryConfig('eachMessage', { telemetry: 'active' })
-    const { result, evidence } = await runDelivery(cluster, config, hooks)
+    const config = deliveryConfig('eachMessage', { telemetry })
+    const output = await runDelivery(cluster, config, hooks)
+    return { ...output, config, exports, sockets }
+  }
+
+  test('off delivery stays silent under a matching active subscription', async () => {
+    const control = await subscribedDelivery('active')
+    expect(control.exports).toHaveLength(2)
+    expect(
+      control.evidence.artifacts().some(({ name }) => name === 'delivery-telemetry.000000')
+    ).toBe(true)
+    const { config, result, evidence, exports, sockets } = await subscribedDelivery('off')
+    expect(sockets).toHaveLength(0)
+    expect(exports).toHaveLength(0)
+    const index = path.join(evidence.directory, 'delivery-telemetry.index')
+    expect(JSON.parse(fs.readFileSync(index, 'utf8'))).toEqual({ count: 0 })
+    expect(
+      evidence.artifacts().filter(({ name }) => /^delivery-(telemetry\.\d+|exports\.)/.test(name))
+    ).toEqual([])
+    const decl = declaration({ mode: 'delivery', config })
+    expect(() =>
+      verifyWorker(envelopeOf(result, evidence, decl), decl, evidence.directory)
+    ).not.toThrow()
+  })
+
+  test('active delivery retains wire bytes and offline in-window payload joins for both clients', async () => {
+    const { config, result, evidence } = await subscribedDelivery('active')
     const decl = declaration({ mode: 'delivery', config })
     const env = envelopeOf(result, evidence, decl)
+    expect(() => verifyWorker(env, decl, evidence.directory)).not.toThrow()
+    const oversized = {
+      ...env,
+      artifacts: env.artifacts.map((a, i) => (i === 0 ? { ...a, bytes: 256 * MIB } : a)),
+    }
+    expect(() => verifyWorker(oversized, decl, evidence.directory)).toThrow(/delivery artifact cap/)
+    const extra = evidence.write('unused.bin', 'unused')
+    const unexpected = { ...env, artifacts: [...env.artifacts, extra] }
+    expect(() => verifyWorker(unexpected, decl, evidence.directory)).toThrow(
+      /unexpected delivery artifact/
+    )
+    fs.unlinkSync(path.join(evidence.directory, extra.name))
+    const chunk = env.artifacts.find((a) => a.name === 'delivery-telemetry.000000')
+    const file = path.join(evidence.directory, chunk.name)
+    const originalBytes = fs.readFileSync(file)
+    const truncated = originalBytes.subarray(0, -1)
+    const changed = { ...chunk, bytes: truncated.length, sha256: hashBytes(truncated) }
+    const incomplete = { ...env, artifacts: env.artifacts.map((a) => (a === chunk ? changed : a)) }
+    fs.writeFileSync(file, truncated)
+    expect(() => verifyWorker(incomplete, decl, evidence.directory)).toThrow(
+      /invalid delivery chunk/
+    )
+    fs.writeFileSync(file, originalBytes)
     expect(() => verifyWorker(env, decl, evidence.directory)).not.toThrow()
     const metaFile = path.join(evidence.directory, 'delivery-meta.json')
     const meta = JSON.parse(fs.readFileSync(metaFile, 'utf8'))

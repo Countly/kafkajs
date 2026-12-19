@@ -23,7 +23,7 @@ A pure-JavaScript [Apache Kafka](https://kafka.apache.org/) client for Node.js, 
 
 ## Getting started
 
-For `3.0.0-rc.0`, download `countly-kafkajs-3.0.0-rc.0.tgz` from the
+Once `3.0.0-rc.0` is published, download `countly-kafkajs-3.0.0-rc.0.tgz` from the
 [GitHub pre-release](https://github.com/Countly/kafkajs/releases/tag/3.0.0-rc.0).
 From your application directory, install the downloaded package.
 

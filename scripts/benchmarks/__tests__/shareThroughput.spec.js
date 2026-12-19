@@ -20,6 +20,7 @@ const {
   evaluateSession,
   controls,
   produceCorpus,
+  reconcileShareFetch,
   ShareThroughput,
   CorpusFixture,
   ownerFile,
@@ -564,7 +565,43 @@ describe('Share throughput acknowledgement matching', () => {
 })
 
 describe('Share throughput driver', () => {
+  test('restores warm-up hooks before measuring a fresh driver under the same deadline', async () => {
+    const steps = []
+    const corpus = {}
+    const create = (output) => {
+      steps.push(output)
+      return {
+        run: async (input, due) => {
+          expect(input).toBe(corpus)
+          steps.push(due)
+          return output
+        },
+        resources: { restore: () => steps.push('restore') },
+      }
+    }
+    await expect(ShareThroughput.measure(create, corpus, 'trace')).resolves.toBe('trace')
+    expect(steps).toEqual([
+      expect.any(Symbol),
+      expect.any(Number),
+      'restore',
+      'trace',
+      steps[1],
+      'restore',
+    ])
+  })
+
   afterEach(() => jest.restoreAllMocks())
+
+  test('reconciles answered ShareFetch frame counts with emitted events', () => {
+    const rows = [{ apiKey: 78, writeAt: 1, responseAt: 2 }]
+    expect(() => reconcileShareFetch(rows, [{}])).not.toThrow()
+    expect(() => reconcileShareFetch([{ ...rows[0], responseAt: null }], [{}])).toThrow(
+      'Unanswered workload ShareFetch'
+    )
+    expect(() => reconcileShareFetch(rows, [])).toThrow('frame and event counts differ')
+    // Header-only rows cannot distinguish an error verdict with an emitted event.
+    expect(() => reconcileShareFetch([{ ...rows[0], errorCode: -1 }], [{}])).not.toThrow()
+  })
 
   const drive = (arm = 'ordinary', handler = 'eachBatch') => {
     const frames = new Frames(fakeSocket)
@@ -573,6 +610,7 @@ describe('Share throughput driver', () => {
       { kafka: null, frames, resources: {}, trace: '' }
     )
     driver.log = new AcquisitionLog(frames, new Map([[0, 'a']]))
+    if (arm === 'share') driver.joins.push({})
     return { driver, frames }
   }
   const batchOf = (first) => ({
@@ -599,6 +637,72 @@ describe('Share throughput driver', () => {
       metrics: { status: 'valid', recordsPerSecond: 80, p99: 30, fetchPer1000: 0, gapSamples: 2 },
     })
   })
+
+  test('accepts incremental workload assignments and a real post-freeze leave', () => {
+    const { driver } = drive('share')
+    driver.assignmentTopic = 't'
+    driver.joins = [{ memberId: 'm' }]
+    const change = (assignment, added, removed) =>
+      driver.assignmentChanged({
+        groupId: driver.groupId,
+        memberId: 'm',
+        assignment: assignment.length ? [{ topic: 't', partitions: assignment }] : [],
+        added: added.length ? [{ topic: 't', partitions: added }] : [],
+        removed: removed.length ? [{ topic: 't', partitions: removed }] : [],
+      })
+    change([0], [0], [])
+    change([0, 2], [2], [])
+    change([0, 1, 2], [1], [])
+    const snapshot = () => [{ topic: 't', partitions: [0, 1, 2] }]
+    driver.consumer = { assignment: snapshot }
+    driver.freezeAssignment({ assignmentSnapshot: snapshot })
+    driver.closeWitness = {
+      episode: {
+        frozen: true,
+        kind: 'disconnect',
+        forced: false,
+        revoked: false,
+        leaveClaimed: true,
+      },
+      run: { membership: { closed: true, terminal: true } },
+    }
+    change([], [], [0, 1, 2])
+    expect(driver.assignments.map((row) => (row.atFreeze ? 'freeze' : row.afterFreeze))).toEqual([
+      false,
+      false,
+      false,
+      'freeze',
+      true,
+    ])
+  })
+
+  test.each(['revoked', 'other topic', 'incomplete at freeze', 'false leave'])(
+    'rejects %s assignment evidence',
+    (fault) => {
+      const { driver } = drive('share')
+      driver.assignmentTopic = 't'
+      driver.joins = [{ memberId: 'm' }]
+      driver.assigned = new Set([0, 1, 2])
+      const payload = {
+        groupId: driver.groupId,
+        memberId: 'm',
+        assignment: [{ topic: 't', partitions: [0, 1] }],
+        added: [],
+        removed: [{ topic: 't', partitions: [2] }],
+      }
+      if (fault === 'other topic') payload.assignment[0].topic = 'other'
+      if (fault === 'incomplete at freeze') {
+        driver.assigned = new Set([0, 1])
+        driver.consumer = { assignment: () => [{ topic: 't', partitions: [0, 1] }] }
+        expect(() =>
+          driver.freezeAssignment({ assignmentSnapshot: driver.consumer.assignment })
+        ).toThrow()
+      } else {
+        if (fault === 'false leave') driver.assignmentFrozen = true
+        expect(() => driver.assignmentChanged(payload)).toThrow()
+      }
+    }
+  )
 
   test('refuses an ordinary delivery that is not the corpus', () => {
     const { driver } = drive()
@@ -729,7 +833,15 @@ describe('Share throughput driver', () => {
     try {
       driver.trace = path.join(directory, 'trace.jsonl')
       const proof = { stage: 'quiet-verifier', status: 'quiet', delivered: [], windowMs: 5000 }
+      const reset = {
+        stage: 'workload-disconnect-reset',
+        nodeId: 1,
+        reason: 'membership',
+        recordsDropped: 0,
+      }
+      driver.terminal.push(reset)
       driver.terminal.push(proof)
+      driver.assignments.push({ assignment: [0, 1, 2], atFreeze: true })
       const metrics = { status: 'valid', identities: ['x'] }
       const hash = driver.archive(metrics, { batches: 1, messages: 2 })
       const text = fs.readFileSync(driver.trace, 'utf8')
@@ -742,18 +854,23 @@ describe('Share throughput driver', () => {
         'summary',
         'frame',
         'callback',
+        'assignment',
+        'terminal-proof',
         'terminal-proof',
         'measured',
       ])
       expect(rows[2].identities).toHaveLength(2)
-      expect(rows[3]).toEqual({ kind: 'terminal-proof', ...proof })
+      expect(rows[3]).toEqual({ kind: 'assignment', assignment: [0, 1, 2], atFreeze: true })
+      expect(rows[4]).toEqual({ kind: 'terminal-proof', ...reset })
+      expect(rows[5]).toEqual({ kind: 'terminal-proof', ...proof })
       expect(metrics).toEqual({ status: 'valid' })
-      expect([driver.calls, frames.rows, driver.log.events, driver.terminal]).toEqual([
-        [],
-        [],
-        [],
-        [],
-      ])
+      expect([
+        driver.calls,
+        frames.rows,
+        driver.log.events,
+        driver.terminal,
+        driver.assignments,
+      ]).toEqual([[], [], [], [], []])
       expect(() => driver.archive({ status: 'valid' }, { batches: 0, messages: 0 })).toThrow()
     } finally {
       fs.rmSync(directory, { recursive: true, force: true })
@@ -773,6 +890,51 @@ describe('Share throughput driver', () => {
     await driver.disconnect(performance.now() + 10000)
     expect(steps).toEqual(['disconnect', 'remove'])
     expect(driver.closed).toBe(true)
+  })
+
+  test('removes listeners even when cleanup disconnect fails', async () => {
+    const { driver } = drive('share')
+    const remove = jest.fn()
+    driver.removers.push(remove)
+    driver.consumer = {
+      disconnect: async () => {
+        throw new Error('close failed')
+      },
+    }
+    driver.removeGroup = async () => {}
+    const failures = await driver.cleanup(performance.now() + 10000)
+    expect(failures).toHaveLength(1)
+    expect(failures[0].message).toBe('close failed')
+    expect(remove).toHaveBeenCalledTimes(1)
+  })
+
+  test.each(['before close', 'cleanup'])('rejects a reset during %s', async (phase) => {
+    const { driver } = drive('share')
+    const emitter = new EventEmitter()
+    const events = Object.fromEntries(
+      ['CRASH', 'FETCH', 'ACKNOWLEDGE', 'SESSION_RESET', 'HANDLER_ERROR', 'LOCK_EXPIRED'].map(
+        (name) => [name, name]
+      )
+    )
+    const reset = () =>
+      emitter.emit('SESSION_RESET', {
+        payload: { nodeId: 1, reason: 'membership', recordsDropped: 0 },
+      })
+    driver.consumer = {
+      events,
+      on: (name, listener) => {
+        emitter.on(name, listener)
+        return () => emitter.off(name, listener)
+      },
+      disconnect: async () => {
+        if (phase === 'cleanup') reset()
+      },
+    }
+    driver.listen()
+    driver.removeGroup = async () => {}
+    if (phase === 'before close') reset()
+    await driver.cleanup(performance.now() + 10000)
+    expect(() => driver.check()).toThrow('Unexpected SESSION_RESET')
   })
 
   test('runs one observation per driver and needs a collector', async () => {
@@ -802,7 +964,13 @@ describe('Share throughput terminal proof', () => {
    * @param {object} [options] Scripted verifier and post-verifier failures.
    * @returns {object} Driver, original admin observations and clock-relative deadlines, without broker I/O.
    */
-  const fixture = ({ silent = false, replay = false, drainReplay = false, failedRead } = {}) => {
+  const fixture = ({
+    silent = false,
+    replay = false,
+    drainReplay = false,
+    failedRead,
+    reopen = false,
+  } = {}) => {
     jest.useFakeTimers({ doNotFake: ['performance'] })
     const startedAt = Date.now()
     jest.spyOn(performance, 'now').mockImplementation(() => 1000000.25 + (Date.now() - startedAt))
@@ -882,6 +1050,89 @@ describe('Share throughput terminal proof', () => {
         }
       },
     }
+    const captured = {
+      binding: { connection: {} },
+      confirmed: true,
+      descriptor: { apiKey: 79, epoch: -1 },
+    }
+    const node = {
+      id: 1,
+      dropped: 0,
+      session: { epoch: 1 },
+      loop: {
+        disposed: false,
+        dispose() {
+          this.disposed = true
+        },
+      },
+    }
+    const run = {
+      options: { groupId: 'group' },
+      nodes: new Map([[1, node]]),
+      membership: { memberId: 'member' },
+      coordinator: { binding: {}, current: () => true },
+      assignmentSnapshot: () => [{ topic: 't', partitions: [0, 1, 2] }],
+      transmit: async () => ({ errorCode: 0, memberEpoch: -1, memberId: null }),
+      teardown: () => {},
+      runner: { disconnectCalls: 0 },
+      closing: null,
+      crashed: false,
+      beginClose() {
+        const episode = {
+          run,
+          identity: Symbol('close'),
+          kind: 'disconnect',
+          forced: false,
+          frozen: false,
+          revoked: false,
+          records: [node],
+          finals: new Map(),
+          capStartedAt: null,
+          handlerBoundary: Infinity,
+          deadlineAt: Infinity,
+          finalDeadline: Infinity,
+          now: () => 0,
+          revoke() {},
+          guard() {
+            return null
+          },
+        }
+        this.closing = episode
+        this.runner.closingRun = this
+        return episode
+      },
+      freeze(episode) {
+        episode.frozen = true
+        node.captured = captured
+        episode.finals.set(captured.binding.connection, captured)
+        node.loop.dispose()
+        this.onSessionReset(node, 'membership')
+      },
+      onSessionReset() {
+        const payload = { nodeId: 1, reason: 'membership', recordsDropped: 0 }
+        if (driver.closeWitness.accepts(payload))
+          driver.terminal.push({ ...payload, stage: 'workload-disconnect-reset' })
+        else driver.fail(new Error('Unexpected SESSION_RESET'))
+      },
+      escalate() {},
+      crash() {},
+    }
+    run.runner.current = run
+    run.runner.disconnect = async () => {
+      run.runner.disconnectCalls++
+      const episode = run.beginClose('disconnect')
+      await Promise.resolve()
+      if (reopen) driver.fetchEvents.push({ nodeId: 1, sessionEpoch: 0, numberOfRecords: 0 })
+      run.freeze(episode)
+      await run.transmit(run.coordinator.binding, {
+        groupId: run.options.groupId,
+        memberId: 'member',
+        memberEpoch: -1,
+      })
+      episode.leaveClaimed = true
+      episode.leaveWritten = true
+      run.teardown(episode)
+    }
     const quiet = {
       shareSessions: 0,
       shareRecords: 0,
@@ -896,6 +1147,7 @@ describe('Share throughput terminal proof', () => {
         frames,
         trace: '',
         resources: {
+          uniqueRun: () => run,
           snapshot: async () => {
             steps.push('snapshot')
             return quiet
@@ -904,10 +1156,23 @@ describe('Share throughput terminal proof', () => {
       }
     )
     driver.consumer = {
+      assignment: () => [{ topic: 't', partitions: [0, 1, 2] }],
       disconnect: async () => {
         steps.push('workload-disconnect')
+        await run.runner.disconnect()
       },
     }
+    driver.log = { failure: null }
+    driver.joins.push({ groupId: driver.groupId, memberId: 'member', memberEpoch: 1 })
+    driver.fetchEvents.push({ nodeId: 1, sessionEpoch: 0, numberOfRecords: 0 })
+    driver.fetchEvents.push({ nodeId: 1, sessionEpoch: 3, numberOfRecords: 0 })
+    driver.assignmentTopic = 't'
+    driver.assigned = new Set([0, 1, 2])
+    frames.rows.push(
+      { apiKey: 78, writeAt: 1, responseAt: 2 },
+      { apiKey: 78, writeAt: 3, responseAt: 4 }
+    )
+    run.options.groupId = driver.groupId
     return {
       driver,
       steps,
@@ -947,6 +1212,26 @@ describe('Share throughput terminal proof', () => {
       row('disconnected', 5000),
     ]
   }
+
+  test('aborts a stalled terminal read at the verification deadline', async () => {
+    const { driver, deadline } = fixture()
+    await driver.captureEnds('t', deadline)
+    let observed
+    driver.terminalHelpers = {
+      awaitTerminalSharePosition: (_, __, { signal }) => {
+        observed = signal
+        return new Promise((_, reject) =>
+          signal.addEventListener('abort', () => reject(signal.reason))
+        )
+      },
+    }
+    await Promise.all([
+      expect(driver.verifyTerminal('t', deadline)).rejects.toThrow('deadline'),
+      jest.advanceTimersByTimeAsync(100000),
+    ])
+    expect(observed.aborted).toBe(true)
+    expect(jest.getTimerCount()).toBe(0)
+  })
 
   test('captures ends before consumption and archives both terminal reads after an active quiet window', async () => {
     const setup = fixture()
@@ -1010,6 +1295,7 @@ describe('Share throughput terminal proof', () => {
       'archive',
     ])
     expect(steps.at(-1)).toBe('snapshot')
+    expect(jest.getTimerCount()).toBe(0)
     expect(archive).toHaveBeenCalledTimes(1)
     expect(driver.terminal).toEqual([
       expect.objectContaining({
@@ -1021,6 +1307,15 @@ describe('Share throughput terminal proof', () => {
         status: 'settled',
         last: expect.objectContaining({ named: listing, all: listing }),
       }),
+      { stage: 'workload-disconnect-reset', nodeId: 1, reason: 'membership', recordsDropped: 0 },
+      {
+        stage: 'workload-close-confirmed',
+        nodes: [{ nodeId: 1, finalConfirmed: true, apiKey: 79, epoch: -1 }],
+        leaveErrorCode: 0,
+        leaveEpoch: -1,
+        leaveMemberNull: true,
+        leaveMemberMatched: false,
+      },
       ...verifierProgress(setup),
       expect.objectContaining({
         stage: 'quiet-verifier',
@@ -1035,6 +1330,38 @@ describe('Share throughput terminal proof', () => {
       }),
     ])
   })
+
+  test.each(['missing', 'before disconnect', 'during disconnect'])(
+    'rejects a missing or repeated opening fetch (%s)',
+    async (when) => {
+      const { driver, deadline } = fixture({ reopen: when === 'during disconnect' })
+      if (when === 'missing') driver.fetchEvents.shift()
+      if (when === 'before disconnect')
+        driver.fetchEvents.push({ nodeId: 1, sessionEpoch: 0, numberOfRecords: 0 })
+      await driver.captureEnds('t', deadline)
+      await Promise.all([
+        expect(driver.verifyTerminal('t', deadline)).rejects.toThrow(
+          'Missing or repeated opening share fetch'
+        ),
+        jest.advanceTimersByTimeAsync(5000),
+      ])
+      expect(driver.terminal.some(({ stage }) => stage === 'workload-close-confirmed')).toBe(false)
+    }
+  )
+
+  test.each(['unanswered', 'missing event'])(
+    'rejects %s workload fetch evidence before starting the verifier',
+    async (fault) => {
+      const { driver, steps, deadline } = fixture()
+      if (fault === 'unanswered') driver.frames.rows[0].responseAt = null
+      else driver.frames.rows.push({ apiKey: 78, writeAt: 5, responseAt: 6 })
+      await driver.captureEnds('t', deadline)
+      await expect(driver.verifyTerminal('t', deadline)).rejects.toThrow(
+        fault === 'unanswered' ? 'Unanswered workload ShareFetch' : 'frame and event counts differ'
+      )
+      expect(steps).not.toContain('verifier-connect')
+    }
+  )
 
   test.each([
     [{ replay: true }, 'Same-group verifier delivered'],

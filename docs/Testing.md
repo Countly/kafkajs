@@ -53,6 +53,20 @@ The fixed short child also writes `--json --outputFile=.tmp/e2e/share-soak-jest.
 
 Benchmark controls count batch callbacks separately from messages and compare complete record identities. The [benchmark report](#benchmark-report) reports the share, record-walk and ordinary-regression benchmark rows; it gates nothing.
 
+### Telemetry verification checklist
+
+- Check independent telemetry request/response vectors and strict wire fixtures.
+- Verify bounded numeric Gauge and monotonic BigInt Sum collection and internal snapshot registration.
+- Verify normal physical connections and completed-request observations independently.
+- Telemetry payloads over 1000 bytes use mutually supported built-in ZSTD/GZIP in broker order; NONE is always available. Producer codec registrations are unchanged.
+- Check independently generated and decoded OTLP metric vectors.
+- Use the pinned broker metrics reporter fixture to verify OTLP export and push intervals independently.
+- Run deterministic lifecycle, shutdown and observer-failure schedules for client telemetry.
+- Measure telemetry observation, bounded serialization and end-to-end overhead with independent work and identity controls.
+- Verify client telemetry updates, custom metrics, payload limits, Java interoperability, unsupported brokers and unchanged foreground outcomes.
+- Verify bounded telemetry resources, repeated reopen and natural shutdown under subscription and connection churn.
+- Check the parent-coordinated, segmented run with `resourceArtifact.js`.
+
 ### Telemetry wire evidence
 
 The telemetry v0 codecs have independent request and response vectors under each
@@ -461,7 +475,9 @@ Producer racks: `npm run test:e2e:rack-aware-producer` runs on the default Kafka
 
 `npm run test:e2e:direct-consumer` selects the gated `directConsumerLive.spec.js` scenarios for manual assignment with and without a group. The scenarios check actual per-API traffic, confirmed offsets and handler delivery. Each scenario has a 90000 ms budget. They are skipped without DIRECT_CONSUMER_E2E=1. The package script starts a cluster through the `test:kafka` wrapper for development; acceptance runs use the Exit gate check `e2e-direct-consumer` on Kafka 4.4.0 and Node 26.
 
-`scripts/benchmarks/fetchRound.js --partitions 1000 --control` checks required lookup, request and batch work on deterministic stubs without a broker, including each node's share of the partitions. It exposes grouping, lookup, request-building and response intervals; timed allocation samples require --expose-gc --max-semi-space-size=256 and an observed no-GC window.
+`scripts/benchmarks/fetchRound.js --partitions 1000 --control` checks required lookup, request and batch work on deterministic stubs without a broker, including each node's share of the partitions. It exposes grouping, lookup, request-building and response intervals. Run timed allocation samples on every client tree with `node --expose-gc --max-semi-space-size=512 --min-semi-space-size=512 scripts/benchmarks/fetchRound.js --partitions 1000`. The adapter uses the same settings at 100, 1,000 and 5,000 partitions. Any observed collection invalidates that window.
+
+For the 1,000-partition throughput benchmark, `consumePartitioned.js` assigns records in round-robin order during setup. With the default 200,000 records, each partition gets 200. The coverage check verifies that the broker and consumer saw data on every partition for every client version. The separate sizing benchmarks continue to use `consumeThroughput.js` directly.
 
 `scripts/benchmarks/fetchSessions.js --control` is a socket-free readiness check. It parses real Fetch request headers and bodies, verifies a 334/333/333 partition cycle over three brokers, compares request and response bytes against an independent raw transcript, distinguishes delivered records from callbacks and actual batch-entry gaps, and requires the double-GC retained-memory sensitivity control. It uses `--expose-gc`; no live cluster is needed. Timed S1/S2/L1/L2/L3 arms use only the public consumer API and socketFactory with clientId `fs-gate`. A separate process produces the corpus. Raw socket evidence is spooled outside retained V8 arrays and replayed after timing and heap snapshots; teardown is outside the measured interval. The benchmark report runs the fixed workloads and controls and gates nothing; these offline checks do not select a session default.
 
@@ -698,8 +714,9 @@ readback before the telemetry manager), so a reopened client's first Get can sti
 that answers a value set earlier in the same batch. Kafka then rejects the first Push with 117, and
 the client gets the new subscription at once, as the Java client does. The verifier accepts that one
 117 per reopened segment only when the segment's first three telemetry requests are that Get, the
-Push under its ID, and the recovery Get on the same socket, node and instance, each with a signed
-32-bit subscription ID. The Get must be written after the worker's release and at most 2 s after the
+Push under its ID, and the recovery Get, all for the same instance with signed 32-bit subscription IDs.
+The Push and recovery Get must share a socket and node. If the first Get used another broker,
+its telemetry socket must have closed after the reply and before the new socket connected. The Get must be written after the worker's release and at most 2 s after the
 parent's readback of the batch's final selection, measured on the parent's clock: the worker's write
 time plus the largest worker-to-parent clock offset the stage receipts, fences and epoch stamps
 allow. It must set the configured 1000 ms interval and answer a nonempty value set earlier in the
@@ -749,7 +766,7 @@ takes no reading without them.
 
 Memory is judged per worker against its own telemetry-disabled control of the same kind in the same
 process. In this five-minute lane the control first runs its catalogue and idle window once before C0:
-10 s (5 × the 2 s control idle) for the share consumer, 2 s for the other kinds, with early timers
+10 s for both consumers to exercise heartbeats, 2 s for producer and admin, with early timers
 topped up against the monotonic clock. This precedes both control readings; the validator still
 requires at least 2 s, complete fulfilled outcomes and completion before C0. The RSS and retained
 drift limits stay 2 MiB and 256 KiB. The long-window lane keeps its frozen control without this warm-up.
@@ -913,7 +930,7 @@ The canary runs the unit tests of the Countly platform's Kafka plugin against th
 
 1. In this repository, run `PACK_DIR=$(mktemp -d) npm run test:pack`. It packs the library, checks the tarball and prints its path (`tarball: <directory>/countly-kafkajs-<version>.tgz`); the file stays in that directory.
 2. In `$COUNTLY_COPY/plugins/kafka`, install the tarball under the name `kafkajs`: `npm install "kafkajs@file:<absolute path of the tarball>"`. Countly requires `kafkajs`, and a plain `npm install <tarball>` adds a second copy named `@countly/kafkajs` and leaves 2.2.4 in place, so the run would test 2.2.4. Do not commit the change to the manifest or the lockfile.
-3. Prove which package loads. From `$COUNTLY_COPY/plugins/kafka`, run `node -p "require('kafkajs/package.json').name + ' ' + require('kafkajs/package.json').version"`. It must print `@countly/kafkajs` and the tarball's version, for example `@countly/kafkajs 3.0.0-alpha.8`. If it prints `kafkajs 2.2.4`, stop: Countly lists `kafkajs` at its root and in `plugins/kafka`, and an install in the wrong place silently tests 2.2.4.
+3. Prove which package loads. From `$COUNTLY_COPY/plugins/kafka`, run `node -p "require('kafkajs/package.json').name + ' ' + require('kafkajs/package.json').version"`. It must print `@countly/kafkajs` and the tarball's version, for example `@countly/kafkajs 3.0.0-rc.0`. If it prints `kafkajs 2.2.4`, stop: Countly lists `kafkajs` at its root and in `plugins/kafka`, and an install in the wrong place silently tests 2.2.4.
 4. In `$COUNTLY_COPY/plugins/kafka`, stand in for Countly's deep-path patches (the paths in this step are relative to that directory). `api/lib/kafkaRequestQueueFix.js` and `api/lib/kafkaSyncGroupTimeoutFix.js` require files under `kafkajs/src/`, which the `exports` map of this package does not expose, so against it they throw `ERR_PACKAGE_PATH_NOT_EXPORTED` and cannot load; they patch behaviour this library implements itself. Countly's `api/lib/kafkaClient.js` still calls `kafkaRequestQueueFix.isPatched()` and throws when it is false, so a stand-in keeps the export names. Replace `api/lib/kafkaRequestQueueFix.js` with `module.exports = { isPatched: () => true, restore: () => {} }`. Replace any other patch file your copy still has, such as `api/lib/kafkaSyncGroupTimeoutFix.js`, with a module that exports the same names as the real file (read them from it first), each a function that does nothing, or answers true for a check named `isPatched`.
 5. From the root of `$COUNTLY_COPY`, run the plugin's unit tests without `plugins/kafka/tests/unit/kafkaClientTimeouts.unit.js`, which belongs to the patches (these are the options of Countly's own `test:unit` script, narrowed to the plugin):
 
