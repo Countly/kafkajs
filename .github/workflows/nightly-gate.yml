@@ -13,10 +13,10 @@ on:
     workflows: [Exit gate]
     types: [completed]
     # The integration branch; keep it equal to INTEGRATION_BRANCH below.
-    branches: [p11/int]
+    branches: [master]
 permissions: {}
 env:
-  INTEGRATION_BRANCH: p11/int
+  INTEGRATION_BRANCH: master
   # The run name gate.yml gives a dispatch with an empty selection.
   FULL_GATE_TITLE: 'Exit gate: full'
   TRACKING_LABEL: nightly-gate
