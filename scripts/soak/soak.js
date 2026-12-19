@@ -3607,6 +3607,12 @@ class ShareStateObserver {
     return owners
   }
 
+  /** @returns {object|null} The only live run for this group, if one exists. */
+  uniqueRun(groupId) {
+    const runs = this.live(this.runs).filter((run) => run.options?.groupId === groupId)
+    return runs.length === 1 ? runs[0] : null
+  }
+
   /**
    * Counts the state the original runs retain right now: their node-session map entries and, from
    * each node's acquisitions, the delivered-record and compact-range entries of their ledgers.
@@ -3722,6 +3728,7 @@ const instrumentShare = (options, { gc = globalThis.gc, pause, ...readings } = {
     const heap = createResourceProbe({ heap: typeof gc === 'function', gc, pause })
     const shareResources = {
       track: (client) => observer.track(client),
+      uniqueRun: (groupId) => observer.uniqueRun(groupId),
       snapshot: async () => {
         // Prune without dereferencing weak owners; all owner readings belong after collection.
         instrumented.pruneSockets()
