@@ -297,9 +297,11 @@ A tag is never moved or deleted after a publish. If a published version is wrong
 
 ## Dependency advisories
 
-Neither package's locked production graph has an `npm audit` advisory (checked 2026-11-18 for `package-lock.json` and `otel/package-lock.json`, with and without `--omit=dev`). The root lockfile has no development advisory either (checked 2026-12-12): `cross-spawn` is locked at 7.1.2, and the `overrides` in `package.json` move the `glob` and `minimatch` that Jest, `test-exclude` and `@typescript-eslint/typescript-estree` request (13, 10 and 9) to `glob` 14 and `minimatch` 11, whose APIs those packages use unchanged. The picomatch advisory GHSA-fc5q-39xc-vjpf was withdrawn.
+On 2026-12-19, `npm audit --package-lock-only --omit=dev` reported zero production advisories in both lockfiles. Including development dependencies, `otel/package-lock.json` was clean and the root lockfile had one moderate advisory.
 
-A development advisory that has no compatible fix is listed here in a table with the package and its locked copies, the advisory, what reaches it and why it can wait.
+| Package and locked copies | Advisory | Reachability and action |
+| --- | --- | --- |
+| `semver` 7.8.5 (five nested copies) | [GHSA-rfgr-cjwv-66j6](https://github.com/advisories/GHSA-rfgr-cjwv-66j6), moderate denial of service when parsing ranges | Only development tools depend on these copies (`@typescript-eslint/typescript-estree`, `eslint-compat-utils`, `eslint-plugin-n`, `istanbul-lib-instrument` and `jest-snapshot`). A fix is available. Refresh the nested copies to 7.8.6 or later and rerun all four audits before cutting the next candidate. |
 
 The `audit` check of `gate.yml` and the `audit` job of `weekly.yml` (`scripts/ci/audit.sh`) fail on a high or critical production advisory in either lockfile and only print development advisories; Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for both packages and the workflows. They do not replace the manual check below, which stays as the second gate and also covers lower severities.
 
