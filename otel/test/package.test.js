@@ -27,8 +27,8 @@ describe('otel package manifest', () => {
     assert.deepEqual(manifest.files, ['src/', 'LICENSE', 'README.md'])
   })
 
-  it('needs Node 22 or later', () => {
-    assert.equal(manifest.engines.node, '>=22')
+  it('needs Node 22.15 or later', () => {
+    assert.equal(manifest.engines.node, '>=22.15.0')
   })
 
   it('depends on the instrumentation base and the semantic conventions only', () => {
@@ -41,7 +41,7 @@ describe('otel package manifest', () => {
   it('peers on the API, and optionally on the client any 3.x prerelease satisfies', () => {
     assert.deepEqual(manifest.peerDependencies, {
       '@countly/kafkajs': '>=3.0.0-0 <4',
-      '@opentelemetry/api': '^1.3.0',
+      '@opentelemetry/api': '>=1.10.0 <1.11.0',
     })
     assert.deepEqual(manifest.peerDependenciesMeta, { '@countly/kafkajs': { optional: true } })
   })
