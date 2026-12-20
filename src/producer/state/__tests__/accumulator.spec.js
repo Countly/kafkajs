@@ -876,6 +876,32 @@ describe('Producer > the accumulator', () => {
 
         expect(await values()).toEqual([['a-0'], ['b-0'], ['c-0']])
       })
+
+      test('a held batch’s deadline timer that fires after the batch went out sends nothing', async () => {
+        const clear = jest.spyOn(global, 'clearTimeout').mockImplementation(() => {})
+        try {
+          const { answer, sendPartitioned, values } = heldFirstCall()
+          const { accumulator } = createAccumulator({
+            sendPartitioned,
+            holds: () => true,
+            deadline: 50,
+          })
+
+          append(accumulator, records(0, 'a'))
+          await jest.advanceTimersByTimeAsync(LINGER + 1)
+          append(accumulator, records(0, 'b'))
+          await jest.advanceTimersByTimeAsync(LINGER + 1)
+          answer.resolve()
+          await jest.advanceTimersByTimeAsync(0)
+          expect(await values()).toEqual([['a-0'], ['b-0']])
+
+          await jest.advanceTimersByTimeAsync(50)
+
+          expect(await values()).toEqual([['a-0'], ['b-0']])
+        } finally {
+          clear.mockRestore()
+        }
+      })
     })
 
     test('while holds() is false a due batch goes out even with its partition’s batch in flight', async () => {

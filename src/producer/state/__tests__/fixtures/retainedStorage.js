@@ -131,6 +131,7 @@ const fill = async (capacity, records, pinner, getGeneration) => {
     if (admission.reserved + admission.waitingBytes === mark) break
     if (admission.waitingBytes > 0 && wave === null) wave = countersOf(admission)
   }
+  // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
   shared = null
   await flushAll()
   return { ...population, sends, wave }

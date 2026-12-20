@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **The OTel instrumentation now requires `@opentelemetry/api` 1.10.x and Node.js 22.15 or later.** It updates `@opentelemetry/instrumentation` to 0.303.0, which supports only that API minor version and Node.js release. Applications on an older API or Node.js version must upgrade them before they update the instrumentation.
 - Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
 
 ## 3.0.0-rc.0 — 2026-12-19

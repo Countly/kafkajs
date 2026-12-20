@@ -946,6 +946,7 @@ module.exports = class ClientTelemetry {
         episode.done = true
         this.clock.clearTimeout(timer)
         cancelIdle?.()
+        // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
         cancelIdle = null
         if (episode.snapshot && !written) this.metrics.abandon(episode.snapshot)
         episode.snapshot = null

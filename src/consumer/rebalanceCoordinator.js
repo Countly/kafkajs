@@ -325,7 +325,7 @@ module.exports = class RebalanceCoordinator {
    */
   async runRounds(reason, kind, recovery) {
     let ownsLostRecovery = false
-    let ownsWithheldRecovery = false
+    let ownsWithheldRecovery
     do {
       if (this.runner.stopRequested) {
         return
@@ -347,7 +347,7 @@ module.exports = class RebalanceCoordinator {
         ownsLostRecovery = true
       }
       /** @type {Promise<void>|null} the commit the join window owes once this round applied */
-      let heldFlush = null
+      let heldFlush
       try {
         if (reason) {
           this.instrumentationEmitter.emit(REBALANCING, {
