@@ -1,7 +1,7 @@
 const Long = require('../../../../utils/long')
 const HeaderDecoder = require('../../header/v0/decoder')
 const TimestampTypes = require('../../../timestampTypes')
-const detachBytes = require('../../detachBytes')
+const { canPin, detachBytes } = require('../../detachBytes')
 
 /**
  * v0
@@ -142,17 +142,19 @@ module.exports = (
       ? Long.fromNumber(offsetSum).toString()
       : Long.fromValue(firstOffset).add(offsetDelta).toString()
 
-  const key = detachBytes(decoder.readVarIntBytes())
-  const value = detachBytes(decoder.readVarIntBytes())
+  const detach = canPin(decoder.buffer)
+  const key = detach ? detachBytes(decoder.readVarIntBytes()) : decoder.readVarIntBytes()
+  const value = detach ? detachBytes(decoder.readVarIntBytes()) : decoder.readVarIntBytes()
 
   // One accumulator object mutated in place instead of a spread per header. The duplicate-key
   // semantics are unchanged: the first occurrence stores the value, the second turns it into a
   // two-element array, later ones push onto it.
   const headers = {}
-  for (const { key: headerKey, value: headerValue } of decoder.readVarIntArrayBytesBounded(
+  for (const { key: headerKey, value } of decoder.readVarIntArrayBytesBounded(
     HeaderDecoder,
     headerBudget
   )) {
+    const headerValue = detach ? detachBytes(value) : value
     const existing = Object.hasOwn(headers, headerKey) ? headers[headerKey] : undefined
 
     if (existing === undefined) {

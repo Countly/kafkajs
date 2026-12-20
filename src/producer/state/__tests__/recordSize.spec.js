@@ -946,6 +946,14 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     expect(partition.toString).toHaveBeenCalledTimes(1)
   })
 
+  test('a key and a partition the record inherits are captured as its own fields', () => {
+    const message = Object.assign(Object.create({ key: 'k', partition: 2 }), { value: 'v' })
+
+    const [copy] = Accumulator.snapshot([{ topic: TOPIC, messages: [message] }], () => {})
+
+    expect(copy.messages[0]).toEqual({ key: 'k', value: 'v', partition: 2 })
+  })
+
   /** A one-record list whose `length` is what `length()` returns, counting its reads. */
   const listWithLength = (length, reads = { length: 0 }) =>
     new Proxy([{ value: 'v' }], {

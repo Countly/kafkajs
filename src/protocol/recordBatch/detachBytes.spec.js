@@ -1,4 +1,4 @@
-const detachBytes = require('./detachBytes')
+const { detachBytes } = require('./detachBytes')
 
 describe('Protocol > RecordBatch > detachBytes', () => {
   const answer = Buffer.alloc(4 * 1024 * 1024, 7)
