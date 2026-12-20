@@ -287,7 +287,7 @@ const sided = (side, read) => {
   try {
     return read()
   } catch (error) {
-    throw new Error(`${side}: ${error.message}`)
+    throw new Error(`${side}: ${error.message}`, { cause: error })
   }
 }
 

@@ -2506,7 +2506,12 @@ class ShareSession {
       try {
         this.fixture('cleanup', file, messages, maxRecords)
       } catch (error) {
-        throw new Error([primary?.message, `cleanup: ${error.message}`].filter(Boolean).join('; '))
+        throw new Error(
+          [primary?.message, `cleanup: ${error.message}`].filter(Boolean).join('; '),
+          {
+            cause: error,
+          }
+        )
       }
     }
     if (primary) throw primary

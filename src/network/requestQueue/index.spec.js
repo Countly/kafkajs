@@ -360,7 +360,7 @@ describe('Network > RequestQueue', () => {
   })
 
   describe('instrumentation events', () => {
-    let emitter, removeListener, eventCalled, request, payload, size, requestTimeout
+    let emitter, eventCalled, request, payload, size, requestTimeout
 
     beforeEach(() => {
       requestTimeout = 1
@@ -380,9 +380,7 @@ describe('Network > RequestQueue', () => {
       size = 32
     })
 
-    afterEach(() => {
-      removeListener && removeListener()
-    })
+    afterEach(() => {})
 
     it('does not emit the event if the queue size remains the same', () => {
       emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, eventCalled)

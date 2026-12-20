@@ -4553,7 +4553,8 @@ class TelemetrySession {
       } catch (cleanup) {
         throw new AggregateError(
           [primary, cleanup],
-          'session failed and its failure record also failed'
+          'session failed and its failure record also failed',
+          { cause: cleanup }
         )
       }
       throw primary
@@ -4717,7 +4718,9 @@ const liveFixture = (root, spec, runId, load = require) => {
         assert(!left.includes(topic), 'owned topic deletion was not observed')
       } catch (cleanup) {
         if (primary)
-          throw new AggregateError([primary, cleanup], 'delivery work and cleanup failed')
+          throw new AggregateError([primary, cleanup], 'delivery work and cleanup failed', {
+            cause: cleanup,
+          })
         throw cleanup
       }
       if (primary) throw primary

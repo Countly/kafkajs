@@ -592,7 +592,7 @@ const writeRows = async (runs, rowOf, failure) => {
  */
 const withRows = async (runs, rowOf, body) => {
   let failure = null
-  let reporting = null
+  let reporting
   try {
     await body()
   } catch (error) {

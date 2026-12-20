@@ -859,7 +859,8 @@ class AppendedSend {
       ? `Some records of this send may have been written: ${detail}`
       : 'Some records of this send may have been written'
     try {
-      const rebuilt = new error.constructor(message, { cause: error, outcome: 'unknown' })
+      const ErrorClass = error.constructor
+      const rebuilt = new ErrorClass(message, { cause: error, outcome: 'unknown' })
       if (outcomeOf(rebuilt) === 'unknown' && causeOf(rebuilt) === error) {
         return rebuilt
       }
