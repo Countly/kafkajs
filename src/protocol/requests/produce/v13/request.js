@@ -45,20 +45,18 @@ module.exports = ({
   expectResponse: () => acks !== 0,
   encode: async () => {
     const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
-    const encodedTopicData = []
-
-    for (const data of topicData) {
-      encodedTopicData.push(
-        await encodeTopic({ ...data, transactionalId, producerId, producerEpoch, topicIds })
-      )
-    }
-
-    return new Encoder()
+    // Everything is written straight into this one encoder, so each record batch is copied once.
+    const encoder = new Encoder()
       .writeUVarIntString(transactionalId)
       .writeInt16(acks)
       .writeInt32(timeout)
-      .writeUVarIntArray(encodedTopicData, 'object')
-      .writeTaggedFields()
+      .writeUVarInt(topicData.length + 1)
+
+    for (const data of topicData) {
+      await encodeTopic(encoder, { ...data, transactionalId, producerId, producerEpoch, topicIds })
+    }
+
+    return encoder.writeTaggedFields()
   },
 })
 
@@ -85,7 +83,7 @@ const requireTopicId = (topicIds, topic) => {
 
 const topicEncoder =
   (compression, compressionLevel, compressionCodec) =>
-  async ({ topic, partitions, transactionalId, producerId, producerEpoch, topicIds }) => {
+  async (encoder, { topic, partitions, transactionalId, producerId, producerEpoch, topicIds }) => {
     const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
     const encodedPartitions = []
 
@@ -95,10 +93,15 @@ const topicEncoder =
       )
     }
 
-    return new Encoder()
-      .writeUuid(requireTopicId(topicIds, topic))
-      .writeUVarIntArray(encodedPartitions, 'object')
-      .writeTaggedFields()
+    encoder.writeUuid(requireTopicId(topicIds, topic)).writeUVarInt(encodedPartitions.length + 1)
+    for (const { partition, recordBatch } of encodedPartitions) {
+      encoder
+        .writeInt32(partition)
+        .writeUVarInt(recordBatch.size() + 1)
+        .writeEncoder(recordBatch)
+        .writeTaggedFields()
+    }
+    encoder.writeTaggedFields()
   }
 
 const partitionsEncoder =
@@ -123,11 +126,7 @@ const partitionsEncoder =
       producerEpoch,
     })
 
-    return new Encoder()
-      .writeInt32(partition)
-      .writeUVarInt(recordBatch.size() + 1)
-      .writeEncoder(recordBatch)
-      .writeTaggedFields()
+    return { partition, recordBatch }
   }
 
 module.exports.schema = {

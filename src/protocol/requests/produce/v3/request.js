@@ -43,25 +43,24 @@ module.exports = ({
   expectResponse: () => acks !== 0,
   encode: async () => {
     const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
-    const encodedTopicData = []
-
-    for (const data of topicData) {
-      encodedTopicData.push(
-        await encodeTopic({ ...data, transactionalId, producerId, producerEpoch })
-      )
-    }
-
-    return new Encoder()
+    // Everything is written straight into this one encoder, so each record batch is copied once.
+    const encoder = new Encoder()
       .writeString(transactionalId)
       .writeInt16(acks)
       .writeInt32(timeout)
-      .writeArray(encodedTopicData)
+      .writeInt32(topicData.length)
+
+    for (const data of topicData) {
+      await encodeTopic(encoder, { ...data, transactionalId, producerId, producerEpoch })
+    }
+
+    return encoder
   },
 })
 
 const topicEncoder =
   (compression, compressionLevel, compressionCodec) =>
-  async ({ topic, partitions, transactionalId, producerId, producerEpoch }) => {
+  async (encoder, { topic, partitions, transactionalId, producerId, producerEpoch }) => {
     const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
     const encodedPartitions = []
 
@@ -71,7 +70,10 @@ const topicEncoder =
       )
     }
 
-    return new Encoder().writeString(topic).writeArray(encodedPartitions)
+    encoder.writeString(topic).writeInt32(encodedPartitions.length)
+    for (const { partition, recordBatch } of encodedPartitions) {
+      encoder.writeInt32(partition).writeInt32(recordBatch.size()).writeEncoder(recordBatch)
+    }
   }
 
 const partitionsEncoder =
@@ -96,8 +98,5 @@ const partitionsEncoder =
       producerEpoch,
     })
 
-    return new Encoder()
-      .writeInt32(partition)
-      .writeInt32(recordBatch.size())
-      .writeEncoder(recordBatch)
+    return { partition, recordBatch }
   }

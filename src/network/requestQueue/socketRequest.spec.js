@@ -49,6 +49,11 @@ describe('Network > SocketRequest', () => {
       expect(request.pendingDuration).toEqual(expect.any(Number))
     })
 
+    it('lets go of the send closure, and the frame it holds, once sent', () => {
+      request.send()
+      expect(request.sendRequest).toBeNull()
+    })
+
     it('does not call sendRequest more than once', () => {
       request.send()
       expect(() => request.send()).toThrow(KafkaJSNonRetriableError)

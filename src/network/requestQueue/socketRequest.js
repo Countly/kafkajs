@@ -155,6 +155,8 @@ module.exports = class SocketRequest {
     })
 
     const written = this.sendRequest()
+    // The send closure holds the encoded frame: let it go once the socket has the bytes.
+    this.sendRequest = null
     this.sentAt = Date.now()
     this.pendingDuration = this.sentAt - this.createdAt
     this[PRIVATE.STATE] = REQUEST_STATE.SENT
