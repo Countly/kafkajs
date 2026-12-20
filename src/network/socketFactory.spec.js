@@ -39,6 +39,45 @@ describe('Network > socketFactory', () => {
     )
   })
 
+  it('builds a new secure context when a CA or key is replaced in place', () => {
+    tls.createSecureContext.mockImplementation(() => ({})) // the PEMs here are placeholders
+    const factory = socketFactory()
+    const ssl = { ca: ['first'], key: Buffer.from('key-1') }
+    const contextOf = () => factory({ host: 'a', port: 9093, ssl }) && connect.mock.lastCall[0]
+    const first = contextOf().secureContext
+    expect(contextOf().secureContext).toBe(first)
+
+    ssl.ca[0] = 'rotated'
+    const second = contextOf().secureContext
+    expect(second).not.toBe(first)
+    expect(tls.createSecureContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ca: ['rotated'] })
+    )
+
+    ssl.key.write('key-2')
+    expect(contextOf().secureContext).not.toBe(second)
+  })
+
+  // eslint-disable-next-line n/no-unsupported-features/node-builtins -- feature detection, not a call
+  const settable = typeof tls.setDefaultCACertificates === 'function'
+  ;(settable ? it : it.skip)('builds a new secure context when the default CAs change', () => {
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by `settable`
+    const original = tls.getCACertificates('default')
+    const factory = socketFactory()
+    try {
+      factory({ host: 'a', port: 9093, ssl: true })
+      factory({ host: 'a', port: 9093, ssl: true })
+      expect(tls.createSecureContext).toHaveBeenCalledTimes(1)
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by `settable`
+      tls.setDefaultCACertificates(original.slice(0, 1))
+      factory({ host: 'a', port: 9093, ssl: true })
+      expect(tls.createSecureContext).toHaveBeenCalledTimes(2)
+    } finally {
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by `settable`
+      tls.setDefaultCACertificates(original)
+    }
+  })
+
   it('passes a caller-supplied secure context through', () => {
     const secureContext = tls.createSecureContext()
     socketFactory()({ host: 'a', port: 9093, ssl: { secureContext } })

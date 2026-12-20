@@ -3,6 +3,7 @@ const Encoder = require('../../../encoder')
 const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
+const buildBatches = require('../buildBatches')
 
 /**
  * ProduceRequest (Version: 11) — flexible (KIP-482), request header v2
@@ -53,47 +54,37 @@ module.exports = ({
   expectResponse: () => acks !== 0,
   encode: async () => {
     const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
-    // Every partition compresses at once. Each topic then awaits its own batches in order, so the
-    // bytes, and the first failure in topic then partition order, are those of a serial encode.
-    const pending = topicData.map(({ partitions }) =>
-      partitions.map((data) =>
-        encodePartitions({ ...data, transactionalId, producerId, producerEpoch })
-      )
-    )
-    await Promise.allSettled(pending.flat())
+    const { topics, sizeBound } = await buildBatches({
+      topicData,
+      transactionalId,
+      compression,
+      encodePartition: (data) =>
+        encodePartitions({ ...data, transactionalId, producerId, producerEpoch }),
+    })
 
-    // Everything is written straight into this one encoder, so each record batch is copied once.
-    const encoder = new Encoder()
+    // Everything is written straight into this one encoder, sized for it, so each record batch is
+    // copied once.
+    const encoder = new Encoder(sizeBound)
       .writeUVarIntString(transactionalId)
       .writeInt16(acks)
       .writeInt32(timeout)
-      .writeUVarInt(topicData.length + 1)
+      .writeUVarInt(topics.length + 1)
 
-    for (let i = 0; i < topicData.length; i++) {
-      await encodeTopic(encoder, topicData[i].topic, pending[i])
+    for (const { key, batches } of topics) {
+      encoder.writeUVarIntString(key).writeUVarInt(batches.length + 1)
+      for (const { partition, recordBatch } of batches) {
+        encoder
+          .writeInt32(partition)
+          .writeUVarInt(recordBatch.size() + 1)
+          .writeEncoder(recordBatch)
+          .writeTaggedFields()
+      }
+      encoder.writeTaggedFields()
     }
 
     return encoder.writeTaggedFields()
   },
 })
-
-const encodeTopic = async (encoder, topic, pending) => {
-  const encodedPartitions = []
-
-  for (const batch of pending) {
-    encodedPartitions.push(await batch)
-  }
-
-  encoder.writeUVarIntString(topic).writeUVarInt(encodedPartitions.length + 1)
-  for (const { partition, recordBatch } of encodedPartitions) {
-    encoder
-      .writeInt32(partition)
-      .writeUVarInt(recordBatch.size() + 1)
-      .writeEncoder(recordBatch)
-      .writeTaggedFields()
-  }
-  encoder.writeTaggedFields()
-}
 
 const partitionsEncoder =
   (compression, compressionLevel, compressionCodec) =>

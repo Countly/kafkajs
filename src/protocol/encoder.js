@@ -104,7 +104,8 @@ module.exports = class Encoder {
    */
   constructor(initialSize = 511) {
     // Not zero-filled: only bytes below `offset` are ever exposed, and every write fills them.
-    this.buf = Buffer.allocUnsafeSlow(Encoder.nextPowerOfTwo(initialSize))
+    // Small ones come from Node's shared pool.
+    this.buf = Buffer.allocUnsafe(Encoder.nextPowerOfTwo(initialSize))
     this.offset = 0
   }
 
@@ -121,7 +122,7 @@ module.exports = class Encoder {
   ensureAvailable(length) {
     if (this.offset + length > this.buf.length) {
       const newLength = Encoder.nextPowerOfTwo(this.offset + length)
-      const newBuffer = Buffer.allocUnsafeSlow(newLength)
+      const newBuffer = Buffer.allocUnsafe(newLength)
       this.buf.copy(newBuffer, 0, 0, this.offset)
       this.buf = newBuffer
     }

@@ -261,6 +261,7 @@ module.exports = class SocketRequest {
     this[PRIVATE.STATE] = REQUEST_STATE.REJECTED
     this.duration = Date.now() - this.sentAt
     this.owner = null
+    this.sendRequest = null // an unsent request's closure still holds its frame
     this.entry.reject(error)
   }
 

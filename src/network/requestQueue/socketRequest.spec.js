@@ -54,6 +54,11 @@ describe('Network > SocketRequest', () => {
       expect(request.sendRequest).toBeNull()
     })
 
+    it('lets go of the send closure when rejected unsent', () => {
+      request.rejected(new Error('refused'))
+      expect(request.sendRequest).toBeNull()
+    })
+
     it('does not call sendRequest more than once', () => {
       request.send()
       expect(() => request.send()).toThrow(KafkaJSNonRetriableError)
