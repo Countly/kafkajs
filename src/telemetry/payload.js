@@ -213,7 +213,9 @@ class TelemetryPayload {
       compressionType: 0,
       codecAttempts: 0,
     }
+    // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
     snapshot = null
+    // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
     options = null
     job.metrics = job.raw
     this.#job = job

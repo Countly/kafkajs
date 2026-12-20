@@ -1212,7 +1212,9 @@ live(
         try {
           attach(parent.evidence())
         } catch (attachError) {
-          throw new AggregateError([error, attachError], 'The failed churn could not be attached')
+          throw new AggregateError([error, attachError], 'The failed churn could not be attached', {
+            cause: attachError,
+          })
         }
         throw error
       }

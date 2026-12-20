@@ -2326,7 +2326,8 @@ class ParentFixture {
               entries[name] === undefined ? null : String(entries[name]).slice(0, 256),
             ])
           ),
-        })}`
+        })}`,
+        { cause: error }
       )
     } finally {
       owner.abort()
@@ -3937,7 +3938,7 @@ class ReferenceControl {
       let c0
       let c1
       let warmup
-      let outcomes = []
+      let outcomes
       try {
         await client.connect()
         if (kind === 'consumer') {

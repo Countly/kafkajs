@@ -218,7 +218,7 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.java
         with:
           path: ${{ runner.temp }}/gate-java
@@ -263,7 +263,7 @@ jobs:
       # The patched coordinator jar is built from the Kafka source tarball with Gradle; a cache hit
       # skips the downloads, and a miss retries them with a growing pause, so a rate limit from
       # Maven Central can lift. Pushes to master and the integration branch save the cache.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
           path: testHelpers/consumerGroupStates/build
@@ -322,7 +322,7 @@ jobs:
           echo "::add-mask::$key"
           echo "KAFKA_DELEGATION_TOKEN_SECRET_KEY=$key" >> "$GITHUB_ENV"
       - name: Restore tiered storage jar
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.tiered
         with:
           path: testHelpers/kafka/plugins/kafka-storage-4.4.0-test-fixtures.jar
@@ -465,7 +465,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: decoder-partition-*
           path: .tmp/decoder-partitions
@@ -505,7 +505,7 @@ jobs:
       - uses: actions/setup-node@v7
         with:
           node-version: 26
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: gate-result-*
           path: results

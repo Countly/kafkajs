@@ -3158,9 +3158,9 @@ const createSendMessages = ({
             await cluster.addMultipleTargetTopics(topics, ...fenceArgs(generation))
             generation?.check()
             if (unsettled.size === 0) return
-            let waiting = 0
+            let waiting
             let liveLeft = null
-            let errors = null
+            let errors
             const requests = []
             try {
               await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })

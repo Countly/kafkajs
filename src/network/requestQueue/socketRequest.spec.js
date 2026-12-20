@@ -190,7 +190,7 @@ describe('Network > SocketRequest', () => {
   })
 
   describe('instrumentation events', () => {
-    let emitter, removeListener, eventCalled
+    let emitter, eventCalled
 
     beforeEach(() => {
       eventCalled = jest.fn()
@@ -202,9 +202,7 @@ describe('Network > SocketRequest', () => {
       })
     })
 
-    afterEach(() => {
-      removeListener && removeListener()
-    })
+    afterEach(() => {})
 
     it('emits NETWORK_REQUEST', () => {
       emitter.addListener(events.NETWORK_REQUEST, eventCalled)
