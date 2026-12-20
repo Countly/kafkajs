@@ -947,7 +947,7 @@ class ShareRun {
    * @returns {void}
    */
   flushIfDue(node, cohort) {
-    if (!cohort.ledger.needsFlush(performance.now()) || node.loop.queuedFlushes.has(cohort)) return
+    if (node.loop.queuedFlushes.has(cohort) || !cohort.ledger.needsFlush(performance.now())) return
     outsideHandler(() =>
       node.loop.acknowledge({ cohorts: [cohort] }).catch((error) => {
         this.options.logger.debug('Share boundary flush failed', { error: error.message })

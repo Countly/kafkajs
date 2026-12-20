@@ -197,6 +197,17 @@ function describeFailure(reason) {
 }
 
 /**
+ * @param {object} object
+ * @returns {boolean} whether `object` has an enumerable key; stops at the first one and makes no
+ *   array, unlike `Object.keys`
+ */
+function hasKeys(object) {
+  // eslint-disable-next-line no-unreachable-loop
+  for (const key in object) return true
+  return false
+}
+
+/**
  * Calls `call` and turns a synchronous throw into a rejected promise, so a caller that ends its
  * spans on the outcome treats a handler that throws like one that rejects.
  * @template T
@@ -712,8 +723,9 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       () => {
         const originalCommit = transaction.commit
         const originalAbort = transaction.abort
-        transaction.commit = this._getTransactionCommit(originalCommit, transactionSpan)
-        transaction.abort = this._getTransactionAbort(originalAbort, transactionSpan)
+        const open = { span: transactionSpan }
+        transaction.commit = this._getTransactionCommit(originalCommit, open)
+        transaction.abort = this._getTransactionAbort(originalAbort, open)
         return true
       },
       false
@@ -780,37 +792,59 @@ class KafkaJsInstrumentation extends InstrumentationBase {
 
   /**
    * @private
-   * @param {Function} originalCommit
-   * @param {import('@opentelemetry/api').Span} transactionSpan
-   * @returns {Function} the transaction's `commit`: it resolves with the client's own value, after
-   *   marking the span OK, and ends the span with the outcome
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open the transaction span, until a
+   *   `commit()` or `abort()` that settles takes it
+   * @returns {import('@opentelemetry/api').Span[]} the span, once; no span afterwards
    */
-  _getTransactionCommit(originalCommit, transactionSpan) {
+  _takeTransactionSpan(open) {
+    const { span } = open
+    open.span = null
+    return span ? [span] : NO_SPANS
+  }
+
+  /**
+   * @private
+   * @param {Function} originalCommit
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open shared with `abort`
+   * @returns {Function} the transaction's `commit`: it resolves with the client's own value, after
+   *   marking the span OK, and ends the span with the outcome, unless an earlier `commit()` or
+   *   `abort()` ended it
+   */
+  _getTransactionCommit(originalCommit, open) {
     const instrumentation = this
     const diag = this._diag
     return function commit(...args) {
       const pending = rejectOnThrow(() => originalCommit.apply(this, args))
       const committed = Promise.resolve(pending).then((result) => {
         contained(diag, 'transaction success', () =>
-          transactionSpan.setStatus({ code: SpanStatusCode.OK })
+          open.span?.setStatus({ code: SpanStatusCode.OK })
         )
         return result
       })
-      return instrumentation._endSpansOnPromise([transactionSpan], NO_METRICS, committed)
+      return instrumentation._endSpansOnPromise(
+        () => instrumentation._takeTransactionSpan(open),
+        NO_METRICS,
+        committed
+      )
     }
   }
 
   /**
    * @private
    * @param {Function} originalAbort
-   * @param {import('@opentelemetry/api').Span} transactionSpan
-   * @returns {Function} the transaction's `abort`, which ends the span with the outcome
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open shared with `commit`
+   * @returns {Function} the transaction's `abort`, which ends the span with the outcome, unless an
+   *   earlier `commit()` or `abort()` ended it
    */
-  _getTransactionAbort(originalAbort, transactionSpan) {
+  _getTransactionAbort(originalAbort, open) {
     const instrumentation = this
     return function abort(...args) {
       const pending = rejectOnThrow(() => originalAbort.apply(this, args))
-      return instrumentation._endSpansOnPromise([transactionSpan], NO_METRICS, pending)
+      return instrumentation._endSpansOnPromise(
+        () => instrumentation._takeTransactionSpan(open),
+        NO_METRICS,
+        pending
+      )
     }
   }
 
@@ -959,15 +993,17 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * reason: a meter, a span or a span processor that throws is logged, never passed on.
    * @private
    * @template T
-   * @param {import('@opentelemetry/api').Span[]} spans
+   * @param {import('@opentelemetry/api').Span[] | (() => import('@opentelemetry/api').Span[])} spans
+   *   the spans, or what gives them once the operation settled
    * @param {RecordPendingMetric[]} pendingMetrics
    * @param {Promise<T> | T} sendPromise
    * @returns {Promise<T>}
    */
   _endSpansOnPromise(spans, pendingMetrics, sendPromise) {
+    const settledSpans = () => (typeof spans === 'function' ? spans() : spans)
     return Promise.resolve(sendPromise).then(
       (result) => {
-        this._recordAndEnd(spans, pendingMetrics)
+        this._recordAndEnd(settledSpans(), pendingMetrics)
         return result
       },
       (reason) => {
@@ -977,7 +1013,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           () => describeFailure(reason),
           UNKNOWN_FAILURE
         )
-        this._recordAndEnd(spans, pendingMetrics, failure)
+        this._recordAndEnd(settledSpans(), pendingMetrics, failure)
         throw reason
       }
     )
@@ -1132,7 +1168,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const carrier = {}
     propagation.inject(trace.setSpan(context.active(), span), carrier)
 
-    if (Object.keys(carrier).length === 0) return
+    if (!hasKeys(carrier)) return
 
     if (message.headers == null) {
       if (Object.isExtensible(message)) message.headers = carrier

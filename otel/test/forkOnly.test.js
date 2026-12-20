@@ -259,9 +259,26 @@ describe('fork-only', () => {
   })
 
   for (const end of ['commit', 'abort']) {
-    it(`ends a transaction span opened before disable() at ${end}(), and adds no span to its sends`, async () => {
+    it(`ends a transaction span opened before disable() once at ${end}(), and adds no span to its sends`, async () => {
       const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
-      const transaction = await new Kafka().producer().transaction()
+      const { tracer } = instrumentation
+      const startSpan = tracer.startSpan
+      let ends = 0
+      tracer.startSpan = (...args) => {
+        const span = startSpan.apply(tracer, args)
+        const spanEnd = span.end
+        span.end = (...endArgs) => {
+          ends++
+          return spanEnd.apply(span, endArgs)
+        }
+        return span
+      }
+      const transaction = await new Kafka()
+        .producer()
+        .transaction()
+        .finally(() => {
+          tracer.startSpan = startSpan
+        })
 
       instrumentation.disable()
       try {
@@ -271,13 +288,36 @@ describe('fork-only', () => {
 
         await transaction[end]()
         await transaction[end]()
+        await transaction.abort()
 
         assert.deepStrictEqual(spanNames(), ['transaction'])
+        assert.strictEqual(ends, 1)
       } finally {
         instrumentation.enable()
       }
     })
   }
+
+  it('instruments the handlers of a consumer run while disabled once enabled', async () => {
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const consumer = new Kafka().consumer()
+    const config = { eachMessage: async () => {}, eachBatch: async () => {} }
+    const batch = { topic: 't', partition: 0, messages: [{ headers: {} }] }
+
+    instrumentation.disable()
+    try {
+      await consumer.run(config)
+      await config.eachMessage({ topic: 't', partition: 0, message: { headers: {} } })
+      await config.eachBatch({ batch })
+      assert.deepStrictEqual(spanNames(), [])
+    } finally {
+      instrumentation.enable()
+    }
+    await config.eachMessage({ topic: 't', partition: 0, message: { headers: {} } })
+    await config.eachBatch({ batch })
+
+    assert.deepStrictEqual(spanNames().sort(), ['poll t', 'process t', 'process t'])
+  })
 
   it('starts no transaction span while disabled', async () => {
     const { Kafka, send } = install('@countly/kafkajs', '3.0.0-alpha.7')
