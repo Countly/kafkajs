@@ -100,22 +100,24 @@ describe('Producer compression levels', () => {
   })
 
   testWithZstd('passes the zstd level to zlib', async () => {
+    // A small input is compressed on the calling thread, a larger one in the threadpool.
+    const compressSync = jest.spyOn(zlib, 'zstdCompressSync')
     const compress = jest.spyOn(zlib, 'zstdCompress')
     try {
       let zstd
       jest.isolateModules(() => {
         zstd = require('./zstd')
       })
+      const options = {
+        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- exercised on supported zstd builds
+        params: { [zlib.constants.ZSTD_c_compressionLevel]: 7 },
+      }
       await zstd.compress({ buffer: Buffer.from('level') }, { level: 7 })
-      expect(compress).toHaveBeenCalledWith(
-        expect.any(Buffer),
-        {
-          // eslint-disable-next-line n/no-unsupported-features/node-builtins -- exercised on supported zstd builds
-          params: { [zlib.constants.ZSTD_c_compressionLevel]: 7 },
-        },
-        expect.any(Function)
-      )
+      expect(compressSync).toHaveBeenCalledWith(expect.any(Buffer), options)
+      await zstd.compress({ buffer: Buffer.alloc(4097, 1) }, { level: 7 })
+      expect(compress).toHaveBeenCalledWith(expect.any(Buffer), options, expect.any(Function))
     } finally {
+      compressSync.mockRestore()
       compress.mockRestore()
     }
   })

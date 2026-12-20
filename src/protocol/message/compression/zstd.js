@@ -21,6 +21,14 @@ const zstdCompress = isSupported ? promisify(zlib.zstdCompress) : null
 const zstdDecompress = isSupported ? promisify(zlib.zstdDecompress) : null
 /* eslint-enable n/no-unsupported-features/node-builtins */
 
+/**
+ * Small inputs are worked on the calling thread, as in `gzip.js`, with the same bounds. The frame
+ * header's content size stands in for gzip's trailer; a frame that declares none is decompressed
+ * off the thread (see `declaredSize`).
+ */
+const SYNC_INPUT_BYTES = 4096
+const SYNC_OUTPUT_BYTES = 262144
+
 const FRAME_MAGIC = 0xfd2fb528
 const BLOCK_RLE = 1
 const FCS_BYTES = [0, 2, 4, 8]
@@ -72,6 +80,27 @@ const assertFrameComplete = (buffer) => {
   if (offset > end) throwTruncated()
 }
 
+/**
+ * The content size the first frame's header declares (RFC 8878 section 3.1.1.1.4). A streaming
+ * compressor (Node's asynchronous `zstdCompress`, Java's `ZstdOutputStream`) declares none, and
+ * then the size is unknown. Call it after `assertFrameComplete`, which makes sure the header is
+ * all there.
+ * @param {Buffer} buffer
+ * @returns {number} the declared size; `Infinity` when it is unknown or the input is not a frame
+ */
+const declaredSize = (buffer) => {
+  if (buffer.readUInt32LE(0) !== FRAME_MAGIC) return Infinity
+  const descriptor = buffer[4]
+  const singleSegment = (descriptor >> 5) & 1
+  const fcsBytes = FCS_BYTES[descriptor >> 6] || singleSegment
+  const offset = 5 + (singleSegment ? 0 : 1) + DICTIONARY_ID_BYTES[descriptor & 3]
+  if (fcsBytes === 0) return Infinity
+  if (fcsBytes === 8) {
+    return buffer.readUInt32LE(offset + 4) > 0 ? Infinity : buffer.readUInt32LE(offset)
+  }
+  return buffer.readUIntLE(offset, fcsBytes) + (fcsBytes === 2 ? 256 : 0)
+}
+
 const unavailable = () => {
   throw new KafkaJSNotImplemented(NOT_SUPPORTED_MESSAGE)
 }
@@ -94,10 +123,12 @@ module.exports = {
    */
   async compress(encoder, { level = DEFAULT_COMPRESSION_LEVEL } = {}) {
     if (!isSupported) unavailable()
-    return await zstdCompress(encoder.buffer, {
-      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
-      params: { [zlib.constants.ZSTD_c_compressionLevel]: level },
-    })
+    const buffer = encoder.buffer
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
+    const options = { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } }
+    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
+    if (buffer.length <= SYNC_INPUT_BYTES) return zlib.zstdCompressSync(buffer, options)
+    return await zstdCompress(buffer, options)
   },
 
   /**
@@ -113,6 +144,17 @@ module.exports = {
   async decompress(buffer, { maxOutputLength } = {}) {
     if (!isSupported) unavailable()
     assertFrameComplete(buffer)
+    if (buffer.length <= SYNC_INPUT_BYTES && declaredSize(buffer) <= SYNC_OUTPUT_BYTES) {
+      const bounded = maxOutputLength === undefined || maxOutputLength > SYNC_OUTPUT_BYTES
+      try {
+        // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
+        return zlib.zstdDecompressSync(buffer, {
+          maxOutputLength: bounded ? SYNC_OUTPUT_BYTES : maxOutputLength,
+        })
+      } catch (error) {
+        if (!bounded || error.code !== 'ERR_BUFFER_TOO_LARGE') throw error
+      }
+    }
     return await zstdDecompress(buffer, { maxOutputLength })
   },
 }
