@@ -215,14 +215,11 @@ describe('admission holds against running handlers', () => {
     await runner.handleBatch(batchOf('orders', 0, 5))
     expect(entered).toEqual([[0, '4']])
 
-    let waited = false
     const keep = runner.waitForPartitions([{ topic: 'orders', partitions: [1] }], {
       deadlineAt: performance.now() + 5000,
       identity: { round: round(consumerGroup.ownership), membership: 0 },
     })
     await keep
-    waited = true
-    expect(waited).toBe(true)
     held.release()
     await running
     await runner.stop()

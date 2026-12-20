@@ -974,7 +974,7 @@ class ShareRun {
     this.handlers.set(call, node.issued)
     let failed = false
     let thrown
-    let verdict = null
+    let verdict
     try {
       try {
         if (pollCall === null) throw new KafkaJSNonRetriableError('Share run is no longer polling')

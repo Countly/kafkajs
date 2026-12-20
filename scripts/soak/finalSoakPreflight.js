@@ -79,7 +79,7 @@ class Preflight {
   async run() {
     const facts = await this.read()
     const checks = Object.entries(this.checks(facts)).map(([name, check]) => {
-      let result = false
+      let result
       try {
         result = check()
       } catch {
@@ -224,11 +224,16 @@ function brokerRoots(
     try {
       pid = Number(inspect(container))
     } catch (e) {
-      throw new Error(`docker did not report the pid of kafka${node} (${container}): ${e.message}`)
+      throw new Error(
+        `docker did not report the pid of kafka${node} (${container}): ${e.message}`,
+        {
+          cause: e,
+        }
+      )
     }
     if (!Number.isInteger(pid) || pid <= 0)
       throw new Error(`kafka${node} (${container}) has no running process`)
-    let visible = false
+    let visible
     try {
       visible = container.length > 0 && cgroup(pid).includes(container)
     } catch {

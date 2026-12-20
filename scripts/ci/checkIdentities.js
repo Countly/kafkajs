@@ -112,7 +112,7 @@ const readJson = (file, what) => {
   try {
     return JSON.parse(fs.readFileSync(file, 'utf8'))
   } catch (error) {
-    throw new Error(`cannot read ${what} ${file}: ${error.message}`)
+    throw new Error(`cannot read ${what} ${file}: ${error.message}`, { cause: error })
   }
 }
 
