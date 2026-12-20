@@ -429,6 +429,20 @@ const indexByPartition = (array) =>
     {}
   )
 
+/**
+ * The first row for each partition, keyed by the partition value as it is (strict matching, as
+ * `Array#find` with `===` had), so lookups across P partitions stay linear.
+ * @param {{ partition: number }[]} rows
+ * @returns {Map<number, object>}
+ */
+const firstByPartition = (rows) => {
+  const byPartition = new Map()
+  for (const row of rows) {
+    if (!byPartition.has(row.partition)) byPartition.set(row.partition, row)
+  }
+  return byPartition
+}
+
 /** @throws {KafkaJSNonRetriableError} unless `value` is an array of strings */
 const assertStringArray = (name, value) => {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== 'string')) {
@@ -1144,12 +1158,12 @@ module.exports = ({
 
         const { partitions: highPartitions } = high.pop()
         const { partitions: lowPartitions } = low.pop()
+        const lowByPartition = firstByPartition(lowPartitions)
         return highPartitions.map(({ partition, offset }) => ({
           partition,
           offset,
           high: offset,
-          low: lowPartitions.find(({ partition: lowPartition }) => lowPartition === partition)
-            .offset,
+          low: lowByPartition.get(partition).offset,
         }))
       } catch (e) {
         // Stale metadata - an unknown or moved partition, or a leader epoch the broker fenced -
@@ -2390,10 +2404,11 @@ module.exports = ({
             partitions.map((p) => p.partition)
           )
 
-          const partitionsFound = values(partitionsByBroker).flat()
+          const partitionsFound = new Set(values(partitionsByBroker).flat())
+          const offsetsByPartition = firstByPartition(topicOffsets)
           const leaderNotFoundErrors = []
           partitions.forEach(({ partition, offset }) => {
-            if (!partitionsFound.includes(partition)) {
+            if (!partitionsFound.has(partition)) {
               leaderNotFoundErrors.push({
                 partition,
                 offset,
@@ -2403,7 +2418,7 @@ module.exports = ({
               })
               return
             }
-            const { low } = topicOffsets.find((p) => p.partition === partition) || {
+            const { low } = offsetsByPartition.get(partition) || {
               high: undefined,
               low: undefined,
             }
@@ -2426,16 +2441,18 @@ module.exports = ({
             )
           }
 
-          seekEntriesByBroker = entries(partitionsByBroker).reduce(
-            (obj, [nodeId, nodePartitions]) => {
-              obj[nodeId] = {
-                topic,
-                partitions: partitions.filter((p) => nodePartitions.includes(p.partition)),
-              }
-              return obj
-            },
-            {}
-          )
+          const leaderOf = new Map()
+          seekEntriesByBroker = {}
+          for (const [nodeId, nodePartitions] of entries(partitionsByBroker)) {
+            seekEntriesByBroker[nodeId] = { topic, partitions: [] }
+            for (const partition of nodePartitions) {
+              if (!leaderOf.has(partition)) leaderOf.set(partition, nodeId)
+            }
+          }
+          for (const p of partitions) {
+            const nodeId = leaderOf.get(p.partition)
+            if (nodeId !== undefined) seekEntriesByBroker[nodeId].partitions.push(p)
+          }
         }
 
         const brokerRequests = entries(seekEntriesByBroker).map(

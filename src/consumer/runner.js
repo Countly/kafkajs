@@ -1634,8 +1634,9 @@ module.exports = class Runner extends EventEmitter {
    * timer share one exchange, which ends it through {@link Runner#heartbeatAccepted} once, on a
    * success the live run accepted.
    *
-   * A call the group reports idle (classic, none in flight, none due) skips the group call and only
-   * ends the outage, as the group call would have: the eachMessage loop pays one check per message.
+   * A call the group reports idle (classic or consumer protocol, none in flight, none due) skips
+   * the group call and only ends a classic outage, as the group call would have: the eachMessage
+   * loop pays one check per message (`loopHeartbeat`).
    * A group without the probe always gets the call.
    *
    * The fetch loop's own call (`loop`) is admitted before and after (`admitWork`), and reports a
@@ -1694,6 +1695,39 @@ module.exports = class Runner extends EventEmitter {
       throw this.markOwnRequest(stampHeartbeat(e, this.consumerGroup.ownership), 'heartbeat')
     }
     if (loop) this.admitWork()
+  }
+
+  /**
+   * `heartbeat(true)` for the per-message loop, without a promise when it would do nothing: a
+   * live run outside a join window whose group reports the heartbeat idle runs the same admission
+   * checks and outage end synchronously and returns undefined. Any other case, and a probe that
+   * throws, is `heartbeat(true)` itself, so its classification is unchanged.
+   * @returns {Promise<void>|undefined} the heartbeat's promise, or undefined when it was idle
+   * @throws {Error} the run's lookup failure (`admitWork`), as `heartbeat(true)` rejects with it
+   */
+  loopHeartbeat() {
+    const group = this.consumerGroup
+    if (!this.running || this.retirement || group.joinWindow?.active || !this.heartbeatIsIdle()) {
+      return this.heartbeat(true)
+    }
+    this.admitWork()
+    if (group.kind !== 'consumer') this.outages.heartbeat.end()
+    this.admitWork()
+    return undefined
+  }
+
+  /**
+   * @private
+   * @returns {boolean} whether the group reports a heartbeat call idle now; false when it has no
+   *   probe or the probe throws, so the caller makes the call and classifies what it throws
+   */
+  heartbeatIsIdle() {
+    const group = this.consumerGroup
+    try {
+      return group.heartbeatIdle?.(group.heartbeatInterval()) === true
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -2129,8 +2163,10 @@ module.exports = class Runner extends EventEmitter {
         break
       }
 
-      await this.heartbeat(true)
-      await this.autoCommitDelivered(undefined, true)
+      const beat = this.loopHeartbeat()
+      if (beat) await beat
+      const commit = this.autoCommitDelivered(undefined, true)
+      if (commit) await commit
 
       if (this.consumerGroup.isPaused(topic, partition)) {
         break
@@ -3195,10 +3231,15 @@ module.exports = class Runner extends EventEmitter {
    * transport that evaluates it later, in another async context, still checks the same batch.
    * @param {object|null} [batch] the batch committing; defaults to the calling handler's, `null`
    *   for none
+   * An automatic commit goes straight to the offset manager (`commitThroughWindow`), which commits
+   * nothing unless `commitDue()`, so that is asked first and a commit that is not due makes no
+   * promise.
    * @returns {Promise<void>|undefined} undefined when nothing is attempted
    */
   autoCommitOffsetsIfNecessary(batch = handlerContext.current() ?? null) {
     if (this.autoCommit && !this.commitRefusal(undefined, batch)) {
+      const manager = this.consumerGroup.offsetManager
+      if (manager && manager.commitDue?.() === false) return undefined
       return this.consumerGroup.commitOffsetsIfNecessary({
         auto: true,
         guard: () => this.commitRefusal(undefined, batch),

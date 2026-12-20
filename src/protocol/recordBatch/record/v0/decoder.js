@@ -1,6 +1,7 @@
 const Long = require('../../../../utils/long')
 const HeaderDecoder = require('../../header/v0/decoder')
 const TimestampTypes = require('../../../timestampTypes')
+const detachBytes = require('../../detachBytes')
 
 /**
  * v0
@@ -98,7 +99,8 @@ const messageKeyIsInherited = (empty) =>
  *   decode and its header ceiling, shared by every record of the batch and debited by this one.
  *   The batch decoder always passes it; the unbounded default serves calls on a lone record.
  * @returns {object} the decoded record: `{ magicByte, attributes, timestamp, offset, key, value,
- *   headers, isControlRecord, batchContext }`, with `timestamp` and `offset` as decimal strings
+ *   headers, isControlRecord, batchContext }`, with `timestamp` and `offset` as decimal strings,
+ *   and `key`, `value` and header values copied out of a much larger answer (`detachBytes`)
  * @throws {KafkaJSPartialMessageError} when the header count is negative (other than -1, an empty
  *   set) or above the bytes left in the record, before any header is read, or when a header runs
  *   past the record. The header array grows as headers decode, without preallocation from the
@@ -140,8 +142,8 @@ module.exports = (
       ? Long.fromNumber(offsetSum).toString()
       : Long.fromValue(firstOffset).add(offsetDelta).toString()
 
-  const key = decoder.readVarIntBytes()
-  const value = decoder.readVarIntBytes()
+  const key = detachBytes(decoder.readVarIntBytes())
+  const value = detachBytes(decoder.readVarIntBytes())
 
   // One accumulator object mutated in place instead of a spread per header. The duplicate-key
   // semantics are unchanged: the first occurrence stores the value, the second turns it into a

@@ -1338,6 +1338,30 @@ describe('idle registration boundary', () => {
     expect(jest.getTimerCount()).toBe(0)
     yielded.mockRestore()
   })
+
+  it('reuses a node route while routing is unchanged and filters again once it changes', async () => {
+    h = await createFetchGroup({
+      partitions: [0, 1],
+      knownNodes: [0, 1],
+      partitionLeaders: { 0: 0, 1: 0 },
+    })
+    fakeTimers()
+    const rows = h.cluster.findTopicPartitionMetadata(TOPIC)
+    h.cluster.findTopicPartitionMetadata = () => rows
+    const filter = jest.spyOn(h.group, 'filterPartitionsByNode')
+    const prepare = () => h.group.prepareFetch(0, h.group.authority, h.group.ownership.token())
+
+    await prepare()
+    const steady = await prepare()
+    expect(filter).toHaveBeenCalledTimes(1)
+    expect(steady.parts).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+
+    rows[0].leader = 1
+    h.installRouting({ 0: 1 })
+    const moved = await prepare()
+    expect(filter).toHaveBeenCalledTimes(2)
+    expect(moved.parts).toEqual([{ topic: TOPIC, partitions: [1] }])
+  })
 })
 
 describe('run fence and preparation snapshot', () => {

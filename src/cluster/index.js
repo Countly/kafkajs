@@ -45,8 +45,22 @@ const LEADER_NOT_AVAILABLE = 5
 /** Least ms between two failed background refreshes, see `serveFromCache`. */
 const MIN_BACKGROUND_BACKOFF_MS = 10
 
-const mergeTopics = (obj, { topic, partitions }) =>
-  Object.assign(dictionary(), obj, { [topic]: [...(obj[topic] || []), ...partitions] })
+/**
+ * Appends one response topic's partitions to the accumulator in place, so merging B broker
+ * responses over T topics stays linear instead of copying the accumulator per topic.
+ * @param {object} obj the accumulator, a dictionary of topic to partitions
+ * @param {{ topic: string, partitions: object[] }} response one topic of one broker's response
+ * @returns {object} the accumulator
+ */
+const mergeTopics = (obj, { topic, partitions }) => {
+  const merged = obj[topic]
+  if (merged) {
+    for (const partition of partitions) merged.push(partition)
+  } else {
+    obj[topic] = [...partitions]
+  }
+  return obj
+}
 
 /**
  * Metadata error codes that describe ONE topic rather than the request: the response carries them
@@ -2093,12 +2107,18 @@ module.exports = class Cluster {
 
       topicConfigurations[topic] = { timestamp }
 
-      keys(partitionsPerLeader).forEach((nodeId) => {
+      const leaderOf = new Map()
+      for (const nodeId of keys(partitionsPerLeader)) {
         partitionsPerBroker[nodeId] = partitionsPerBroker[nodeId] || dictionary()
-        partitionsPerBroker[nodeId][topic] = partitions.filter((p) =>
-          partitionsPerLeader[nodeId].includes(p.partition)
-        )
-      })
+        partitionsPerBroker[nodeId][topic] = []
+        for (const partitionId of partitionsPerLeader[nodeId]) {
+          if (!leaderOf.has(partitionId)) leaderOf.set(partitionId, nodeId)
+        }
+      }
+      for (const p of partitions) {
+        const nodeId = leaderOf.get(p.partition)
+        if (nodeId !== undefined) partitionsPerBroker[nodeId][topic].push(p)
+      }
     }
 
     // Create a list of requests to fetch the offset of all partitions

@@ -2722,18 +2722,21 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
     expect(wire.heartbeat).toHaveBeenCalledTimes(1)
   })
 
-  it('makes the full group heartbeat call on every consumer-protocol heartbeat', async () => {
+  it('makes the group heartbeat call on a consumer-protocol heartbeat only when its probe is not idle', async () => {
     build({ groupProtocol: 'consumer' })
     const membershipHeartbeat = jest
       .spyOn(group.groupMembership, 'heartbeat')
       .mockResolvedValue(undefined)
+    const idle = jest.spyOn(group.groupMembership, 'heartbeatIdle')
     const interval = group.heartbeatInterval()
 
+    idle.mockReturnValue(false)
     await runner.heartbeat()
+    idle.mockReturnValue(true)
     await runner.heartbeat()
 
-    expect(group.heartbeatIdle(interval)).toBe(false)
-    expect(membershipHeartbeat).toHaveBeenCalledTimes(2)
+    expect(idle).toHaveBeenCalledWith(interval)
+    expect(membershipHeartbeat).toHaveBeenCalledTimes(1)
     expect(membershipHeartbeat).toHaveBeenCalledWith(expect.objectContaining({ interval }))
   })
 })

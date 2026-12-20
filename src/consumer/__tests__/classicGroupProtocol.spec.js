@@ -1377,12 +1377,12 @@ describe('Consumer > classic group protocol > the idle heartbeat probe', () => {
     })
   })
 
-  it('leaves the consumer-protocol member out: its group is never idle, so every call reaches it', () => {
-    expect('heartbeatIdle' in ConsumerProtocol.prototype).toBe(false)
+  it('forwards to the membership probe, and a membership without one is never idle', () => {
+    expect(typeof ConsumerProtocol.prototype.heartbeatIdle).toBe('function')
     const forward = (groupMembership) =>
       ConsumerGroup.prototype.heartbeatIdle.call({ groupMembership }, INTERVAL)
 
-    expect(forward(Object.create(ConsumerProtocol.prototype))).toBe(false)
+    expect(forward({})).toBe(false)
     expect(forward({ heartbeatIdle: (interval) => interval === INTERVAL })).toBe(true)
   })
 })

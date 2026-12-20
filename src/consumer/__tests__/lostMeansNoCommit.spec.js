@@ -2993,6 +2993,7 @@ describe.each(['classic', 'consumer'])('commit edges on %s', (kind) => {
     async (_name, method, argument, commit) => {
       const fixture = ownershipFixture({ kind })
       const send = jest.spyOn(fixture.group, method).mockResolvedValue()
+      fixture.manager.autoCommitInterval = 0
       try {
         await commit(fixture.runner)
         const { guard } = send.mock.calls[0][argument]
@@ -3006,6 +3007,7 @@ describe.each(['classic', 'consumer'])('commit edges on %s', (kind) => {
   it('commits a filtered batch whatever handler store the runner inherited', async () => {
     const fixture = ownershipFixture({ kind, eachMessage: async () => {} })
     const due = jest.spyOn(fixture.group, 'commitOffsetsIfNecessary').mockResolvedValue()
+    fixture.manager.autoCommitInterval = 0
     const batch = {
       ...fixture.batch(),
       ownershipKey: `${SCHEDULED_TOPIC}|0`,
