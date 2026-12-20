@@ -224,7 +224,11 @@ function rejectOnThrow(call) {
  *
  * `disable()` restores `Kafka#producer` and `Kafka#consumer`, so clients created afterwards are not
  * instrumented. A producer or consumer created while the instrumentation was enabled keeps its
- * wrapped methods and its `REQUEST` listener and stays instrumented, as with the upstream package.
+ * wrapped methods and its `REQUEST` listener, but they pass every call straight to the client
+ * while the instrumentation is disabled: no span, metric, hook, header or context. `enable()`
+ * resumes them, without wrapping or listening twice. A transaction whose span was open when
+ * `disable()` was called still ends that span at its `commit()` or `abort()`. The upstream package
+ * keeps instrumenting such clients after `disable()`.
  *
  * Observing never changes what the application sees. A tracer, meter, span, context manager, hook
  * or diagnostic logger that throws is logged and skipped, the client's own call runs exactly once,
@@ -385,6 +389,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * @returns {void}
    */
   _recordClientDurationMetric(event) {
+    if (!this.isEnabled()) return
     contained(this._diag, 'request metric', () => {
       const { broker } = event.payload
       const portStart = broker.lastIndexOf(':') + 1
@@ -428,7 +433,9 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * @private
    * @returns {(original: Function) => Function} wraps `consumer.run`: the `eachMessage` and
    *   `eachBatch` of the config it is given are wrapped in place, each on its own, and `run` is
-   *   called once with that config whatever happens to the wrapping
+   *   called once with that config whatever happens to the wrapping. They are wrapped even while
+   *   the instrumentation is disabled, since they check it on every call: a consumer that ran
+   *   then is instrumented once `enable()` is called
    */
   _getConsumerRunPatch() {
     const instrumentation = this
@@ -458,6 +465,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function eachMessage(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
         const propagatedContext = contained(
@@ -533,6 +541,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     return (original) => {
       const instrumentation = this
       return function eachBatch(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
         // https://github.com/open-telemetry/opentelemetry-specification/blob/master/specification/trace/semantic_conventions/messaging.md#topic-with-multiple-consumers
@@ -660,6 +669,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function transaction(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const transactionSpan = contained(
           instrumentation._diag,
           'transaction preparation',
@@ -716,6 +726,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     contained(diag, 'transaction send decoration', () => {
       const originalSend = transaction.send
       transaction.send = this._getTransactionSend(
+        originalSend,
         this._getSendPatch()(originalSend),
         transactionSpan
       )
@@ -723,6 +734,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     contained(diag, 'transaction sendBatch decoration', () => {
       const originalSendBatch = transaction.sendBatch
       transaction.sendBatch = this._getTransactionSend(
+        originalSendBatch,
         this._getSendBatchPatch()(originalSendBatch),
         transactionSpan
       )
@@ -731,16 +743,19 @@ class KafkaJsInstrumentation extends InstrumentationBase {
 
   /**
    * @private
-   * @param {Function} patched a producer `send` or `sendBatch` wrapper over the transaction's own
+   * @param {Function} original the transaction's own `send` or `sendBatch`
+   * @param {Function} patched a producer `send` or `sendBatch` wrapper over `original`
    * @param {import('@opentelemetry/api').Span} transactionSpan
    * @returns {Function} the transaction's `send` or `sendBatch`: `patched` runs once in the
    *   transaction span's context; a failure also marks the transaction span, which commit or abort
-   *   ends later, and is rethrown as it was
+   *   ends later, and is rethrown as it was. While the instrumentation is disabled `original` runs
+   *   alone
    */
-  _getTransactionSend(patched, transactionSpan) {
+  _getTransactionSend(original, patched, transactionSpan) {
     const instrumentation = this
     const diag = this._diag
     return function send(...args) {
+      if (!instrumentation.isEnabled()) return original.apply(this, args)
       const activeContext = contained(
         diag,
         'transaction context',
@@ -831,6 +846,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function sendBatch(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const observed = contained(
           instrumentation._diag,
           'producer preparation',
@@ -864,6 +880,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function send(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const observed = contained(
           instrumentation._diag,
           'producer preparation',

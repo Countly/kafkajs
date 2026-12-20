@@ -175,28 +175,121 @@ describe('fork-only', () => {
     assert.ok(isWrapped(Kafka.prototype.consumer))
   })
 
-  it('keeps instrumenting the clients it built after disable(), and leaves clients built afterwards alone', async () => {
+  /**
+   * Builds a producer and a running consumer under the enabled instrumentation, with hooks and a
+   * propagator that record what they are given.
+   * @returns {Promise<object>} the clients, the consumer config and what was hooked, metered and
+   *   listened to
+   */
+  const instrumentedClients = async () => {
     const hooked = []
     instrumentation.setConfig({
       producerHook: (_span, { topic }) => hooked.push(`send ${topic}`),
       consumerHook: (_span, { topic }) => hooked.push(`process ${topic}`),
     })
-    const { Kafka, listened } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    propagation.setGlobalPropagator(new DummyPropagation())
+    const metricReader = initMeterProvider(instrumentation)
+    const { Kafka, listened, listeners } = install('@countly/kafkajs', '3.0.0-alpha.7')
     const kafka = new Kafka()
     const producer = kafka.producer()
-    const config = { eachMessage: async () => {} }
+    const config = { eachMessage: async () => {}, eachBatch: async () => {} }
     await kafka.consumer().run(config)
+    const exercise = async (topic) => {
+      const message = { value: 'a' }
+      await producer.send({ topic, messages: [message] })
+      await producer.sendBatch({ topicMessages: [{ topic, messages: [{ value: 'b' }] }] })
+      await config.eachMessage({ topic, partition: 0, message: { headers: {} } })
+      await config.eachBatch({ batch: { topic, partition: 0, messages: [{ headers: {} }] } })
+      listeners[0]({ payload: { broker: 'localhost:9092', duration: 250, apiName: 'Produce' } })
+      return message
+    }
+    const points = async () =>
+      (await metricReader.collect()).resourceMetrics.scopeMetrics.flatMap(({ metrics }) =>
+        metrics.flatMap(({ dataPoints }) => dataPoints)
+      ).length
+    return { kafka, producer, hooked, listened, exercise, points }
+  }
+  const spanNames = () => getTestSpans().map(({ name }) => name)
+
+  it('stops instrumenting the clients it built once disabled, and leaves clients built afterwards alone', async () => {
+    const { kafka, hooked, listened, exercise, points } = await instrumentedClients()
 
     instrumentation.disable()
     try {
+      const message = await exercise('t')
       const later = kafka.producer()
-      await producer.send({ topic: 'before', messages: [{ value: 'a' }] })
-      await later.send({ topic: 'after', messages: [{ value: 'b' }] })
-      await config.eachMessage({ topic: 'before', partition: 0, message: { headers: {} } })
+      await later.send({ topic: 't', messages: [{ value: 'c' }] })
 
-      assert.deepStrictEqual(hooked, ['send before', 'process before'])
+      assert.deepStrictEqual(spanNames(), [])
+      assert.deepStrictEqual(hooked, [])
+      assert.strictEqual(message.headers, undefined)
+      assert.strictEqual(await points(), 0)
       assert.strictEqual(isWrapped(later.send), false)
       assert.deepStrictEqual(listened, ['request', 'request'])
+    } finally {
+      instrumentation.enable()
+      propagation.disable()
+    }
+  })
+
+  it('resumes the clients it built when enabled again, without a second wrapper or listener', async () => {
+    const { producer, hooked, listened, exercise, points } = await instrumentedClients()
+
+    instrumentation.disable()
+    instrumentation.enable()
+    try {
+      const message = await exercise('t')
+
+      assert.deepStrictEqual(spanNames().sort(), [
+        'poll t',
+        'process t',
+        'process t',
+        'send t',
+        'send t',
+      ])
+      assert.deepStrictEqual(hooked, ['send t', 'send t', 'process t', 'process t'])
+      assert.ok(message.headers[DummyPropagation.TRACE_CONTEXT_KEY])
+      assert.ok((await points()) > 0)
+      assert.ok(isWrapped(producer.send))
+      assert.strictEqual(isWrapped(producer.send.__original), false)
+      assert.deepStrictEqual(listened, ['request', 'request'])
+    } finally {
+      propagation.disable()
+    }
+  })
+
+  for (const end of ['commit', 'abort']) {
+    it(`ends a transaction span opened before disable() at ${end}(), and adds no span to its sends`, async () => {
+      const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+      const transaction = await new Kafka().producer().transaction()
+
+      instrumentation.disable()
+      try {
+        await transaction.send({ topic: 't', messages: [{ value: 'a' }] })
+        await transaction.sendBatch({ topicMessages: [{ topic: 't', messages: [{ value: 'b' }] }] })
+        assert.deepStrictEqual(spanNames(), [])
+
+        await transaction[end]()
+        await transaction[end]()
+
+        assert.deepStrictEqual(spanNames(), ['transaction'])
+      } finally {
+        instrumentation.enable()
+      }
+    })
+  }
+
+  it('starts no transaction span while disabled', async () => {
+    const { Kafka, send } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const producer = new Kafka().producer()
+
+    instrumentation.disable()
+    try {
+      const transaction = await producer.transaction()
+      await transaction.commit()
+
+      assert.strictEqual(transaction.send, send)
+      assert.deepStrictEqual(spanNames(), [])
     } finally {
       instrumentation.enable()
     }
