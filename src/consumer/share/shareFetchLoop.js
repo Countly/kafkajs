@@ -264,6 +264,8 @@ class ShareFetchLoop {
     this.exchanges = new Set()
     this.renewals = new Set()
     this.collectingRenewal = null
+    /** One-acquisition flushes queued but not started yet, by acquisition. */
+    this.queuedFlushes = new Map()
     this.running = null
     this.finishing = false
     this.finishPromise = null
@@ -1609,6 +1611,8 @@ class ShareFetchLoop {
    * a backoff (code 133, an unknown error, a delayed reset, a lost connection) is paced here, still
    * inside the FIFO, so the next request of the node cannot be written before the delay ends; the
    * caller, or its failure, is released after that delay.
+   * A flush of one acquisition that is still queued, not started, serves every later flush of
+   * that acquisition: it prepares its tickets when it starts, so it carries their decisions too.
    * @param {object} [options] What to send.
    * @param {Cohort[]} [options.cohorts] Restricts a flush to these acquisitions; all by default.
    * @param {Array<{cohort: Cohort, offsets: string[]}>} [options.renew] Renews these held offsets.
@@ -1622,6 +1626,14 @@ class ShareFetchLoop {
    * @throws {Error} Any other failure of the request, or the node operation's refusal while it waits.
    */
   acknowledge({ cohorts, renew } = {}) {
+    const single = !renew && cohorts?.length === 1 ? cohorts[0] : null
+    const queued = single && this.queuedFlushes.get(single)
+    if (queued) return queued.outcome
+    const slot = single && {}
+    if (slot) this.queuedFlushes.set(single, slot)
+    const unqueue = () => {
+      if (slot && this.queuedFlushes.get(single) === slot) this.queuedFlushes.delete(single)
+    }
     let pending
     const outcome = new Promise((resolve, reject) => {
       if (renew) {
@@ -1629,6 +1641,7 @@ class ShareFetchLoop {
         this.renewals.add(pending)
       }
       const request = this.session.enqueue(async (open) => {
+        unqueue()
         this.collectingRenewal = pending
         try {
           const result = await this.exchange(
@@ -1650,8 +1663,12 @@ class ShareFetchLoop {
         (error) => reject(pending?.error || error)
       )
     })
-    const cleanup = () => this.renewals.delete(pending)
+    const cleanup = () => {
+      unqueue()
+      this.renewals.delete(pending)
+    }
     outcome.then(cleanup, cleanup)
+    if (slot) slot.outcome = outcome
     return outcome
   }
 

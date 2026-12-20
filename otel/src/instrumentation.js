@@ -66,6 +66,17 @@ const HISTOGRAM_BUCKET_BOUNDARIES = [
  */
 
 /**
+ * @param {import('@opentelemetry/api').Attributes} attributes shared by the records of an operation
+ *   and never changed after they are prepared
+ * @param {string} [errorType]
+ * @returns {import('@opentelemetry/api').Attributes} `attributes` itself on success, a copy with
+ *   `error.type` on failure
+ */
+function withErrorType(attributes, errorType) {
+  return errorType ? { ...attributes, [ATTR_ERROR_TYPE]: errorType } : attributes
+}
+
+/**
  * @param {import('@opentelemetry/api').Counter} meter
  * @param {number} value
  * @param {import('@opentelemetry/api').Attributes} attributes
@@ -73,10 +84,7 @@ const HISTOGRAM_BUCKET_BOUNDARIES = [
  */
 function prepareCounter(meter, value, attributes) {
   return (errorType) => {
-    meter.add(value, {
-      ...attributes,
-      ...(errorType ? { [ATTR_ERROR_TYPE]: errorType } : {}),
-    })
+    meter.add(value, withErrorType(attributes, errorType))
   }
 }
 
@@ -88,10 +96,7 @@ function prepareCounter(meter, value, attributes) {
  */
 function prepareDurationHistogram(meter, value, attributes) {
   return (errorType) => {
-    meter.record((Date.now() - value) / 1000, {
-      ...attributes,
-      ...(errorType ? { [ATTR_ERROR_TYPE]: errorType } : {}),
-    })
+    meter.record((Date.now() - value) / 1000, withErrorType(attributes, errorType))
   }
 }
 
@@ -480,20 +485,18 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         const pendingMetrics = contained(
           diag,
           'message preparation',
-          () => [
-            prepareDurationHistogram(instrumentation._processDuration, Date.now(), {
+          () => {
+            const attributes = {
               [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
               [ATTR_MESSAGING_OPERATION_NAME]: 'process',
               [ATTR_MESSAGING_DESTINATION_NAME]: payload.topic,
               [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.partition),
-            }),
-            prepareCounter(instrumentation._consumedMessages, 1, {
-              [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-              [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-              [ATTR_MESSAGING_DESTINATION_NAME]: payload.topic,
-              [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.partition),
-            }),
-          ],
+            }
+            return [
+              prepareDurationHistogram(instrumentation._processDuration, Date.now(), attributes),
+              prepareCounter(instrumentation._consumedMessages, 1, attributes),
+            ]
+          },
           NO_METRICS
         )
 
@@ -567,6 +570,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           const startTime = Date.now()
           const spans = receivingSpan ? [receivingSpan] : []
           const pendingMetrics = []
+          let processAttributes
           contained(diag, 'batch preparation', () => {
             pendingMetrics.push(
               prepareCounter(instrumentation._consumedMessages, payload.batch.messages.length, {
@@ -611,13 +615,18 @@ class KafkaJsInstrumentation extends InstrumentationBase {
               )
               if (span) spans.push(span)
               contained(diag, 'batch preparation', () => {
+                processAttributes ??= {
+                  [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                  [ATTR_MESSAGING_OPERATION_NAME]: 'process',
+                  [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
+                  [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
+                }
                 pendingMetrics.push(
-                  prepareDurationHistogram(instrumentation._processDuration, startTime, {
-                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                    [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-                    [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
-                    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
-                  })
+                  prepareDurationHistogram(
+                    instrumentation._processDuration,
+                    startTime,
+                    processAttributes
+                  )
                 )
               })
             })
@@ -894,18 +903,24 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       'producer span',
       () => {
         topicMessages.forEach(({ topic, messages }) => {
+          let topicAttributes
           messages.forEach((message) => {
             spans.push(this._startProducerSpan(topic, message))
-            pendingMetrics.push(
-              prepareCounter(this._sentMessages, 1, {
-                [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                [ATTR_MESSAGING_OPERATION_NAME]: 'send',
-                [ATTR_MESSAGING_DESTINATION_NAME]: topic,
-                ...(message.partition !== undefined
-                  ? { [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(message.partition) }
-                  : {}),
-              })
-            )
+            const { partition } = message
+            const attributes =
+              partition !== undefined
+                ? {
+                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                    [ATTR_MESSAGING_OPERATION_NAME]: 'send',
+                    [ATTR_MESSAGING_DESTINATION_NAME]: topic,
+                    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(partition),
+                  }
+                : (topicAttributes ??= {
+                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                    [ATTR_MESSAGING_OPERATION_NAME]: 'send',
+                    [ATTR_MESSAGING_DESTINATION_NAME]: topic,
+                  })
+            pendingMetrics.push(prepareCounter(this._sentMessages, 1, attributes))
           })
         })
         return true
@@ -1089,7 +1104,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   /**
    * Injects the span's context into a fresh carrier, so a propagator never touches the caller's
    * object, and merges the carrier into the message's headers, creating them when absent. Nothing
-   * is written to a message that is not extensible, or to headers that are not.
+   * is written when the propagator injected nothing (as the no-op one does), to a message that is
+   * not extensible, or to headers that are not.
    * @private
    * @param {import('@opentelemetry/api').Span} span
    * @param {{ headers?: Record<string, unknown> | null }} message
@@ -1098,6 +1114,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   _addContextHeaders(span, message) {
     const carrier = {}
     propagation.inject(trace.setSpan(context.active(), span), carrier)
+
+    if (Object.keys(carrier).length === 0) return
 
     if (message.headers == null) {
       if (Object.isExtensible(message)) message.headers = carrier

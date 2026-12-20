@@ -202,6 +202,20 @@ describe('fork-only', () => {
     }
   })
 
+  it('adds no headers to a sent message when the propagator injects nothing', async () => {
+    propagation.disable()
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const message = { value: 'a' }
+
+    await new Kafka().producer().send({ topic: 't', messages: [message] })
+
+    assert.strictEqual(message.headers, undefined)
+    assert.deepStrictEqual(
+      getTestSpans().map(({ name }) => name),
+      ['send t']
+    )
+  })
+
   it('passes transaction.sendOffsets through unwrapped', async () => {
     const { Kafka, send, sendOffsets } = install('@countly/kafkajs', '3.0.0-alpha.7')
 
