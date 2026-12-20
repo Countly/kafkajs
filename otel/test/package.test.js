@@ -33,7 +33,7 @@ describe('otel package manifest', () => {
 
   it('depends on the instrumentation base and the semantic conventions only', () => {
     assert.deepEqual(manifest.dependencies, {
-      '@opentelemetry/instrumentation': '^0.223.0',
+      '@opentelemetry/instrumentation': '^0.303.0',
       '@opentelemetry/semantic-conventions': '^1.45.0',
     })
   })
