@@ -1,3 +1,4 @@
+const boundedAuthBytes = require('../../boundedAuthBytes')
 const { trustedError } = require('../../../../broker/saslAuthenticator/failure')
 const Decoder = require('../../../decoder')
 const { KafkaJSSASLAuthenticationError } = require('../../../../errors')
@@ -26,7 +27,7 @@ module.exports = {
    * @throws {KafkaJSSASLAuthenticationError} for a malformed message or an attribute it may not carry
    */
   parse: async (data) => {
-    const original = Buffer.isBuffer(data) ? data.toString() : ''
+    const original = Buffer.isBuffer(data) ? boundedAuthBytes(data).toString() : ''
     const attributes = {}
     for (const part of original.split(',')) {
       const match = ATTRIBUTE_REGEX.exec(part)
