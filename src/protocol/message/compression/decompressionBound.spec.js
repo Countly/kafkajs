@@ -83,7 +83,7 @@ describe('Protocol > Compression > the decompression bound', () => {
   })
 
   test('a small gzip stream whose trailer declares only its last member decodes whole', async () => {
-    // A stream under 4 KiB is decompressed on the calling thread up to 256 KiB, and again off it
+    // A stream under 4 KiB is decompressed on the calling thread up to 64 KiB, and again off it
     // when it needs more: the trailer's size covers the last member alone.
     const plain = Buffer.concat([Buffer.alloc(300000, 3), Buffer.from('tail')])
     const stream = Buffer.concat([zlib.gzipSync(plain.subarray(0, 300000)), zlib.gzipSync('tail')])

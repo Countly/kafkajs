@@ -11,7 +11,7 @@ const unzip = promisify(zlib.unzip)
  * decompressed again off the thread under the caller's own bound.
  */
 const SYNC_INPUT_BYTES = 4096
-const SYNC_OUTPUT_BYTES = 262144
+const SYNC_OUTPUT_BYTES = 65536
 
 /**
  * @param {Buffer} buffer

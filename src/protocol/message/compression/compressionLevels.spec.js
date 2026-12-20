@@ -122,6 +122,28 @@ describe('Producer compression levels', () => {
     }
   })
 
+  testWithZstd('compresses a small input above level 9 in the threadpool', async () => {
+    const compressSync = jest.spyOn(zlib, 'zstdCompressSync')
+    const compress = jest.spyOn(zlib, 'zstdCompress')
+    try {
+      let zstd
+      jest.isolateModules(() => {
+        zstd = require('./zstd')
+      })
+      const source = Buffer.from('a small payload at a slow level')
+      await zstd.compress({ buffer: source }, { level: 9 })
+      expect(compressSync).toHaveBeenCalledTimes(1)
+      expect(compress).not.toHaveBeenCalled()
+      const compressed = await zstd.compress({ buffer: source }, { level: 10 })
+      expect(compressSync).toHaveBeenCalledTimes(1)
+      expect(compress).toHaveBeenCalledTimes(1)
+      expect(await zstd.decompress(compressed)).toEqual(source)
+    } finally {
+      compressSync.mockRestore()
+      compress.mockRestore()
+    }
+  })
+
   test.each([
     ['idempotent', {}, 'default'],
     ['plain', { idempotent: false }, 'default'],

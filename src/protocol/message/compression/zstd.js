@@ -27,7 +27,9 @@ const zstdDecompress = isSupported ? promisify(zlib.zstdDecompress) : null
  * off the thread (see `declaredSize`).
  */
 const SYNC_INPUT_BYTES = 4096
-const SYNC_OUTPUT_BYTES = 262144
+const SYNC_OUTPUT_BYTES = 65536
+/** Above this level even a 4 KiB input holds the calling thread for tens of microseconds or more. */
+const SYNC_MAX_LEVEL = 9
 
 const FRAME_MAGIC = 0xfd2fb528
 const BLOCK_RLE = 1
@@ -126,8 +128,10 @@ module.exports = {
     const buffer = encoder.buffer
     // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
     const options = { params: { [zlib.constants.ZSTD_c_compressionLevel]: level } }
-    // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
-    if (buffer.length <= SYNC_INPUT_BYTES) return zlib.zstdCompressSync(buffer, options)
+    if (buffer.length <= SYNC_INPUT_BYTES && level <= SYNC_MAX_LEVEL) {
+      // eslint-disable-next-line n/no-unsupported-features/node-builtins -- guarded by isSupported above
+      return zlib.zstdCompressSync(buffer, options)
+    }
     return await zstdCompress(buffer, options)
   },
 
