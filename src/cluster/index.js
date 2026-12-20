@@ -1115,6 +1115,9 @@ module.exports = class Cluster {
    * Adds topics to the targets and refreshes metadata when that changed them. On a producer
    * cluster, a topic this call adds that the broker refuses fails the call and is rolled back,
    * while an earlier target it refuses affects only itself (see `BrokerPool#settleTopicErrors`).
+   * A call whose topics are all targets already, with metadata loaded and the target lock neither
+   * held nor awaited, only stamps them, without taking the lock: under the lock it would change
+   * nothing else. Any other call takes the lock as before.
    * @public
    * @param {string[]} topics
    * @param {object} [options]
@@ -1127,6 +1130,14 @@ module.exports = class Cluster {
   async addMultipleTargetTopics(topics, { fence } = {}) {
     fence?.check()
     checked(null)
+    if (
+      this.brokerPool.metadata &&
+      !this.mutatingTargetTopics.isBusy() &&
+      topics.every((topic) => this.targetTopics.has(topic))
+    ) {
+      for (const topic of topics) this.touchTargetTopic(topic)
+      return
+    }
     await this.mutatingTargetTopics.acquire()
 
     try {
