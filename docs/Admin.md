@@ -554,7 +554,7 @@ await admin.fetchOffsets({ groupId, topics: ['topic1', 'topic2'] })
 
 Omit `topics` altogether if you want to get the consumer group offsets for all topics with committed offsets.
 
-Include the optional `resolveOffsets` flag to resolve the offsets without having to start a consumer, useful when fetching directly after calling [resetOffsets](#a-name-reset-offsets-a-reset-consumer-group-offsets):
+Include the optional `resolveOffsets` flag to resolve the offsets without having to start a consumer, useful when fetching directly after calling [resetOffsets](#reset-offsets):
 
 ```javascript
 await admin.resetOffsets({ groupId, topic })
@@ -607,7 +607,7 @@ await admin.resetOffsets({ groupId, topic }) // latest by default
 // await admin.resetOffsets({ groupId, topic, earliest: true })
 ```
 
-`resetOffsets` writes its offsets through `setOffsets` and has the same outcome contract: see [Set consumer group offsets](#a-name-set-offsets-a-set-consumer-group-offsets).
+`resetOffsets` writes its offsets through `setOffsets` and has the same outcome contract: see [Set consumer group offsets](#set-offsets).
 
 ## <a name="set-offsets"></a> Set consumer group offsets
 

@@ -81,9 +81,7 @@ const percent = (value) => `${value >= 0 ? '+' : ''}${value.toFixed(2)} %`
  * Each arm's controls: a name, whether its stats pass it, and what to show. Every run checks its
  * partitioner calls against its offered records less its buffer refusals (`accounted`, apart from
  * its timing, which `valid` also checks); with the same records in every run, the calls' minimum
- * and maximum must also be the records less the refusals' maximum and minimum. Medians are not
- * compared: an even number of runs takes the upper middle value, which for the calls pairs with
- * the lower middle refusal.
+ * and maximum must also be the records less the refusals' maximum and minimum.
  */
 const CONTROLS = [
   {

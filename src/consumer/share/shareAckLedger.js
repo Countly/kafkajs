@@ -253,6 +253,15 @@ class ShareAckLedger {
   }
 
   /**
+   * @param {string[]} offsets Offsets selected before the session queue runs.
+   * @returns {WeakSet<object>} Eligibility survives handler completion only for these entries.
+   * @throws {KafkaJSNonRetriableError} For an offset no longer held.
+   */
+  reserveRenewal(offsets) {
+    return new WeakSet(offsets.map((offset) => this.#held(offset)))
+  }
+
+  /**
    * Keys are canonical decimal text, so a string that is a key needs no parsing: only a miss or
    * another type goes through {@link parseOffset}, which throws for a malformed offset.
    * @param {string|bigint|number} offset An offset.
@@ -268,12 +277,18 @@ class ShareAckLedger {
 
   /**
    * @param {string|bigint|number} offset Delivered offset.
+   * @param {WeakSet<object>} [reserved] Entries held when this renewal joined the queue.
    * @returns {object} Held delivered entry; never returns automatic range entries.
    * @throws {KafkaJSNonRetriableError} For a late, foreign, retired or already-completed decision.
    */
-  #held(offset) {
+  #held(offset, reserved) {
     const entry = this.#entry(offset)
-    if (this.#retired || !entry || entry.automatic || entry.state !== 'held') {
+    if (
+      this.#retired ||
+      !entry ||
+      entry.automatic ||
+      (entry.state !== 'held' && !(entry.state === 'decided' && reserved?.has(entry)))
+    ) {
       throw new KafkaJSNonRetriableError(
         'Acknowledgement is outside its active handler acquisition'
       )
@@ -406,16 +421,17 @@ class ShareAckLedger {
    * An overdue terminal acknowledgement remains eligible; only starting a handler is lock-gated.
    * @param {object} options Captured original identity and request kind.
    * @param {object|symbol} options.token Original identity, never a rebuilt equivalent.
+   * @param {WeakSet<object>} [options.reserved] Eligibility captured at enqueue time.
    * @param {string[]} [options.renewOffsets] Held offsets to renew; absent means terminal decisions.
    * @returns {{ticket:object|null,results:object[]}} Ticket is opaque apart from immutable wire fields.
    * @throws {KafkaJSNonRetriableError} For conflicting renewals or malformed selected entries.
    */
-  prepare({ token, renewOffsets }) {
+  prepare({ token, renewOffsets, reserved }) {
     if (this.#retired) return { ticket: null, results: [] }
     if (token !== this.#token) return { ticket: null, results: this.invalidate('session-lost') }
     const isRenewAck = renewOffsets !== undefined
     const entries = isRenewAck
-      ? [...new Set(renewOffsets)].map((offset) => this.#held(offset))
+      ? [...new Set(renewOffsets)].map((offset) => this.#held(offset, reserved))
       : [...this.#decided]
     if (entries.some((e) => e.renewing))
       throw new KafkaJSNonRetriableError('Renewal already pending')

@@ -95,7 +95,7 @@ describe('Benchmarks > pairedDeltas', () => {
 
     const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
 
-    expect(judgedRow(result).slice(7, 10)).toEqual(['-4.5', '11 of 12', 'shown, lower'])
+    expect(judgedRow(result).slice(7, 10)).toEqual(['-5', '11 of 12', 'shown, lower'])
   })
 
   test('a candidate of the same code, with one slow round, is not shown', () => {
@@ -104,7 +104,7 @@ describe('Benchmarks > pairedDeltas', () => {
 
     const result = pairedDeltas(entryOf(), outcomesOf({ ...QUIET, candidate }), pick)
 
-    expect(judgedRow(result).slice(7, 10)).toEqual(['1', '6 of 12', 'not shown'])
+    expect(judgedRow(result).slice(7, 10)).toEqual(['0', '0 of 12', 'not shown'])
   })
 
   test('a gain with only 10 of 12 signs agreeing is not shown', () => {

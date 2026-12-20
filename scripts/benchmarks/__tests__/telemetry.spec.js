@@ -341,6 +341,14 @@ describe('telemetry benchmark controls', () => {
     expect(noise(declared, make(100, 105.1), ['cpu'], ['latency']).void).toBe(true)
   })
 
+  test('delivery control charges for batch size without adding timers per message', async () => {
+    const wait = jest.fn(async () => {})
+    expect(await samePathControl('delivery', 1, undefined, wait, 257)).toBe(9000000)
+    expect(wait.mock.calls).toEqual([[9]])
+    expect(samePathControl('delivery', 0, undefined, wait, 257)).toBe(0)
+    expect(wait).toHaveBeenCalledTimes(1)
+  })
+
   test('same path controls declare exact costs using a virtual clock', async () => {
     for (const [mode, amount] of [
       ['requests', 10000],
@@ -776,6 +784,28 @@ describe('telemetry payload workload', () => {
       await workload.close()
     }
   }
+
+  test('payload samples record unforced memory before collecting between snapshots', async () => {
+    const order = []
+    await execute({
+      config: config({ points: 1, snapshots: 2, warmup: 1 }),
+      hooks: { memory: memoryHooks(order), control: () => order.push('serialize') },
+    })
+    expect(order).toEqual([
+      'gc',
+      'memory',
+      'serialize',
+      'gc',
+      'memory',
+      'serialize',
+      'memory',
+      'gc',
+      'serialize',
+      'memory',
+      'gc',
+      'memory',
+    ])
+  })
 
   test('raw evidence reuses the validated inflation of each measured sample', async () => {
     const decoder = jest.spyOn(zlib, 'gunzipSync')
@@ -2164,16 +2194,23 @@ describe('telemetry benchmark session', () => {
       const alike = makeManifest(jobName).arms.filter(
         ({ argv }) => argv.join(' ') === reference.argv.join(' ')
       ).length
-      const same = calls.filter(({ args }) => args.slice(6).join(' ') === reference.argv.join(' '))
+      const flags =
+        JOBS[jobName].mode === 'payload'
+          ? ['--min-semi-space-size=1', '--max-semi-space-size=1']
+          : []
+      const same = calls.filter(
+        ({ args }) => args.slice(6 + flags.length).join(' ') === reference.argv.join(' ')
+      )
       expect(same).toHaveLength((alike + 1) * (JOBS[jobName].runs + 1))
       for (const { command, args, options } of calls) {
         expect(command).toBe('timeout')
-        expect(args.slice(0, 6)).toEqual([
+        expect(args.slice(0, 6 + flags.length)).toEqual([
           '-k',
           '5s',
           '600s',
           process.execPath,
           '--expose-gc',
+          ...flags,
           FROZEN.path,
         ])
         expect(options.timeout).toBe(610000)
@@ -3790,6 +3827,22 @@ describe('telemetry frozen provenance', () => {
     expect(() => staged.validateManifest({ ...manifest, consume: asset(changed) })).toThrow(
       /consume driver/
     )
+  })
+
+  test('manifest verification never buffers the runtime binary', () => {
+    const manifest = makeManifest('payload')
+    const runtime = fs.statSync(manifest.node.binary)
+    const read = fs.readFileSync
+    const spy = jest.spyOn(fs, 'readFileSync').mockImplementation((file, ...args) => {
+      if (typeof file === 'number' && fs.fstatSync(file).ino === runtime.ino)
+        throw new Error('whole runtime read')
+      return read(file, ...args)
+    })
+    try {
+      validateManifest(manifest)
+    } finally {
+      spy.mockRestore()
+    }
   })
 
   test('supervisor rejects unused assets runtime drift and modified frozen source before spawning', () => {

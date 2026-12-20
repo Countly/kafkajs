@@ -1917,7 +1917,7 @@ async function cleanup({ out }) {
     const topics = (await admin.listTopics()).filter((t) => t.startsWith(`fs-${config.runId}-`))
     if (topics.length > 0) await admin.deleteTopics({ topics })
     const groups = [...new Set(config.clients.map((c) => c.group).filter(Boolean))]
-    if (groups.length > 0) await admin.deleteGroups(groups).catch(() => {})
+    if (groups.length > 0) await admin.deleteGroups(groups)
   } finally {
     await admin.disconnect()
   }

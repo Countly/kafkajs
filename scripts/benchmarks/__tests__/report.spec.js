@@ -1717,7 +1717,7 @@ describe('Benchmarks > report', () => {
       const { sticky } = lastJsonLine(answer.stdout).arms
       expect(sticky.valid.min).toBe(1)
       expect(sticky.refused.min).toBeLessThan(sticky.refused.max)
-      expect(sticky.partitionerCalls.median).not.toBe(120000 - sticky.refused.median)
+      expect(sticky.partitionerCalls.median).toBe(120000 - sticky.refused.median)
       const entry = sessionEntry('slow-broker', 'twelve')
       entry.command[entry.command.indexOf('--runs') + 1] = '12'
 

@@ -916,7 +916,7 @@ export type AdminEvents = {
 }
 
 export interface InstrumentationEvent<T> {
-  id: string
+  id: number
   type: string
   timestamp: number
   payload: T
@@ -924,9 +924,9 @@ export interface InstrumentationEvent<T> {
 
 export type RemoveInstrumentationEventListener<T> = () => void
 
-export type ConnectEvent = InstrumentationEvent<null>
-export type InitializedEvent = InstrumentationEvent<null>
-export type DisconnectEvent = InstrumentationEvent<null>
+export type ConnectEvent = InstrumentationEvent<undefined>
+export type InitializedEvent = InstrumentationEvent<undefined>
+export type DisconnectEvent = InstrumentationEvent<undefined>
 export type RequestEvent = InstrumentationEvent<{
   apiKey: number
   apiName: string
@@ -2627,7 +2627,7 @@ export type Consumer = ClientTelemetry & {
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ConsumerEvents['STOP'],
-    listener: (event: InstrumentationEvent<null>) => void
+    listener: (event: InstrumentationEvent<undefined>) => void
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ConsumerEvents['CRASH'],
@@ -2945,7 +2945,7 @@ export type ShareConsumer = ClientTelemetry & {
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ShareConsumerEvents['STOP'],
-    listener: (event: InstrumentationEvent<null>) => void
+    listener: (event: InstrumentationEvent<undefined>) => void
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ShareConsumerEvents['CRASH'],
@@ -3355,13 +3355,13 @@ export class KafkaJSOffsetOutOfRange extends KafkaJSProtocolError {
  */
 export class KafkaJSMemberIdRequired extends KafkaJSProtocolError {
   readonly memberId: string
-  constructor(e: Error | string, options: { memberId: string })
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, options: { memberId: string })
 }
 
 export class KafkaJSAlterPartitionReassignmentsError extends KafkaJSProtocolError {
   readonly topic?: string
   readonly partition?: number
-  constructor(e: Error | string, topic?: string, partition?: number)
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, topic?: string, partition?: number)
 }
 
 /**
@@ -3371,7 +3371,7 @@ export class KafkaJSAlterPartitionReassignmentsError extends KafkaJSProtocolErro
 export class KafkaJSCreateTopicError extends KafkaJSProtocolError {
   readonly topic?: string
   readonly errorMessage: string | null
-  constructor(e: Error | string, topicName?: string, errorMessage?: string | null)
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, topicName?: string, errorMessage?: string | null)
 }
 
 export class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
@@ -3425,11 +3425,11 @@ export class KafkaJSConnectionClosedError extends KafkaJSConnectionError {
 }
 
 export class KafkaJSRequestTimeoutError extends KafkaJSError {
-  readonly broker: string
-  readonly correlationId: number
-  readonly createdAt: number
-  readonly sentAt: number
-  readonly pendingDuration: number
+  readonly broker?: string
+  readonly correlationId?: number
+  readonly createdAt?: number
+  readonly sentAt?: number
+  readonly pendingDuration?: number
   constructor(e: Error | string, metadata?: KafkaJSRequestTimeoutErrorMetadata)
 }
 
@@ -3438,7 +3438,7 @@ export class KafkaJSMetadataNotLoaded extends KafkaJSError {
 }
 
 export class KafkaJSTopicMetadataNotLoaded extends KafkaJSMetadataNotLoaded {
-  readonly topic: string
+  readonly topic?: string
   constructor(e: Error | string, metadata?: KafkaJSTopicMetadataNotLoadedMetadata)
 }
 
@@ -3451,8 +3451,8 @@ export class KafkaJSStaleTopicMetadataAssignment extends KafkaJSError {
 }
 
 export class KafkaJSServerDoesNotSupportApiKey extends KafkaJSNonRetriableError {
-  readonly apiKey: number
-  readonly apiName: string
+  readonly apiKey?: number
+  readonly apiName?: string
   constructor(e: Error | string, metadata?: KafkaJSServerDoesNotSupportApiKeyMetadata)
 }
 
@@ -3654,12 +3654,12 @@ export interface KafkaJSConnectionErrorMetadata {
 }
 
 export interface KafkaJSRequestTimeoutErrorMetadata {
-  broker: string
-  clientId: string
-  correlationId: number
-  createdAt: number
-  sentAt: number
-  pendingDuration: number
+  broker?: string
+  clientId?: string
+  correlationId?: number
+  createdAt?: number
+  sentAt?: number
+  pendingDuration?: number
 }
 
 export interface KafkaJSTopicMetadataNotLoadedMetadata {

@@ -44,7 +44,7 @@ env:
   TIERED_JAR_SHA256: ab62d0acf3ca64ba5cce7941c21c338d0399954b2c66c25efbf24a57241ff991
 jobs:
   plan:
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -161,7 +161,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.id }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.capMinutes }}
     # actions: read lets coverage-frozen download its base commit's measurement; pull-requests: read
     # lets a dispatch find the base branch of its branch's open pull request.
@@ -458,7 +458,7 @@ jobs:
     needs: [plan, check]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.decoder == 'true'
     name: decoder-count-performance
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
       - uses: actions/checkout@v7
@@ -499,7 +499,7 @@ jobs:
   verdict:
     needs: [plan, check, telemetry, decoder-combine]
     if: always() && needs.plan.result != 'skipped' && needs.plan.outputs.run != 'false'
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
       - uses: actions/setup-node@v7

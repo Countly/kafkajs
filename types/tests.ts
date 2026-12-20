@@ -837,16 +837,18 @@ const closedBroker: string = closedError.broker
 const closedHost: string | undefined = closedError.host
 const closedPort: number | undefined = closedError.port
 new KafkaJSConnectionClosedError('x')
-const memberIdError = new KafkaJSMemberIdRequired(new Error('x'), { memberId: 'member-1' })
+const protocolSource = { type: 'MEMBER_ID_REQUIRED', code: 79, message: 'Member ID required' }
+new KafkaJSMemberIdRequired(new Error('x'), { memberId: 'member-1' })
+const memberIdError = new KafkaJSMemberIdRequired(protocolSource, { memberId: 'member-1' })
 const memberIdIsProtocolError: KafkaJSProtocolError = memberIdError
 const requiredMemberId: string = memberIdError.memberId
 // @ts-expect-error the assigned member id is required
-new KafkaJSMemberIdRequired(new Error('x'))
+new KafkaJSMemberIdRequired(protocolSource)
 const invariantError: KafkaJSNonRetriableError = new KafkaJSInvariantViolation('x')
 const invariantHelpUrl: string | undefined = new KafkaJSInvariantViolation(new Error('x')).helpUrl
 const varIntError: KafkaJSNonRetriableError = new KafkaJSInvalidVarIntError('x', { cause })
 const longError: KafkaJSNonRetriableError = new KafkaJSInvalidLongError('x')
-const createTopicError = new KafkaJSCreateTopicError(new Error('x'), topic)
+const createTopicError = new KafkaJSCreateTopicError(protocolSource, topic)
 const createTopicIsProtocolError: KafkaJSProtocolError = createTopicError
 const createTopicName: string | undefined = createTopicError.topic
 const noBrokerError: KafkaJSError = new KafkaJSNoBrokerAvailableError()
@@ -1759,7 +1761,7 @@ const inheritedNonRetriableErrors: KafkaJSNonRetriableError[] = [
   new KafkaJSTimeout('timeout'), new KafkaJSUnsupportedMagicByteInMessageSet('magic'),
 ]
 const inheritedLockTimeout: KafkaJSTimeout = new KafkaJSLockTimeout('lock')
-const createTopicDetail: string | null = new KafkaJSCreateTopicError(new Error('stable'), 't', 'detail').errorMessage
+const createTopicDetail: string | null = new KafkaJSCreateTopicError(protocolSource, 't', 'detail').errorMessage
 async function offsetIsolationOptions(admin: Admin) {
   await admin.fetchTopicOffsets('t', {isolationLevel: 'read_uncommitted', apiTimeout: 10})
   await admin.fetchTopicOffsetsByTimestamp('t', 123, {isolationLevel: 'read_committed'})

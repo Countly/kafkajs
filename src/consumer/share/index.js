@@ -28,7 +28,7 @@ const DEFAULTS = Object.freeze({
   metadataMaxAge: 300000,
   maxPollInterval: 300000,
   rackId: '',
-  retry: { retries: 5 },
+  retry: undefined,
   allowAutoTopicCreation: true,
   checkCrcs: true,
   maxInFlightRequests: 5,
@@ -95,7 +95,7 @@ const validateShareConsumerOptions = (input, inheritedRetry = {}) => {
       'maxInFlightRequests must be null (unbounded) or an integer >= 1'
     )
   }
-  config.retry = { ...inheritedRetry, ...config.retry }
+  config.retry = { retries: 5, ...inheritedRetry, ...config.retry }
   const maxTotalTime = config.retry.maxTotalTime
   if (
     maxTotalTime != null &&
