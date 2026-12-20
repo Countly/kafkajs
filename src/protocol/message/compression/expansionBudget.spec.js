@@ -10,7 +10,9 @@ const { ExpansionBudget, ExpansionBudgetExhausted } = require('./expansionBudget
 const { Types } = require('./index')
 const { KafkaJSCorruptRecordError } = require('../../../errors')
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
-const { RECORD_CEILING_BYTES } = require('../../recordBatch/v0/decoder')
+const { RECORD_CEILING_BYTES, HEADER_CEILING_BYTES } = require('../../recordBatch/v0/decoder')
+const { batch } = require('../../requests/fetch/__tests__/fixtures/recordBatchBytes')
+const gzipCodec = require('./gzip')
 
 const VALUE = 'x'.repeat(600)
 /** The decompressed size of one batch body built by {@link bigBatch}. */
@@ -142,14 +144,26 @@ describe('Protocol > ExpansionBudget', () => {
       expect(budget).toMatchObject({ remaining: 90, recordsRemaining: 30 })
     })
 
-    test('defers a batch whose records do not fit what is left, charging nothing', async () => {
+    test('defers a known count that does not fit before the codec runs, charging nothing', async () => {
+      const budget = new ExpansionBudget(100)
+      budget.recordsRemaining = 50
+      const codec = fakeCodec(1)
+
+      const failure = budget.decompress(codec, Types.GZIP, Buffer.alloc(1), 100, 60)
+
+      await expect(failure).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
+      expect(codec.decompress).not.toHaveBeenCalled()
+      expect(budget).toMatchObject({ remaining: 100, recordsRemaining: 50 })
+    })
+
+    test('keeps the output charged when a count known only from it does not fit', async () => {
       const budget = new ExpansionBudget(100)
       budget.recordsRemaining = 50
 
-      await expect(inflateWith(budget, fakeCodec(1), 60)).rejects.toBeInstanceOf(
+      await expect(inflateWith(budget, fakeCodec(30), 60)).rejects.toBeInstanceOf(
         ExpansionBudgetExhausted
       )
-      expect(budget).toMatchObject({ remaining: 100, recordsRemaining: 50 })
+      expect(budget).toMatchObject({ remaining: 70, recordsRemaining: 50 })
     })
 
     test('never defers the turn for its records', async () => {
@@ -168,6 +182,31 @@ describe('Protocol > ExpansionBudget', () => {
       budget.charge(512)
       expect(budget).toMatchObject({ remaining: 100, recordsRemaining: 0 })
       expect(() => budget.charge(1)).toThrow(ExpansionBudgetExhausted)
+    })
+
+    test('limits headers to what the records left, once the budget was charged before', () => {
+      const budget = new ExpansionBudget(1000)
+
+      budget.charge(100)
+      expect(budget.headerAllowance(256)).toBe(Infinity)
+      budget.chargeHeaders(512)
+      budget.charge(100)
+      expect(budget.headerAllowance(256)).toBe(1)
+      budget.chargeHeaders(256)
+      expect(budget.recordsRemaining).toBe(32)
+    })
+
+    test('leaves the turn partition its headers and takes the turn for them', () => {
+      const budget = new ExpansionBudget(1000, { topic: 't', partition: 1 })
+      budget.topic = 't'
+      budget.partition = 1
+      budget.recordsRemaining = 500
+
+      budget.charge(100)
+      expect(budget.headerAllowance(256)).toBe(Infinity)
+      budget.chargeHeaders(1024)
+      expect(budget.turn).toBeNull()
+      expect(budget.recordsRemaining).toBe(0)
     })
 
     test('lets an uncompressed batch that does not fit take the turn, and only then', () => {
@@ -382,6 +421,78 @@ describe('Protocol > ExpansionBudget', () => {
 
         expect(result.messages).toHaveLength(100)
         expect(result).toMatchObject({ deferred: true, rest: second })
+      })
+
+      test('reads a legacy entry within its size, so a size spanning more entries hides none', async () => {
+        const message = MessageProtocol({ version: 0 })({ timestamp: 1, key: null, value: null })
+        const nested = Buffer.concat(
+          Array.from({ length: 300 }, (_, n) => entryOf(n + 1, message.buffer))
+        )
+        // One entry whose size covers its own message and 300 nested entries after it.
+        const spanning = entryOf(0, Buffer.concat([message.buffer, nested]))
+        const wrapper = await wrapperEntry({ magic: 0, inner: spanning, offset: '0' })
+        const expansion = new ExpansionBudget(TINY_LIMIT)
+
+        const result = await MessageSetDecoder(new Decoder(recordsField(wrapper)), null, {
+          checkCrcs: false,
+          maxDecompressedBatchBytes: TINY_LIMIT,
+          expansion,
+        })
+
+        expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
+        expect(result).not.toHaveProperty('corruption')
+        expect(expansion.recordsRemaining).toBe(TINY_LIMIT - RECORD_CEILING_BYTES)
+      })
+
+      test('charges headers to the answer, so header-heavy batches cannot outgrow it', async () => {
+        // A batch's header ceiling is 64 here; each one-record batch holds 32 headers.
+        const headerLimit = 64 * HEADER_CEILING_BYTES
+        const headers = Array.from({ length: 32 }, (_, n) => [`h${n}`, ''])
+        const batches = Array.from({ length: 100 }, (_, n) =>
+          batch({
+            baseOffset: BigInt(n),
+            attributes: 1,
+            lastOffsetDelta: 0,
+            records: [gzipSync(record({ headers }))],
+            count: 1,
+          })
+        )
+        const options = { maxDecompressedBatchBytes: headerLimit, keepRest: true }
+        const expansion = new ExpansionBudget(headerLimit)
+
+        const result = await decodeRecordsBlock(Buffer.concat(batches), { ...options, expansion })
+
+        // Without the header charge all 100 batches decode, 3200 headers.
+        expect(result.messages.map(({ offset }) => offset)).toEqual(['0'])
+        expect(result).toMatchObject({ deferred: true, nextBatchOffset: '1' })
+        const resumed = await decodeRecordsBlock(result.rest, {
+          ...options,
+          expansion: new ExpansionBudget(headerLimit),
+        })
+        expect(resumed.messages[0].offset).toBe('1')
+        expect(Object.keys(resumed.messages[0].headers)).toHaveLength(32)
+        expect(resumed).not.toHaveProperty('corruption')
+      })
+
+      test('never runs the codec of compressed batches the records budget defers', async () => {
+        const decompress = jest.spyOn(gzipCodec, 'decompress')
+        const full = await compressedBatch({ codec: 'none', records: 100 })
+        const expansion = new ExpansionBudget(TINY_LIMIT)
+        const options = { maxDecompressedBatchBytes: TINY_LIMIT, expansion }
+
+        await decodeRecordsBlock(full, options)
+        const later = []
+        for (let partition = 1; partition <= 3; partition++) {
+          expansion.partition = partition
+          later.push(
+            await decodeRecordsBlock(await compressedBatch({ codec: 'gzip', records: 1 }), options)
+          )
+        }
+
+        expect(later).toEqual(Array(3).fill({ messages: [], deferred: true }))
+        expect(decompress).not.toHaveBeenCalled()
+        expect(expansion.remaining).toBe(TINY_LIMIT)
+        decompress.mockRestore()
       })
 
       test('charges every uncompressed old-format message', async () => {

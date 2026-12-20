@@ -21,8 +21,8 @@ const ENTRY_OVERHEAD = 12
 /**
  * Decodes a legacy message set in wire order. Each message gets its CRC-32 checked before it is
  * decoded, and each compressed message is checked, bounded and counted before its entries are
- * decoded: the wrapper's CRC, then the output bound, then the record ceiling with the CRC of every
- * inner message as it is decoded. On return, the primary decoder advances past the set.
+ * decoded: the wrapper's CRC, then the output bound, then the record ceiling, then the CRC of
+ * every inner message as it is decoded. On return, the primary decoder advances past the set.
  *
  * A partial tail ends the set and returns the preceding complete messages, and so does a record
  * batch (magic 2) after the set. A message that is all here and impossible (a bad CRC, size or
@@ -149,7 +149,8 @@ module.exports = async (
 
 /**
  * Counts the entries of a decompressed legacy wrapper from their size fields alone, before any is
- * decoded, so the budget can charge for them first. A cut or impossible entry is counted and ends
+ * decoded, so the budget can charge for them first. Each entry is decoded within its size, so the
+ * count is the number of entries the decoder meets. A cut or impossible entry is counted and ends
  * the count; {@link EntriesDecoder} judges it.
  * @param {Buffer} buffer the decompressed inner messages
  * @returns {number} the entries the buffer starts, at least one when it is not empty
@@ -176,19 +177,21 @@ const countEntries = (buffer) => {
  * @param {boolean} checkCrcs verify the CRC-32 of each inner message
  * @returns {object[]} the inner messages, in wire order
  * @throws {KafkaJSCorruptRecordError} with reason `count`, the wrapper's offset and `limit`, before
- *   the inner message that would pass `recordLimit` is decoded; with reason `length` when there is
- *   no inner message at all, as in Java; and the inner message's own error otherwise
+ *   any inner message is decoded when the wrapper holds more than `recordLimit`; with reason
+ *   `length` when there is no inner message at all, as in Java; and the inner message's own error
+ *   otherwise
  */
 const EntriesDecoder = (decoder, compressedMessage, recordLimit, checkCrcs) => {
+  if (countEntries(decoder.buffer) > recordLimit) {
+    throw new KafkaJSCorruptRecordError(
+      `Compressed message holds more than the ${recordLimit} inner messages that maxDecompressedBatchBytes allows`,
+      { reason: 'count', offset: compressedMessage.offset, limit: recordLimit }
+    )
+  }
+
   const messages = []
 
   while (decoder.offset < decoder.buffer.length) {
-    if (messages.length === recordLimit) {
-      throw new KafkaJSCorruptRecordError(
-        `Compressed message holds more than the ${recordLimit} inner messages that maxDecompressedBatchBytes allows`,
-        { reason: 'count', offset: compressedMessage.offset, limit: recordLimit }
-      )
-    }
     messages.push(InnerEntryDecoder(decoder, compressedMessage, checkCrcs))
   }
 
