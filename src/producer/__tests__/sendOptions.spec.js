@@ -4888,6 +4888,36 @@ describe('Producer > send options', () => {
     )
 
     test.each(PATHS)(
+      'on %s compresses partitions concurrently and expiry cancels every held codec',
+      async (_, options) => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        const held = holdCodec()
+        rig = await Rig.start({ ...options, deliveryTimeout: 5000, linger: 0 }, { partitions: 2 })
+        const send = (extra) =>
+          rig.producer.send({
+            topic: TOPIC,
+            messages: [
+              { value: VALUE, partition: 0 },
+              { value: VALUE, partition: 1 },
+            ],
+            ...extra,
+          })
+        const expired = send(compressed).catch((error) => error)
+        try {
+          // Both partitions' compressors run before either resolves
+          await waitFor(() => held.compress.mock.calls.length === 2)
+          await jest.advanceTimersByTimeAsync(5000)
+          expect(await expired).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+          await expectReleased()
+          await expect(send()).resolves.toHaveLength(2)
+          expect(rig.produced()).toHaveLength(1)
+        } finally {
+          held.release()
+        }
+      }
+    )
+
+    test.each(PATHS)(
       'on %s releases expired batches and producer for collection while a compressor promise stays rooted',
       async (_, options) => {
         const gc = exposedGc()

@@ -42,7 +42,16 @@ module.exports = ({
   apiName: 'Produce',
   expectResponse: () => acks !== 0,
   encode: async () => {
-    const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
+    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
+    // Every partition compresses at once. Each topic then awaits its own batches in order, so the
+    // bytes, and the first failure in topic then partition order, are those of a serial encode.
+    const pending = topicData.map(({ partitions }) =>
+      partitions.map((data) =>
+        encodePartitions({ ...data, transactionalId, producerId, producerEpoch })
+      )
+    )
+    await Promise.allSettled(pending.flat())
+
     // Everything is written straight into this one encoder, so each record batch is copied once.
     const encoder = new Encoder()
       .writeString(transactionalId)
@@ -50,31 +59,26 @@ module.exports = ({
       .writeInt32(timeout)
       .writeInt32(topicData.length)
 
-    for (const data of topicData) {
-      await encodeTopic(encoder, { ...data, transactionalId, producerId, producerEpoch })
+    for (let i = 0; i < topicData.length; i++) {
+      await encodeTopic(encoder, topicData[i].topic, pending[i])
     }
 
     return encoder
   },
 })
 
-const topicEncoder =
-  (compression, compressionLevel, compressionCodec) =>
-  async (encoder, { topic, partitions, transactionalId, producerId, producerEpoch }) => {
-    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
-    const encodedPartitions = []
+const encodeTopic = async (encoder, topic, pending) => {
+  const encodedPartitions = []
 
-    for (const data of partitions) {
-      encodedPartitions.push(
-        await encodePartitions({ ...data, transactionalId, producerId, producerEpoch })
-      )
-    }
-
-    encoder.writeString(topic).writeInt32(encodedPartitions.length)
-    for (const { partition, recordBatch } of encodedPartitions) {
-      encoder.writeInt32(partition).writeInt32(recordBatch.size()).writeEncoder(recordBatch)
-    }
+  for (const batch of pending) {
+    encodedPartitions.push(await batch)
   }
+
+  encoder.writeString(topic).writeInt32(encodedPartitions.length)
+  for (const { partition, recordBatch } of encodedPartitions) {
+    encoder.writeInt32(partition).writeInt32(recordBatch.size()).writeEncoder(recordBatch)
+  }
+}
 
 const partitionsEncoder =
   (compression, compressionLevel, compressionCodec) =>
