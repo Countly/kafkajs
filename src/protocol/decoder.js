@@ -622,16 +622,29 @@ module.exports = class Decoder {
    */
   readVarLong() {
     let currentByte
-    let result = Long.fromInt(0)
     let i = 0
 
+    // Up to 7 bytes (49 bits) add up exactly in a Number: the common case, with no BigInt.
+    let small = 0
+    do {
+      this.ensureReadable(1, 'readVarLong')
+      currentByte = this.buffer[this.offset++]
+      small += (currentByte & OTHER_BITS) * 2 ** i
+      i += 7
+    } while (currentByte >= MOST_SIGNIFICANT_BIT && i < 49)
+
+    if (currentByte < MOST_SIGNIFICANT_BIT) {
+      return new Long(BigInt(small % 2 === 0 ? small / 2 : -(small + 1) / 2))
+    }
+
+    let result = BigInt(small)
     do {
       if (i > 63) {
         throw new KafkaJSInvalidLongError('Invalid Long, must contain 9 bytes or less')
       }
       this.ensureReadable(1, 'readVarLong')
       currentByte = this.buffer[this.offset++]
-      result = result.add(Long.fromInt(currentByte & OTHER_BITS).shiftLeft(i))
+      result += BigInt(currentByte & OTHER_BITS) << BigInt(i)
       i += 7
     } while (currentByte >= MOST_SIGNIFICANT_BIT)
 
@@ -640,7 +653,8 @@ module.exports = class Decoder {
       throw new KafkaJSInvalidLongError('Invalid Long, the tenth byte carries bits beyond 64')
     }
 
-    return Decoder.decodeZigZag64(result)
+    // zigzag, as decodeZigZag64 does it
+    return new Long((result >> 1n) ^ -(result & 1n))
   }
 
   slice(size) {

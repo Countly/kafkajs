@@ -103,7 +103,9 @@ module.exports = class Encoder {
    * @param {number} [initialSize] initial size
    */
   constructor(initialSize = 511) {
-    this.buf = Buffer.alloc(Encoder.nextPowerOfTwo(initialSize))
+    // Not zero-filled: only bytes below `offset` are ever exposed, and every write fills them.
+    // Never from Node's shared pool: a pooled slice measurably slowed later decoding and framing.
+    this.buf = Buffer.allocUnsafeSlow(Encoder.nextPowerOfTwo(initialSize))
     this.offset = 0
   }
 
@@ -120,7 +122,7 @@ module.exports = class Encoder {
   ensureAvailable(length) {
     if (this.offset + length > this.buf.length) {
       const newLength = Encoder.nextPowerOfTwo(this.offset + length)
-      const newBuffer = Buffer.alloc(newLength)
+      const newBuffer = Buffer.allocUnsafeSlow(newLength)
       this.buf.copy(newBuffer, 0, 0, this.offset)
       this.buf = newBuffer
     }
@@ -424,13 +426,13 @@ module.exports = class Encoder {
   }
 
   writeUVarInt(value) {
-    const byteArray = []
     while ((value & UNSIGNED_INT32_MAX_NUMBER) !== 0) {
-      byteArray.push((value & OTHER_BITS) | MOST_SIGNIFICANT_BIT)
+      this.ensureAvailable(INT8_SIZE)
+      this.buf[this.offset++] = (value & OTHER_BITS) | MOST_SIGNIFICANT_BIT
       value >>>= 7
     }
-    byteArray.push(value & OTHER_BITS)
-    this.writeBufferInternal(Buffer.from(byteArray))
+    this.ensureAvailable(INT8_SIZE)
+    this.buf[this.offset++] = value & OTHER_BITS
     return this
   }
 

@@ -165,7 +165,7 @@ const sized = (bytes) => (bytes < 0 ? 1 : varintSize(bytes) + bytes)
 
 /**
  * Reads a record's key, value and headers once, as the record encoder writes them: each own key
- * of its headers, and an array value as one header per element, a hole none.
+ * of its headers, and an array value as one header per own element, a hole none.
  * @param {object} record one the encoder accepts
  * @param {{ headers: number, payload: number, buffer(view: Buffer): void }} tally told about each
  *   Buffer among the fields, in that order, then given the record's header count and the bytes of
@@ -187,7 +187,7 @@ const walk = ({ key, value, headers }, tally) => {
         continue
       }
       for (let i = 0; i < header.length; i++) {
-        if (i in header) {
+        if (Object.hasOwn(header, i)) {
           count += 1
           size += nameSize + sized(bytesOf(header[i], tally))
         }

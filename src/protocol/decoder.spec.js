@@ -171,6 +171,17 @@ describe('Protocol > Decoder', () => {
       expect(decoder(tenBytes(0xfe, 0x01)).readVarLong().toString()).toBe('9223372036854775807')
     })
 
+    it('decodes varlongs on both sides of the seven-byte boundary exactly', () => {
+      const Encoder = require('./encoder')
+      for (const value of [2n ** 48n - 1n, 2n ** 48n, -(2n ** 48n) - 1n, 2n ** 55n, -(2n ** 62n)]) {
+        const bytes = new Encoder().writeVarLong(value).buffer
+        const read = decoder(bytes)
+        expect(read.readVarLong().value).toBe(value)
+        expect(read.offset).toBe(bytes.length)
+      }
+      expect(() => decoder(Array(7).fill(0x80)).readVarLong()).toThrow(KafkaJSPartialMessageError)
+    })
+
     it('keeps the over-long message for a fifth byte with its continuation bit', () => {
       const fiveContinued = [0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
       expect(() => decoder(fiveContinued).readVarInt()).toThrow(

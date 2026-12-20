@@ -3,6 +3,7 @@ const Encoder = require('../../../encoder')
 const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
+const buildBatches = require('../buildBatches')
 const { KafkaJSInvariantViolation } = require('../../../../errors')
 
 /**
@@ -44,21 +45,37 @@ module.exports = ({
   apiName: 'Produce',
   expectResponse: () => acks !== 0,
   encode: async () => {
-    const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
-    const encodedTopicData = []
+    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
+    const { topics, sizeBound } = await buildBatches({
+      topicData,
+      transactionalId,
+      compression,
+      encodePartition: (data) =>
+        encodePartitions({ ...data, transactionalId, producerId, producerEpoch }),
+      topicKey: (topic) => requireTopicId(topicIds, topic),
+    })
 
-    for (const data of topicData) {
-      encodedTopicData.push(
-        await encodeTopic({ ...data, transactionalId, producerId, producerEpoch, topicIds })
-      )
-    }
-
-    return new Encoder()
+    // Everything is written straight into this one encoder, sized for it, so each record batch is
+    // copied once.
+    const encoder = new Encoder(sizeBound)
       .writeUVarIntString(transactionalId)
       .writeInt16(acks)
       .writeInt32(timeout)
-      .writeUVarIntArray(encodedTopicData, 'object')
-      .writeTaggedFields()
+      .writeUVarInt(topics.length + 1)
+
+    for (const { key, batches } of topics) {
+      encoder.writeUuid(key).writeUVarInt(batches.length + 1)
+      for (const { partition, recordBatch } of batches) {
+        encoder
+          .writeInt32(partition)
+          .writeUVarInt(recordBatch.size() + 1)
+          .writeEncoder(recordBatch)
+          .writeTaggedFields()
+      }
+      encoder.writeTaggedFields()
+    }
+
+    return encoder.writeTaggedFields()
   },
 })
 
@@ -83,24 +100,6 @@ const requireTopicId = (topicIds, topic) => {
   return topicId
 }
 
-const topicEncoder =
-  (compression, compressionLevel, compressionCodec) =>
-  async ({ topic, partitions, transactionalId, producerId, producerEpoch, topicIds }) => {
-    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
-    const encodedPartitions = []
-
-    for (const data of partitions) {
-      encodedPartitions.push(
-        await encodePartitions({ ...data, transactionalId, producerId, producerEpoch })
-      )
-    }
-
-    return new Encoder()
-      .writeUuid(requireTopicId(topicIds, topic))
-      .writeUVarIntArray(encodedPartitions, 'object')
-      .writeTaggedFields()
-  }
-
 const partitionsEncoder =
   (compression, compressionLevel, compressionCodec) =>
   async ({
@@ -123,11 +122,7 @@ const partitionsEncoder =
       producerEpoch,
     })
 
-    return new Encoder()
-      .writeInt32(partition)
-      .writeUVarInt(recordBatch.size() + 1)
-      .writeEncoder(recordBatch)
-      .writeTaggedFields()
+    return { partition, recordBatch }
   }
 
 module.exports.schema = {

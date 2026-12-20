@@ -2001,3 +2001,55 @@ describe('Consumer > a joining member whose heartbeat coordinator lookup ended',
     }
   )
 })
+
+describe('Consumer > heartbeat idle probe', () => {
+  afterEach(() => jest.restoreAllMocks())
+
+  test.each([
+    ['a state that sends none', true, (p) => (p.state = 'UNSUBSCRIBED')],
+    ['the interval not yet passed', true, (p) => (p.lastRequestAt = Date.now())],
+    ['a pending backoff', true, (p) => p.backoff.onFailedAttempt(Date.now(), 60000)],
+    [
+      'an immediate heartbeat owed',
+      false,
+      (p) => {
+        p.state = 'ACKNOWLEDGING'
+        p.lastRequestAt = Date.now()
+        p.immediatePending = true
+      },
+    ],
+    [
+      'a backoff come due',
+      false,
+      (p) => {
+        p.lastRequestAt = Date.now()
+        p.backoff.retryNow()
+      },
+    ],
+    ['the interval passed', false, (p) => (p.lastRequestAt = 0)],
+  ])('is idle exactly when the gate sends nothing: %s', async (_name, idle, arrange) => {
+    const h = build('STABLE', failure(16))
+    arrange(h.p)
+    const send = jest.spyOn(h.p, 'sendHeartbeat').mockResolvedValue(true)
+
+    expect(h.p.heartbeatIdle(5000)).toBe(idle)
+    await h.p.heartbeat({ interval: 5000 })
+    expect(send).toHaveBeenCalledTimes(idle ? 0 : 1)
+  })
+
+  test('is not idle while an exchange is in flight', async () => {
+    const h = build('STABLE', failure(16))
+    h.p.lastRequestAt = 0
+    let answer
+    jest
+      .spyOn(h.p, 'sendHeartbeat')
+      .mockImplementation(() => new Promise((resolve) => (answer = resolve)))
+    const call = h.p.heartbeat({ interval: 5000 })
+    h.p.lastRequestAt = Date.now()
+
+    expect(h.p.heartbeatIdle(5000)).toBe(false)
+    answer(true)
+    await call
+    expect(h.p.heartbeatIdle(5000)).toBe(true)
+  })
+})

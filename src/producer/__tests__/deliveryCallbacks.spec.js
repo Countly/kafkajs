@@ -14,6 +14,16 @@ const thrown = (fn) => {
 describe('Producer > DeliveryCallbacks', () => {
   afterEach(() => jest.restoreAllMocks())
 
+  test('the partitioner copy skips inherited header elements', () => {
+    const trace = ['first', 'second']
+    trace.length = 3
+    Object.setPrototypeOf(trace, Object.assign([], { 2: 'inherited' }))
+    const routing = { message: { headers: { trace } } }
+    new DeliveryCallbacks().partitioner(() => 0)(routing)
+
+    expect(Object.hasOwn(routing.message.headers.trace, 2)).toBe(false)
+  })
+
   test('every producer shares one AsyncLocalStorage for its codec context', async () => {
     const run = jest.spyOn(AsyncLocalStorage.prototype, 'run')
     const producers = [new DeliveryCallbacks(), new DeliveryCallbacks(), new DeliveryCallbacks()]

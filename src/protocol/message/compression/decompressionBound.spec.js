@@ -82,6 +82,18 @@ describe('Protocol > Compression > the decompression bound', () => {
     })
   })
 
+  test('a small gzip stream whose trailer declares only its last member decodes whole', async () => {
+    // A stream under 4 KiB is decompressed on the calling thread up to 64 KiB, and again off it
+    // when it needs more: the trailer's size covers the last member alone.
+    const plain = Buffer.concat([Buffer.alloc(300000, 3), Buffer.from('tail')])
+    const stream = Buffer.concat([zlib.gzipSync(plain.subarray(0, 300000)), zlib.gzipSync('tail')])
+    const codec = lookupCodec(TYPES.gzip)
+    expect(stream.length).toBeLessThan(4096)
+
+    await expect(decompressBounded(codec, TYPES.gzip, stream, plain.length)).resolves.toEqual(plain)
+    await refusal(decompressBounded(codec, TYPES.gzip, stream, plain.length - 1))
+  })
+
   describe('Snappy lengths the stream declares', () => {
     const codec = lookupCodec(Types.Snappy)
     // The XERIAL header: the 8-byte magic, a version of 1 and a compatible version of 1.

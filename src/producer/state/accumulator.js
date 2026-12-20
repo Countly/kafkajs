@@ -308,12 +308,69 @@ class BatchTracker {
   }
 }
 
-/** The fields of a record the producer reads, beside its own enumerable ones. */
-const RECORD_FIELDS = ['key', 'value', 'headers', 'timestamp', 'partition']
-
 /** @returns {boolean} whether the value can supply record or batch entry properties */
 const hasProperties = (value) =>
   value !== null && (typeof value === 'object' || typeof value === 'function')
+
+/**
+ * The prototype of the producer's records and header containers. It has no prototype itself, so a
+ * field a copy lacks reads as `undefined` whatever is added to `Object.prototype` later. A shared
+ * prototype, not `Object.create(null)` per copy, keeps each copy in V8's fast property mode.
+ */
+const OWNED = Object.freeze(Object.create(null))
+
+/**
+ * @param {*} source
+ * @returns {object} a copy of the source's own enumerable fields, on `OWNED`
+ */
+const ownedObject = (source) => ({ __proto__: OWNED, ...source })
+
+/** The largest length a list in a send may have: the largest array length. */
+const MAX_LIST_LENGTH = 0xffffffff
+
+/**
+ * Shows a refused list length without coercing it: anything but a number or a string is named by
+ * its type only.
+ * @param {unknown} length
+ * @returns {string}
+ */
+const shownLength = (length) =>
+  typeof length === 'number'
+    ? String(length)
+    : typeof length === 'string'
+      ? JSON.stringify(length)
+      : typeof length
+
+/**
+ * Copies a record's own enumerable fields and, for each field the producer reads that is not one
+ * of them, the value the record gives for it, inherited ones included. Each is read once.
+ * @param {object} message
+ * @returns {object} on `OWNED`
+ */
+const ownedFields = (message) => {
+  const record = ownedObject(message)
+  if (!('key' in record)) {
+    const value = message.key
+    if (value !== undefined) record.key = value
+  }
+  if (!('value' in record)) {
+    const value = message.value
+    if (value !== undefined) record.value = value
+  }
+  if (!('headers' in record)) {
+    const value = message.headers
+    if (value !== undefined) record.headers = value
+  }
+  if (!('timestamp' in record)) {
+    const value = message.timestamp
+    if (value !== undefined) record.timestamp = value
+  }
+  if (!('partition' in record)) {
+    const value = message.partition
+    if (value !== undefined) record.partition = value
+  }
+  return record
+}
 
 /**
  * Captures a record's object timestamp as an exact decimal string, so object zero stays the
@@ -357,52 +414,80 @@ const ownTimestamp = (record) => {
 }
 
 /**
- * A copy of a record's headers, each own key read once: an array value is copied too, element by
- * element up to its length read once, with its holes, without calling its methods. Each Buffer is
- * put in the copy as it is and noted in `copies`.
- * @param {*} headers
- * @param {SendCopy} copies
- * @returns {object}
+ * An array of `own(element, index)` for each own element of `list`, holes kept even where a
+ * prototype fills them. Its length is read
+ * once and must be an integer from 0 to 2^32 - 1. Built by index, so the result is the producer's
+ * own array whatever class, iterator or `map` the caller's list has.
+ * @template T, U
+ * @param {T[]} list
+ * @param {(element: T, index: number) => U} own
+ * @param {(length: string) => string} refusal the refusal's message for a length shown as given
+ * @param {ArrayConstructor} [Type] the class of the result
+ * @returns {U[]}
+ * @throws {KafkaJSNonRetriableError} for any other length, before any element is read
  */
-const ownedHeaders = (headers, copies) => {
-  const copy = { ...headers }
+const ownedList = (list, own, refusal, Type = Array) => {
+  const { length } = list
+  if (!Number.isInteger(length) || length < 0 || length > MAX_LIST_LENGTH) {
+    throw new KafkaJSNonRetriableError(refusal(shownLength(length)))
+  }
+  const copy = new Type(length)
+  for (let i = 0; i < length; i++) {
+    if (Object.hasOwn(list, i)) {
+      copy[i] = own(list[i], i)
+    }
+  }
+  return copy
+}
+
+/** @returns {*} its argument */
+const same = (value) => value
+
+/**
+ * A copy of a record's headers, each own key read once: an array value is copied too, as
+ * `ownedList` copies it, without calling its methods. Each Buffer is put in the copy as it is.
+ * @param {*} headers
+ * @param {string} topic
+ * @param {number} index the record's index in its list
+ * @returns {object} on `OWNED`
+ * @throws {KafkaJSNonRetriableError} for a header-value array whose length is not a list length
+ */
+const ownedHeaders = (headers, topic, index) => {
+  const copy = ownedObject(headers)
   for (const name of Object.keys(copy)) {
     const header = copy[name]
-    if (!Array.isArray(header)) {
-      copies.note(copy, name)
-      continue
+    if (Array.isArray(header)) {
+      copy[name] = ownedList(
+        header,
+        same,
+        (length) =>
+          `Invalid header array length [${length}] for header ${JSON.stringify(name)} of the ` +
+          `message at index ${index} for topic "${topic}"`
+      )
     }
-    const { length } = header
-    const list = new Array(length)
-    for (let i = 0; i < length; i++) {
-      if (i in header) {
-        list[i] = header[i]
-        copies.note(list, i)
-      }
-    }
-    copy[name] = list
   }
   return copy
 }
 
 /**
- * An array of `own(element)` for each element of `list`, holes kept. Built by index, so the
- * result is the producer's own array whatever class, iterator or `map` the caller's list has.
- * @template T, U
- * @param {T[]} list
- * @param {(element: T) => U} own
- * @param {ArrayConstructor} [Type] the class of the result
- * @returns {U[]}
+ * Notes each Buffer of a header copy made by `ownedHeaders` in `buffers`.
+ * @param {object} headers
+ * @param {{ note(container: object, key: string|number): void }} buffers
+ * @returns {void}
  */
-const ownedList = (list, own, Type = Array) => {
-  const { length } = list
-  const copy = new Type(length)
-  for (let i = 0; i < length; i++) {
-    if (i in list) {
-      copy[i] = own(list[i])
+const noteHeaders = (headers, buffers) => {
+  for (const name of Object.keys(headers)) {
+    const header = headers[name]
+    if (!Array.isArray(header)) {
+      buffers.note(headers, name)
+      continue
+    }
+    for (let i = 0; i < header.length; i++) {
+      if (Object.hasOwn(header, i)) {
+        buffers.note(header, i)
+      }
     }
   }
-  return copy
 }
 
 /**
@@ -435,32 +520,26 @@ class CapturedSend extends Array {
 /**
  * The producer's own copy of a record, each field read once: its own enumerable fields, so a
  * custom partitioner still sees them, and the fields the producer reads, also when they come from
- * a prototype. A header container, a header-value array, a `Date` and a `Long` are copied, so
- * changing them after the call changes nothing; each Buffer is put in the copy as it is and noted
- * in `copies`, which copies those that pin a large store. Primitive values keep their existing
- * validation behavior.
+ * a prototype. The copy and its header container are on `OWNED`, so a field it lacks never reads
+ * a prototype later. A header container, a header-value array, a `Date` and a `Long` are copied,
+ * so changing them after the call changes nothing; each Buffer is put in the copy as it is, and its
+ * place is noted in `copies` only after the record's conversions have run. Primitive values keep
+ * their existing validation behavior.
  * @param {*} message
  * @param {SendCopy} copies
+ * @param {string} topic
+ * @param {number} index the record's index in its list
  * @returns {*}
+ * @throws {KafkaJSNonRetriableError} for a header-value array whose length is not a list length
  */
-const ownedRecord = (message, copies) => {
+const ownedRecord = (message, copies, topic, index) => {
   if (!hasProperties(message)) {
     return message
   }
 
-  const record = { ...message }
-  for (const field of RECORD_FIELDS) {
-    if (record[field] === undefined && !Object.hasOwn(record, field)) {
-      const value = message[field]
-      if (value !== undefined) {
-        record[field] = value
-      }
-    }
-  }
-  copies.note(record, 'key')
-  copies.note(record, 'value')
+  const record = ownedFields(message)
   if (record.headers != null) {
-    record.headers = ownedHeaders(record.headers, copies)
+    record.headers = ownedHeaders(record.headers, topic, index)
   }
   if (record.timestamp != null) {
     ownTimestamp(record)
@@ -468,6 +547,11 @@ const ownedRecord = (message, copies) => {
   const { partition } = record
   if (partition != null && (typeof partition === 'object' || typeof partition === 'function')) {
     record.partition = String(partition)
+  }
+  copies.note(record, 'key')
+  copies.note(record, 'value')
+  if (record.headers != null) {
+    noteHeaders(record.headers, copies)
   }
   return record
 }
@@ -506,36 +590,35 @@ const KEEP_BUFFERS = {
  * Buffers wrapped in producer-owned views over the same bytes (`OWN_BUFFERS`). A `BigInt`
  * timestamp other than `0n` becomes a `Long`: the record encoder subtracts a batch's timestamps
  * from each other, and a `BigInt` cannot be mixed with the numbers of the other sends' records;
- * like `0`, `0n` means the send time, which a `Long` of 0 would not. The copy is what `#measure`
- * validates, sizes and charges, and what the batch carries.
+ * like `0`, `0n` means the send time, which a `Long` of 0 would not. The copy, on `OWNED` as
+ * `ownedFields` makes it, is what `#measure` validates, sizes and charges, and what the batch
+ * carries. Its Buffers go through `buffers` only after its timestamp is converted.
  * @param {object} message
  * @param {{ note(container: object, key: string|number): void }} buffers `KEEP_BUFFERS` or
  *   `OWN_BUFFERS`
+ * @param {string} topic
+ * @param {number} index the record's index in its list
  * @returns {object}
  * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
-const batchRecord = (message, buffers) => {
-  const { key, value, headers, timestamp, ...record } = message
-  if (key !== undefined) {
-    record.key = key
-    buffers.note(record, 'key')
+const batchRecord = (message, buffers, topic, index) => {
+  const record = ownedFields(message)
+  if (record.headers != null) {
+    record.headers = ownedHeaders(record.headers, topic, index)
   }
-  if (value !== undefined) {
-    record.value = value
-    buffers.note(record, 'value')
-  }
-  if (headers !== undefined) {
-    record.headers = headers === null ? null : ownedHeaders(headers, buffers)
-  }
-  if (timestamp !== undefined) {
-    record.timestamp = timestamp
+  if (record.timestamp !== undefined) {
     copyCustomTimestamp(message, record)
-    if (timestamp !== null) {
+    if (record.timestamp !== null) {
       ownTimestamp(record)
       if (typeof record.timestamp === 'bigint' && record.timestamp !== 0n) {
         record.timestamp = Long.fromValue(record.timestamp)
       }
     }
+  }
+  buffers.note(record, 'key')
+  buffers.note(record, 'value')
+  if (record.headers != null) {
+    noteHeaders(record.headers, buffers)
   }
   return record
 }
@@ -1460,12 +1543,15 @@ class Accumulator {
    * changes nothing. A record's own enumerable fields are kept beside the fields the producer
    * reads; the bytes of its Buffers are shared, as in 2.2.4, except a small view of a large backing
    * store and a view of a resizable or growable store: all of those in the send are copied into one
-   * store of their own (`SendCopy`). Entries and records that are primitives are kept as they are,
-   * and so is a `messages` that is not an array, so validation refuses them as before.
+   * store of their own (`SendCopy`). Those copies are made only after every field of the send has
+   * been read and converted. Entries and records that are primitives are kept as they are, and so
+   * is a `messages` that is not an array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
    *   invoked for each unencodable record field encountered during capture
    * @returns {CapturedSend}
+   * @throws {KafkaJSNonRetriableError} for a list (`topicMessages`, a `messages` array or a
+   *   header-value array) whose length is not an integer from 0 to 2^32 - 1, naming its topic
    * @throws {KafkaJSInvalidConfigurationError} for a Buffer already detached or out of bounds, or
    *   made so during the capture, before its copy
    */
@@ -1482,19 +1568,24 @@ class Accumulator {
         return {
           topic: name,
           messages: Array.isArray(messages)
-            ? ownedList(messages, (message) => {
-                const record = ownedRecord(message, copies)
-                if (captureError && record != null) {
-                  const field = unencodableField(record)
-                  if (field !== null) captureError(name, field)
-                }
-                return record
-              })
+            ? ownedList(
+                messages,
+                (message, index) => {
+                  const record = ownedRecord(message, copies, name, index)
+                  if (captureError && record != null) {
+                    const field = unencodableField(record)
+                    if (field !== null) captureError(name, field)
+                  }
+                  return record
+                },
+                (length) => `Invalid messages array length [${length}] for topic "${name}"`
+              )
             : captureError && messages
               ? true
               : messages,
         }
       },
+      (length) => `Invalid topicMessages array length [${length}]`,
       CapturedSend
     )
     copies.copy()
@@ -2245,7 +2336,7 @@ class Accumulator {
       let step = new JoinStep(topic, partition, 0, capacity)
       steps.push(step)
       for (let index = 0; index < assigned.length; index++) {
-        const record = batchRecord(assigned[index], buffers)
+        const record = batchRecord(assigned[index], buffers, topic, index)
         assertEncodable(topic, record)
         charge.add(record)
         const size = charge.wire

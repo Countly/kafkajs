@@ -743,7 +743,7 @@ module.exports = class OffsetManager {
 
     const offsets = this.resolvedOffsets[topic]
     const previous = offsets[partition]
-    offsets[partition] = Long.fromValue(offset).add(1).toString()
+    offsets[partition] = Long.fromValue(offset).add(Long.ONE).toString()
     this.resolvedEpochs[topic][partition] = leaderEpoch
 
     const count = this.resolvedCount

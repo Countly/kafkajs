@@ -1254,6 +1254,25 @@ module.exports = class ConsumerGroupProtocol {
   }
 
   /**
+   * Whether {@link ConsumerGroupProtocol#heartbeat} would do nothing now: no exchange is in flight
+   * to join and its gate would send none (a state that sends no heartbeat, a pending backoff, or
+   * the interval not yet passed with no immediate heartbeat owed and no backoff due). The gate's
+   * own checks in its order, side-effect free, so a caller that checks it once per message can
+   * skip the call; whenever it is false the call must be made.
+   * @param {number} interval the interval the call would pass
+   * @returns {boolean}
+   */
+  heartbeatIdle(interval) {
+    if (this.sharedHeartbeat.isRunning()) return false
+    if (shouldSkipHeartbeat(this.state)) return true
+    const now = Date.now()
+    if (this.backoff.pending(now)) return true
+    if (this.immediatePending && shouldHeartbeatNow(this.state)) return false
+    if (this.backoff.isDue(now)) return false
+    return now < this.lastRequestAt + Math.max(interval, this.heartbeatIntervalMs)
+  }
+
+  /**
    * Sends one heartbeat, gate-free. Also the leave path: `leaveEpoch` replaces the member epoch and
    * makes the response irrelevant.
    *

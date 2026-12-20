@@ -359,6 +359,24 @@ describe('Producer > the accumulator', () => {
       jest.useFakeTimers({ now: 0 })
     })
 
+    test('direct append captures the value Buffer after timestamp conversion', async () => {
+      const { accumulator, sent } = createAccumulator()
+      const store = new ArrayBuffer(4, { maxByteLength: 8 })
+      const value = Object.setPrototypeOf(new Uint8Array(store), Buffer.prototype)
+      const timestamp = {
+        valueOf: () => {
+          store.resize(8)
+          new Uint8Array(store).fill(0x62)
+          return 1
+        },
+      }
+
+      const sending = append(accumulator, [{ partition: 0, value, timestamp }])
+      await jest.advanceTimersByTimeAsync(LINGER)
+      await sending
+      expect(await sent()).toEqual([[{ [`${TOPIC}/0`]: ['bbbbbbbb'] }]])
+    })
+
     test('the records of several sends to one partition go out together, in arrival order, once linger has elapsed', async () => {
       const { accumulator, calls, sent } = createAccumulator()
 

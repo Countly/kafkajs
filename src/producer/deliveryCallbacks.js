@@ -27,9 +27,15 @@ const routingRecord = (message) => {
     const headerCopy = { ...headers }
     for (const name of Object.keys(headerCopy)) {
       const header = headerCopy[name]
-      headerCopy[name] = Array.isArray(header)
-        ? Object.freeze(header.map(routingValue))
-        : routingValue(header)
+      if (Array.isArray(header)) {
+        const parts = new Array(header.length)
+        for (let i = 0; i < header.length; i++) {
+          if (Object.hasOwn(header, i)) parts[i] = routingValue(header[i])
+        }
+        headerCopy[name] = Object.freeze(parts)
+      } else {
+        headerCopy[name] = routingValue(header)
+      }
     }
     copy.headers = Object.freeze(headerCopy)
   }

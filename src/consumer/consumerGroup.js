@@ -528,6 +528,14 @@ module.exports = class ConsumerGroup {
      */
     this.routingVersion = 0
     /**
+     * Each node's last route under one fetch authority and assignment, reused while its inputs are
+     * unchanged (`routeNode`), so a steady round does not rescan every partition per node. Null
+     * until a round routes, and whenever routing cannot be watched.
+     * @type {{ fence: object, assignment: object, routingVersion: number,
+     *   byNode: Map<number, object> }|null}
+     */
+    this.fetchRoutes = null
+    /**
      * Advances when the assignment, ownership or a topic incarnation is replaced, not for an
      * ordinary leader move: it tells a prepared request that can still be sent after a routing
      * change from one whose positions were replaced.
@@ -755,8 +763,9 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Whether a heartbeat call would do nothing now: none in flight to join and none due. Only the
-   * classic membership answers; any other is never idle, so its callers always make the call.
+   * Whether a heartbeat call would do nothing now: none in flight to join and none due. The
+   * classic and consumer memberships answer; any other is never idle, so its callers always make
+   * the call.
    * @param {number} interval the interval the call would pass
    * @returns {boolean}
    */
@@ -3668,7 +3677,8 @@ module.exports = class ConsumerGroup {
    * changed meanwhile and an attempt remains, it yields once and prepares a replacement. After the
    * last attempt it returns the snapshot that actually completed preparation, even if routing
    * moved again: it never substitutes a newer filter result or admits a partition it did not
-   * prepare. The unchanged path costs one filter and scalar checks.
+   * prepare. The unchanged path reuses the node's last route (`routeNode`) after scalar and
+   * per-topic checks.
    *
    * Every wait is released when the fetch authority closes, and every continuation checks the
    * snapshot's guard, so a pending preparation never outlives a stop, a restart or a withheld
@@ -3736,21 +3746,84 @@ module.exports = class ConsumerGroup {
    * @returns {FetchPreparation} the snapshot with its stamps
    */
   captureFetchPreparation(nodeId, fence, ownershipToken) {
-    const routing = { expiresAt: Infinity, leaderless: false }
-    const parts = this.filterPartitionsByNode(
-      nodeId,
-      this.subscriptionState.assigned(),
-      routing,
-      fence
-    )
+    const route = this.routeNode(nodeId, fence)
     return new FetchPreparation(
       this,
       fence,
-      parts,
-      routing.expiresAt,
+      route.parts.map(({ topic, partitions }) => ({ topic, partitions: partitions.slice() })),
+      route.expiresAt,
       ownershipToken,
-      routing.leaderless
+      route.leaderless
     )
+  }
+
+  /**
+   * The node's filtered assignment with its earliest preferred-replica expiry and whether a
+   * partition had no leader, kept per node while nothing it read changed: the fetch authority, the
+   * assignment object, the routing version (leader writes, metadata installs and preferred-replica
+   * changes all advance it, through `onRoutingChange` or `routingChanged`), each assigned topic's
+   * metadata rows (a new answer is a new array) and the lease clock. So a steady round costs a
+   * per-topic check instead of a scan of every assigned partition per node; anything else filters
+   * again (`filterPartitionsByNode`, with its lazy expiry cleanup), exactly as before. Without
+   * `onRoutingChange` an in-place leader write would go unseen, so nothing is kept. The check reads
+   * the metadata, so a missing answer throws as the filter does. The routing version is taken after
+   * the filter, so its expiry cleanup does not invalidate the route it belongs to. Routes of an
+   * older routing version are dropped once it advances, and a route holds only the topics with a
+   * partition on its node.
+   * @private
+   * @param {number} nodeId the broker this round fetches from
+   * @param {Generation} fence the fetch authority captured by `fetch`
+   * @returns {{ parts: import("../../types").TopicPartitions[], expiresAt: number,
+   *   leaderless: boolean }} the route; callers copy `parts` before handing it on
+   */
+  routeNode(nodeId, fence) {
+    const assignment = this.subscriptionState.assignedPartitionsByTopic
+    let routes = this.fetchRoutes
+    if (!routes || routes.fence !== fence || routes.assignment !== assignment) routes = null
+    if (routes && routes.routingVersion !== this.routingVersion) {
+      routes.byNode.clear()
+      routes.routingVersion = this.routingVersion
+    }
+    const cached = routes?.byNode.get(nodeId)
+    if (
+      cached &&
+      !fence.closed &&
+      cached.routingVersion === this.routingVersion &&
+      (cached.expiresAt === Infinity || Date.now() < cached.expiresAt) &&
+      cached.rows.every(({ topic, rows }) => {
+        const current = this.cluster.findTopicPartitionMetadata(topic)
+        return current === rows || (current.length === 0 && rows.length === 0)
+      })
+    ) {
+      return cached
+    }
+
+    const routing = { expiresAt: Infinity, leaderless: false }
+    const assigned = this.subscriptionState.assigned()
+    const parts = this.filterPartitionsByNode(nodeId, assigned, routing, fence).filter(
+      ({ partitions }) => partitions.length > 0
+    )
+    const route = { parts, expiresAt: routing.expiresAt, leaderless: routing.leaderless }
+    if (!assignment || typeof this.cluster.onRoutingChange !== 'function') {
+      this.fetchRoutes = null
+      return route
+    }
+
+    route.routingVersion = this.routingVersion
+    route.rows = assigned.map(({ topic }) => ({
+      topic,
+      rows: this.cluster.findTopicPartitionMetadata(topic),
+    }))
+    if (!routes || routes.routingVersion !== route.routingVersion) {
+      routes = this.fetchRoutes = {
+        fence,
+        assignment,
+        routingVersion: route.routingVersion,
+        byNode: new Map(),
+      }
+    }
+    routes.byNode.set(nodeId, route)
+    return route
   }
 
   /**

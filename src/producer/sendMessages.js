@@ -482,6 +482,8 @@ class ProduceAttempt {
     this.transport = null
     this.written = false
     this.revoked = null
+    // One per custom compressor still running: a request's partitions compress concurrently
+    this.cancelCodecs = new Set()
     for (const delivery of this.deliveries) delivery.currentAttempt = this
   }
 
@@ -514,13 +516,14 @@ class ProduceAttempt {
     for (const delivery of this.deliveries) this.partitionOrder?.withdraw(delivery.order, this)
     const transport = this.transport
     this.transport = null
-    this.cancelCodec?.(this.revoked)
+    for (const cancel of [...this.cancelCodecs]) cancel(this.revoked)
     transport?.revokePending(this.owner, this.revoked)
   }
 
   /**
    * Keeps a pending custom compressor from holding the request after revocation, and clears the
    * race slot on settlement so a caller-rooted promise retains no batch or producer references.
+   * Several may be pending at once, one per partition; revocation cancels them all.
    * @param {() => Promise<Buffer>} compress the delivery callbacks' asynchronous compressor, which
    *   reports every failure of the caller's code by rejecting, never by throwing
    * @param {(error: *) => Error} wrapError wraps a compressor failure on the producer side of the race
@@ -535,10 +538,11 @@ class ProduceAttempt {
         reject,
         wrapError,
         clearCancel: () => {
-          this.cancelCodec = undefined
+          this.cancelCodecs.delete(cancel)
         },
       }
-      this.cancelCodec = (error) => settleSlot(slot, 'cancel', error)
+      const cancel = (error) => settleSlot(slot, 'cancel', error)
+      this.cancelCodecs.add(cancel)
       attachSlot(compress(), slot)
     })
   }
