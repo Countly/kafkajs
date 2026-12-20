@@ -133,9 +133,9 @@ describe('OAuth token cache', () => {
     expect(source).toHaveBeenCalledTimes(2)
   })
 
-  test.each([{ value: jwt(4000000) }, { value: 'opaque', expiresIn: 4000000 }])(
-    'caps refresh scheduling at a one-day lifetime for %j',
-    async (token) => {
+  test('long token lifetimes cannot overflow the refresh timer', async () => {
+    const timeouts = jest.spyOn(global, 'setTimeout')
+    for (const token of [{ value: jwt(4000000) }, { value: 'opaque', expiresIn: 4000000 }]) {
       const source = jest.fn(async () => token)
       const provider = make(source, { refreshBuffer: 0 })
       await provider()
@@ -144,7 +144,8 @@ describe('OAuth token cache', () => {
       await jest.advanceTimersByTimeAsync(1)
       expect(source).toHaveBeenCalledTimes(2)
     }
-  )
+    expect(timeouts.mock.calls.every(([, delay]) => delay <= 2147483647)).toBe(true)
+  })
 
   test('re-reads a file invalidated during a version check', async () => {
     const source = jest.fn(async ({ previous, forceRead }) =>
