@@ -1,3 +1,4 @@
+const resultLookup = require('./resultLookup')
 const { failureSourceOf } = require('../broker/failureSource')
 const { OWNER, ON_WRITE, ON_QUEUED } = require('../broker/privateOptions')
 const describeThrown = require('../network/describeThrown')
@@ -233,21 +234,6 @@ const ownedRecords = (batches, refuse) => {
     owned.set(batch, entries)
   }
   return owned
-}
-
-/**
- * Finds a batch's result in a Produce response. The broker answers in request order, so the
- * result at the batch's own position is tried first.
- * @param {import('../protocol/requests/produce/partitionResults').PartitionResult[]} results
- * @param {number} index the batch's position in the request
- * @param {{ topic: string, partition: number }} batch
- * @returns {import('../protocol/requests/produce/partitionResults').PartitionResult|undefined}
- */
-const resultFor = (results, index, { topic, partition }) => {
-  const matches = (result) => result.topicName === topic && result.partition === partition
-  return results[index] !== undefined && matches(results[index])
-    ? results[index]
-    : results.find(matches)
 }
 
 /**
@@ -1768,13 +1754,14 @@ class DrainLoop {
     const manager = this.#eosManager.stateManager
     const results = Array.isArray(answer) ? answer : []
     publishAnswerHints(this.#cluster, results, request, this.#generation, this.#logger)
+    const resultFor = resultLookup(results)
     for (const batch of batches) {
       deliveryOf(batch).dispatched = false
     }
 
     let seen = false
     batches.forEach((batch, index) => {
-      const result = resultFor(results, index, batch)
+      const result = resultFor(index, batch)
       if (deliveryOf(batch).settled) {
         if (result?.error === null) manager.complete(batch, result)
         else if (result?.error?.code === 46) manager.complete(batch, { duplicate: true })
@@ -3099,11 +3086,12 @@ const createSendMessages = ({
         return null
       }
       publishAnswerHints(cluster, results, hinted, generation, logger)
+      const resultFor = resultLookup(results)
       let retriable = null
       let seen = false
       for (let index = 0; index < sent.length; index += 1) {
         const batch = sent[index]
-        const result = resultFor(results, index, batch)
+        const result = resultFor(index, batch)
         const error =
           result === undefined
             ? new KafkaJSError(`No result for ${batch.topic} partition ${batch.partition}`)

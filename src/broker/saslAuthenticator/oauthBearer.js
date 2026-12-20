@@ -14,6 +14,8 @@ const { request, response } = require('../../protocol/sasl/oauthBearer')
 const { readExtensions, validateExtensions } = require('../../protocol/sasl/oauthBearer/extensions')
 const { KafkaJSSASLAuthenticationError } = require('../../errors')
 const { failureDetail, trustedError } = require('./failure')
+const { isNativeError } = require('util').types
+const { invalidatorOf } = require('../../oauth/tokenCache')
 const { providerFailure } = require('./providerFailure')
 
 /**
@@ -39,8 +41,10 @@ const B64TOKEN = /^[-_~+/.a-zA-Z0-9]+=*$/
  */
 const acquireToken = async (oauthBearerProvider) => {
   let token
+  let invalidate
   try {
     const returned = await oauthBearerProvider()
+    invalidate = invalidatorOf(returned)
     const value = returned?.value
     token = value == null ? null : { value, extensions: readExtensions(returned.extensions) }
   } catch (e) {
@@ -54,7 +58,7 @@ const acquireToken = async (oauthBearerProvider) => {
       'SASL OAUTHBEARER: the token value is not an RFC 6750 b64token (letters, digits and -._~+/, then optional =)'
     )
   }
-  return { value: token.value, extensions: validateExtensions(token.extensions) }
+  return { invalidate, value: token.value, extensions: validateExtensions(token.extensions) }
 }
 
 /**
@@ -88,7 +92,7 @@ const oauthBearerAuthenticatorProvider =
           )
         }
 
-        const oauthBearerToken = await acquireToken(oauthBearerProvider)
+        const { invalidate, ...oauthBearerToken } = await acquireToken(oauthBearerProvider)
         const broker = `${host}:${port}`
 
         try {
@@ -98,6 +102,7 @@ const oauthBearerAuthenticatorProvider =
             response,
           })
           if (challenged) {
+            invalidate?.()
             await saslAuthenticate({ request: request.acknowledgeError() })
             throw trustedError(
               KafkaJSSASLAuthenticationError,
@@ -107,6 +112,10 @@ const oauthBearerAuthenticatorProvider =
           logger.debug('SASL OAUTHBEARER authentication successful', { broker })
         } catch (e) {
           if (passesThrough(e)) throw e
+          // SASL_AUTHENTICATION_FAILED. Never invoke a supplier's code getter.
+          if (isNativeError(e) && Object.getOwnPropertyDescriptor(e, 'code')?.value === 58) {
+            invalidate?.()
+          }
           const error = new KafkaJSSASLAuthenticationError(
             `SASL OAUTHBEARER authentication failed: ${failureDetail(e)}`
           )
