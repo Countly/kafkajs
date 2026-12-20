@@ -746,6 +746,7 @@ describe('telemetry profile', () => {
         restore: null,
         faulted: null,
       })
+      // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
       telemetry = null
 
       if (typeof global.gc === 'function') {

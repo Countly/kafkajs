@@ -2178,7 +2178,6 @@ describe('requests queued before their write across a withhold', () => {
     // Occupy the control connection right before the resend so JoinGroup #2 queues behind a
     // blocker with an identifiable Metadata survivor behind it.
     let blocker = null
-    let survivor = null
     const originalKeep = membership.keepPendingMemberId.bind(membership)
     jest.spyOn(membership, 'keepPendingMemberId').mockImplementationOnce((assigned, rev) => {
       const kept = originalKeep(assigned, rev)
@@ -2192,7 +2191,7 @@ describe('requests queued before their write across a withhold', () => {
     const joining = membership.join({ topicsSubscribed: [TOPIC] })
     await waitFor(() => holdSecond && holdSecond.hits === 1, 'Metadata blocker in flight')
     await waitFor(() => queuedRequests(group, 'JoinGroup') === 1, 'JoinGroup resend queued')
-    survivor = membership.coordinator.metadata([TOPIC])
+    const survivor = membership.coordinator.metadata([TOPIC])
     await waitFor(() => queuedRequests(group, 'Metadata') === 1, 'Metadata survivor queued')
 
     // Withdraw while the MEMBER_ID_REQUIRED resend waits in the queue.

@@ -6788,6 +6788,7 @@ class ShareSoak {
     try {
       this.priming = await prime.execute(scope, this.startedAt, due - SHARE_SOAK_PRIMING.boundaryMs)
     } finally {
+      // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
       prime = null
     }
     await bounded(
@@ -7921,7 +7922,10 @@ const main = async (
     try {
       await owner.close()
     } catch (error) {
-      if (!outcome.ok) throw new AggregateError([outcome.error, error], 'Telemetry cleanup failed')
+      if (!outcome.ok)
+        throw new AggregateError([outcome.error, error], 'Telemetry cleanup failed', {
+          cause: error,
+        })
       throw error
     }
     if (!outcome.ok) throw outcome.error
