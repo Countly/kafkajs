@@ -418,7 +418,7 @@ drift during the run.
 For each measured round, the control difference `a` is the second base arm's value
 (`fork@base-aa`) minus the first arm's value (`fork@base`), regardless of run order.
 The candidate difference `d` is the candidate value minus the mean of the two base
-values. The report uses the upper middle value for an even number of observations.
+values. The report uses the mean of the two middle values for an even number of observations.
 
 A change is shown only if all 12 measured rounds complete, the relevant measurements
 and window checks are valid, at least 11 differences have the sign of the median
