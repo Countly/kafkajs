@@ -115,7 +115,7 @@ describeLeaderless('Admin > a partition with no leader (live)', () => {
   // The broker comes back first, and is waited for: no later file may start on two brokers. The
   // clients are disconnected whatever happens before, and the restart is asserted last.
   afterAll(async () => {
-    let restored = false
+    let restored
     try {
       try {
         startBroker(STOPPED_SERVICE)

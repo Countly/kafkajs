@@ -489,6 +489,7 @@ describe('ChaosSocket', () => {
     const released = new WeakRef(first)
     first.destroy()
     expect(factory.sockets).toEqual([other])
+    // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
     first = null
 
     const replacement = factory({ host: 'a', port: 1 })

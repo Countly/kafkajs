@@ -294,7 +294,7 @@ class FeatureOffRun {
     await retain('observeOff', () => this.steps.observeOff())
     state.attempt = await retain('attempt', () => this.steps.attempt())
 
-    let primary = null
+    let primary
     try {
       check(state)
       primary =

@@ -16,7 +16,7 @@ const runWithEvidence = (cleanup, write, body, cleanupBudgetMs) =>
   cleanup.run(
     async () => {
       let failure = null
-      let reporting = null
+      let reporting
       try {
         await body()
       } catch (error) {
