@@ -180,7 +180,7 @@ class SCRAM {
         )
       }
 
-      const serverKey = this.serverKey(saltedPassword)
+      const serverKey = await this.serverKey(saltedPassword)
       const expected = this.serverSignature(serverKey, clientMessageResponse)
       const verifier = finalResponse.v
       const received = Buffer.from(typeof verifier === 'string' ? verifier : '', 'base64')
@@ -333,7 +333,7 @@ class SCRAM {
   /**
    * @private
    */
-  serverKey(saltedPassword) {
+  async serverKey(saltedPassword) {
     return this.HMAC(saltedPassword, HMAC_SERVER_KEY)
   }
 
