@@ -66,6 +66,17 @@ const HISTOGRAM_BUCKET_BOUNDARIES = [
  */
 
 /**
+ * @param {import('@opentelemetry/api').Attributes} attributes shared by the records of an operation
+ *   and never changed after they are prepared
+ * @param {string} [errorType]
+ * @returns {import('@opentelemetry/api').Attributes} `attributes` itself on success, a copy with
+ *   `error.type` on failure
+ */
+function withErrorType(attributes, errorType) {
+  return errorType ? { ...attributes, [ATTR_ERROR_TYPE]: errorType } : attributes
+}
+
+/**
  * @param {import('@opentelemetry/api').Counter} meter
  * @param {number} value
  * @param {import('@opentelemetry/api').Attributes} attributes
@@ -73,10 +84,7 @@ const HISTOGRAM_BUCKET_BOUNDARIES = [
  */
 function prepareCounter(meter, value, attributes) {
   return (errorType) => {
-    meter.add(value, {
-      ...attributes,
-      ...(errorType ? { [ATTR_ERROR_TYPE]: errorType } : {}),
-    })
+    meter.add(value, withErrorType(attributes, errorType))
   }
 }
 
@@ -88,10 +96,7 @@ function prepareCounter(meter, value, attributes) {
  */
 function prepareDurationHistogram(meter, value, attributes) {
   return (errorType) => {
-    meter.record((Date.now() - value) / 1000, {
-      ...attributes,
-      ...(errorType ? { [ATTR_ERROR_TYPE]: errorType } : {}),
-    })
+    meter.record((Date.now() - value) / 1000, withErrorType(attributes, errorType))
   }
 }
 
@@ -192,6 +197,17 @@ function describeFailure(reason) {
 }
 
 /**
+ * @param {object} object
+ * @returns {boolean} whether `object` has an enumerable key; stops at the first one and makes no
+ *   array, unlike `Object.keys`
+ */
+function hasKeys(object) {
+  // eslint-disable-next-line no-unreachable-loop
+  for (const key in object) return true
+  return false
+}
+
+/**
  * Calls `call` and turns a synchronous throw into a rejected promise, so a caller that ends its
  * spans on the outcome treats a handler that throws like one that rejects.
  * @template T
@@ -219,7 +235,11 @@ function rejectOnThrow(call) {
  *
  * `disable()` restores `Kafka#producer` and `Kafka#consumer`, so clients created afterwards are not
  * instrumented. A producer or consumer created while the instrumentation was enabled keeps its
- * wrapped methods and its `REQUEST` listener and stays instrumented, as with the upstream package.
+ * wrapped methods and its `REQUEST` listener, but they pass every call straight to the client
+ * while the instrumentation is disabled: no span, metric, hook, header or context. `enable()`
+ * resumes them, without wrapping or listening twice. A transaction whose span was open when
+ * `disable()` was called still ends that span at its `commit()` or `abort()`. The upstream package
+ * keeps instrumenting such clients after `disable()`.
  *
  * Observing never changes what the application sees. A tracer, meter, span, context manager, hook
  * or diagnostic logger that throws is logged and skipped, the client's own call runs exactly once,
@@ -380,6 +400,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * @returns {void}
    */
   _recordClientDurationMetric(event) {
+    if (!this.isEnabled()) return
     contained(this._diag, 'request metric', () => {
       const { broker } = event.payload
       const portStart = broker.lastIndexOf(':') + 1
@@ -423,7 +444,9 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * @private
    * @returns {(original: Function) => Function} wraps `consumer.run`: the `eachMessage` and
    *   `eachBatch` of the config it is given are wrapped in place, each on its own, and `run` is
-   *   called once with that config whatever happens to the wrapping
+   *   called once with that config whatever happens to the wrapping. They are wrapped even while
+   *   the instrumentation is disabled, since they check it on every call: a consumer that ran
+   *   then is instrumented once `enable()` is called
    */
   _getConsumerRunPatch() {
     const instrumentation = this
@@ -453,6 +476,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function eachMessage(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
         const propagatedContext = contained(
@@ -480,20 +504,18 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         const pendingMetrics = contained(
           diag,
           'message preparation',
-          () => [
-            prepareDurationHistogram(instrumentation._processDuration, Date.now(), {
+          () => {
+            const attributes = {
               [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
               [ATTR_MESSAGING_OPERATION_NAME]: 'process',
               [ATTR_MESSAGING_DESTINATION_NAME]: payload.topic,
               [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.partition),
-            }),
-            prepareCounter(instrumentation._consumedMessages, 1, {
-              [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-              [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-              [ATTR_MESSAGING_DESTINATION_NAME]: payload.topic,
-              [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.partition),
-            }),
-          ],
+            }
+            return [
+              prepareDurationHistogram(instrumentation._processDuration, Date.now(), attributes),
+              prepareCounter(instrumentation._consumedMessages, 1, attributes),
+            ]
+          },
           NO_METRICS
         )
 
@@ -530,6 +552,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     return (original) => {
       const instrumentation = this
       return function eachBatch(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
         // https://github.com/open-telemetry/opentelemetry-specification/blob/master/specification/trace/semantic_conventions/messaging.md#topic-with-multiple-consumers
@@ -567,6 +590,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           const startTime = Date.now()
           const spans = receivingSpan ? [receivingSpan] : []
           const pendingMetrics = []
+          let processAttributes
           contained(diag, 'batch preparation', () => {
             pendingMetrics.push(
               prepareCounter(instrumentation._consumedMessages, payload.batch.messages.length, {
@@ -611,13 +635,18 @@ class KafkaJsInstrumentation extends InstrumentationBase {
               )
               if (span) spans.push(span)
               contained(diag, 'batch preparation', () => {
+                processAttributes ??= {
+                  [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                  [ATTR_MESSAGING_OPERATION_NAME]: 'process',
+                  [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
+                  [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
+                }
                 pendingMetrics.push(
-                  prepareDurationHistogram(instrumentation._processDuration, startTime, {
-                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                    [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-                    [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
-                    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
-                  })
+                  prepareDurationHistogram(
+                    instrumentation._processDuration,
+                    startTime,
+                    processAttributes
+                  )
                 )
               })
             })
@@ -651,6 +680,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function transaction(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const transactionSpan = contained(
           instrumentation._diag,
           'transaction preparation',
@@ -693,8 +723,9 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       () => {
         const originalCommit = transaction.commit
         const originalAbort = transaction.abort
-        transaction.commit = this._getTransactionCommit(originalCommit, transactionSpan)
-        transaction.abort = this._getTransactionAbort(originalAbort, transactionSpan)
+        const open = { span: transactionSpan }
+        transaction.commit = this._getTransactionCommit(originalCommit, open)
+        transaction.abort = this._getTransactionAbort(originalAbort, open)
         return true
       },
       false
@@ -707,6 +738,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     contained(diag, 'transaction send decoration', () => {
       const originalSend = transaction.send
       transaction.send = this._getTransactionSend(
+        originalSend,
         this._getSendPatch()(originalSend),
         transactionSpan
       )
@@ -714,6 +746,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     contained(diag, 'transaction sendBatch decoration', () => {
       const originalSendBatch = transaction.sendBatch
       transaction.sendBatch = this._getTransactionSend(
+        originalSendBatch,
         this._getSendBatchPatch()(originalSendBatch),
         transactionSpan
       )
@@ -722,16 +755,19 @@ class KafkaJsInstrumentation extends InstrumentationBase {
 
   /**
    * @private
-   * @param {Function} patched a producer `send` or `sendBatch` wrapper over the transaction's own
+   * @param {Function} original the transaction's own `send` or `sendBatch`
+   * @param {Function} patched a producer `send` or `sendBatch` wrapper over `original`
    * @param {import('@opentelemetry/api').Span} transactionSpan
    * @returns {Function} the transaction's `send` or `sendBatch`: `patched` runs once in the
    *   transaction span's context; a failure also marks the transaction span, which commit or abort
-   *   ends later, and is rethrown as it was
+   *   ends later, and is rethrown as it was. While the instrumentation is disabled `original` runs
+   *   alone
    */
-  _getTransactionSend(patched, transactionSpan) {
+  _getTransactionSend(original, patched, transactionSpan) {
     const instrumentation = this
     const diag = this._diag
     return function send(...args) {
+      if (!instrumentation.isEnabled()) return original.apply(this, args)
       const activeContext = contained(
         diag,
         'transaction context',
@@ -756,37 +792,59 @@ class KafkaJsInstrumentation extends InstrumentationBase {
 
   /**
    * @private
-   * @param {Function} originalCommit
-   * @param {import('@opentelemetry/api').Span} transactionSpan
-   * @returns {Function} the transaction's `commit`: it resolves with the client's own value, after
-   *   marking the span OK, and ends the span with the outcome
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open the transaction span, until a
+   *   `commit()` or `abort()` that settles takes it
+   * @returns {import('@opentelemetry/api').Span[]} the span, once; no span afterwards
    */
-  _getTransactionCommit(originalCommit, transactionSpan) {
+  _takeTransactionSpan(open) {
+    const { span } = open
+    open.span = null
+    return span ? [span] : NO_SPANS
+  }
+
+  /**
+   * @private
+   * @param {Function} originalCommit
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open shared with `abort`
+   * @returns {Function} the transaction's `commit`: it resolves with the client's own value, after
+   *   marking the span OK, and ends the span with the outcome, unless an earlier `commit()` or
+   *   `abort()` ended it
+   */
+  _getTransactionCommit(originalCommit, open) {
     const instrumentation = this
     const diag = this._diag
     return function commit(...args) {
       const pending = rejectOnThrow(() => originalCommit.apply(this, args))
       const committed = Promise.resolve(pending).then((result) => {
         contained(diag, 'transaction success', () =>
-          transactionSpan.setStatus({ code: SpanStatusCode.OK })
+          open.span?.setStatus({ code: SpanStatusCode.OK })
         )
         return result
       })
-      return instrumentation._endSpansOnPromise([transactionSpan], NO_METRICS, committed)
+      return instrumentation._endSpansOnPromise(
+        () => instrumentation._takeTransactionSpan(open),
+        NO_METRICS,
+        committed
+      )
     }
   }
 
   /**
    * @private
    * @param {Function} originalAbort
-   * @param {import('@opentelemetry/api').Span} transactionSpan
-   * @returns {Function} the transaction's `abort`, which ends the span with the outcome
+   * @param {{ span: import('@opentelemetry/api').Span | null }} open shared with `commit`
+   * @returns {Function} the transaction's `abort`, which ends the span with the outcome, unless an
+   *   earlier `commit()` or `abort()` ended it
    */
-  _getTransactionAbort(originalAbort, transactionSpan) {
+  _getTransactionAbort(originalAbort, open) {
     const instrumentation = this
     return function abort(...args) {
       const pending = rejectOnThrow(() => originalAbort.apply(this, args))
-      return instrumentation._endSpansOnPromise([transactionSpan], NO_METRICS, pending)
+      return instrumentation._endSpansOnPromise(
+        () => instrumentation._takeTransactionSpan(open),
+        NO_METRICS,
+        pending
+      )
     }
   }
 
@@ -822,6 +880,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function sendBatch(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const observed = contained(
           instrumentation._diag,
           'producer preparation',
@@ -855,6 +914,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     const instrumentation = this
     return (original) => {
       return function send(...args) {
+        if (!instrumentation.isEnabled()) return original.apply(this, args)
         const observed = contained(
           instrumentation._diag,
           'producer preparation',
@@ -894,18 +954,24 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       'producer span',
       () => {
         topicMessages.forEach(({ topic, messages }) => {
+          let topicAttributes
           messages.forEach((message) => {
             spans.push(this._startProducerSpan(topic, message))
-            pendingMetrics.push(
-              prepareCounter(this._sentMessages, 1, {
-                [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                [ATTR_MESSAGING_OPERATION_NAME]: 'send',
-                [ATTR_MESSAGING_DESTINATION_NAME]: topic,
-                ...(message.partition !== undefined
-                  ? { [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(message.partition) }
-                  : {}),
-              })
-            )
+            const { partition } = message
+            const attributes =
+              partition !== undefined
+                ? {
+                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                    [ATTR_MESSAGING_OPERATION_NAME]: 'send',
+                    [ATTR_MESSAGING_DESTINATION_NAME]: topic,
+                    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(partition),
+                  }
+                : (topicAttributes ??= {
+                    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+                    [ATTR_MESSAGING_OPERATION_NAME]: 'send',
+                    [ATTR_MESSAGING_DESTINATION_NAME]: topic,
+                  })
+            pendingMetrics.push(prepareCounter(this._sentMessages, 1, attributes))
           })
         })
         return true
@@ -927,15 +993,17 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    * reason: a meter, a span or a span processor that throws is logged, never passed on.
    * @private
    * @template T
-   * @param {import('@opentelemetry/api').Span[]} spans
+   * @param {import('@opentelemetry/api').Span[] | (() => import('@opentelemetry/api').Span[])} spans
+   *   the spans, or what gives them once the operation settled
    * @param {RecordPendingMetric[]} pendingMetrics
    * @param {Promise<T> | T} sendPromise
    * @returns {Promise<T>}
    */
   _endSpansOnPromise(spans, pendingMetrics, sendPromise) {
+    const settledSpans = () => (typeof spans === 'function' ? spans() : spans)
     return Promise.resolve(sendPromise).then(
       (result) => {
-        this._recordAndEnd(spans, pendingMetrics)
+        this._recordAndEnd(settledSpans(), pendingMetrics)
         return result
       },
       (reason) => {
@@ -945,7 +1013,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           () => describeFailure(reason),
           UNKNOWN_FAILURE
         )
-        this._recordAndEnd(spans, pendingMetrics, failure)
+        this._recordAndEnd(settledSpans(), pendingMetrics, failure)
         throw reason
       }
     )
@@ -1089,7 +1157,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   /**
    * Injects the span's context into a fresh carrier, so a propagator never touches the caller's
    * object, and merges the carrier into the message's headers, creating them when absent. Nothing
-   * is written to a message that is not extensible, or to headers that are not.
+   * is written when the propagator injected nothing (as the no-op one does), to a message that is
+   * not extensible, or to headers that are not.
    * @private
    * @param {import('@opentelemetry/api').Span} span
    * @param {{ headers?: Record<string, unknown> | null }} message
@@ -1098,6 +1167,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   _addContextHeaders(span, message) {
     const carrier = {}
     propagation.inject(trace.setSpan(context.active(), span), carrier)
+
+    if (!hasKeys(carrier)) return
 
     if (message.headers == null) {
       if (Object.isExtensible(message)) message.headers = carrier

@@ -939,14 +939,15 @@ class ShareRun {
 
   /**
    * Flushes the decided entries of an acquisition once less than half of a lock remains, without
-   * waiting for it: the request takes its turn in the node's FIFO and its failure is observed.
+   * waiting for it: the request takes its turn in the node's FIFO and its failure is observed. A
+   * flush of the acquisition still waiting in the FIFO already carries them: it prepares on start.
    * @private
    * @param {object} node The node record.
    * @param {object} cohort The acquisition.
    * @returns {void}
    */
   flushIfDue(node, cohort) {
-    if (!cohort.ledger.needsFlush(performance.now())) return
+    if (node.loop.queuedFlushes.has(cohort) || !cohort.ledger.needsFlush(performance.now())) return
     outsideHandler(() =>
       node.loop.acknowledge({ cohorts: [cohort] }).catch((error) => {
         this.options.logger.debug('Share boundary flush failed', { error: error.message })
