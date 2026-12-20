@@ -103,8 +103,7 @@ function disabledProbe(round, reason) {
     [TelemetryFactory.prototype, 'captureResources'],
     [gzip, 'compress'],
     [zstd, 'compress'],
-    [otlp, 'measureMetricsData'],
-    [otlp, 'encodeMetricsData'],
+    [otlp, 'prepareMetricsData'],
   ]
   for (const [target, key] of targets)
     round.patch(
@@ -167,25 +166,39 @@ const INJECTORS = {
   },
   'O05 snapshot': { inject: (r, s) => failing(r, r.metrics, 'snapshot', s) },
   'O05 select': { get: true, inject: (r, s) => failing(r, r.metrics, 'select', s) },
-  O06: { inject: (r, s) => failing(r, otlp, 'measureMetricsData', s) },
-  O07: { inject: (r, s) => failing(r, otlp, 'encodeMetricsData', s) },
+  O06: { inject: (r, s) => failing(r, otlp, 'prepareMetricsData', s) },
+  O07: {
+    inject: (r, s) => {
+      const counter = { hits: 0 }
+      r.patch(otlp, 'prepareMetricsData', (original) => (...args) => ({
+        ...original(...args),
+        encode() {
+          counter.hits++
+          throw s
+        },
+      }))
+      return counter
+    },
+  },
   O08: {
     inject: (r, s) => {
       const counter = { hits: 0 }
       r.patch(
         otlp,
-        'measureMetricsData',
-        (original) => (sample, points) =>
-          original(
-            sample,
-            points.map((point) => ({
-              ...point,
-              get name() {
-                counter.hits++
-                throw s
-              },
-            }))
-          )
+        'prepareMetricsData',
+        (original) =>
+          (sample, points, ...rest) =>
+            original(
+              sample,
+              points.map((point) => ({
+                ...point,
+                get name() {
+                  counter.hits++
+                  throw s
+                },
+              })),
+              ...rest
+            )
       )
       return counter
     },

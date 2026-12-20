@@ -433,13 +433,11 @@ class ShareAckLedger {
             })
       for (const range of ranges) output.push({ ...range, type: TYPE_NAMES[type], error })
     }
-    return output.sort((a, b) =>
-      BigInt(a.firstOffset) < BigInt(b.firstOffset)
-        ? -1
-        : BigInt(a.firstOffset) > BigInt(b.firstOffset)
-          ? 1
-          : 0
-    )
+    return output.sort((a, b) => {
+      const first = BigInt(a.firstOffset)
+      const other = BigInt(b.firstOffset)
+      return first < other ? -1 : first > other ? 1 : 0
+    })
   }
 
   /**
