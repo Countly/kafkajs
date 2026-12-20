@@ -129,7 +129,10 @@ class AssertionSigner {
    *   key needs at least 2048 bits (RFC 7518 §3.3)
    */
   load(material) {
-    if (!(material instanceof crypto.KeyObject) && Buffer.byteLength(material) > credentialFile.limit) {
+    if (
+      !(material instanceof crypto.KeyObject) &&
+      Buffer.byteLength(material) > credentialFile.limit
+    ) {
       throw new Error('Private key exceeds the size limit')
     }
     const key =

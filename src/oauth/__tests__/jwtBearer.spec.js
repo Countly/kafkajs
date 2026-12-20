@@ -659,12 +659,14 @@ describe('OAuth JWT bearer and signer', () => {
       fs.writeFileSync(file, pem(keys.rsaOther.privateKey))
       touch(file, 10)
       const original = credentialFile.readFile
-      const read = jest.spyOn(credentialFile, 'readFile').mockImplementationOnce(async (...args) => {
-        const material = await original(...args)
-        fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
-        touch(file, 20)
-        return material
-      })
+      const read = jest
+        .spyOn(credentialFile, 'readFile')
+        .mockImplementationOnce(async (...args) => {
+          const material = await original(...args)
+          fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
+          touch(file, 20)
+          return material
+        })
       expect(verifies(await supplier(), keys.rsaOther.publicKey, 'sha256')).toBe(true)
       expect(verifies(await supplier(), keys.rsaThird.publicKey, 'sha256')).toBe(true)
       await supplier()
