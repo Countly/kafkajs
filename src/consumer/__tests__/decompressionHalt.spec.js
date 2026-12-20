@@ -352,45 +352,50 @@ describe('Consumer > a batch past the header ceiling', () => {
     recordBatch({ baseOffset: BigInt(offset), records: [record({ headers: headers(count) })] })
 
   /**
-   * Partition 0: two batches that each fill the ceiling (offsets 0 and 1), a batch one header over
-   * it (offset 2) and a valid batch after it (offset 3). Partition 1: one full batch at offset 5.
+   * Partition 0: a batch one header over the ceiling (offset 0) and a valid batch after it
+   * (offset 1). Partition 1: one batch that fills the ceiling at offset 5, whose headers cost the
+   * answer's whole budget.
    */
   const partitions = () => [
     {
       partition: 0,
       errorCode: 0,
-      records: Buffer.concat([
-        oneRecord(0, CEILING),
-        oneRecord(1, CEILING),
-        oneRecord(2, CEILING + 1),
-        oneRecord(3, 1),
-      ]),
+      records: Buffer.concat([oneRecord(0, CEILING + 1), oneRecord(1, 1)]),
     },
     { partition: 1, errorCode: 0, records: oneRecord(5, CEILING) },
   ]
 
   const headerCounts = (messages) => messages.map(({ headers }) => Object.keys(headers).length)
 
-  test('each batch of a partition gets a fresh budget, and only the crossing batch marks its partition', async () => {
+  test('the crossing batch marks its partition, and the answer defers headers it cannot pay for to their turn', async () => {
     const harness = await createFetchGroup({ partitions: [0, 1], fetchMaxVersion: 12 })
     harness.setResponse(fetchResponse(partitions(), { apiVersion: 12 }))
 
     const { responses } = await harness.broker.fetch(
       request({ maxDecompressedBatchBytes: BOUND_FOR_CEILING })
     )
-    const [halted, healthy] = responses[0].partitions
+    const [halted, deferred] = responses[0].partitions
 
-    expect(offsetsOf(halted)).toEqual(['0', '1'])
-    expect(headerCounts(halted.messages)).toEqual([CEILING, CEILING])
-    expect(halted.corruption).toMatchObject({ reason: 'count', offset: '2' })
+    expect(offsetsOf(halted)).toEqual([])
+    expect(halted.corruption).toMatchObject({ reason: 'count', offset: '0' })
     expect(halted.corruption.error).toBeInstanceOf(KafkaJSCorruptRecordError)
-    expect(halted.corruption.error).toMatchObject({ limit: CEILING, offset: '2', nextOffset: '3' })
+    expect(halted.corruption.error).toMatchObject({ limit: CEILING, offset: '0', nextOffset: '1' })
+    expect(deferred).toMatchObject({ messages: [], deferred: true })
+
+    const turn = await harness.broker.fetch(
+      request({
+        maxDecompressedBatchBytes: BOUND_FOR_CEILING,
+        expansionTurn: { topic: TOPIC, partition: 1 },
+      })
+    )
+    const healthy = turn.responses[0].partitions[1]
     expect(offsetsOf(healthy)).toEqual(['5'])
     expect(headerCounts(healthy.messages)).toEqual([CEILING])
     expect(healthy).not.toHaveProperty('corruption')
+    expect(healthy).not.toHaveProperty('deferred')
   })
 
-  test('the consumer group halts only the partition of the crossing batch and fetches only the other one next', async () => {
+  test('the consumer group halts only the partition of the crossing batch and delivers the other on its turn', async () => {
     const harness = await createFetchGroup({
       partitions: [0, 1],
       fetchMaxVersion: 12,
@@ -409,14 +414,10 @@ describe('Consumer > a batch past the header ceiling', () => {
       events.push(event)
     )
 
-    const fetched = await harness.group.fetch(NODE_ID)
-    const offsetsAt = (partition) =>
-      offsetsOf(fetched.find((fetchedBatch) => fetchedBatch.partition === partition))
+    await harness.group.fetch(NODE_ID)
 
-    expect(offsetsAt(0)).toEqual(['0', '1'])
-    expect(offsetsAt(1)).toEqual(['5'])
     expect(harness.group.haltedPartitions.get(`${TOPIC}|0`)).toMatchObject({
-      offset: '2',
+      offset: '0',
       reason: 'count',
     })
     expect(harness.group.haltedPartitions.has(`${TOPIC}|1`)).toBe(false)
@@ -424,15 +425,17 @@ describe('Consumer > a batch past the header ceiling', () => {
     expect(events[0].payload).toMatchObject({
       topic: TOPIC,
       partition: 0,
-      offset: '2',
+      offset: '0',
       reason: 'count',
       limit: CEILING,
-      nextOffset: '3',
+      nextOffset: '1',
     })
 
-    await harness.group.fetch(NODE_ID)
+    const fetched = await harness.group.fetch(NODE_ID)
 
     expect(harness.fetchRequestPartitions()).toEqual([1])
+    const healthy = fetched.find((fetchedBatch) => fetchedBatch.partition === 1)
+    expect(offsetsOf(healthy)).toEqual(['5'])
     expect(events).toHaveLength(1)
   })
 })

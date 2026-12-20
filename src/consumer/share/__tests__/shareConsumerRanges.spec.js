@@ -144,10 +144,11 @@ describe('public share range contract', () => {
           compressedBatch({
             codec: 'gzip',
             records: 1,
-            body: gzipSync(record({ key: 'k3', value: 'x'.repeat(1024) })),
+            body: gzipSync(record({ key: 'k3', value: 'x'.repeat(2048) })),
             ...fields,
           }),
-        512,
+        // The record budget of the block's three records, so only the byte ceiling halts it.
+        1536,
       ]),
       [
         'a gzip body that does not decompress',
@@ -201,7 +202,7 @@ describe('public share range contract', () => {
             name: 'KafkaJSCorruptRecordError',
             reason: 'decompressed-size',
             codec: 'gzip',
-            limit: 512,
+            limit: 1536,
           })
         }
         expect(h.seen.crashes).toEqual([])

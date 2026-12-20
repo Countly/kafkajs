@@ -518,7 +518,7 @@ describe('Protocol > MessageSet > decoder', () => {
       })
     })
 
-    test('refuses the legacy inner entry that crosses the record ceiling', async () => {
+    test('refuses a legacy wrapper over the record ceiling before decoding any inner entry', async () => {
       const set = await legacyWrapper({ magic: 0, codec: 'gzip', leaves: 129, offset: '1000' })
 
       const result = await MessageSetDecoder(set, null, options)
@@ -526,11 +526,11 @@ describe('Protocol > MessageSet > decoder', () => {
       expect(result.messages).toEqual([])
       expect(result.corruption).toMatchObject({ reason: 'count', offset: '1000' })
       expect(result.corruption.error).toMatchObject({ reason: 'count', limit: 128, offset: '1000' })
-      expect(decodedLeaves()).toBe(128)
+      expect(decodedLeaves()).toBe(0)
     })
 
     test.each(VARIANTS)(
-      'refuses the inner entry over the record ceiling in a magic %i %s wrapper',
+      'refuses a magic %i %s wrapper over the record ceiling before decoding any inner entry',
       async (magic, codec) => {
         const set = await legacyWrapper({ magic, codec, leaves: 129, offset: '1000' })
 
@@ -539,7 +539,7 @@ describe('Protocol > MessageSet > decoder', () => {
         expect(result.messages).toEqual([])
         expect(result.corruption).toMatchObject({ reason: 'count', offset: '1000' })
         expect(result.corruption.error).toMatchObject({ limit: 128 })
-        expect(decodedLeaves()).toBe(128)
+        expect(decodedLeaves()).toBe(0)
       }
     )
 

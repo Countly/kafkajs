@@ -39,6 +39,7 @@ const { ShareFetchLoop } = require('../shareFetchLoop')
 const { ShareAckLedger } = require('../shareAckLedger')
 const { ShareRecordWalk } = require('../shareRecordWalk')
 const { ExpansionBudget } = require('../../../protocol/message/compression/expansionBudget')
+const { RECORD_CEILING_BYTES } = require('../../../protocol/recordBatch/v0/decoder')
 
 /** @param {object} [options] Planner overrides. @returns {object} A planner with no transport and a fixed clock. */
 const planner = (options = {}) => {
@@ -2806,6 +2807,32 @@ describe('share node socket integration', () => {
         ['1', '1', 'accept', null],
         ['2', '2', 'accept', null],
       ])
+    })
+
+    test('decodes tiny-record batches in parts, each paying for its records', async () => {
+      // A budget for the objects of 4 records: each 4-record gzip batch fills one part.
+      h = await harness({ loop: { maxDecompressedBatchBytes: 4 * RECORD_CEILING_BYTES } })
+      const [m] = h.members
+      m.want = [A0]
+      const batches = []
+      for (let first = 0; first < 12; first += 4)
+        batches.push(await compressedBatch({ codec: 'gzip', records: 4, baseOffset: first }))
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(0, 11)],
+            records: Buffer.concat(batches).toString('hex'),
+          }),
+        ]),
+      ])
+      const decodePart = jest.spyOn(ShareFetchLoop.prototype, 'decodePart')
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(
+        Array.from({ length: 12 }, (_, n) => String(n))
+      )
+      expect(decodePart).toHaveBeenCalledTimes(2)
+      expect(m.loop.remainder).toBeNull()
     })
 
     test('drops a part whose lock lapsed before it was decoded, with one warning and no acknowledgement', async () => {
