@@ -116,6 +116,9 @@ describe('Share consumer option validation', () => {
     expect(Cluster).not.toHaveBeenCalled()
     expect(() => kafka.shareConsumer({ groupId: 'g', retry: { maxTotalTime: 1000 } })).not.toThrow()
   })
+  test('preserves zero client retries when share retry is omitted', () => {
+    expect(validateShareConsumerOptions({ groupId: 'g' }, { retries: 0 }).retry.retries).toBe(0)
+  })
   test('reads a known getter once and contains a thrown getter before constructing state', () => {
     const kafka = new Kafka({ brokers: [] })
     const cause = new Error('getter')
