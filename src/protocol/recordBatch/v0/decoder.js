@@ -351,7 +351,7 @@ module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
  * budget, the records are charged to it before any is decoded, and before a compressed body is
  * decompressed. One header budget, `max(1, floor(limit / HEADER_CEILING_BYTES))` headers, is
  * shared by every record of the batch, lowered to what the expansion budget allows; the headers
- * decoded are charged to it, `HEADER_CEILING_BYTES` each.
+ * decoded are charged to it, `HEADER_CEILING_BYTES` each, also when a later record ends the batch.
  * @param {object} batch
  * @param {object|null} batch.codec the compression codec for this batch, or null when uncompressed
  * @param {number} batch.attributes the batch attributes
@@ -449,9 +449,14 @@ const decodeRecords = async (
       throw new ExpansionBudgetExhausted()
     }
     throw error
+  } finally {
+    // The headers already decoded stay charged when a later record defers or fails the batch, so
+    // the partitions after it cannot spend the same allowance again.
+    if (expansion) {
+      expansion.chargeHeaders((allowed - headerBudget.remaining) * HEADER_CEILING_BYTES)
+    }
   }
 
-  if (expansion) expansion.chargeHeaders((allowed - headerBudget.remaining) * HEADER_CEILING_BYTES)
   return records
 }
 

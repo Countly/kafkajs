@@ -474,6 +474,48 @@ describe('Protocol > ExpansionBudget', () => {
         expect(resumed).not.toHaveProperty('corruption')
       })
 
+      test.each([
+        [
+          'defers',
+          record({ offsetDelta: 1, headers: Array.from({ length: 50 }, (_, n) => [`h${n}`, '']) }),
+        ],
+        ['fails', Buffer.from([0x01])],
+      ])(
+        'keeps the headers a batch decoded charged when a later record %s, for the next partition',
+        async (_, second) => {
+          // A header ceiling of 64 per batch; the answer has the same budget for records and headers.
+          const headerLimit = 64 * HEADER_CEILING_BYTES
+          const headers = Array.from({ length: 20 }, (_, n) => [`h${n}`, ''])
+          const expansion = new ExpansionBudget(headerLimit)
+          const options = { maxDecompressedBatchBytes: headerLimit, expansion }
+          const plain = (baseOffset, records) =>
+            batch({
+              baseOffset,
+              lastOffsetDelta: records.length - 1,
+              records,
+              count: records.length,
+            })
+
+          expansion.partition = 0
+          const first = await decodeRecordsBlock(
+            Buffer.concat([plain(0n, [record()]), plain(1n, [record({ headers }), second])]),
+            options
+          )
+          expect(expansion.recordsRemaining).toBe(
+            headerLimit - 3 * RECORD_CEILING_BYTES - 20 * HEADER_CEILING_BYTES
+          )
+          expansion.partition = 1
+          const next = await decodeRecordsBlock(
+            plain(0n, [record({ headers: Array.from({ length: 40 }, (_, n) => [`h${n}`, '']) })]),
+            options
+          )
+
+          expect(first.messages.map(({ offset }) => offset)).toEqual(['0'])
+          // Without the charge 40 headers fit what the answer would still claim to have left.
+          expect(next).toEqual({ messages: [], deferred: true })
+        }
+      )
+
       test('never runs the codec of compressed batches the records budget defers', async () => {
         const decompress = jest.spyOn(gzipCodec, 'decompress')
         const full = await compressedBatch({ codec: 'none', records: 100 })
