@@ -838,7 +838,6 @@ const closedHost: string | undefined = closedError.host
 const closedPort: number | undefined = closedError.port
 new KafkaJSConnectionClosedError('x')
 const protocolSource = { type: 'MEMBER_ID_REQUIRED', code: 79, message: 'Member ID required' }
-// @ts-expect-error a plain error lacks the protocol type and code
 new KafkaJSMemberIdRequired(new Error('x'), { memberId: 'member-1' })
 const memberIdError = new KafkaJSMemberIdRequired(protocolSource, { memberId: 'member-1' })
 const memberIdIsProtocolError: KafkaJSProtocolError = memberIdError

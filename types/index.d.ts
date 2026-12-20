@@ -3355,13 +3355,13 @@ export class KafkaJSOffsetOutOfRange extends KafkaJSProtocolError {
  */
 export class KafkaJSMemberIdRequired extends KafkaJSProtocolError {
   readonly memberId: string
-  constructor(e: KafkaJSProtocolErrorSource, options: { memberId: string })
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, options: { memberId: string })
 }
 
 export class KafkaJSAlterPartitionReassignmentsError extends KafkaJSProtocolError {
   readonly topic?: string
   readonly partition?: number
-  constructor(e: KafkaJSProtocolErrorSource, topic?: string, partition?: number)
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, topic?: string, partition?: number)
 }
 
 /**
@@ -3371,7 +3371,7 @@ export class KafkaJSAlterPartitionReassignmentsError extends KafkaJSProtocolErro
 export class KafkaJSCreateTopicError extends KafkaJSProtocolError {
   readonly topic?: string
   readonly errorMessage: string | null
-  constructor(e: KafkaJSProtocolErrorSource, topicName?: string, errorMessage?: string | null)
+  constructor(e: KafkaJSProtocolErrorSource | Error | string, topicName?: string, errorMessage?: string | null)
 }
 
 export class KafkaJSNumberOfRetriesExceeded extends KafkaJSNonRetriableError {
