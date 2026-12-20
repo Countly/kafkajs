@@ -117,22 +117,21 @@ class TelemetryPayload {
     const groups = omissionGroups(snapshot.points)
     if (groups.length > 193) throw new RangeError('Invalid telemetry group count')
     let low = 0
-    let lowSize = 0
+    const sorted = new Map()
+    let best
     let high = groups.length
     let sizeProbes = 0
     while (low < high) {
       const mid = Math.ceil((low + high) / 2)
-      const measured = otlp.measureMetricsData(snapshot, groups.slice(0, mid).flat())
+      const measured = otlp.prepareMetricsData(snapshot, groups.slice(0, mid).flat(), cap, sorted)
       sizeProbes += 1
-      if (measured <= cap) {
+      if (measured.size <= cap) {
         low = mid
-        lowSize = measured
+        best = measured
       } else high = mid - 1
     }
     const points = groups.slice(0, low).flat()
-    const size = lowSize
-    const raw = otlp.encodeMetricsData(snapshot, { points, maxBytes: cap })
-    if (raw.length !== size) throw new RangeError('Telemetry size changed')
+    const raw = (best || otlp.prepareMetricsData(snapshot, points, cap, sorted)).encode()
     const includedIdentities = points.map((p) => p.identity)
     const included = new Set(includedIdentities)
     return {

@@ -69,10 +69,15 @@ const { Kafka } = require('@countly/kafkajs')
 The instrumentation must be enabled before the client is first required; a client required
 earlier is left as it is.
 
-`disable()` stops instrumenting clients created afterwards; clients created while enabled stay
-instrumented. It restores `Kafka#producer` and `Kafka#consumer`, and the producers and consumers
-those had already created keep their wrapped methods and their `REQUEST` listener, as with the
-upstream package.
+`disable()` stops instrumenting every client, including those created while it was enabled. It
+restores `Kafka#producer` and `Kafka#consumer`, so clients created afterwards are left as they
+are. Producers and consumers created earlier keep their wrapped methods and their `REQUEST`
+listener, but while the instrumentation is disabled these pass every call straight to the client:
+no spans, metrics, hooks, header changes or context. `enable()` resumes them, without wrapping or
+listening twice; a consumer whose `run()` was called while disabled is instrumented too. A
+transaction whose span was already open when `disable()` was called still ends that span once, at
+its `commit()` or `abort()`; its `send` and `sendBatch` add no spans meanwhile. See the
+differences from upstream below.
 
 **ESM applications** need the loader hook, as with the upstream package: start Node.js with
 `--experimental-loader=@opentelemetry/instrumentation/hook.mjs`. Without it an
@@ -110,6 +115,13 @@ message's `headers` (the caller's message object), and the consumer reads it bac
 ## Differences from `@opentelemetry/instrumentation-kafkajs` 0.32.0
 
 - ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.
+- **`disable()` stops instrumenting clients that already exist.** Upstream restores only the
+  factories, so producers and consumers created while it was enabled keep producing spans,
+  metrics and header changes after `disable()`. This package's wrappers and `REQUEST` listener
+  check whether the instrumentation is enabled on every call, so `disable()` takes effect at once
+  and `enable()` resumes them. This is an intentional change from upstream.
+- **No empty `headers` on a sent message when the propagator injects nothing**, as the no-op
+  propagator does. Upstream creates `headers: {}` on such a message.
 - **No `messaging.kafka.message.key` unless `captureMessageKey: true`.** Upstream always sets it;
   keys may hold personal data, so this package leaves it out by default. The tombstone attribute
   is unchanged. Set `captureMessageKey: true` to get the upstream behaviour.
