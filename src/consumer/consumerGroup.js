@@ -531,7 +531,8 @@ module.exports = class ConsumerGroup {
      * Each node's last route under one fetch authority and assignment, reused while its inputs are
      * unchanged (`routeNode`), so a steady round does not rescan every partition per node. Null
      * until a round routes, and whenever routing cannot be watched.
-     * @type {{ fence: object, assignment: object, byNode: Map<number, object> }|null}
+     * @type {{ fence: object, assignment: object, routingVersion: number,
+     *   byNode: Map<number, object> }|null}
      */
     this.fetchRoutes = null
     /**
@@ -3766,7 +3767,9 @@ module.exports = class ConsumerGroup {
    * again (`filterPartitionsByNode`, with its lazy expiry cleanup), exactly as before. Without
    * `onRoutingChange` an in-place leader write would go unseen, so nothing is kept. The check reads
    * the metadata, so a missing answer throws as the filter does. The routing version is taken after
-   * the filter, so its expiry cleanup does not invalidate the route it belongs to.
+   * the filter, so its expiry cleanup does not invalidate the route it belongs to. Routes of an
+   * older routing version are dropped once it advances, and a route holds only the topics with a
+   * partition on its node.
    * @private
    * @param {number} nodeId the broker this round fetches from
    * @param {Generation} fence the fetch authority captured by `fetch`
@@ -3777,6 +3780,10 @@ module.exports = class ConsumerGroup {
     const assignment = this.subscriptionState.assignedPartitionsByTopic
     let routes = this.fetchRoutes
     if (!routes || routes.fence !== fence || routes.assignment !== assignment) routes = null
+    if (routes && routes.routingVersion !== this.routingVersion) {
+      routes.byNode.clear()
+      routes.routingVersion = this.routingVersion
+    }
     const cached = routes?.byNode.get(nodeId)
     if (
       cached &&
@@ -3793,7 +3800,9 @@ module.exports = class ConsumerGroup {
 
     const routing = { expiresAt: Infinity, leaderless: false }
     const assigned = this.subscriptionState.assigned()
-    const parts = this.filterPartitionsByNode(nodeId, assigned, routing, fence)
+    const parts = this.filterPartitionsByNode(nodeId, assigned, routing, fence).filter(
+      ({ partitions }) => partitions.length > 0
+    )
     const route = { parts, expiresAt: routing.expiresAt, leaderless: routing.leaderless }
     if (!assignment || typeof this.cluster.onRoutingChange !== 'function') {
       this.fetchRoutes = null
@@ -3805,7 +3814,14 @@ module.exports = class ConsumerGroup {
       topic,
       rows: this.cluster.findTopicPartitionMetadata(topic),
     }))
-    if (!routes) routes = this.fetchRoutes = { fence, assignment, byNode: new Map() }
+    if (!routes || routes.routingVersion !== route.routingVersion) {
+      routes = this.fetchRoutes = {
+        fence,
+        assignment,
+        routingVersion: route.routingVersion,
+        byNode: new Map(),
+      }
+    }
     routes.byNode.set(nodeId, route)
     return route
   }

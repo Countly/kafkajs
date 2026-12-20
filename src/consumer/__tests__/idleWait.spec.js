@@ -424,8 +424,8 @@ describe('idle wait on a real fetch round', () => {
       await drain()
       // The broken preparation sought and validated nothing on node 1, then built partition 0.
       expect(events.filter(([label]) => label !== 'frame')).toEqual([
-        ['seek', [[]]],
-        ['validate', [[]]],
+        ['seek', []],
+        ['validate', []],
         ['build', [[0]]],
       ])
       expect(h.group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
@@ -454,7 +454,7 @@ describe('idle wait on a real fetch round', () => {
       await drain()
       expect(events.filter(([label]) => label === 'seek')).toEqual([
         ['seek', [[0]]],
-        ['seek', [[]]],
+        ['seek', []],
       ])
       expect(events.some(([label]) => label === 'frame')).toBe(false)
       h.group.onStopRequested()
@@ -1349,18 +1349,21 @@ describe('idle registration boundary', () => {
     const rows = h.cluster.findTopicPartitionMetadata(TOPIC)
     h.cluster.findTopicPartitionMetadata = () => rows
     const filter = jest.spyOn(h.group, 'filterPartitionsByNode')
-    const prepare = () => h.group.prepareFetch(0, h.group.authority, h.group.ownership.token())
+    const prepare = (node = 0) =>
+      h.group.prepareFetch(node, h.group.authority, h.group.ownership.token())
 
     await prepare()
     const steady = await prepare()
     expect(filter).toHaveBeenCalledTimes(1)
     expect(steady.parts).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+    expect((await prepare(1)).parts).toEqual([])
 
     rows[0].leader = 1
     h.installRouting({ 0: 1 })
     const moved = await prepare()
-    expect(filter).toHaveBeenCalledTimes(2)
+    expect(filter).toHaveBeenCalledTimes(3)
     expect(moved.parts).toEqual([{ topic: TOPIC, partitions: [1] }])
+    expect([...h.group.fetchRoutes.byNode.keys()]).toEqual([0])
   })
 })
 

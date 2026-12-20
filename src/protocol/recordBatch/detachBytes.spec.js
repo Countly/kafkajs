@@ -15,11 +15,13 @@ describe('Protocol > RecordBatch > detachBytes', () => {
     expect(detachBytes(answer.subarray(5, 5)).buffer).not.toBe(answer.buffer)
   })
 
-  test('keeps null, a slice that is most of its buffer and a slice of a small or pooled answer', () => {
+  test('keeps null, a value above half a pool slab and a slice of a small or pooled answer', () => {
     const small = Buffer.alloc(2 * Buffer.poolSize)
     expect(detachBytes(null)).toBeNull()
     expect(detachBytes(answer.subarray(1))).toEqual(answer.subarray(1))
     expect(detachBytes(answer.subarray(1)).buffer).toBe(answer.buffer)
+    const large = (Buffer.poolSize >>> 1) + 1
+    expect(detachBytes(answer.subarray(0, large)).buffer).toBe(answer.buffer)
     expect(detachBytes(small.subarray(0, 10)).buffer).toBe(small.buffer)
     const pooled = Buffer.from('a pooled answer')
     expect(detachBytes(pooled.subarray(2, 8)).buffer).toBe(pooled.buffer)
