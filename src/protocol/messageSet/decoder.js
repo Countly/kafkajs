@@ -15,6 +15,9 @@ const {
   KafkaJSUnsupportedMagicByteInMessageSet,
 } = require('../../errors')
 
+// An entry's offset and size, before its message.
+const ENTRY_OVERHEAD = 12
+
 /**
  * Decodes a legacy message set in wire order. Each message gets its CRC-32 checked before it is
  * decoded, and each compressed message is checked, bounded and counted before its entries are
@@ -45,8 +48,8 @@ const {
  *   compressed message, forwarded as maxOutputLength to the codec; it also sets the record ceiling
  *   of each compressed message, `max(1, floor(bytes / 512))` inner messages
  * @param {import('../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
- *   the answer's decompression budget; a compressed message that does not fit it ends the set
- *   like a partial tail and sets `deferred`
+ *   the answer's expansion budget, charged `RECORD_CEILING_BYTES` for every message, inner ones
+ *   included; a message that does not fit it ends the set like a partial tail and sets `deferred`
  * @param {boolean} [options.keepRest=false] return `rest` with a deferred result
  * @returns {Promise<{ messages: object[], deferred?: true, rest?: Buffer, corruption?: {
  *   reason: string, offset: string, error: KafkaJSCorruptRecordError } }>} complete messages
@@ -87,7 +90,13 @@ module.exports = async (
               codec,
               message.attributes,
               message.value,
-              maxDecompressedBatchBytes
+              maxDecompressedBatchBytes,
+              (output) => {
+                // A wrapper past the record ceiling is corrupt whatever the budget, so it is
+                // judged now: EntriesDecoder halts it.
+                const count = countEntries(output)
+                return count > recordLimit ? 0 : count * RECORD_CEILING_BYTES
+              }
             )
           : await decompressBounded(
               codec,
@@ -100,6 +109,7 @@ module.exports = async (
           messages.push(entry)
         }
       } else {
+        if (expansion) expansion.charge(RECORD_CEILING_BYTES)
         messages.push(message)
       }
     } catch (e) {
@@ -135,6 +145,26 @@ module.exports = async (
   if (corruption) return { messages, corruption }
   if (!rest) return { messages }
   return keepRest ? { messages, deferred: true, rest } : { messages, deferred: true }
+}
+
+/**
+ * Counts the entries of a decompressed legacy wrapper from their size fields alone, before any is
+ * decoded, so the budget can charge for them first. A cut or impossible entry is counted and ends
+ * the count; {@link EntriesDecoder} judges it.
+ * @param {Buffer} buffer the decompressed inner messages
+ * @returns {number} the entries the buffer starts, at least one when it is not empty
+ */
+const countEntries = (buffer) => {
+  let count = 0
+  let offset = 0
+  while (offset < buffer.length) {
+    count++
+    if (buffer.length - offset < ENTRY_OVERHEAD) break
+    const size = buffer.readInt32BE(offset + 8)
+    if (size < 0) break
+    offset += ENTRY_OVERHEAD + size
+  }
+  return count
 }
 
 /**

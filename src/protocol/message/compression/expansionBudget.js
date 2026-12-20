@@ -3,7 +3,7 @@ const { KafkaJSCorruptRecordError } = require('../../../errors')
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
 
 /**
- * Internal signal: a compressed batch does not fit what is left of its answer's budget. The
+ * Internal signal: a batch does not fit what is left of its answer's budget. The
  * records block decoders end the block there, like a cut tail, and mark the partition `deferred`.
  * It never reaches a caller of a response decoder.
  */
@@ -15,9 +15,15 @@ class ExpansionBudgetExhausted extends Error {
 }
 
 /**
- * One decompression budget shared by every compressed batch of one fetch answer, so a whole
- * answer expands to about `maxDecompressedBatchBytes` at most, not that much per batch. It is
- * charged before each decompression by lowering the codec's output bound to what is left.
+ * One expansion budget shared by every batch of one fetch answer, so a whole answer expands to
+ * about `maxDecompressedBatchBytes` at most, not that much per batch. It is charged before each
+ * decompression by lowering the codec's output bound to what is left.
+ *
+ * The heap of the decoded records has a budget of its own, of the same size, charged by every
+ * batch, compressed or not: `RECORD_CEILING_BYTES` per record, the record ceiling's measure, at
+ * most the limit per batch. Without it many small batches of tiny records decode to far more
+ * objects than their bytes cost. A batch whose records do not fit what is left is deferred, unless
+ * it holds the turn, so the first batch of an answer always fits and nothing defers forever.
  *
  * A batch that fails under a bound lowered to the remainder is deferred, whatever the codec's
  * failure was, never treated as corrupt. Only a batch decompressed under the full bound (the
@@ -28,10 +34,11 @@ class ExpansionBudgetExhausted extends Error {
  * remainder, once per answer, so an answer holds at most about twice the limit.
  *
  * The response decoder keeps `topic` and `partition` at the records block it is decoding; the
- * turn is matched against them only when a compressed batch is decompressed, so a partition
- * costs the decoder one field write and no call.
+ * turn is matched against them only when a compressed batch is decompressed or an uncompressed
+ * batch's records do not fit, so a partition costs the decoder one field write and no call.
  *
- * Uncompressed batches are not charged: their bytes are already inside the response frame.
+ * An uncompressed batch is charged for its records only: its bytes are already inside the
+ * response frame. It takes the turn only when its records do not fit.
  */
 class ExpansionBudget {
   /**
@@ -43,6 +50,8 @@ class ExpansionBudget {
   constructor(limit = DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES, turn = null) {
     this.limit = limit
     this.remaining = limit
+    /** @type {number} what is left of the decoded records' budget */
+    this.recordsRemaining = limit
     this.turn = turn
     /** @type {string|null} topic name or id of the records block being decoded */
     this.topic = null
@@ -65,19 +74,24 @@ class ExpansionBudget {
   }
 
   /**
-   * Decompresses one compressed body within what is left of the budget, then charges it.
+   * Decompresses one compressed body within what is left of the budget, then charges it and its
+   * records.
    * @param {object} codec the batch's codec
    * @param {number} attributes the batch attributes
    * @param {Buffer} body the compressed bytes
    * @param {number} limit the per-batch bound, `maxDecompressedBatchBytes`
+   * @param {(output: Buffer) => number} [recordBytes] the heap of the batch's records, from its
+   *   decompressed bytes: a legacy wrapper's count is known only then
    * @returns {Promise<Buffer>} the decompressed bytes
-   * @throws {ExpansionBudgetExhausted} when nothing is left, before any codec runs, or when the
-   *   codec fails under a bound lowered below `limit`
+   * @throws {ExpansionBudgetExhausted} when nothing is left, before any codec runs, when the
+   *   codec fails under a bound lowered below `limit`, or, without the turn, when the records do
+   *   not fit what is left of their budget; nothing is charged then
    * @throws {KafkaJSCorruptRecordError} what {@link decompressBounded} throws under the full bound
    */
-  async decompress(codec, attributes, body, limit) {
+  async decompress(codec, attributes, body, limit, recordBytes = () => 0) {
+    const turn = this.#takeTurn()
     let bound
-    if (this.#takeTurn()) {
+    if (turn) {
       bound = limit
     } else {
       if (this.remaining === 0) throw new ExpansionBudgetExhausted()
@@ -97,8 +111,29 @@ class ExpansionBudget {
       throw error
     }
 
+    const records = Math.min(this.limit, recordBytes(output))
+    if (!turn && records > this.recordsRemaining) throw new ExpansionBudgetExhausted()
+
     this.remaining = Math.max(0, this.remaining - output.length)
+    this.recordsRemaining = Math.max(0, this.recordsRemaining - records)
     return output
+  }
+
+  /**
+   * Charges the records of an uncompressed batch, taking the turn only when they do not fit.
+   * @param {number} recordBytes the heap of the batch's records
+   * @returns {void}
+   * @throws {ExpansionBudgetExhausted} when the records do not fit what is left of their budget
+   *   and the records block holds no turn
+   */
+  charge(recordBytes) {
+    const records = Math.min(this.limit, recordBytes)
+    if (records <= this.recordsRemaining) {
+      this.recordsRemaining -= records
+      return
+    }
+    if (!this.#takeTurn()) throw new ExpansionBudgetExhausted()
+    this.recordsRemaining = 0
   }
 }
 

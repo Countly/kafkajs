@@ -10,6 +10,7 @@ const { ExpansionBudget, ExpansionBudgetExhausted } = require('./expansionBudget
 const { Types } = require('./index')
 const { KafkaJSCorruptRecordError } = require('../../../errors')
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
+const { RECORD_CEILING_BYTES } = require('../../recordBatch/v0/decoder')
 
 const VALUE = 'x'.repeat(600)
 /** The decompressed size of one batch body built by {@link bigBatch}. */
@@ -127,6 +128,60 @@ describe('Protocol > ExpansionBudget', () => {
     budget.partition = 1
     await expect(inflate(budget, codec)).rejects.toBeInstanceOf(ExpansionBudgetExhausted)
     expect(boundsOf(codec)).toEqual([10])
+  })
+
+  describe('charging records', () => {
+    const recordsOf = (bytes) => () => bytes
+    const inflateWith = (budget, codec, records) =>
+      budget.decompress(codec, Types.GZIP, Buffer.alloc(1), 100, recordsOf(records))
+
+    test('charges the records to a budget of their own', async () => {
+      const budget = new ExpansionBudget(100)
+
+      await inflateWith(budget, fakeCodec(10), 70)
+      expect(budget).toMatchObject({ remaining: 90, recordsRemaining: 30 })
+    })
+
+    test('defers a batch whose records do not fit what is left, charging nothing', async () => {
+      const budget = new ExpansionBudget(100)
+      budget.recordsRemaining = 50
+
+      await expect(inflateWith(budget, fakeCodec(1), 60)).rejects.toBeInstanceOf(
+        ExpansionBudgetExhausted
+      )
+      expect(budget).toMatchObject({ remaining: 100, recordsRemaining: 50 })
+    })
+
+    test('never defers the turn for its records', async () => {
+      const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+      budget.recordsRemaining = 10
+      budget.topic = 't'
+      budget.partition = 1
+
+      await inflateWith(budget, fakeCodec(1), 512)
+      expect(budget.recordsRemaining).toBe(0)
+    })
+
+    test('charges an uncompressed batch, capped at the limit, and refuses what does not fit', () => {
+      const budget = new ExpansionBudget(100)
+
+      budget.charge(512)
+      expect(budget).toMatchObject({ remaining: 100, recordsRemaining: 0 })
+      expect(() => budget.charge(1)).toThrow(ExpansionBudgetExhausted)
+    })
+
+    test('lets an uncompressed batch that does not fit take the turn, and only then', () => {
+      const budget = new ExpansionBudget(100, { topic: 't', partition: 1 })
+      budget.topic = 't'
+      budget.partition = 1
+
+      budget.charge(60)
+      expect(budget.turn).not.toBeNull()
+      budget.charge(60)
+      expect(budget.turn).toBeNull()
+      expect(budget.recordsRemaining).toBe(0)
+      expect(() => budget.charge(60)).toThrow(ExpansionBudgetExhausted)
+    })
   })
 
   describe('with a codec that throws its own error at the bound', () => {
@@ -252,6 +307,96 @@ describe('Protocol > ExpansionBudget', () => {
 
       expect(result.messages.map(({ offset }) => offset)).toEqual(['0', '1'])
       expect(result).not.toHaveProperty('deferred')
+    })
+
+    describe('of tiny records', () => {
+      // A budget that pays for the objects of 100 records, the record ceiling of one batch.
+      const TINY_LIMIT = 100 * RECORD_CEILING_BYTES
+      const tinyBatches = (codec, batches, records) =>
+        Promise.all(
+          Array.from({ length: batches }, (_, n) =>
+            compressedBatch({ codec, records, baseOffset: BigInt(n * records) })
+          )
+        )
+
+      test.each(['gzip', 'none'])(
+        'charges %s batches for their records, so many small batches cannot outgrow the budget',
+        async (codec) => {
+          const batches = await tinyBatches(codec, 4, 100)
+          const options = { maxDecompressedBatchBytes: TINY_LIMIT, keepRest: true }
+          const expansion = new ExpansionBudget(TINY_LIMIT)
+
+          const result = await decodeRecordsBlock(Buffer.concat(batches), { ...options, expansion })
+
+          // Without the record charge all 400 records decode for a few KiB of the budget.
+          expect(result.messages).toHaveLength(100)
+          expect(result).toMatchObject({ deferred: true, nextBatchOffset: '100' })
+          expect(result.rest).toEqual(Buffer.concat(batches.slice(1)))
+          expect(expansion.recordsRemaining).toBe(0)
+          const resumed = await decodeRecordsBlock(result.rest, {
+            ...options,
+            expansion: new ExpansionBudget(TINY_LIMIT),
+          })
+          expect(resumed.messages[0].offset).toBe('100')
+        }
+      )
+
+      test.each(['gzip', 'none'])(
+        'decodes %s batches whose records fit the budget whole',
+        async (codec) => {
+          const batches = await tinyBatches(codec, 4, 25)
+          const expansion = new ExpansionBudget(TINY_LIMIT)
+
+          const result = await decodeRecordsBlock(Buffer.concat(batches), {
+            maxDecompressedBatchBytes: TINY_LIMIT,
+            expansion,
+          })
+
+          expect(result.messages.map(({ offset }) => offset)).toEqual(
+            Array.from({ length: 100 }, (_, n) => String(n))
+          )
+          expect(result).toMatchObject({ nextBatchOffset: '100' })
+          expect(result).not.toHaveProperty('deferred')
+          expect(expansion.recordsRemaining).toBe(0)
+        }
+      )
+
+      test('charges the inner messages of an old-format compressed message', async () => {
+        const message = MessageProtocol({ version: 0 })({ timestamp: 1, key: null, value: null })
+        const wrapper = (first) =>
+          wrapperEntry({
+            magic: 0,
+            inner: Buffer.concat(
+              Array.from({ length: 100 }, (_, n) => entryOf(first + n, message))
+            ),
+            offset: String(first + 99),
+          })
+        const second = await wrapper(100)
+        const expansion = new ExpansionBudget(TINY_LIMIT)
+
+        const result = await MessageSetDecoder(
+          new Decoder(recordsField(await wrapper(0), second)),
+          null,
+          { maxDecompressedBatchBytes: TINY_LIMIT, expansion, keepRest: true }
+        )
+
+        expect(result.messages).toHaveLength(100)
+        expect(result).toMatchObject({ deferred: true, rest: second })
+      })
+
+      test('charges every uncompressed old-format message', async () => {
+        const message = MessageProtocol({ version: 0 })({ timestamp: 1, key: null, value: null })
+        const entries = Array.from({ length: 3 }, (_, n) => entryOf(n, message))
+        const expansion = new ExpansionBudget(2 * RECORD_CEILING_BYTES)
+
+        const result = await MessageSetDecoder(new Decoder(recordsField(...entries)), null, {
+          expansion,
+          keepRest: true,
+        })
+
+        expect(result.messages.map(({ offset }) => offset)).toEqual(['0', '1'])
+        expect(result).toMatchObject({ deferred: true, rest: entries[2] })
+      })
     })
 
     test('ends an old-format message set at the compressed message that does not fit', async () => {

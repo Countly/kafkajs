@@ -209,9 +209,11 @@ const assertControlRecord = ({ key, value }, firstOffset) => {
  *        sets the record ceiling, `max(1, floor(bytes / 512))` records, and the header ceiling,
  *        `max(1, floor(bytes / 256))` headers across all records of the batch
  * @param {import('../../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
- *        the answer's decompression budget; a compressed body is decompressed within it
+ *        the answer's expansion budget; a compressed body is decompressed within it, and every
+ *        batch's records are charged to it, `RECORD_CEILING_BYTES` each
  * @returns {Promise<object>} the decoded record batch, including its records
- * @throws {ExpansionBudgetExhausted} unchanged, when the body does not fit what `expansion` has left
+ * @throws {ExpansionBudgetExhausted} unchanged, when the body or the records do not fit what
+ *         `expansion` has left
  * @throws {KafkaJSPartialMessageError} on a truncated batch
  * @throws {KafkaJSCorruptRecordError} when the batch is all here and impossible or over a bound:
  *         its length or magic and its CRC (judged first, so a forged length cannot pass for a
@@ -343,14 +345,15 @@ module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
  * byte bound implies, before the body is decompressed, and against the bytes the records have,
  * `MIN_RECORD_BYTES` each, once they are known. The body is decompressed within the byte bound.
  * The result array is preallocated from the checked count, so its 8-byte slots take at most 8/7 of
- * the record bytes held and at most `maxDecompressedBatchBytes / 64` bytes. One header budget,
+ * the record bytes held and at most `maxDecompressedBatchBytes / 64` bytes. With an expansion
+ * budget, the records are charged to it before any is decoded. One header budget,
  * `max(1, floor(limit / HEADER_CEILING_BYTES))` headers, is shared by every record of the batch.
  * @param {object} batch
  * @param {object|null} batch.codec the compression codec for this batch, or null when uncompressed
  * @param {number} batch.attributes the batch attributes
  * @param {number} batch.count the batch's record count
  * @param {number} batch.limit `maxDecompressedBatchBytes`
- * @param {object} [batch.expansion] the answer's decompression budget, when it has one
+ * @param {object} [batch.expansion] the answer's expansion budget, when it has one
  * @param {Decoder} recordsDecoder positioned at the start of the records section
  * @param {object} recordContext the batch-level values shared by every record in the batch
  * @param {number} firstOffsetNumber `Number(firstOffset)`, computed once per batch
@@ -359,7 +362,7 @@ module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
  * @throws {KafkaJSCorruptRecordError} with reason `count` for a negative count, one above the
  *         record ceiling or one the bytes cannot hold, or more headers than the header ceiling, and
  *         for a compressed body `decompressed-size` or `decompression`
- * @throws {ExpansionBudgetExhausted} when the compressed body does not fit `expansion`
+ * @throws {ExpansionBudgetExhausted} when the compressed body or the records do not fit `expansion`
  */
 const decodeRecords = async (
   { codec, attributes, count, limit, expansion },
@@ -388,10 +391,17 @@ const decodeRecords = async (
     )
   }
 
+  const recordBytes = count * RECORD_CEILING_BYTES
   const decoder = codec
     ? new Decoder(
         expansion
-          ? await expansion.decompress(codec, attributes, recordsDecoder.readAll(), limit)
+          ? await expansion.decompress(
+              codec,
+              attributes,
+              recordsDecoder.readAll(),
+              limit,
+              () => recordBytes
+            )
           : await decompressBounded(codec, attributes, recordsDecoder.readAll(), limit)
       )
     : recordsDecoder
@@ -404,6 +414,8 @@ const decodeRecords = async (
       recordContext.firstOffset
     )
   }
+
+  if (!codec && expansion) expansion.charge(recordBytes)
 
   const headerLimit = Math.max(1, Math.floor(limit / HEADER_CEILING_BYTES))
   const headerBudget = { remaining: headerLimit, limit: headerLimit }
