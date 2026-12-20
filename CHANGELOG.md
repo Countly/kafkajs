@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+### Security hardening
+
+- OAuth token and private key files larger than 1 MiB are rejected. Reading a FIFO, directory or other non-regular file fails as a retriable error instead of blocking. Cached OAuth tokens are kept for at most 24 hours, and a token the broker rejects is dropped from the cache so the next attempt fetches a new one.
+- SASL authentication responses larger than 64 KiB are rejected. The protocol decoder limits the total element count of all arrays in a response in proportion to the frame size, and any single array to one million elements.
+- A broker throttle time is capped at 60 seconds. Each connection holds at most 10,000 pending requests or 128 MiB of pending request bytes; a request over either limit fails with `KafkaJSNonRetriableError`.
+- Produce responses whose partitions arrive in a different order are matched to their requests with one lookup index instead of a scan per partition.
+- The Docker Compose files for the test clusters publish broker ports on 127.0.0.1 only. The Kafka source archive used to build consumer group state fixtures is checked against a pinned SHA-256 digest before it is extracted.
+
 ## 3.0.0-rc.0 — 2026-12-19
 
 This first release candidate of `@countly/kafkajs` builds on kafkajs 2.2.4. The alpha tags are internal.
