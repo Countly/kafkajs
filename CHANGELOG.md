@@ -2,16 +2,46 @@
 
 ## Unreleased
 
+## 3.0.0-rc.1 — 2026-12-20
+
+This release candidate adds security limits, performance work and OpenTelemetry fixes on top of 3.0.0-rc.0. The main package's production dependencies are unchanged.
+
 - **The OTel instrumentation now requires `@opentelemetry/api` 1.10.x and Node.js 22.15 or later.** It updates `@opentelemetry/instrumentation` to 0.303.0, which supports only that API minor version and Node.js release. Applications on an older API or Node.js version must upgrade them before they update the instrumentation.
-- Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
 
 ### Security hardening
 
+- The Fetch answer budget (`maxDecompressedBatchBytes`) gets a second budget of the same size for decoded records and headers, charged at 512 bytes per record and 256 bytes per header. Every batch is charged, compressed or not, including legacy messages and the inner messages of legacy wrappers. A classic consumer leaves a batch that does not fit for a later fetch, so answers with many tiny records or headers may take more fetches, and a record batch left for its records is not decompressed in that answer. A share consumer keeps the rest of the answer acquired as raw record bytes and decodes the same answer in parts, each with a fresh budget, once the handlers of the previous part return; it does not fetch those records again. A legacy message whose key or value runs past its declared size is reported as corrupt with reason `length`.
 - OAuth token and private key files larger than 1 MiB are rejected. Reading a FIFO, directory or other non-regular file fails as a retriable error instead of blocking. Cached OAuth tokens are kept for at most 24 hours, and a token the broker rejects is dropped from the cache so the next attempt fetches a new one.
-- SASL authentication responses larger than 64 KiB are rejected. The protocol decoder limits the total element count of all arrays in a response in proportion to the frame size, and any single array to one million elements.
+- SASL authentication responses larger than 64 KiB are rejected. The protocol decoder limits the total element count of all arrays in a response in proportion to the frame size, and any single array to one million elements. SCRAM derives the salted password once per authentication.
 - A broker throttle time is capped at 60 seconds. Each connection holds at most 10,000 pending requests or 128 MiB of pending request bytes; a request over either limit fails with `KafkaJSNonRetriableError`.
 - Produce responses whose partitions arrive in a different order are matched to their requests with one lookup index instead of a scan per partition.
 - The Docker Compose files for the test clusters publish broker ports on 127.0.0.1 only. The Kafka source archive used to build consumer group state fixtures is checked against a pinned SHA-256 digest before it is extracted.
+
+### Performance
+
+- Produce requests copy each record batch twice instead of five times, without zero-filling and with unchanged wire bytes. Varints encode in place and decode faster. A request's partitions compress concurrently, at most four at a time, and the first error in topic and partition order is raised as soon as everything before it has succeeded. Sockets turn off Nagle's algorithm. TLS connections reuse one secure context while the `ssl` options are unchanged.
+- gzip and Zstandard payloads up to 4 KiB compress on the calling thread. Zstandard levels above 9 always use the threadpool. Synchronous decompression stops at 64 KiB of output and falls back to the threadpool.
+- Retained consumer records no longer keep whole Fetch answers in memory: a small key, value or header value whose backing buffer is much larger is copied into its own buffer, while large values and values from small answers are kept as they are. Idle heartbeats and commits that are not due skip promise turns in `eachMessage`. Fetch routes are reused while their inputs are unchanged, and stale or empty routes are dropped. Topic offset lookups in the cluster and admin client use maps instead of scans.
+- Queued share acknowledgement flushes of one acquisition coalesce into one ShareAcknowledge request, so lock renewals no longer wait behind one flush per record. The acknowledgement ledger and share fetch loop do less offset parsing and `BigInt` conversion. The client telemetry encoder measures each message once.
+
+### OpenTelemetry instrumentation
+
+- `disable()` also stops producers and consumers created while the instrumentation was enabled: they pass calls straight to the client until `enable()`. A transaction span open at `disable()` still ends at its `commit()` or `abort()`, and only once.
+- Message headers are left alone when the propagator injects nothing. The empty-carrier check allocates nothing, and metric attributes are shared within one operation.
+
+### Bug fixes
+
+- Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
+- `consumer()` and `shareConsumer()` keep a client-level `retry: { retries: 0 }` when they get no retry option of their own; before, both reset it to 5. Retries settle on unusual rejection values. Queued share lock renewals keep their eligibility after the handler decides.
+
+### Documentation and TypeScript
+
+- Examples in the Admin, Consuming, Producing, FAQ, introduction and 2.0 migration docs are corrected, and `types/index.d.ts` matches them. `KafkaJSMemberIdRequired`, `KafkaJSCreateTopicError` and `KafkaJSAlterPartitionReassignmentsError` accept a protocol error, an `Error` or a string, so existing callers still compile.
+
+### Tests, benchmarks and tooling
+
+- Pull requests from forks run on GitHub-hosted runners. Soak teardown failures fail the run. Benchmark medians of an even count use the mean of the two middle values, and the A/A control voids a session when either arm's spread is too wide. Telemetry benchmarks bound their setup and sample memory. Network emulation cleanup removes only what it added.
+- Development dependencies: ESLint 10.17 with `@eslint/js` 10.0.1, Jest 30.5.2, Prettier 3.10.3, mockdate 3.0.5, and OpenTelemetry test SDKs 3.2.0 with `contrib-test-utils` 0.74.0. GitHub Actions use `actions/cache` 6 and `actions/download-artifact` 8.
 
 ## 3.0.0-rc.0 — 2026-12-19
 
