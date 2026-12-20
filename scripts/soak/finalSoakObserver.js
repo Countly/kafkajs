@@ -856,7 +856,7 @@ class PassiveObserver {
    * @returns {object|null} the decoded response, or null when it could not be decoded
    */
   exchanged(client, { apiKey, response, file, sha256 }) {
-    let decoded = null
+    let decoded
     try {
       decoded = acknowledgementResponse(apiKey, response)
     } catch (e) {

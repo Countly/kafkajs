@@ -520,7 +520,7 @@ class ShareRunner {
    * @returns {Promise<void>}
    */
   async closeClient(episode, finalTelemetry = null) {
-    let wasConnected = false
+    let wasConnected
     try {
       await episode?.done
       await this.options.cluster.disconnect({ drainTimeout: 0 })

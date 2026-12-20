@@ -80,7 +80,7 @@ describe('Producer > the buffer > the bound on held records', () => {
       const population = await fill(capacity, records)
       const { admission, batches, wave } = population
       let outcomes
-      let held = null
+      let held
       try {
         // the same turn admitted its sends before any of their batches existed
         expect(wave).not.toBeNull()

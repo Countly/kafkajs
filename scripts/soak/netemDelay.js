@@ -37,7 +37,8 @@ class NetemDelay {
       await this.clear()
     } catch (error) {
       throw new Error(
-        `slow-broker needs sudo, nsenter, tc and the netem qdisc on the runner to delay ${this.container}: ${error.message}`
+        `slow-broker needs sudo, nsenter, tc and the netem qdisc on the runner to delay ${this.container}: ${error.message}`,
+        { cause: error }
       )
     }
   }

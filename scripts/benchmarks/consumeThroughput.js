@@ -404,7 +404,9 @@ const countLedgerCalls = (load = require) => {
     OffsetOperations = load('../../src/consumer/offsetManager/offsetOperations')
   } catch (e) {
     if (e.code === 'MODULE_NOT_FOUND') {
-      throw new Error('--control 1 counts OffsetOperations#begin, which this tree does not have')
+      throw new Error('--control 1 counts OffsetOperations#begin, which this tree does not have', {
+        cause: e,
+      })
     }
     throw e
   }
