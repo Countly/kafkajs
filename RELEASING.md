@@ -1,12 +1,12 @@
 # Releasing
 
-## GitHub pre-release for 3.0.0-rc.0
+## GitHub pre-releases for 3.0.0-rc.0 and 3.0.0-rc.1
 
-This candidate goes to GitHub Releases only. Do not run the npm bootstrap or push a `v` tag for this candidate.
+These candidates go to GitHub Releases only. Do not run the npm bootstrap or push a `v` tag for them. `<version>` below is the candidate's version.
 
 1. Complete the release checks for the candidate commit on `master`. Download the `release-candidate` artifact from the successful **CI push run on that commit**. Pull request builds can contain a temporary merge commit.
-2. Check that `integrity.txt` names that commit and `countly-kafkajs-3.0.0-rc.0.tgz`. Run `./scripts/sri.sh countly-kafkajs-3.0.0-rc.0.tgz` and compare its output with both the receipt and the main package integrity in the pack job log. Stop on any mismatch or missing file. Keep the checked archive intact.
-3. After the release owner approves, tag that commit `3.0.0-rc.0` and create a GitHub pre-release. Attach the checked `.tgz` and include its integrity in the release notes. Verify the published asset against the recorded value. This tag does not start `release.yml`.
+2. Check that `integrity.txt` names that commit and `countly-kafkajs-<version>.tgz`. Run `./scripts/sri.sh countly-kafkajs-<version>.tgz` and compare its output with both the receipt and the main package integrity in the pack job log. Stop on any mismatch or missing file. Keep the checked archive intact.
+3. After the release owner approves, tag that commit `<version>` and create a GitHub pre-release. Attach the checked `.tgz` and `integrity.txt` and include its integrity in the release notes. Verify the published asset against the recorded value. This tag does not start `release.yml`.
 
 ## npm releases
 
@@ -26,7 +26,7 @@ Each step below is an action, its expected result, and what to do when it fails.
 ## The release workflow
 
 ```
-git push origin v3.0.0-rc.1
+git push origin v3.0.0-rc.2
         |
         v
   +----------+     +------------+     +-------------------------------+
@@ -112,7 +112,7 @@ A mismatch blocks the release candidate tag until it is corrected in Settings.
 
 ## First npm publish of the main package
 
-These steps apply only after the release owner separately approves an npm release and chooses a new version. Skip them for `3.0.0-rc.0`. A GitHub pre-release does not set up trusted publishing for a new npm package.
+These steps apply only after the release owner separately approves an npm release and chooses a new version. Skip them for `3.0.0-rc.0` and `3.0.0-rc.1`. A GitHub pre-release does not set up trusted publishing for a new npm package.
 
 | Step | Who | Action | Expected | On failure |
 |---|---|---|---|---|
@@ -133,6 +133,7 @@ set -eu
 version=$(node -p 'require("./package.json").version')
 test "$version" = "${APPROVED_VERSION:?set the approved npm candidate version}"
 test "$version" != 3.0.0-rc.0
+test "$version" != 3.0.0-rc.1
 npm ci --ignore-scripts
 tgz=$(npm pack --silent)
 ./scripts/assertCleanTarball.sh "$tgz"
@@ -150,7 +151,7 @@ Why U4 is late: npm requires a new trusted-publisher configuration to complete i
 
 Tag names:
 
-- rc.0 is the one tag without `v` (`3.0.0-rc.0`). It is pushed by hand and `release.yml` does not run for it.
+- The GitHub-only candidates are the tags without `v` (`3.0.0-rc.0`, `3.0.0-rc.1`). They are pushed by hand and `release.yml` does not run for them.
 - Only push a `v*` tag for an approved npm release after trusted publishing is configured.
 - Until 3.0.0 is released, `latest` may also point at a release candidate. Install release candidates by exact version.
 
@@ -192,8 +193,8 @@ Take the `sha512-…` value from that run's `publish` job summary ("Release tarb
 
 ```sh
 NAME=@countly/kafkajs          # or @countly/opentelemetry-instrumentation-kafkajs
-VERSION=3.0.0-rc.1             # or F
-TAG=v3.0.0-rc.1                # the tag that published it
+VERSION=3.0.0-rc.2             # or F
+TAG=v3.0.0-rc.2                # the tag that published it
 EXPECTED='sha512-<value from the job summary>'
 
 # 1. The registry's integrity equals the job summary.
@@ -241,9 +242,9 @@ Work top to bottom. Each box has its own evidence; keep the run URLs. **C** is t
 - [ ] **8. Benchmark report on C.** `gh workflow run bench.yml --ref master`, then read `bench-report.md` (artifact or job summary). No threshold gates the release: read every row, each `error`, `invalid` or `omitted` row with its reason, and the adaptive partitioner rows (`stickyBalance-*`), then the release owner decides. A regression the owner will not accept is fixed on a new candidate.
 - [ ] **9. Mutation report on C.** `gh workflow run mutants.yml --ref master -f ref=<C>`, then read `mutation-report.md` (artifact `mutation-report` or job summary). It gates nothing by itself. Expected: the live mutants ran with guard evidence (not `invalid` or `not-run`), or the release owner accepted their exclusion in writing; the owner reads every survivor (see [Testing](docs/Testing.md#mutation-report)) and decides.
 - [ ] **10. Final 12-hour soak on C** on the release owner's own machine or a dedicated machine provisioned for the run ("Final soak" below). Expected: core report `ACCEPTED`, all seven rows PASS. Anything else: triage as the runbook says; a product fix is a new candidate.
-- [ ] **11. Publish the candidate.** For `3.0.0-rc.0`, follow the GitHub pre-release steps above. For an approved npm candidate, follow the applicable npm procedure and verify the registry read-back.
-- [ ] **12. Countly canary.** For `3.0.0-rc.0`, install the checked GitHub package and pin the instrumentation from the same source commit. For a candidate published by `release.yml`, install the exact registry version and use the `otel-tarball` artifact from that run. Before it starts, record the rollback pin (the previous client and instrumentation versions and the set of workarounds in use) and the stop conditions. Record both installed versions and integrities. Verify that `plugins/kafka` passes. If a stop condition is met, roll back to the pin and fix on a new candidate.
-- [ ] **13. Release commit.** Only the version, the lockfile and the CHANGELOG heading (`## 3.0.0 — <date>`) differ from the canaried rc (`git diff --stat 3.0.0-rc.0..HEAD` for the GitHub-only candidate or `git diff --stat v3.0.0-rc.N..HEAD` for a candidate published by the npm workflow). On that exact SHA: `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs, a dispatched `weekly.yml`, a full `memory-gates.yml` dispatch and a full `gate.yml` dispatch on its first attempt are green (rules 4, 5, 11 and 13 need each for the tagged commit), and the `gate.yml` push run's coverage-frozen check passed on the coverage floors, not on the temporary ratchet (rule 12). Anything else changed: cut a new rc and repeat from box 5.
+- [ ] **11. Publish the candidate.** For `3.0.0-rc.0` and `3.0.0-rc.1`, follow the GitHub pre-release steps above. For an approved npm candidate, follow the applicable npm procedure and verify the registry read-back.
+- [ ] **12. Countly canary.** For `3.0.0-rc.0` and `3.0.0-rc.1`, install the checked GitHub package and pin the instrumentation from the same source commit. For a candidate published by `release.yml`, install the exact registry version and use the `otel-tarball` artifact from that run. Before it starts, record the rollback pin (the previous client and instrumentation versions and the set of workarounds in use) and the stop conditions. Record both installed versions and integrities. Verify that `plugins/kafka` passes. If a stop condition is met, roll back to the pin and fix on a new candidate.
+- [ ] **13. Release commit.** Only the version, the lockfile and the CHANGELOG heading (`## 3.0.0 — <date>`) differ from the canaried rc (`git diff --stat 3.0.0-rc.N..HEAD` for a GitHub-only candidate or `git diff --stat v3.0.0-rc.N..HEAD` for a candidate published by the npm workflow). On that exact SHA: `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs, a dispatched `weekly.yml`, a full `memory-gates.yml` dispatch and a full `gate.yml` dispatch on its first attempt are green (rules 4, 5, 11 and 13 need each for the tagged commit), and the `gate.yml` push run's coverage-frozen check passed on the coverage floors, not on the temporary ratchet (rule 12). Anything else changed: cut a new rc and repeat from box 5.
 - [ ] **14. The release owner says go.** OT1 if npm needs it, then OT2. Push `v3.0.0` and approve both deployments (`publish`, then `publish-otel`). Run "After every CI publish" for `@countly/kafkajs@3.0.0` and for the OTel package at F. Expected: all checks OK and `latest` is 3.0.0 for the main package and F for the OTel package (`npm view <name> dist-tags --json`). Publication of both packages is complete only after these read-backs; the bootstraps and the rc runs never close it.
 
 Useful read-only commands:
