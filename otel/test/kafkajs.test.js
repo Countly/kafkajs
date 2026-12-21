@@ -35,7 +35,7 @@ const instrumentation = registerInstrumentationTesting(new KafkaJsInstrumentatio
 const kafkajs = require('@countly/kafkajs')
 const { Kafka } = kafkajs
 const { DummyPropagation } = require('./DummyPropagation')
-const { bufferTextMapGetter } = require('../src/propagator')
+const { bufferTextMapGetter, MAX_HEADER_BYTES } = require('../src/propagator')
 const {
   ATTR_ERROR_TYPE,
   ATTR_SERVER_ADDRESS,
@@ -1626,6 +1626,26 @@ describe('instrumentation-kafkajs', () => {
         ),
         '123'
       )
+    })
+    it('reads a header longer than MAX_HEADER_BYTES as absent', () => {
+      const read = (value) => bufferTextMapGetter.get({ baggage: value }, 'baggage')
+      const atLimit = Buffer.alloc(MAX_HEADER_BYTES, 'a')
+      assert.strictEqual(read(atLimit), atLimit.toString())
+      assert.strictEqual(read(Buffer.alloc(MAX_HEADER_BYTES + 1, 'a')), undefined)
+    })
+    it('counts the commas that join a repeated key', () => {
+      const half = Buffer.alloc(MAX_HEADER_BYTES / 2, 'a')
+      const read = (value) => bufferTextMapGetter.get({ baggage: value }, 'baggage')
+      assert.strictEqual(read([half, half.subarray(1)]), `${half},${half.subarray(1)}`)
+      assert.strictEqual(read([half, half]), undefined)
+      const empties = (count) => new Array(count).fill(Buffer.alloc(0))
+      assert.strictEqual(read(empties(MAX_HEADER_BYTES + 1)), ','.repeat(MAX_HEADER_BYTES))
+      assert.strictEqual(read(empties(MAX_HEADER_BYTES + 2)), undefined)
+    })
+    it('counts a string in UTF-8 bytes', () => {
+      const read = (value) => bufferTextMapGetter.get({ baggage: value }, 'baggage')
+      assert.strictEqual(read('é'.repeat(MAX_HEADER_BYTES / 2)), 'é'.repeat(MAX_HEADER_BYTES / 2))
+      assert.strictEqual(read('é'.repeat(MAX_HEADER_BYTES / 2 + 1)), undefined)
     })
     it('exposes a keys method', () => {
       assert.deepStrictEqual(bufferTextMapGetter.keys({ a: 1, b: 2 }), ['a', 'b'])

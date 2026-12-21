@@ -120,6 +120,9 @@ message's `headers` (the caller's message object), and the consumer reads it bac
   metrics and header changes after `disable()`. This package's wrappers and `REQUEST` listener
   check whether the instrumentation is enabled on every call, so `disable()` takes effect at once
   and `enable()` resumes them. This is an intentional change from upstream.
+- **A propagation header longer than 16 KiB is ignored** when a consumed message's trace context
+  is extracted (in UTF-8 bytes, with the commas that join a repeated key's values), so a producer cannot make each message
+  parse an arbitrarily large `baggage` or `tracestate` header. Upstream reads any length.
 - **No empty `headers` on a sent message when the propagator injects nothing**, as the no-op
   propagator does. Upstream creates `headers: {}` on such a message.
 - **No `messaging.kafka.message.key` unless `captureMessageKey: true`.** Upstream always sets it;

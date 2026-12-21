@@ -91,6 +91,11 @@ const oauthBearerAuthenticatorProvider =
             'SASL OAUTHBEARER: Missing OAuth bearer token provider'
           )
         }
+        if (sasl.authorizationIdentity && `${sasl.authorizationIdentity}`.includes('\u0001')) {
+          throw new KafkaJSSASLAuthenticationError(
+            'SASL OAUTHBEARER: authorizationIdentity must not contain the SOH (0x01) character'
+          )
+        }
 
         const { invalidate, ...oauthBearerToken } = await acquireToken(oauthBearerProvider)
         const broker = `${host}:${port}`
