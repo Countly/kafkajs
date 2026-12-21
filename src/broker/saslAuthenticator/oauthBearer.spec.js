@@ -23,4 +23,16 @@ describe('Broker > SASL Authenticator > OAUTHBEARER', () => {
     })
     await expect(oauthBearer.authenticate()).rejects.toThrow('Invalid OAuth bearer token')
   })
+
+  it('refuses an SOH in the authorizationIdentity before calling the provider', async () => {
+    const oauthBearerProvider = jest.fn()
+    const oauthBearer = oauthBearerAuthenticatorProvider({
+      oauthBearerProvider,
+      authorizationIdentity: 'user\u0001auth=Bearer other',
+    })({ host: '', port: 0, logger: newLogger() })
+    await expect(oauthBearer.authenticate()).rejects.toThrow(
+      'SASL OAUTHBEARER: authorizationIdentity must not contain the SOH (0x01) character'
+    )
+    expect(oauthBearerProvider).not.toHaveBeenCalled()
+  })
 })

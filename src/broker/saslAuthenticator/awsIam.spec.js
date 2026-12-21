@@ -26,6 +26,28 @@ describe('Broker > SASL Authenticator > AWS-IAM', () => {
     await expect(awsIam.authenticate()).rejects.toThrow('SASL AWS-IAM: Missing secretAccessKey')
   })
 
+  it.each(['authorizationIdentity', 'accessKeyId', 'secretAccessKey', 'sessionToken'])(
+    'refuses a NUL in the %s before sending anything',
+    async (field) => {
+      const sasl = {
+        authorizationIdentity: 'id',
+        accessKeyId: 'key',
+        secretAccessKey: 'secret',
+        sessionToken: 'token',
+      }
+      sasl[field] += '\u0000other'
+      const saslAuthenticate = jest.fn()
+      const awsIam = awsIAMAuthenticatorProvider(sasl)({
+        host: '',
+        port: 0,
+        logger: newLogger(),
+        saslAuthenticate,
+      })
+      await expect(awsIam.authenticate()).rejects.toThrow('must not contain a NUL character')
+      expect(saslAuthenticate).not.toHaveBeenCalled()
+    }
+  )
+
   it('sends the credentials with an empty session token when none is configured and logs the success', async () => {
     const sasl = {
       authorizationIdentity: '<authorizationIdentity>',

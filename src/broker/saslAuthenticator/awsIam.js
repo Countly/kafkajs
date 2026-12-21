@@ -19,6 +19,13 @@ const awsIAMAuthenticatorProvider =
         if (!sasl.sessionToken) {
           sasl.sessionToken = ''
         }
+        const { authorizationIdentity, accessKeyId, secretAccessKey, sessionToken } = sasl
+        const fields = [authorizationIdentity, accessKeyId, secretAccessKey, sessionToken]
+        if (fields.some((field) => `${field}`.includes('\u0000'))) {
+          throw new KafkaJSSASLAuthenticationError(
+            'SASL AWS-IAM: authorizationIdentity, accessKeyId, secretAccessKey and sessionToken must not contain a NUL character'
+          )
+        }
 
         const broker = `${host}:${port}`
 

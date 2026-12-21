@@ -126,6 +126,23 @@ describe('Protocol > Compression > ZSTD', () => {
       expect(defaultLevel).toEqual(explicitLevel3)
     })
 
+    it('refuses a frame that declares a window over 128 MiB, as the Java client does', async () => {
+      const codec = require('./zstd')
+      const payload = variedPayload()
+      const frame = zlib.zstdCompressSync(payload, {
+        params: { [zlib.constants.ZSTD_c_contentSizeFlag]: 0 },
+      })
+      // Byte 5 is the window descriptor of a frame without a single-segment flag or dictionary:
+      // window log = 10 + its top five bits.
+      expect(frame[4]).toBe(0)
+      const withWindowLog = (log) =>
+        Buffer.concat([frame.subarray(0, 5), Buffer.from([(log - 10) << 3]), frame.subarray(6)])
+      await expect(codec.decompress(withWindowLog(27))).resolves.toEqual(payload)
+      await expect(codec.decompress(withWindowLog(28))).rejects.toMatchObject({
+        code: 'ZSTD_error_frameParameter_windowTooLarge',
+      })
+    })
+
     describe('a stream cut short', () => {
       const codec = require('./zstd')
       const payload = variedPayload()
