@@ -1047,6 +1047,37 @@ describe('scripts/mutants/generate.js', () => {
         ],
       ],
       [
+        'network: a socket turns Nagle off',
+        'src/network/socketFactory.js',
+        'module.exports',
+        '    socket.setNoDelay(true)',
+        'constant',
+        [
+          'src/network/socketFactory.spec.js',
+          'src/network/__tests__/tlsNegative.spec.js',
+          'src/network/__tests__/dnsAddresses.spec.js',
+        ],
+      ],
+      [
+        'compression: an uncompressed batch that does not fit is deferred without the turn',
+        'src/protocol/message/compression/expansionBudget.js',
+        'charge(recordBytes)',
+        '    if (!this.#takeTurn()) throw new ExpansionBudgetExhausted()',
+        'negated-condition',
+        ['src/protocol/message/compression/expansionBudget.spec.js'],
+      ],
+      [
+        'compression: a small gzip stream past the calling-thread cap is decompressed again',
+        'src/protocol/message/compression/gzip.js',
+        'async decompress(',
+        "        if (!bounded || error.code !== 'ERR_BUFFER_TOO_LARGE') throw error",
+        'negated-condition',
+        [
+          'src/protocol/message/compression/compressionLevels.spec.js',
+          'src/protocol/message/compression/decompressionBound.spec.js',
+        ],
+      ],
+      [
         'producer send: a request keyed by topic id only when every id is known',
         'src/producer/sendMessages.js',
         'const knownTopicIds',

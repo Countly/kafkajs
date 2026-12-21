@@ -350,6 +350,7 @@ const AREAS = [
         `${NETWORK_TESTS}/connectionLifecycle.spec.js`,
       ],
       'src/network/socketFactory.js': [
+        'src/network/socketFactory.spec.js',
         `${NETWORK_TESTS}/tlsNegative.spec.js`,
         `${NETWORK_TESTS}/dnsAddresses.spec.js`,
       ],
@@ -402,6 +403,11 @@ const AREAS = [
         `${COMPRESSION}/compressionLevels.spec.js`,
         `${COMPRESSION}/customCodec.spec.js`,
         `${COMPRESSION}/codecBombs.spec.js`,
+        `${COMPRESSION}/decompressionBound.spec.js`,
+      ],
+      [`${COMPRESSION}/expansionBudget.js`]: [`${COMPRESSION}/expansionBudget.spec.js`],
+      [`${COMPRESSION}/gzip.js`]: [
+        `${COMPRESSION}/compressionLevels.spec.js`,
         `${COMPRESSION}/decompressionBound.spec.js`,
       ],
       [`${RECORD_BATCH}/decoder.js`]: [
