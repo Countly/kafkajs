@@ -119,6 +119,28 @@ describe('Producer compression levels', () => {
     }
   })
 
+  test('decompresses a gzip stream on the calling thread only when it is up to 4 KiB and declares up to 64 KiB', async () => {
+    const decompressSync = jest.spyOn(zlib, 'unzipSync')
+    const decompress = jest.spyOn(zlib, 'unzip')
+    try {
+      let gzip
+      jest.isolateModules(() => {
+        gzip = require('./gzip')
+      })
+      const small = Buffer.from('small gzip')
+      await expect(gzip.decompress(zlib.gzipSync(small))).resolves.toEqual(small)
+      expect(decompressSync).toHaveBeenCalledTimes(1)
+      expect(decompress).not.toHaveBeenCalled()
+      const large = Buffer.alloc(65537, 1)
+      await expect(gzip.decompress(zlib.gzipSync(large))).resolves.toEqual(large)
+      expect(decompressSync).toHaveBeenCalledTimes(1)
+      expect(decompress).toHaveBeenCalledTimes(1)
+    } finally {
+      decompressSync.mockRestore()
+      decompress.mockRestore()
+    }
+  })
+
   testWithZstd('passes the zstd level to zlib', async () => {
     // A small input is compressed on the calling thread, a larger one in the threadpool.
     const compressSync = jest.spyOn(zlib, 'zstdCompressSync')
