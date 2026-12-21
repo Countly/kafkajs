@@ -1825,6 +1825,23 @@ describe('Benchmarks > report', () => {
       })
     })
 
+    test('a healthy A/A arm whose p99 half-range strays over 3 % is void though the medians agree', () => {
+      const scattered = (arms, line) => {
+        const reference = arms[line.control.against].p99Ms
+        reference.max = reference.median * 1.1
+        line.void = true
+      }
+      const answers = { scattered: rejudged('healthy-passed', scattered) }
+
+      const { json: result } = report(
+        [sessionEntry('healthy', 'scattered')],
+        (name) => answers[name]
+      )
+
+      const rows = result.rows.filter(({ benchmark }) => benchmark === 'scattered')
+      expect(new Set(rows.map(({ status }) => status))).toEqual(new Set(['inconclusive']))
+    })
+
     test('the slow-broker row shows refused per arm', () => {
       const entry = slowRow()
       const recorded = lastJsonLine(fixture('slow-broker-recorded').stdout)

@@ -155,7 +155,8 @@ const read = (result) => {
  * Checks that a session line describes the requested session and agrees with itself: its
  * scenario, a boolean `void`, every arm, every shown or controlled stat finite and ordered over
  * exactly the declared runs, the scenario's records per run, and an A/A spread and `void` that
- * follow from the p99 medians by the session's rule.
+ * follow from the p99 stats by the session's rule: void when the medians or the half-range of
+ * either A/A arm stray more than the void limit.
  * @param {object} report a session line
  * @param {Scenario} scenario
  * @param {string[]} labels the arms it must have, A/A copy included
@@ -200,8 +201,15 @@ const malformed = (report, { name, reference, records, runs, voidOver }, labels,
   if (!(Math.abs(spread - control.percent.p99Ms) <= 1e-6)) {
     return `the A/A spread ${percent(control.percent.p99Ms)} disagrees with the medians (${percent(spread)})`
   }
-  if (report.void !== Math.abs(copy - ref) > Math.abs(ref) * (voidOver / 100 + 1e-9)) {
-    return `void ${report.void} disagrees with an A/A spread of ${percent(spread)}`
+  const bound = Math.abs(ref) * (voidOver / 100 + 1e-9)
+  const halfRange = Math.max(
+    ...[reference, control.label].map((label) => {
+      const { min, max } = report.arms[label].p99Ms
+      return (max - min) / 2
+    })
+  )
+  if (report.void !== (Math.abs(copy - ref) > bound || halfRange > bound)) {
+    return `void ${report.void} disagrees with an A/A spread of ${percent(spread)} and a half-range of ${percent((halfRange / Math.abs(ref)) * 100)}`
   }
   return undefined
 }

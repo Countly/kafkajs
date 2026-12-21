@@ -211,6 +211,15 @@ export default [
     },
   },
   {
+    files: ['scripts/benchmarks/consumeThroughput.js'],
+    rules: {
+      // The telemetry session runs this driver from every arm's root and requires its bytes to
+      // equal the accepted 3.0.0-alpha.9e tree's (`frozenSource` in telemetry.js), so it keeps
+      // that tree's rethrow without a cause rather than an edit or an inline disable comment.
+      'preserve-caught-error': 'off',
+    },
+  },
+  {
     files: ['testHelpers/setup.js'],
     rules: {
       // `fs.globSync` isn't backported until Node 22.17.0 (eslint-plugin-n's data), below this
