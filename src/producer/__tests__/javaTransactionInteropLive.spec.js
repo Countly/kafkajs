@@ -104,6 +104,7 @@ const JAVA_READ_MS = 15000 // how long the Java read_committed consumer reads
 const HOLD_OPEN_MS = 15000 // how long the Java member keeps the transaction it is fenced in open
 const WAIT_BUDGET = { attempts: 120, delay: 250 } // 30 s
 const QUIET_MS = 1500 // how long a reader waits for a record that should not exist
+const HOLD_MS = 10000 // how long a held refusal waits for the batches it must not disturb
 const RECORDS = 4
 const OWN_TRANSACTIONS = 5
 // A takeover's InitProducerId is answered CONCURRENT_TRANSACTIONS until the coordinator has
@@ -133,9 +134,25 @@ const EXIT_CRASH = 137
 describeJavaTransactions('Producer > transactions with the Java client (live)', () => {
   /**
    * Every partition of a Produce of this client the broker accepted.
-   * @type {{ topic: string, producerId: string, producerEpoch: number, firstSequence: number }[]}
+   * @type {{ topic: string, partition: number, producerId: string, producerEpoch: number, firstSequence: number }[]}
    */
   const produced = []
+  /**
+   * While set, the answer to a Produce carrying `refusing` reaches the producer only once the
+   * broker has accepted `partitions` of `topic` from the same producer, or after `HOLD_MS`.
+   * @type {{ refusing: string, topic: string, partitions: number[] }|null}
+   */
+  let hold = null
+  /**
+   * @param {string} producerId
+   * @returns {boolean} whether the broker accepted every held-for partition from that producer
+   */
+  const landed = (producerId) =>
+    hold.partitions.every((partition) =>
+      produced.some(
+        (p) => p.topic === hold.topic && p.partition === partition && p.producerId === producerId
+      )
+    )
   let cluster
   let kafka
   let clients
@@ -154,11 +171,19 @@ describeJavaTransactions('Producer > transactions with the Java client (live)', 
           if (accepted(topic, partition)) {
             produced.push({
               topic,
+              partition,
               producerId: String(request.producerId),
               producerEpoch: request.producerEpoch,
               firstSequence,
             })
           }
+        }
+      }
+      if (hold && request.topicData.some(({ topic }) => topic === hold.refusing)) {
+        const producerId = String(request.producerId)
+        const deadline = Date.now() + HOLD_MS
+        while (!landed(producerId) && Date.now() < deadline) {
+          await new Promise((resolve) => setTimeout(resolve, 20))
         }
       }
       return results
@@ -174,6 +199,7 @@ describeJavaTransactions('Producer > transactions with the Java client (live)', 
 
   beforeEach(() => {
     produced.length = 0
+    hold = null
     kafka = new Kafka({
       clientId: `e2e-p7-java-transactions-${secureRandom()}`,
       brokers: plainTextBrokers(),
@@ -561,8 +587,10 @@ describeJavaTransactions('Producer > transactions with the Java client (live)', 
           topic: compacted,
           config: [{ name: 'cleanup.policy', value: 'compact' }],
         })
-        // One sendBatch per producer: one partition pass, so every batch is queued, numbered and
-        // sent before the refusal is answered.
+        // One sendBatch per producer: one partition pass, so every batch is queued and numbered
+        // together. The refusal is held until the broker has accepted both partitions of `topic`,
+        // so it never revokes a batch that was not yet written.
+        hold = { refusing: compacted, topic, partitions: [0, 1] }
         const batch = (value) => ({
           topicMessages: [
             { topic: compacted, messages: [{ value: 'no-key' }] },
