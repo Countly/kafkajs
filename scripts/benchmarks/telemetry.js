@@ -4673,6 +4673,11 @@ class TelemetrySession {
   }
 }
 
+/** Topic listings after a deletion, and the pause between them, before the deletion counts as not observed:
+ * every broker's metadata cache learns of a deletion on its own schedule. */
+const DELETION_POLLS = 50
+const DELETION_POLL_MS = 200
+
 /** Builds the live delivery fixture from the frozen candidate root: public clients only, a unique topic with
  * six partitions and RF3/minISR2, and (active arm) the exact client-metrics resource, all removed after.
  * @param {string} root frozen source root @param {{brokers:string[],active:boolean}} spec guard-provided brokers
@@ -4738,8 +4743,10 @@ const liveFixture = (root, spec, runId, load = require) => {
       }
       try {
         await admin.deleteTopics({ topics: [topic] })
-        const left = await admin.listTopics()
-        assert(!left.includes(topic), 'owned topic deletion was not observed')
+        for (let attempt = 1; (await admin.listTopics()).includes(topic); attempt++) {
+          assert(attempt < DELETION_POLLS, 'owned topic deletion was not observed')
+          await wait(DELETION_POLL_MS)
+        }
       } catch (cleanup) {
         if (primary)
           throw new AggregateError([primary, cleanup], 'delivery work and cleanup failed', {

@@ -580,6 +580,11 @@ describe('Benchmarks > telemetrySession adapter', () => {
     expect(rows).toHaveLength(15)
   })
 
+  test('the consume driver every arm inherits keeps the bytes of the accepted baseline', () => {
+    const driver = fs.readFileSync(path.join(ROOT, 'scripts/benchmarks/consumeThroughput.js'))
+    expect(sha256(driver)).toBe('5166dccfc5b384e74fa8835b4dab7559b6783762d4e663613d6c3a0728924bd9')
+  })
+
   test('the telemetry row keeps its frozen sources so the session manifest validates after the command returns', () => {
     const name = 'telemetrySession-requests-normal'
     const baseline = gitBaseline()

@@ -1786,6 +1786,10 @@ interface RecordBatchEntry {
   size?: never
 }
 
+/**
+ * A consumed message. Its `key`, `value` and header `Buffer`s are zero-copy views of the Fetch
+ * response or decompressed batch; copy them with `Buffer.from(...)` to keep them past the handler.
+ */
 export type KafkaMessage = MessageSetEntry | RecordBatchEntry
 
 /**
@@ -2749,7 +2753,11 @@ export interface ShareConsumerConfig extends ClientTelemetryConfig {
   maxPrefetchBatches?: never
 }
 
-/** A delivered record: the usual record fields plus how many times the broker has handed it out. */
+/**
+ * A delivered record: the usual record fields plus how many times the broker has handed it out.
+ * Its `key`, `value` and header `Buffer`s are zero-copy views of the fetched records; copy them
+ * with `Buffer.from(...)` to keep them past the handler.
+ */
 export interface ShareMessage {
   key: Buffer | null
   value: Buffer | null

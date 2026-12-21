@@ -3731,6 +3731,30 @@ describe('telemetry review regressions', () => {
     })
   })
 
+  test('topic cleanup waits for a deletion the brokers list for a while', async () => {
+    let deleted = false
+    let staleListings = 2
+    const admin = {
+      listTopics: async () => {
+        if (!deleted) return []
+        return staleListings-- > 0 ? ['tbench-lagging'] : []
+      },
+      createTopics: async () => true,
+      fetchTopicMetadata: async () => ({ topics: [{ partitions: Array(6).fill({}) }] }),
+      describeCluster: async () => ({ brokers: [] }),
+      deleteTopics: async () => {
+        deleted = true
+      },
+    }
+    class Kafka {}
+    const fixture = liveFixture(ROOT, { brokers: [], active: false }, 'lagging', () => ({
+      Kafka,
+      logLevel: { NOTHING: 0 },
+    }))
+    await fixture.provision(admin, async () => {})
+    expect(staleListings).toBe(-1)
+  })
+
   test('topic setup preserves its primary error beside cleanup failures', async () => {
     const primary = new Error('ambiguous create')
     const cleanup = new Error('delete failed')

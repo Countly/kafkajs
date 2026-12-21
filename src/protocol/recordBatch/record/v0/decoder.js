@@ -1,7 +1,6 @@
 const Long = require('../../../../utils/long')
 const HeaderDecoder = require('../../header/v0/decoder')
 const TimestampTypes = require('../../../timestampTypes')
-const { canPin, detachBytes } = require('../../detachBytes')
 
 /**
  * v0
@@ -99,8 +98,7 @@ const messageKeyIsInherited = (empty) =>
  *   decode and its header ceiling, shared by every record of the batch and debited by this one.
  *   The batch decoder always passes it; the unbounded default serves calls on a lone record.
  * @returns {object} the decoded record: `{ magicByte, attributes, timestamp, offset, key, value,
- *   headers, isControlRecord, batchContext }`, with `timestamp` and `offset` as decimal strings,
- *   and `key`, `value` and header values copied out of a much larger answer (`detachBytes`)
+ *   headers, isControlRecord, batchContext }`, with `timestamp` and `offset` as decimal strings
  * @throws {KafkaJSPartialMessageError} when the header count is negative (other than -1, an empty
  *   set) or above the bytes left in the record, before any header is read, or when a header runs
  *   past the record. The header array grows as headers decode, without preallocation from the
@@ -142,19 +140,17 @@ module.exports = (
       ? Long.fromNumber(offsetSum).toString()
       : Long.fromValue(firstOffset).add(offsetDelta).toString()
 
-  const detach = canPin(decoder.buffer)
-  const key = detach ? detachBytes(decoder.readVarIntBytes()) : decoder.readVarIntBytes()
-  const value = detach ? detachBytes(decoder.readVarIntBytes()) : decoder.readVarIntBytes()
+  const key = decoder.readVarIntBytes()
+  const value = decoder.readVarIntBytes()
 
   // One accumulator object mutated in place instead of a spread per header. The duplicate-key
   // semantics are unchanged: the first occurrence stores the value, the second turns it into a
   // two-element array, later ones push onto it.
   const headers = {}
-  for (const { key: headerKey, value } of decoder.readVarIntArrayBytesBounded(
+  for (const { key: headerKey, value: headerValue } of decoder.readVarIntArrayBytesBounded(
     HeaderDecoder,
     headerBudget
   )) {
-    const headerValue = detach ? detachBytes(value) : value
     const existing = Object.hasOwn(headers, headerKey) ? headers[headerKey] : undefined
 
     if (existing === undefined) {

@@ -255,5 +255,19 @@ describe('Protocol > Compression > ZSTD', () => {
         code: 'ERR_BUFFER_TOO_LARGE',
       })
     })
+
+    it('decompresses a small frame that understates its content size again off the thread, under the caller bound', async () => {
+      const codec = require('./zstd')
+      const contentSizeAfterWindowByte = 6
+      const frame = zlib.zstdCompressSync(Buffer.alloc(100000, 7), {
+        params: { [zlib.constants.ZSTD_c_windowLog]: 10 },
+      })
+      frame.writeUInt32LE(60000, contentSizeAfterWindowByte)
+      expect(frame.length).toBeLessThan(4096)
+
+      await expect(codec.decompress(frame)).rejects.toMatchObject({
+        code: 'ZSTD_error_corruption_detected',
+      })
+    })
   })
 })
