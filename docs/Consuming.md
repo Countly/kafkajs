@@ -57,6 +57,29 @@ await consumer.run({
 Yielding asynchronous work is kept alive by the background heartbeat while it waits, up to `maxPollInterval`. Increasing `sessionTimeout` or manually calling `heartbeat()` does not extend that processing deadline. An event-loop-blocking handler prevents background heartbeats and the poll guard from running, and can lose membership after `sessionTimeout`. The poll guard is global across all partitions: another partition making progress can refresh it, so it is not a separate deadline for each concurrently running handler.
 The `pause` function is a convenience for `consumer.pause({ topic, partitions: [partition] })`. It will pause the current topic-partition and returns a function that allows you to resume consuming later.
 
+### <a name="retaining-messages"></a> Retaining messages
+
+A message's `key`, `value` and header values are `Buffer` views into the memory of the Fetch response, or of the decompressed batch, they were decoded from, for record batches and legacy message sets alike. A message kept after its handler returns keeps that whole response or batch in memory. To keep only the message, copy what you keep:
+
+```javascript
+const copy = (bytes) => (bytes === null ? null : Buffer.from(bytes))
+
+const kept = {
+    key: copy(message.key),
+    value: copy(message.value),
+    headers:
+        message.headers &&
+        Object.fromEntries(
+            Object.entries(message.headers).map(([name, header]) => [
+                name,
+                Array.isArray(header) ? header.map(copy) : copy(header),
+            ])
+        ),
+}
+```
+
+An empty `Buffer` copies to an empty `Buffer`, a header sent more than once is an array of values, and a message from a legacy message set has no `headers`.
+
 ## <a name="each-batch"></a> eachBatch
 
 Some use cases require dealing with batches directly. This handler will feed your function batches and provide some utility functions to give your code more flexibility: `resolveOffset`, `heartbeat`, `commitOffsetsIfNecessary`, `uncommittedOffsets`, `isRunning`, `isStale`, and `pause`. All resolved offsets will be automatically committed after the function is executed.
