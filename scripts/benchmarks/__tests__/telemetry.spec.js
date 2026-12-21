@@ -1497,6 +1497,64 @@ describe('telemetry delivery workload', () => {
     expect(current.captured.fetchOffsets[0].resolveOffsets).toBe(false)
   })
 
+  test('the audit consumer is stopped and disconnected before the owned topic is deleted', async () => {
+    const cluster = fakeCluster()
+    const steps = []
+    const audit = cluster.fixture.kafka({}).consumer({ groupId: 'a' })
+    audit.stop = async () => steps.push('audit stop')
+    audit.disconnect = async () => steps.push('audit disconnect')
+    cluster.fixture.provision = async (_admin, work) => {
+      await work()
+      steps.push('delete topic')
+    }
+
+    await runDelivery(cluster, deliveryConfig('eachBatch'))
+
+    expect(steps).toEqual(['audit stop', 'audit disconnect', 'delete topic'])
+  })
+
+  test('a failed audit read and a failed audit shutdown are both reported, the read as the cause', async () => {
+    const cluster = fakeCluster()
+    const readFailed = new Error('read failed')
+    const stopFailed = new Error('stop failed')
+    const audit = cluster.fixture.kafka({}).consumer({ groupId: 'a' })
+    audit.run = async () => {
+      throw readFailed
+    }
+    audit.stop = jest.fn().mockRejectedValueOnce(stopFailed).mockResolvedValue()
+
+    const error = await runDelivery(cluster, deliveryConfig('eachBatch')).catch((e) => e)
+
+    expect(error).toBeInstanceOf(AggregateError)
+    expect(error.errors).toEqual([readFailed, stopFailed])
+    expect(error.cause).toBe(readFailed)
+    expect(audit.stop).toHaveBeenCalledTimes(2)
+  })
+
+  test('the audit consumer is disconnected before the owned topic is deleted even when stopping it fails', async () => {
+    const cluster = fakeCluster()
+    const steps = []
+    const stopFailed = new Error('stop failed')
+    const audit = cluster.fixture.kafka({}).consumer({ groupId: 'a' })
+    audit.stop = async () => {
+      steps.push('audit stop')
+      throw stopFailed
+    }
+    audit.disconnect = async () => steps.push('audit disconnect')
+    cluster.fixture.provision = async (_admin, work) => {
+      try {
+        await work()
+      } finally {
+        steps.push('delete topic')
+      }
+    }
+
+    const error = await runDelivery(cluster, deliveryConfig('eachBatch')).catch((e) => e)
+
+    expect(steps.slice(0, 3)).toEqual(['audit stop', 'audit disconnect', 'delete topic'])
+    expect([error, ...(error.errors ?? [])]).toContain(stopFailed)
+  })
+
   test('actual gaps exclude warmup and cannot be inferred from the corpus', async () => {
     await expect(
       runDelivery(fakeCluster(), deliveryConfig('eachBatch', { minimumGaps: undefined }))

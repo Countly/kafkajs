@@ -1069,6 +1069,28 @@ class Watchdog {
 /** @returns {{sockets:number,timers:number,children:number,pending:number,files:number}} a clean report */
 const cleanReport = () => ({ sockets: 0, timers: 0, children: 0, pending: 0, files: 0 })
 
+/** Stops a public client that has `stop`, then disconnects it whether or not stopping failed.
+ * @param {{stop?:Function,disconnect:Function}} client @returns {Promise<void>}
+ * @throws {Error|AggregateError} the error of the step that failed, or both when both failed
+ */
+const shutDown = async (client) => {
+  const errors = []
+  if (typeof client.stop === 'function') {
+    try {
+      await client.stop()
+    } catch (error) {
+      errors.push(error)
+    }
+  }
+  try {
+    await client.disconnect()
+  } catch (error) {
+    errors.push(error)
+  }
+  if (errors.length > 1) throw new AggregateError(errors, 'client shutdown failed')
+  if (errors.length) throw errors[0]
+}
+
 const WALL_MS = 1700000000000
 const MONO0 = 1000n
 const STEP_NS = 1000000000n
@@ -3087,9 +3109,12 @@ class DeliveryWorkload {
   }
 
   /** Reads the topic from the beginning with an ordinary audit consumer in a disjoint group and tallies
-   * only the measured namespace; scans exactly the captured end offsets.
+   * only the measured namespace; scans exactly the captured end offsets. The consumer is stopped and
+   * disconnected before this returns, so it cannot recreate the owned topic once it is deleted. A
+   * consumer whose shutdown failed stays for `close`, which tries again.
    * @param {object} kafka telemetry-disabled helper client @param {Array<{partition:number,offset:string}>} ends
-   * @returns {Promise<Table>} durable ledger @throws {Error} on a failed read or a missing end
+   * @returns {Promise<Table>} durable ledger @throws {Error} on a failed read or a missing end, or a failed
+   *   shutdown; an AggregateError of both, caused by the read's, when the read and the shutdown failed
    */
   async #audit(kafka, ends) {
     const { topic, auditGroupId } = this.#fixture
@@ -3107,32 +3132,48 @@ class DeliveryWorkload {
     })
     done.catch(() => {})
     if (remaining.size === 0) finish()
-    await consumer.connect()
-    await consumer.subscribe({ topic, fromBeginning: true })
-    await consumer.run({
-      autoCommit: false,
-      eachMessage: async ({ partition, message }) => {
-        try {
-          const key = message.key.toString()
-          if (key.startsWith('m')) {
-            const ordinal = Number(key.slice(2))
-            durable.add(
-              ordinal,
-              partition,
-              Number(message.offset),
-              valueHash(message.value),
-              tailIntact(message.value, ordinal) ? 1 : 0
-            )
+    let primary = null
+    try {
+      await consumer.connect()
+      await consumer.subscribe({ topic, fromBeginning: true })
+      await consumer.run({
+        autoCommit: false,
+        eachMessage: async ({ partition, message }) => {
+          try {
+            const key = message.key.toString()
+            if (key.startsWith('m')) {
+              const ordinal = Number(key.slice(2))
+              durable.add(
+                ordinal,
+                partition,
+                Number(message.offset),
+                valueHash(message.value),
+                tailIntact(message.value, ordinal) ? 1 : 0
+              )
+            }
+            if (Number(message.offset) + 1 >= remaining.get(partition)) remaining.delete(partition)
+            if (remaining.size === 0) finish()
+          } catch (error) {
+            fail(error)
+            throw error
           }
-          if (Number(message.offset) + 1 >= remaining.get(partition)) remaining.delete(partition)
-          if (remaining.size === 0) finish()
-        } catch (error) {
-          fail(error)
-          throw error
-        }
-      },
-    })
-    await this.#within(done)
+        },
+      })
+      await this.#within(done)
+    } catch (error) {
+      primary = error
+    }
+    const cleanup = await shutDown(consumer).then(
+      () => null,
+      (error) => error
+    )
+    if (!cleanup) this.#clients.splice(this.#clients.indexOf(consumer), 1)
+    if (primary && cleanup) {
+      throw new AggregateError([primary, cleanup], 'audit read and shutdown failed', {
+        cause: primary,
+      })
+    }
+    if (primary || cleanup) throw primary || cleanup
     return durable
   }
 
@@ -3349,8 +3390,7 @@ class DeliveryWorkload {
     const errors = []
     for (const client of [...this.#clients].reverse()) {
       try {
-        if (typeof client.stop === 'function') await client.stop()
-        await client.disconnect()
+        await shutDown(client)
       } catch (error) {
         errors.push(error)
       }
