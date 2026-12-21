@@ -273,6 +273,31 @@ describe('Protocol > Compression > ZSTD', () => {
       })
     })
 
+    it('decompresses a frame on the calling thread only when it declares up to 64 KiB', async () => {
+      const decompressSync = jest.spyOn(zlib, 'zstdDecompressSync')
+      const decompress = jest.spyOn(zlib, 'zstdDecompress')
+      try {
+        let codec
+        jest.isolateModules(() => {
+          codec = require('./zstd')
+        })
+        const small = Buffer.alloc(1000, 7)
+        await expect(codec.decompress(zlib.zstdCompressSync(small))).resolves.toEqual(small)
+        // single segment, an 8-byte content size of 5, one last raw block of 5 bytes
+        const wide = Buffer.from('28b52ffde005000000000000002900000102030405', 'hex')
+        await expect(codec.decompress(wide)).resolves.toEqual(Buffer.from([1, 2, 3, 4, 5]))
+        expect(decompressSync).toHaveBeenCalledTimes(2)
+        expect(decompress).not.toHaveBeenCalled()
+        const large = Buffer.alloc(70000, 7)
+        await expect(codec.decompress(zlib.zstdCompressSync(large))).resolves.toEqual(large)
+        expect(decompressSync).toHaveBeenCalledTimes(2)
+        expect(decompress).toHaveBeenCalledTimes(1)
+      } finally {
+        decompressSync.mockRestore()
+        decompress.mockRestore()
+      }
+    })
+
     it('decompresses a small frame that understates its content size again off the thread, under the caller bound', async () => {
       const codec = require('./zstd')
       const contentSizeAfterWindowByte = 6

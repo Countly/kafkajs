@@ -1,6 +1,6 @@
 {
   "version": 1,
-  "decoderReleaseBaseline": "fecc6d97bb7ed29f6db0bc3697772c1805cc594e",
+  "decoderReleaseBaseline": "ff31de2c2c213c73a423b25a06886969e034961f",
   "checks": [
     {
       "id": "lint",

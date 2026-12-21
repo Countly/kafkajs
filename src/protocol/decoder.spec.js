@@ -182,6 +182,12 @@ describe('Protocol > Decoder', () => {
       expect(() => decoder(Array(7).fill(0x80)).readVarLong()).toThrow(KafkaJSPartialMessageError)
     })
 
+    it('stops a varlong cut short inside its first seven bytes where the buffer ends', () => {
+      expect(() => decoder([0x80, 0x80]).readVarLong()).toThrow(
+        'Tried to read 1 byte(s) with readVarLong at offset 2, but only 0 byte(s) remain'
+      )
+    })
+
     it('keeps the over-long message for a fifth byte with its continuation bit', () => {
       const fiveContinued = [0x80, 0x80, 0x80, 0x80, 0x80, 0x01]
       expect(() => decoder(fiveContinued).readVarInt()).toThrow(

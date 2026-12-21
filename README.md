@@ -23,12 +23,13 @@ A pure-JavaScript [Apache Kafka](https://kafka.apache.org/) client for Node.js, 
 
 ## Getting started
 
-Once `3.0.0-rc.0` is published, download `countly-kafkajs-3.0.0-rc.0.tgz` from the
-[GitHub pre-release](https://github.com/Countly/kafkajs/releases/tag/3.0.0-rc.0).
+Once `3.0.0-rc.1` is published, download `countly-kafkajs-3.0.0-rc.1.tgz` and `integrity.txt` from the
+[GitHub pre-release](https://github.com/Countly/kafkajs/releases/tag/3.0.0-rc.1), and check the archive
+against `integrity.txt` as [Pre-releases](./docs/PreReleases.md) shows.
 From your application directory, install the downloaded package.
 
 ```sh
-npm install ./countly-kafkajs-3.0.0-rc.0.tgz
+npm install ./countly-kafkajs-3.0.0-rc.1.tgz
 ```
 
 ```javascript
