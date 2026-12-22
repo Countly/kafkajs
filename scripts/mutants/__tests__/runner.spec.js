@@ -202,6 +202,38 @@ describe('scripts/mutants/runner.js', () => {
     expect(fs.readFileSync(path.join(root, TARGET), 'utf8')).toBe('module.exports = 1\n')
   }, 120000)
 
+  describe('the memory bound', () => {
+    const MIB = 1024 ** 2
+    // Holds 1.5 GiB of Buffers without returning to the event loop: no timer or heap limit stops it.
+    const HOARDER = [
+      "test('w', () => {",
+      '  const held = []',
+      "  if (require('./value') !== 1) while (held.length < 192) held.push(Buffer.alloc(8 << 20, 1))",
+      '  expect(true).toBe(true)',
+      '})',
+      '',
+    ].join('\n')
+    const bounded = (memoryLimit) =>
+      new MutantRunner({
+        exec: (rec, root, out, run) =>
+          MutantRunner.jestExec(rec, root, out, { ...run, memoryLimit }),
+      })
+
+    test('a mutant that allocates past it is killed by the spec that ran', () => {
+      const root = tree({ [SPEC]: HOARDER })
+      const entry = bounded(700 * MIB).runOne(record(), root, root)
+      expect(entry).toMatchObject({ verdict: 'killed', witness: SPEC })
+      expect(entry.reason).toMatch(/^the run exceeded its memory bound \(\d+ MiB resident\)$/)
+    }, 120000)
+
+    test('a control that reaches it is invalid', () => {
+      const root = tree({ [SPEC]: HOARDER.replace('!== 1', '=== 1') })
+      const entry = bounded(700 * MIB).runOne(record(), root, root)
+      expect(entry.verdict).toBe('invalid')
+      expect(entry.reason).toMatch(/^the control: the run exceeded its memory bound/)
+    }, 120000)
+  })
+
   test('a mutant whose witness passes is a survivor', () => {
     const root = tree({ [SPEC]: WITNESS })
     const entry = new MutantRunner().runOne(record({ mutated: 'module.exports = 1.0' }), root, root)
