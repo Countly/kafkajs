@@ -50,7 +50,6 @@ const kafka = new Kafka({
   clientId: 'example-producer',
   ssl: {
     servername: 'localhost',
-    rejectUnauthorized: false,
     ca: [fs.readFileSync('./testHelpers/certs/cert-signed', 'utf-8')],
   },
   sasl: {

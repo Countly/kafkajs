@@ -165,7 +165,7 @@ new Kafka({
   sasl: {
     mechanism: 'oauthbearer',
     oauthBearerProvider: async () => {
-      // Use an unsecured token...
+      // Local tests only: an unsecured token, which anyone can forge. Use a helper in production
       const token = jwt.sign({ sub: 'test' }, 'abc', { algorithm: 'none' })
 
       // ...or, more realistically, grab the token from some OAuth endpoint
@@ -203,81 +203,27 @@ that text. See [OAuth helpers and recipes](OAuth.md).
 Apache Kafka accepts it only when it equals the token's principal name.
 
 The implementation of the oauthBearerProvider must take care that tokens are
-reused and refreshed when appropriate. An example implementation using
-[`simple-oauth2`](https://github.com/lelylan/simple-oauth2) would look something
-like the following:
+reused and refreshed when appropriate.
 
-```ts
-import { AccessToken, ClientCredentials } from 'simple-oauth2'
-interface OauthBearerProviderOptions {
-  clientId: string;
-  clientSecret: string;
-  host: string;
-  path: string;
-  refreshThresholdMs: number;
-}
+The shipped helpers reuse and refresh tokens for you:
 
-const oauthBearerProvider = (options: OauthBearerProviderOptions) => {
-  const client = new ClientCredentials({
-    client: {
-      id: options.clientId,
-      secret: options.clientSecret
-    },
-    auth: {
-      tokenHost: options.host,
-      tokenPath: options.path
-    }
-  });
+```javascript
+const { Kafka, oauthBearer } = require('@countly/kafkajs')
 
-  let tokenPromise: Promise<string>;
-  let accessToken: AccessToken;
-
-  async function refreshToken() {
-    try {
-      if (accessToken == null) {
-        accessToken = await client.getToken({})
-      }
-
-      if (accessToken.expired(options.refreshThresholdMs / 1000)) {
-        accessToken = await accessToken.refresh()
-      }
-
-      const nextRefresh = accessToken.token.expires_in * 1000 - options.refreshThresholdMs;
-      setTimeout(() => {
-        tokenPromise = refreshToken()
-      }, nextRefresh);
-
-      return accessToken.token.access_token;
-    } catch (error) {
-      accessToken = null;
-      throw error;
-    }
-  }
-
-  tokenPromise = refreshToken();
-
-  return async function () {
-    return {
-      value: await tokenPromise
-    }
-  }
-};
+const oauthBearerProvider = oauthBearer.clientCredentials({
+  tokenEndpointUrl: 'https://my-oauth-server.com/oauth/token',
+  clientId: process.env.OAUTH_CLIENT_ID,
+  clientSecret: process.env.OAUTH_CLIENT_SECRET,
+})
 
 const kafka = new Kafka({
   // ... other required options
-  sasl: {
-    mechanism: 'oauthbearer',
-    oauthBearerProvider: oauthBearerProvider({
-      clientId: 'oauth-client-id',
-      clientSecret: 'oauth-client-secret',
-      host: 'https://my-oauth-server.com',
-      path: '/oauth/token',
-      // Refresh the token 15 seconds before it expires
-      refreshThreshold: 15000,
-    }),
-  },
+  ssl: true,
+  sasl: { mechanism: 'oauthbearer', oauthBearerProvider },
 })
 ```
+
+Call `oauthBearerProvider.close()` after the clients that use it are disconnected.
 
 ### AWS IAM Example
 
