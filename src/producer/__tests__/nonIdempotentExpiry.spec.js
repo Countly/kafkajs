@@ -627,3 +627,71 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
     }
   })
 })
+
+describe('Non-idempotent producer and a partition without a leader', () => {
+  beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] }))
+  afterEach(() => jest.useRealTimers())
+
+  it('asks for metadata at the pace of the backoff while sends expire, and sends once a leader is back', async () => {
+    const cluster = producerScript(
+      createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
+    )
+    let leaderId = -1
+    cluster.answer('Metadata', () => ({
+      brokers: [{ nodeId: 0, host: 'node0', port: 9092, rack: null }],
+      controllerId: 0,
+      topics: [
+        {
+          name: TOPIC,
+          topicId: '01020304-0506-0708-090a-0b0c0d0e0f10',
+          errorCode: 0,
+          isInternal: false,
+          topicAuthorizedOperations: -2147483648,
+          partitions: [
+            {
+              partitionIndex: 0,
+              errorCode: leaderId === -1 ? 5 : 0,
+              leaderId,
+              leaderEpoch: 1,
+              replicas: [0],
+              isr: [0],
+              offlineReplicas: [],
+            },
+          ],
+        },
+      ],
+    }))
+    const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
+      idempotent: false,
+      deliveryTimeout: 5000,
+      retry: { initialRetryTime: 100, maxRetryTime: 1000 },
+    })
+    await producer.connect()
+    const results = []
+    const sendFor = async (ms) => {
+      for (let t = 0; t < ms; t += 20) {
+        const send = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'v' }] })
+        send.then(
+          () => results.push('sent'),
+          (error) => results.push(error.name)
+        )
+        await jest.advanceTimersByTimeAsync(20)
+        await new Promise((resolve) => setImmediate(resolve))
+      }
+    }
+    const asked = () => cluster.requests().filter(({ api }) => api === 'Metadata').length
+
+    await sendFor(6000)
+    const before = asked()
+    await sendFor(5000)
+    expect(asked() - before).toBeGreaterThanOrEqual(3)
+    expect(asked() - before).toBeLessThanOrEqual(6)
+    expect(new Set(results)).toEqual(new Set(['KafkaJSDeliveryTimeout']))
+
+    leaderId = 0
+    await sendFor(2000)
+    expect(results).toContain('sent')
+    await producer.disconnect()
+    cluster.assertClean()
+  })
+})

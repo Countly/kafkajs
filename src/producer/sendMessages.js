@@ -2303,6 +2303,24 @@ const createSendMessages = ({
     return surfaced
   }
 
+  /** @type {Map<string, { at: number, wait: number }>} the last ask per partition without a leader */
+  const leaderAsks = new Map()
+  /**
+   * Whether a partition without a leader may ask for metadata now: at once the first time, then at
+   * the pace of the retry backoff. The partition keeps the pace, not its batches: each batch starts
+   * a backoff of its own, so when many reach their deadline each next one would ask at once.
+   * @param {string} key topic and partition
+   * @param {number} retryTime the wait before the asking batch's next attempt
+   * @returns {boolean}
+   */
+  const mayAskForLeader = (key, retryTime) => {
+    const now = performance.now()
+    const { at, wait } = leaderAsks.get(key) ?? { at: now, wait: 0 }
+    if (now < at + wait) return false
+    leaderAsks.set(key, { at: now, wait: Math.max(wait, retryTime) })
+    return true
+  }
+
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
    * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
@@ -3181,13 +3199,13 @@ const createSendMessages = ({
               const deferred = new Set()
               liveLeft = () =>
                 left.filter(({ batches }) => batches.some((batch) => unsettled.has(batch)))
-              const leave = (lost, error) => {
+              const leave = (lost, error, ask = true) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
                 live.forEach((batch) => {
                   deliveries.get(batch).lastError = error
                 })
-                if (error.retriable) left.push({ error, batches: live })
+                if (error.retriable) left.push({ error, batches: live, ask })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
               /**
@@ -3215,9 +3233,12 @@ const createSendMessages = ({
                 for (const { partition, error } of lookup.failed)
                   leave(
                     eligible.filter((batch) => Number(batch.partition) === Number(partition)),
-                    error
+                    error,
+                    mayAskForLeader(`${topic}:${partition}`, retryTime)
                   )
                 for (const nodeId of keys(lookup.leaders)) {
+                  if (leaderAsks.size > 0)
+                    lookup.leaders[nodeId].forEach((id) => leaderAsks.delete(`${topic}:${id}`))
                   const candidates = eligible.filter((batch) =>
                     lookup.leaders[nodeId].some(
                       (partition) => Number(partition) === Number(batch.partition)
@@ -3341,6 +3362,9 @@ const createSendMessages = ({
               generation?.check()
               return
             }
+            const genuine = errors.find(
+              (error) => error !== null && !(error instanceof ProduceAttemptRefused)
+            )
             const nextLookupFailure = () =>
               liveLeft().find(
                 ({ error }) => error !== null && !(error instanceof ProduceAttemptRefused)
@@ -3349,6 +3373,8 @@ const createSendMessages = ({
             while (lookupFailure !== undefined) {
               generation?.check()
               try {
+                if (genuine === undefined && !liveLeft().some(({ ask }) => ask))
+                  throw lookupFailure.error
                 await recover(lookupFailure.error, bail, retryCount, retryTime, generation)
               } catch (recovered) {
                 generation?.check()
@@ -3360,9 +3386,6 @@ const createSendMessages = ({
               generation?.check()
               return
             }
-            const genuine = errors.find(
-              (error) => error !== null && !(error instanceof ProduceAttemptRefused)
-            )
             if (genuine !== undefined) {
               if (unsettled.size === 0) {
                 await sideChannels(genuine)
