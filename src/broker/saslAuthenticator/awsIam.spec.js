@@ -65,8 +65,10 @@ describe('Broker > SASL Authenticator > AWS-IAM', () => {
 
     await expect(awsIam.authenticate()).resolves.toBeUndefined()
 
-    expect(sasl.sessionToken).toBe('')
+    expect(sasl).not.toHaveProperty('sessionToken')
     expect(saslAuthenticate).toHaveBeenCalledTimes(1)
+    const sent = await saslAuthenticate.mock.calls[0][0].request.encode()
+    expect(sent.toString()).toMatch(/<authorizationIdentity>\0<accessKeyId>\0<secretAccessKey>\0$/)
     expect(saslAuthenticate.mock.calls[0][0].response).toBe(response)
     expect(logger.debug).toHaveBeenLastCalledWith('SASL AWS-IAM authentication successful', {
       broker: 'broker:9096',

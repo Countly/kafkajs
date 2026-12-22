@@ -101,7 +101,7 @@ class PassiveObserver {
     SubscriptionState: ['assign', 'pause', 'resume', 'retainTopics', 'retireTopic', 'clearPauses'],
     GroupOwnership: ['retain', 'lose', 'renew'],
     OffsetOperations: ['begin', 'end'],
-    ResetObligations: ['owe', 'discharge', 'settle', 'retain', 'clear'],
+    ResetObligations: ['owe', 'discharge', 'retain', 'clear'],
     OffsetManager: ['recordCommitted'],
     Broker: ['offsetCommit'],
     ShareRun: ['syncNodes'],
@@ -1214,7 +1214,7 @@ class PassiveObserver {
           client,
           topic,
           topicId,
-          discharged: ascending(entry.discharged ?? []),
+          owed: ascending(entry.owed ?? []),
         })
       }
     }

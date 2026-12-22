@@ -687,6 +687,58 @@ const replySuccess = (h, key) => {
 }
 
 describe('authentication ownership and authority', () => {
+  it.each([
+    [
+      'a getter of a class',
+      () =>
+        new (class {
+          mechanism = 'plain'
+          username = 'alice'
+          #secret = 'one'
+          get password() {
+            return this.#secret
+          }
+
+          rotate() {
+            this.#secret = 'two'
+          }
+        })(),
+    ],
+    [
+      'a property that is not enumerable',
+      () =>
+        Object.defineProperty(
+          {
+            mechanism: 'plain',
+            username: 'alice',
+            rotate() {
+              Object.defineProperty(this, 'password', { value: 'two' })
+            },
+          },
+          'password',
+          { value: 'one', configurable: true }
+        ),
+    ],
+  ])('logs in with the current password from %s', async (_, make) => {
+    const sasl = make()
+    const h = setup(sasl)
+    for (const password of ['one', 'two']) {
+      const opening = startOpen(h)
+      try {
+        await replySetup(h)
+        const login = h.fake.state.writes.at(-1)
+        expect(readRequestHeader(login).apiKey).toBe(36)
+        expect(login.toString()).toContain(`\0alice\0${password}`)
+        replySuccess(h, 36)
+        expect(await opening.observed).toBe(opening.handles[0])
+      } finally {
+        for (const handle of opening.handles) await handle.retire({ drainTimeout: 0 })
+        await opening.observed
+      }
+      sasl.rotate()
+    }
+  })
+
   it('keeps a held built-in OAuth supplier in the one client shell', async () => {
     const releases = []
     const oauthBearerProvider = jest.fn(() => new Promise((resolve) => releases.push(resolve)))

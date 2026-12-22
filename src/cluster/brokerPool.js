@@ -2092,7 +2092,8 @@ module.exports = class BrokerPool {
   judgeMetadata(response, { topics, accept, establishment, allowLeaderless }) {
     if (accept) {
       const settled = this.settleTopicErrors(response.topicMetadata, accept)
-      checkPartitions(settled, { allowLeaderless })
+      // One offline partition must not keep a producer's other targets from their new leaders.
+      checkPartitions(settled, { allowLeaderless: true })
       const rows = settled.filter(({ topic }) => accept(topic))
       return { rows, merge: true, full: false }
     }

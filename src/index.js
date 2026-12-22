@@ -22,6 +22,7 @@ const topicMetadataStatusReporter = require('./consumer/topicMetadataStatus')
 const {
   createShareConsumer,
   validateShareConsumerOptions,
+  SHARE_CONSUMER,
   SHARE_CONSUMER_FIELDS,
 } = require('./consumer/share')
 const createAdmin = require('./admin')
@@ -585,8 +586,8 @@ module.exports = class Client {
    * @param {number} [options.linger=0] ms a batch waits for more records; 0 sends it at once
    * @param {number} [options.batchSize=16384] bytes of keys and values at which a batch is sent
    * @param {number} [options.deliveryTimeout] ms bounding the waiting and the retries of one send,
-   *   at least `linger + requestTimeout`. A request already sent settles on its answer or on
-   *   `requestTimeout`, so a send can end up to `requestTimeout` after `deliveryTimeout`
+   *   at least `linger + requestTimeout`. A queued or on-wire send settles at the deadline; a late
+   *   answer does not settle it again
    * @param {number} [options.maxRequestSize=1048576] maximum encoded Produce frame bytes,
    *   from the minimum for this client and transaction id to 2147483647
    * @param {{ gzip?: number, zstd?: number }} [options.compressionLevels] gzip (-1 or 1..9)
@@ -858,15 +859,15 @@ module.exports = class Client {
    * Creates an independent share-group client with no ordinary-consumer state. Options are
    * validated before a Cluster or an emitter exists, so an invalid configuration leaves nothing
    * behind. Share groups need Kafka 4.2 or later; `connect()` checks that.
-   * @public
-   * @param {import('../types').ShareConsumerConfig} config Required group and share options.
-   * @returns {import('../types').ShareConsumer} The additive run-based share client.
+   * Not part of the public API yet: only this repository's tests and tools reach it.
+   * @param {object} config Required group and share options.
+   * @returns {object} The additive run-based share client.
    * @throws {KafkaJSInvalidConfigurationError} Before client state, for invalid share options,
    *   invalid telemetry options or a throwing known option accessor, or a root `requestTimeout` that
    *   is not an integer from 1 to 2147483647.
    * @throws {KafkaJSNonRetriableError} For invalid `maxInFlightRequests`, as for `consumer()`.
    */
-  shareConsumer(config) {
+  [SHARE_CONSUMER](config) {
     const isOptions = config && typeof config === 'object' && !Array.isArray(config)
     const snapshot = isOptions
       ? snapshotOptions(config, SHARE_CONSUMER_FIELDS, this[PRIVATE.TELEMETRY])

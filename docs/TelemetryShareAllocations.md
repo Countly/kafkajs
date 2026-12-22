@@ -6,7 +6,7 @@ are unchanged. No product telemetry code changes are included.
 
 ## Ranked source candidates
 
-References below use the current source. The original bulk sink read is visible
+Line numbers below are those of 2026-11-12, when this page was written; search by name in the current source. The original bulk sink read is visible
 in the parent of the incremental-reader change, at
 `testHelpers/telemetryFixtures.js:103–115`.
 

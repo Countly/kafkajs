@@ -8,6 +8,7 @@ const crypto = require('crypto')
 const Cluster = require('../src/cluster')
 const Broker = require('../src/broker')
 const waitFor = require('../src/utils/waitFor')
+const { createErrorFromCode } = require('../src/protocol/error')
 const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
 const { warmUpTopic } = require('./topicWarmUp')
 const connectionBuilder = require('../src/cluster/connectionPoolBuilder')
@@ -269,6 +270,36 @@ const retryProtocol = (errorType, fn) =>
     },
     { ignoreTimeout: true }
   )
+
+/**
+ * Sends the first request to a new partition again while its leader does not serve it yet: a
+ * broker lists itself as leader before the partition exists on it. Only NOT_LEADER_FOR_PARTITION
+ * is retried, thrown or, as from Fetch v12, in the answer. After `maxWait` it is passed on.
+ * @template T
+ * @param {() => Promise<T>} send
+ * @param {{ maxWait?: number }} [options] how long after the first send another one may start
+ * @returns {Promise<T>} the last answer
+ * @throws {Error} any other error, or the last NOT_LEADER_FOR_PARTITION
+ */
+const retryNotLeader = async (send, { maxWait = 10000 } = {}) => {
+  const deadline = Date.now() + maxWait
+  for (;;) {
+    const settled = await send().then(
+      (answer) => ({ answer }),
+      (error) => ({ error })
+    )
+    const errors = settled.error
+      ? [settled.error.type]
+      : (settled.answer.responses || []).flatMap(({ partitions }) =>
+          partitions.map(({ errorCode }) => createErrorFromCode(errorCode).type)
+        )
+    if (!errors.includes('NOT_LEADER_FOR_PARTITION') || Date.now() >= deadline) {
+      if (settled.error) throw settled.error
+      return settled.answer
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
 
 const waitForMessages = (buffer, { number = 1, delay = 50 } = {}) =>
   waitFor(() => (buffer.length >= number ? buffer : false), { delay, ignoreTimeout: true })
@@ -569,6 +600,7 @@ module.exports = {
   saslBrokers,
   newLogger,
   retryProtocol,
+  retryNotLeader,
   createTopic,
   warmUpNewTopic,
   waitForTopicPropagation,

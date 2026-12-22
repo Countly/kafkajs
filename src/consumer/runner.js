@@ -2312,7 +2312,8 @@ module.exports = class Runner extends EventEmitter {
    * `eachBatch`'s `commitOffsetsIfNecessary(offsets)` takes a full payload, which may name
    * partitions other than the batch's own - so ownership is decided per partition rather than
    * from the batch. A payload naming only partitions that were revoked commits nothing at all,
-   * rather than committing an offset the new owner controls.
+   * rather than committing an offset the new owner controls. A partition may be a string, as
+   * `uncommittedOffsets()` returns it.
    *
    * A payload with no `topics` list means "commit what is resolved", which the offset manager
    * already keeps free of revoked partitions, so it passes through untouched.
@@ -2356,7 +2357,7 @@ module.exports = class Runner extends EventEmitter {
       .map((entry) => ({
         ...entry,
         partitions: entry.partitions.filter(({ partition }) =>
-          this.consumerGroup.isAssigned(entry.topic, partition)
+          this.consumerGroup.isAssigned(entry.topic, Number(partition))
         ),
       }))
       .filter(({ partitions }) => partitions.length > 0)

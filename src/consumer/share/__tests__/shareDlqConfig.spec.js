@@ -1,6 +1,7 @@
 const fs = require('fs')
 const path = require('path')
 const { Kafka } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const { SHARE_CONSUMER_FIELDS, validateShareConsumerOptions } = require('..')
 const {
   configureShareDlq,

@@ -41,21 +41,13 @@ const kafka = new Kafka({
   clientId: 'my-app',
   brokers: async () => {
     // Example getting brokers from Confluent REST Proxy
-    const clusterResponse = await fetch('https://kafka-rest:8082/v3/clusters', {
-      headers: 'application/vnd.api+json',
-    }).then(response => response.json())
-    const clusterUrl = clusterResponse.data[0].links.self
+    const headers = { Accept: 'application/json' }
+    const clusters = await fetch('https://kafka-rest:8082/v3/clusters', { headers })
+      .then(response => response.json())
+    const brokers = await fetch(clusters.data[0].brokers.related, { headers })
+      .then(response => response.json())
 
-    const brokersResponse = await fetch(`${clusterUrl}/brokers`, {
-      headers: 'application/vnd.api+json',
-    }).then(response => response.json())
-
-    const brokers = brokersResponse.data.map(broker => {
-      const { host, port } = broker.attributes
-      return `${host}:${port}`
-    })
-
-    return brokers
+    return brokers.data.map(({ host, port }) => `${host}:${port}`)
   }
 })
 ```
@@ -127,11 +119,11 @@ new Kafka({
 
 Keep certificate verification enabled in production. Setting `rejectUnauthorized: false` lets an untrusted server impersonate a broker. Use the CA that signed the broker certificate and a broker address covered by that certificate. The client `key` and `cert` are needed only for mutual TLS.
 
-Refer to [TLS create secure context](https://nodejs.org/dist/latest-v8.x/docs/api/tls.html#tls_tls_createsecurecontext_options) for more information. `NODE_EXTRA_CA_CERTS` can be used to add custom CAs. Use `ssl: true` if you don't have any extra configurations and want to enable SSL.
+Refer to [TLS create secure context](https://nodejs.org/api/tls.html#tlscreatesecurecontextoptions) for more information. `NODE_EXTRA_CA_CERTS` can be used to add custom CAs. Use `ssl: true` if you don't have any extra configurations and want to enable SSL.
 
 ## SASL
 
-Kafka has support for using SASL to authenticate clients. The `sasl` option can be used to configure the authentication mechanism. Currently, KafkaJS supports `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, and `AWS` mechanisms.
+Kafka has support for using SASL to authenticate clients. The `sasl` option can be used to configure the authentication mechanism. KafkaJS supports `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `GSSAPI` (Kerberos) and `AWS`, and [custom mechanisms](CustomAuthenticationMechanism.md).
 
 Note that the broker may be configured to reject your authentication attempt if you are not using TLS, even if the credentials themselves are valid. In particular, never authenticate without TLS when using `PLAIN` as your authentication mechanism, as that will transmit your credentials unencrypted in plain text. See [SSL](#ssl) for more information on how to enable TLS.
 
@@ -173,8 +165,9 @@ new Kafka({
   sasl: {
     mechanism: 'oauthbearer',
     oauthBearerProvider: async () => {
-      // Use an unsecured token...
-      const token = jwt.sign({ sub: 'test' }, 'abc', { algorithm: 'none' })
+      // Local tests only: an unsecured token, which anyone can forge. Use a helper in production
+      // The broker refuses a token without an expiry
+      const token = jwt.sign({ sub: 'test' }, 'abc', { algorithm: 'none', expiresIn: '1h' })
 
       // ...or, more realistically, grab the token from some OAuth endpoint
 
@@ -211,81 +204,27 @@ that text. See [OAuth helpers and recipes](OAuth.md).
 Apache Kafka accepts it only when it equals the token's principal name.
 
 The implementation of the oauthBearerProvider must take care that tokens are
-reused and refreshed when appropriate. An example implementation using
-[`simple-oauth2`](https://github.com/lelylan/simple-oauth2) would look something
-like the following:
+reused and refreshed when appropriate.
 
-```ts
-import { AccessToken, ClientCredentials } from 'simple-oauth2'
-interface OauthBearerProviderOptions {
-  clientId: string;
-  clientSecret: string;
-  host: string;
-  path: string;
-  refreshThresholdMs: number;
-}
+The shipped helpers reuse and refresh tokens for you:
 
-const oauthBearerProvider = (options: OauthBearerProviderOptions) => {
-  const client = new ClientCredentials({
-    client: {
-      id: options.clientId,
-      secret: options.clientSecret
-    },
-    auth: {
-      tokenHost: options.host,
-      tokenPath: options.path
-    }
-  });
+```javascript
+const { Kafka, oauthBearer } = require('@countly/kafkajs')
 
-  let tokenPromise: Promise<string>;
-  let accessToken: AccessToken;
-
-  async function refreshToken() {
-    try {
-      if (accessToken == null) {
-        accessToken = await client.getToken({})
-      }
-
-      if (accessToken.expired(options.refreshThresholdMs / 1000)) {
-        accessToken = await accessToken.refresh()
-      }
-
-      const nextRefresh = accessToken.token.expires_in * 1000 - options.refreshThresholdMs;
-      setTimeout(() => {
-        tokenPromise = refreshToken()
-      }, nextRefresh);
-
-      return accessToken.token.access_token;
-    } catch (error) {
-      accessToken = null;
-      throw error;
-    }
-  }
-
-  tokenPromise = refreshToken();
-
-  return async function () {
-    return {
-      value: await tokenPromise
-    }
-  }
-};
+const oauthBearerProvider = oauthBearer.clientCredentials({
+  tokenEndpointUrl: 'https://my-oauth-server.com/oauth/token',
+  clientId: process.env.OAUTH_CLIENT_ID,
+  clientSecret: process.env.OAUTH_CLIENT_SECRET,
+})
 
 const kafka = new Kafka({
   // ... other required options
-  sasl: {
-    mechanism: 'oauthbearer',
-    oauthBearerProvider: oauthBearerProvider({
-      clientId: 'oauth-client-id',
-      clientSecret: 'oauth-client-secret',
-      host: 'https://my-oauth-server.com',
-      path: '/oauth/token',
-      // Refresh the token 15 seconds before it expires
-      refreshThreshold: 15000,
-    }),
-  },
+  ssl: true,
+  sasl: { mechanism: 'oauthbearer', oauthBearerProvider },
 })
 ```
+
+Call `oauthBearerProvider.close()` after the clients that use it are disconnected.
 
 ### AWS IAM Example
 
@@ -337,7 +276,7 @@ A plaintext client that reaches a TLS listener receives a TLS alert. The client 
 
 ### GSSAPI (Kerberos)
 
-Install the optional peer with `npm install kerberos@7.0.0`. Ordinary imports and other mechanisms do not load it. If it is absent or the installed version differs from 7.0.0, the first GSSAPI authentication throws `KafkaJSNotImplemented` with this installation command. Version validation occurs before native initialization.
+Install the optional peer with `npm install kerberos@7.0.0`. Ordinary imports and other mechanisms do not load it. If it is absent or the installed version differs from 7.0.0, the first GSSAPI authentication throws `KafkaJSNotImplemented` with this installation command. Version validation occurs before native initialization. The peer is pinned to exactly 7.0.0, so npm refuses to install this package next to any other `kerberos` version (`ERESOLVE`), even when you do not use GSSAPI. The MongoDB driver commonly brings one: 2.x with driver 6, 7.1 with driver 7, 8.x with driver 8. Install with `npm install --legacy-peer-deps` in that case; built-in GSSAPI then stays unavailable, and every other mechanism works.
 
 ```javascript
 const kafka = new Kafka({
@@ -458,14 +397,16 @@ kafka.producer({
 
 An idempotent producer - the default - allows at most 5. A producer that did not ask for idempotence and passes more, or `null`, runs without it and logs one warning; with `idempotent: true` or a `transactionalId` the combination throws `KafkaJSInvalidConfigurationError`. See [Idempotence](Producing.md#idempotence).
 
+The value is `null` or an integer of at least 1. Anything else, a numeric string and `Infinity` included, throws `KafkaJSNonRetriableError` when the producer or consumer is created.
+
 ## Queued requests and memory
 
-Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, after a write the socket did not accept in full (`write()` returned `false`): nothing more is written on that connection until the socket drains. Node returns `false` once the socket's buffer reaches its high-water mark (Node's default for streams), so a request frame that large holds the next requests back for about one event-loop turn even on a healthy connection, and a broker that stops reading holds at most the high-water mark plus one request in the socket's buffer. A wait for the drain that lasts longer than `requestTimeout` closes the connection, as a request timeout does. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
+Each broker connection keeps a queue of requests that wait to be written. The queue holds at most 10,000 waiting requests and 128 MiB of waiting request bytes per connection. A request that would pass either limit is not sent: it fails at once with a non-retriable `KafkaJSNonRetriableError` ("Pending request queue limit exceeded"). Neither limit has an option. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, after a write the socket did not accept in full (`write()` returned `false`): nothing more is written on that connection until the socket drains. Node returns `false` once the socket's buffer reaches its high-water mark (Node's default for streams), so a request frame that large holds the next requests back for about one event-loop turn even on a healthy connection, and a broker that stops reading holds at most the high-water mark plus one request in the socket's buffer. A wait for the drain that lasts longer than `requestTimeout` closes the connection, as a request timeout does. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
 
 | Setting | What it bounds | What it does not bound |
 |---|---|---|
-| `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
-| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. |
+| `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. A request that times out closes its connection, and every other request on that connection is rejected. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
+| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. The fixed limits of the queue (10,000 requests, 128 MiB) bound those. |
 
 With `enforceRequestTimeout: false`, a written request is not timed out either.
 
@@ -498,9 +439,9 @@ const topics = await admit(() => admin.listTopics({ apiTimeout: 10000 }))
 
 `Promise.race([call, timer])` does not cancel a call. It only stops your code from waiting for it. The call keeps running. Its request stays queued until it is written, or until an admin call's budget removes it. A written request stays in flight until it is answered or `requestTimeout` ends it. If you free your slot when the race timer fires, the calls still running can exceed your limit. No call takes an `AbortSignal`.
 
-`producer.send()` is bounded separately: the records of a send are charged against `bufferMemory`, and a send that does not fit waits at most `maxBlockMs` before it rejects (see [Memory](Producing.md#memory)). That bound counts the records of sends. It does not limit other requests on the same connections.
+`producer.send()` is bounded separately: the records of a send are charged against `bufferMemory`, and a send that does not fit waits at most `maxBlockMs` before it rejects (see [Memory](Producing.md#memory)). That bound counts the records of sends. It does not limit other requests on the same connections. A producer with `idempotent: false` and a `bufferMemory` above 128 MiB can reach the queue's byte limit; its sends then reject with the non-retriable queue error instead of `KafkaJSBufferExhaustedError`.
 
-The `REQUEST_QUEUE_SIZE` instrumentation event reports how many requests wait on a connection (see [Instrumentation events](InstrumentationEvents.md)). It shows the queue. It does not limit it.
+The `REQUEST_QUEUE_SIZE` instrumentation event reports how many requests wait on a connection (see [Instrumentation events](InstrumentationEvents.md)). Watch it to see the queue grow before it reaches its limit.
 
 ## Max Response Size
 
@@ -519,13 +460,14 @@ new Kafka({
 A value outside that range, or one that is not an integer, makes the constructor throw
 `KafkaJSInvalidConfigurationError`.
 
-A response frame that is negative, shorter than a correlation id or larger than the limit closes
-its connection with `KafkaJSInvalidFrameError` (retriable; its `reason` is `negative`, `too-short`
-or `too-large`) and fails every request on that connection; the next request opens a new one. Raise
+A response frame that is negative, shorter than a correlation id, larger than the limit or cannot
+be processed closes its connection with `KafkaJSInvalidFrameError` (retriable; its `reason` is
+`negative`, `too-short`, `too-large` or `unreadable`) and fails every request on that connection; the next request opens a new one. Raise
 `maxResponseSize` only for deliberately larger responses, such as a consumer `maxBytes` near the
 limit or a very large metadata response. A consumer whose `maxBytes` is above the limit logs one
-warning. Each connection can buffer up to this much, so the limit is not a memory ceiling for the
-process.
+warning. Each connection can buffer up to this much, and a decoded answer can take about ten times
+its frame size in heap (measured on a Metadata answer of very small partitions), so the limit is not
+a memory ceiling for the process.
 
 A Fetch frame is at most `maxResponseSize` bytes, but a compressed record batch inside it may
 decompress to far more. The consumer's `maxDecompressedBatchBytes` (1 GiB by default) bounds one
@@ -536,7 +478,7 @@ Consumer Fetch byte settings are response targets, not a guarantee that every re
 
 Incremental Fetch sessions are opt-in with `fetchSessions: true` on the consumer (default `false`); see [Fetch sessions](Consuming.md#fetch-sessions). They reduce repeated partition headers, while `maxResponseSize`, `maxBytes`, CRC checking and decompressed batch byte/record bounds still apply to every response.
 
-A consumer's `maxBytes` is a response target and does not cap process memory. See [memory with large assignments](Consuming.md#large-assignment-memory) for the measurement method and available sizing observations. Account for oversized first batches, decompression, concurrent brokers and records retained by the application.
+A consumer's `maxBytes` is a response target and does not cap process memory. See [memory with large assignments](Consuming.md#large-assignment-memory). Account for oversized first batches, decompression, concurrent brokers and records retained by the application.
 
 ## Metadata recovery
 
@@ -572,8 +514,9 @@ new Kafka({
   rebootstrap per successful metadata answer, never one per retry, and trigger 1 covers a
   cluster that never answers.
 
-  With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as the
-  non-retriable `KafkaJSProtocolError` it already is, restoring the pre-3.0 behavior. While the
+  With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as a
+  non-retriable `KafkaJSProtocolError`. The fallback to the seed broker of kafkajs 2.2.4 does not
+  come back: the client dials no bootstrap address while it still knows a broker. While the
   client looks for a broker to connect to (the discovery pass), it is one broker's failure, and
   the next known broker is tried. A call that picks among the known brokers itself, such as a
   coordinator lookup, fails at once with it, as with any error that is not a connection failure.
@@ -660,8 +603,8 @@ top. Closing one of these connections can fail, for example when a custom socket
 throws. A failure of the background drain is logged. A failure of the close the `disconnect()`
 itself starts on them is reported once every drain it waits for has settled, as a failure on a
 current connection is: a consumer's `disconnect()` rejects with it unless its timeout forced the
-close, an admin client's `disconnect()` without a timeout and the share consumer's `disconnect()`
-reject with it, and a producer's `disconnect()` or an admin `disconnect({ timeout })` logs it and
+close, an admin client's `disconnect()` without a timeout
+rejects with it, and a producer's `disconnect()` or an admin `disconnect({ timeout })` logs it and
 resolves.
 
 SASL authentication state (the blackout applied after a rejected credential) is preserved across a
@@ -711,11 +654,14 @@ new Kafka({
   clientId: 'my-app',
   brokers: ['kafka1:9092', 'kafka2:9092'],
   retry: {
-    initialRetryTime: 100,
+    initialRetryTime: 300,
+    maxRetryTime: 30000,
     retries: 8
   }
 })
 ```
+
+When you set `retries`, also set `maxRetryTime`. Without it, a producer waits at most 1 second between the retries of a send, so 8 retries end after about 5.5 seconds. When a broker fails, Kafka can need longer than that to choose new leaders, and the sends in flight then fail. A producer needs no `retries`: without it, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
 
 ### `restartOnFailure`
 
@@ -757,29 +703,15 @@ const kafka = new Kafka({
 })
 ```
 
-To override the log level after instantiation, call `setLogLevel` on the individual logger.
+To change the log level after instantiation, call `setLogLevel`:
 
 ```javascript
-const { Kafka, logLevel } = require('@countly/kafkajs')
-
-const kafka = new Kafka({
-  clientId: 'my-app',
-  brokers: ['kafka1:9092', 'kafka2:9092'],
-  logLevel: logLevel.ERROR
-})
 kafka.logger().setLogLevel(logLevel.WARN)
-
-const producer = kafka.producer(...)
-producer.logger().setLogLevel(logLevel.INFO)
-
-const consumer = kafka.consumer(...)
-consumer.logger().setLogLevel(logLevel.DEBUG)
-
-const admin = kafka.admin(...)
-admin.logger().setLogLevel(logLevel.NOTHING)
 ```
 
-The environment variable `KAFKAJS_LOG_LEVEL` can also be used and it has precedence over the configuration in code, example:
+A `Kafka` instance has one log level. Calling `setLogLevel` on the logger of a producer, consumer or admin changes it for the whole instance too. To give one of them a level of its own, create it from a separate `Kafka` instance.
+
+The environment variable `KAFKAJS_LOG_LEVEL` can also be used and it has precedence over the configuration in code. While it is set, `setLogLevel` does not change what producers, consumers and admins log. Example:
 
 ```sh
 KAFKAJS_LOG_LEVEL=info node code.js
@@ -804,7 +736,7 @@ const tls = require('tls')
 const myCustomSocketFactory = ({ host, port, ssl, onConnect }) => {
   const socket = ssl
     ? tls.connect(
-        Object.assign({ host, port }, ssl),
+        Object.assign({ host, port, servername: net.isIP(host) ? undefined : host }, ssl),
         onConnect
       )
     : net.connect(
@@ -813,6 +745,7 @@ const myCustomSocketFactory = ({ host, port, ssl, onConnect }) => {
       )
 
   socket.setKeepAlive(true, 30000)
+  socket.setNoDelay(true)
 
   return socket
 }
@@ -837,26 +770,28 @@ const net = require('net')
 const { createTunnel, closeTunnel } = require('proxy-chain')
 
 const socketFactory = ({ host, port, ssl, onConnect }) => {
-  const socket = ssl ? new tls.TLSSocket() : new net.Socket()
+  const tunnel = new net.Socket()
+  // `tls.connect` verifies the broker's certificate; a bare `new tls.TLSSocket()` does not.
+  const socket = ssl
+    ? tls.connect({ servername: net.isIP(host) ? '' : host, ...ssl, host, socket: tunnel }, onConnect)
+    : tunnel.once('connect', onConnect)
 
   createTunnel(process.env.HTTP_PROXY, `${host}:${port}`)
     .then((tunnelAddress) => {
+      const close = () => closeTunnel(tunnelAddress, true).catch(() => {})
+      if (socket.destroyed) return close()
+      socket.once('close', close)
       const [tunnelHost, tunnelPort] = tunnelAddress.split(':')
-      socket.setKeepAlive(true, 60000)
-      socket.connect(
-        Object.assign({ host: tunnelHost, port: tunnelPort, servername: host }, ssl),
-        onConnect
-      )
-
-      socket.on('close', () => {
-        closeTunnel(tunnelServer, true)
-      })
+      tunnel.setKeepAlive(true, 60000)
+      tunnel.connect({ host: tunnelHost, port: Number(tunnelPort) })
     })
-    .catch(error => socket.emit('error', error))
+    .catch((error) => socket.destroy(error))
 
   return socket
 }
 ```
+
+If you copied an earlier version of this example, from this package or from kafkajs 2.x, replace it: it used `new tls.TLSSocket()`, which does not verify the broker's certificate. The passwords, tokens and keys that your clients logged in with through it may have been exposed, so replace those too.
 
 ## Telemetry transport cost
 
@@ -871,6 +806,6 @@ and [Client Telemetry](ClientTelemetry.md).
 
 ## Client telemetry options
 
-`enableMetricsPush` defaults to `false`; it is boolean only. `telemetryMaxBytes` defaults to `1048576` and accepts integers from 1 through 1048576. Both options apply to Kafka, producer, consumer, admin and shareConsumer. Each factory inherits an omitted/undefined root value; explicit true/false or an explicit byte limit overrides it. Null and other invalid values reject with `KafkaJSInvalidConfigurationError` before construction, even when disabled. Options are copied; later caller mutation cannot change them.
+`enableMetricsPush` defaults to `false`; it is boolean only. `telemetryMaxBytes` defaults to `1048576` and accepts integers from 1 through 1048576. Both options apply to Kafka, producer, consumer and admin. Each factory inherits an omitted/undefined root value; explicit true/false or an explicit byte limit overrides it. Null and other invalid values reject with `KafkaJSInvalidConfigurationError` before construction, even when disabled. Options are copied; later caller mutation cannot change them.
 
 Enabling telemetry can open one additional authenticated broker connection per returned client. Unsupported brokers leave foreground operations usable. There is no relationship to consumer maxBytes, maxResponseSize or decompression limits. See [Client Telemetry](ClientTelemetry.md) for the getter, registration, limits, disclosure and disable/timeout-zero escapes.

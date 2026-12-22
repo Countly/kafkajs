@@ -315,6 +315,7 @@ describe('Consumer > committed leader epoch', () => {
       }
 
       const obligations = new ResetObligations()
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       obligations.owe(TOPIC, 'new-id')
 
       const manager = new OffsetManager({

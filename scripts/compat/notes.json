@@ -57,7 +57,7 @@
       "since": "2026-09-03"
     },
     "DeleteTopics": {
-      "note": "v6 can delete by topic ID; the fork sends each topic name with the zero uuid, as the Java client does when it is given names.",
+      "note": "v6 can delete by topic ID. Topics given by name go with the zero uuid, as in the Java client; admin.deleteTopics({ topicIds }), and the resend of topics a controller mutation quota refused, send the topic ID with a null name.",
       "since": "2026-10-11"
     },
     "InitProducerId": {
@@ -145,7 +145,7 @@
       "since": "2026-09-06"
     },
     "ShareGroupHeartbeat": {
-      "note": "KIP-932 share group membership: joins, keeps and leaves a share group, sends the subscribed topic names and receives the partitions assigned to the member. v1 is the only version.",
+      "note": "KIP-932 share group membership: joins, keeps and leaves a share group, sends the subscribed topic names and receives the partitions assigned to the member. v1 is the only version. No public client uses it yet.",
       "since": "2026-11-05"
     },
     "ShareGroupDescribe": {
@@ -153,11 +153,11 @@
       "since": "2026-11-05"
     },
     "ShareFetch": {
-      "note": "Fetches records for a share group member and carries its acknowledgements; the response names the acquired offset ranges with their delivery counts. v2 is the only implemented version; v1 is not implemented.",
+      "note": "Fetches records for a share group member and carries its acknowledgements; the response names the acquired offset ranges with their delivery counts. v2 is the only implemented version; v1 is not implemented. No public client uses it yet.",
       "since": "2026-11-05"
     },
     "ShareAcknowledge": {
-      "note": "Acknowledges the records a share group member acquired: accept, release, reject or renew. v2 is the only implemented version; v1 is not implemented.",
+      "note": "Acknowledges the records a share group member acquired: accept, release, reject or renew. v2 is the only implemented version; v1 is not implemented. No public client uses it yet.",
       "since": "2026-11-05"
     },
     "DescribeShareGroupOffsets": {

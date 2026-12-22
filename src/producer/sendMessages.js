@@ -521,6 +521,22 @@ class ProduceAttempt {
   }
 
   /**
+   * Ends this attempt once its request was answered or failed: one never written is revoked, which
+   * lets go of a compressor still running, and its deliveries forget it. A delivery outlives its
+   * attempts as long as its send has a batch left, and an attempt holds its records and every
+   * delivery of its request, those of other sends included. Kept, each finished send would hold
+   * the one before it for as long as the producer has a send in flight.
+   * @returns {void}
+   */
+  end() {
+    this.transport = null
+    this.revoke()
+    for (const delivery of this.deliveries) {
+      if (delivery.currentAttempt === this) delivery.currentAttempt = null
+    }
+  }
+
+  /**
    * Keeps a pending custom compressor from holding the request after revocation, and clears the
    * race slot on settlement so a caller-rooted promise retains no batch or producer references.
    * Several may be pending at once, one per partition; revocation cancels them all.
@@ -1643,11 +1659,11 @@ class DrainLoop {
       })
       .then(
         (results) => {
-          attempt.transport = null
+          attempt.end()
           this.#answered(nodeId, batches, results, written)
         },
         (error) => {
-          attempt.transport = null
+          attempt.end()
           this.#rejected(nodeId, batches, error)
         }
       )
@@ -3025,7 +3041,7 @@ const createSendMessages = ({
       )
       /** The request ended: a batch that settled meanwhile detaches now. @returns {void} */
       const ended = () => {
-        attempt.transport = null
+        attempt.end()
         for (const delivery of carried) {
           delivery.carried = false
           partitionOrder.withdraw(delivery.order, attempt)

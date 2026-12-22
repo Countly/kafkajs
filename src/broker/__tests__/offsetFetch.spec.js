@@ -6,6 +6,7 @@ const {
   newLogger,
   createTopic,
   retryProtocol,
+  retryNotLeader,
 } = require('testHelpers')
 
 describe('Broker > OffsetFetch', () => {
@@ -71,7 +72,7 @@ describe('Broker > OffsetFetch', () => {
       },
     ]
 
-    await broker.produce({ topicData: produceData })
+    await retryNotLeader(() => broker.produce({ topicData: produceData }))
     const { generationId, memberId } = await groupCoordinator.joinGroup({
       groupId,
       // Kafka 4.x honours rebalanceTimeout literally; omitting it encodes 0 and the coordinator

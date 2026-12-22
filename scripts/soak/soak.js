@@ -79,6 +79,7 @@ const fs = require('node:fs')
 const { AsyncLocalStorage } = require('node:async_hooks')
 const path = require('node:path')
 const { Kafka, KafkaJSBufferExhaustedError, logLevel, PartitionAssigners } = require('../../index')
+require('../../testHelpers/shareConsumerAccess')
 const Broker = require('../../src/broker')
 const ConnectionPool = require('../../src/network/connectionPool')
 const defaultSocketFactory = require('../../src/network/socketFactory')
@@ -829,7 +830,7 @@ const offsetStateReader = (kafka) => {
     const claimed = new Set(ledger.topics.keys())
     for (const table of ledger.attached) {
       for (const topic of table.subscribed) subscribed.add(topic)
-      for (const topic of [...table.subscribed, ...table.assigned, ...table.entries.keys()])
+      for (const topic of [...table.subscribed, ...table.assigned.keys(), ...table.entries.keys()])
         claimed.add(topic)
     }
     return {

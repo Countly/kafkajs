@@ -543,6 +543,26 @@ describe('producer metadata idle expiry', () => {
     expect(cluster.brokerPool.metadata).toBeNull()
   })
 
+  test('a target partition without a leader does not hold back the new leader of another target', async () => {
+    const { cluster, broker } = build()
+    await cluster.addMultipleTargetTopics(['moved', 'offline'])
+    broker.metadata.mockImplementation(async (topics) => {
+      const next = answer(topics, ID_A, 2)
+      const [moved, offline] = next.topicMetadata.map(
+        ({ partitionMetadata }) => partitionMetadata[0]
+      )
+      moved.leader = 1
+      Object.assign(offline, { leader: -1, partitionErrorCode: 5 })
+      return next
+    })
+    await cluster.refreshMetadata()
+    expect(cluster.findLeaderForPartitions('moved', [0])).toEqual({ 1: [0] })
+    expect(() => cluster.findLeaderForPartitions('offline', [0])).toThrow(
+      expect.objectContaining({ type: 'LEADER_NOT_AVAILABLE' })
+    )
+    expect(cluster.brokerPool.metadataUnavailableSince).toBeNull()
+  })
+
   test('a refresh with no topic list merges nothing and keeps the routing it holds', async () => {
     const { cluster, broker } = build()
     await cluster.addTargetTopic('topic')

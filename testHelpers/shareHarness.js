@@ -14,6 +14,7 @@ const { createScriptedCluster } = require('./scriptedCluster')
 const { ShareSessionModel, installSessionModel } = require('./shareSessionModel')
 const { Schedule } = require('./schedule')
 const Kafka = require('../src')
+require('./shareConsumerAccess')
 const { performance: monotonicClock } = require('node:perf_hooks')
 const monotonicNow = monotonicClock.now.bind(monotonicClock)
 

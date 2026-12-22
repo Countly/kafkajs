@@ -8,7 +8,7 @@ below came before it and stay available for comparison.
 
 ## 3.0.0-rc.1
 
-Superseded by `3.0.0`, which runs the same client code. It is on npm under its exact version.
+Superseded by `3.0.0`, which has bug fixes and no share consumer. The share consumer of the release candidates (`kafka.shareConsumer()`) can lose records: do not use it for data that you must not lose. It is planned for 3.1, with the fixes. `3.0.0-rc.1` is on npm under its exact version.
 
 ```sh
 npm install @countly/kafkajs@3.0.0-rc.1

@@ -25,13 +25,13 @@ If none of the above are possible to provide, please write down the exact steps 
 A clear and concise description of what you expected to happen.
 
 **Observed behavior**
-A clear and concise description of what *did* happen. Please include any relevant logs [with the log level set to debug](../../docs/Configuration.md#logging).
+A clear and concise description of what *did* happen. Please include any relevant logs [with the log level set to debug](https://github.com/Countly/kafkajs/blob/master/docs/Configuration.md#logging).
 
 **Environment:**
  - OS: [e.g. Mac OS 10.15.3]
- - KafkaJS version [e.g. 1.12.0]
- - Kafka version [e.g. 2.3.1]
- - NodeJS version [e.g. 10.13.0]
+ - KafkaJS version [e.g. 3.0.0]
+ - Kafka version [e.g. 4.4.0]
+ - NodeJS version [e.g. 24.x]
 
 **Additional context**
 Add any other context about the problem here.

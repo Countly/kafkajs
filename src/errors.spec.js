@@ -1278,9 +1278,7 @@ describe('compact share acknowledgement errors', () => {
     expect(Object.prototype.propertyIsEnumerable.call(error, 'category')).toBe(true)
     expect(error.ranges).not.toBe(ranges)
     expect(error.ranges[0]).not.toBe(ranges[0])
-    expect(packageEntry.KafkaJSShareAcknowledgementError).toBe(
-      errors.KafkaJSShareAcknowledgementError
-    )
+    expect(packageEntry.KafkaJSShareAcknowledgementError).toBeUndefined()
     expect(JSON.stringify(error).length).toBeLessThan(1000)
   })
   test('copies Error diagnostics and compact ranges without enumerating the interval', () => {

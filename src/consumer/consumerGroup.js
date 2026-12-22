@@ -1211,10 +1211,24 @@ module.exports = class ConsumerGroup {
     this.discovered = this.subscription.evaluate(metadata)
     for (const { topic, topicId } of this.subscription.observe(metadata)) {
       if (this.obligations.current(topic) === topicId) continue
-      this.obligations.owe(topic, topicId)
+      this.obligations.owe(topic, topicId, this.readPartitions(topic))
       this.operations.touchTopic(topic)
       this.invalidateTopic(topic)
     }
+  }
+
+  /**
+   * The partitions of a topic that a recreation noticed now resets: those this member holds, but
+   * for one it acquired and no Fetch has answered yet. It read nothing of the old topic there, and
+   * the previous owner may have committed on the new one, so it follows the group's commit.
+   * @param {string} topic
+   * @returns {number[]}
+   */
+  readPartitions(topic) {
+    const { assigned, read } = this.obligations
+    return [...(assigned.get(topic) ?? [])].filter(
+      (partition) => !this.acquired.has(`${topic}|${partition}`) || read.get(topic)?.has(partition)
+    )
   }
 
   /**
@@ -1478,6 +1492,7 @@ module.exports = class ConsumerGroup {
         additionHold,
         userData: result.userData,
         unionSnapshot: result.unionSnapshot,
+        partial: result.partial ?? this.groupMembership.partialResults?.has(result),
         withholdSeq,
       })
     } catch (error) {
@@ -1538,6 +1553,8 @@ module.exports = class ConsumerGroup {
    * @param {Map<string, number[]>} [options.unionSnapshot] the leader's union snapshot to watch
    * @param {boolean} [options.withhold=false] a withhold: the membership withdraws what it owns
    *   instead of being told of an applied assignment, and the assigners are not notified
+   * @param {boolean} [options.partial] a topic missing from the assignment may still be this
+   *   member's, so its reset stays owed (`ResetObligations#claimAssignment`); true for a withhold
    * @param {number} [options.withholdSeq] an install's withdrawal count: an assigner callback that
    *   withholds stops the install before the next callback, the widening `setOwned` and the tail
    * @returns {boolean} false when a withdrawal stopped the install
@@ -1554,6 +1571,7 @@ module.exports = class ConsumerGroup {
       userData,
       unionSnapshot,
       withhold = false,
+      partial = withhold,
       withholdSeq,
     }
   ) {
@@ -1590,6 +1608,7 @@ module.exports = class ConsumerGroup {
           if (verdict?.kind === 'lost') this.rebalanceCoordinator.requestRejoin(verdict)
         },
         obligations: this.obligations,
+        partial,
         membershipProtocol: this.kind,
         staleEpochTimeout: this.rebalanceTimeout,
         // Live reads, not the snapshot above: under the consumer protocol every commit and offset
@@ -1628,6 +1647,7 @@ module.exports = class ConsumerGroup {
         memberAssignment,
         generationId,
         memberId,
+        partial,
       })
 
       for (const { topic, partitions } of revoked) {
@@ -2511,7 +2531,7 @@ module.exports = class ConsumerGroup {
   /**
    * Drops every piece of state this member holds for one topic, because that topic was deleted
    * and recreated: its offsets, its preferred read replicas, any pending seek and any halt of its
-   * partitions, which belonged to the old incarnation. The corresponding reset is owed
+   * partitions, which belonged to the old incarnation. The reset of the partitions it holds is owed
    * (`ResetObligations`) and applied at the next offset resolution.
    *
    * A no-op before the first sync (`offsetManager` is null until then) and for a topic outside
@@ -4093,6 +4113,8 @@ module.exports = class ConsumerGroup {
 
       return false
     }
+
+    this.obligations.markRead(topicName, partition)
 
     const dropReason = fetchedPartitionDropReason(
       this.seekOffset.size !== 0 && this.seekOffset.has(topicName, partition),

@@ -337,20 +337,37 @@ class RegexDiscoveryScenario {
   }
 
   /**
-   * Deletes an incarnation and waits until the topic list no longer names it.
+   * Deletes an incarnation and waits until no broker lists it any more. Each broker applies a
+   * deletion on its own schedule and each list comes from any one of them, so one list without the
+   * topic does not show that the next broker has dropped it.
    * @param {string} topic
    * @returns {Promise<void>}
    */
   async remove(topic) {
-    await step(this.scope, 'The topic deletion', () =>
-      this.admin.deleteTopics({ topics: [topic], timeout: 20000 })
+    const { scope, admin } = this
+    await step(scope, 'The topic deletion', () =>
+      admin.deleteTopics({ topics: [topic], timeout: 20000 })
     )
-    await pollUntil(
-      this.scope,
-      STEP_MS,
-      async () => !(await this.admin.listTopics()).includes(topic),
-      { label: 'The topic disappearance' }
-    )
+    const { brokers } = await step(scope, 'The broker list', () => admin.describeCluster())
+    const listing = new Set(brokers.map(({ host, port }) => `${host}:${port}`))
+    let answered
+    const unwatch = admin.on(admin.events.REQUEST, ({ payload }) => {
+      if (payload.apiName === 'Metadata') answered = payload.broker
+    })
+    try {
+      await pollUntil(
+        scope,
+        STEP_MS,
+        async () => {
+          if ((await admin.listTopics()).includes(topic)) listing.add(answered)
+          else listing.delete(answered)
+          return listing.size === 0
+        },
+        { label: 'The topic disappearance on every broker', delayMs: 100 }
+      )
+    } finally {
+      unwatch()
+    }
   }
 
   /**

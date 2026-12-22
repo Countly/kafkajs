@@ -735,7 +735,7 @@
         },
         "reset-debt": {
           "source": "code: src/consumer/offsetManager/resetObligations.js#entries",
-          "owner": "the client's accepted or desired topic id; may survive unassignment and partial discharge; cleared on disconnect"
+          "owner": "the client's accepted or desired topic id; leaves with its last owed partition, so it survives a partial discharge; cleared on disconnect"
         },
         "topic-configurations": {
           "source": "code: src/consumer/consumerGroup.js#topicConfigurations",

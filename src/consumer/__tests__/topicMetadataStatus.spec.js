@@ -1,4 +1,5 @@
 const { Kafka, logLevel } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const {
   createScriptedCluster,
   groupScript,
@@ -103,6 +104,10 @@ class World {
     this.withheld = new Set()
     /** @type {Map<string, string>} the id the coordinator still assigns for a name */
     this.lagged = new Map()
+    /** @type {Map<string, string>} what the group committed on a recreated topic, by topic id */
+    this.recommitted = new Map()
+    /** Whether the coordinator answers a join before it has a target for the member. */
+    this.joinsWithoutTarget = false
     /** Whether the coordinator repeats an unchanged assignment instead of answering null. */
     this.repeat = false
   }
@@ -187,6 +192,24 @@ class World {
     }
   }
 
+  /**
+   * As a real coordinator, which deletes a topic's offsets with the topic: what the script holds
+   * was committed on the first incarnations, and a recreated topic has only what was committed since.
+   * @param {object} answer the script's OffsetFetch answer
+   * @param {{ topic?: string, topicId?: string }[]} asked the topics of the request, by name or by id
+   * @returns {object} the answer
+   */
+  committed(answer, asked) {
+    answer.topics.forEach((entry, at) => {
+      const { topic, topicId } = asked[at]
+      entry.topicId = topicId
+      const id = topicId ?? this.ids.get(topic)
+      if (id === HEALTHY_ID || id === DOOMED_ID) return
+      for (const cell of entry.partitions) cell.offset = this.recommitted.get(id) ?? '-1'
+    })
+    return answer
+  }
+
   /** @param {{ topicId: string, partitions: { partition: number, fetchOffset: string }[] }[]} topics */
   async fetch(topics) {
     await sleep(5)
@@ -218,6 +241,10 @@ class World {
     }
     if (subscribedTopicNames) this.names = subscribedTopicNames
     if (subscribedTopicRegex) this.regex = new RegExp(subscribedTopicRegex)
+    if (memberEpoch === 0 && this.joinsWithoutTarget) {
+      this.assigned = null
+      return { memberId, memberEpoch: ++this.epoch, heartbeatIntervalMs: 50, assignment: null }
+    }
     const wanted = [...this.ids.keys()]
       .filter((name) => this.live(name) && !this.withheld.has(name))
       .filter((name) => this.names?.includes(name) || this.regex?.test(name))
@@ -268,6 +295,10 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
         : groupScript(cluster, { topic: HEALTHY, ...script })
     cluster.answer('Metadata', ({ topics }) => world.metadata(topics))
     cluster.answer('Fetch', ({ topics }) => world.fetch(topics))
+    const committed = cluster.answerers.get('OffsetFetch')
+    cluster.answer('OffsetFetch', (fields, record) =>
+      world.committed(committed(fields, record), fields.topics)
+    )
     if (protocol === 'consumer') {
       cluster.answer('ConsumerGroupHeartbeat', (request) => world.heartbeat(request))
     } else {
@@ -308,8 +339,9 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
       observed.statuses.push(payload)
     )
     consumer.on(consumer.events.CRASH, ({ payload }) => observed.crashes.push(payload))
-    const run = () =>
+    const run = (runOptions) =>
       consumer.run({
+        ...runOptions,
         eachMessage: async ({ topic, message }) => {
           observed.records.push({ topic, offset: message.offset })
         },
@@ -719,6 +751,91 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
     },
     30000
   )
+
+  test('classic: a partition read before the recreation starts at the new log start, not at a commit made on the new topic', async () => {
+    const wire = scenario('classic', {}, { committed: { 0: '73' } })
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => offsets(wire.observed, DOOMED).includes('0'), 'the new log start')
+
+    expect(offsets(wire.observed, DOOMED)).not.toContain('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('consumer: a partition gained after the recreation starts at the commit another member made on the new topic', async () => {
+    const wire = scenario('consumer', {}, { committed: { 0: '73' } })
+    const recreated = []
+    wire.consumer.on(wire.consumer.events.TOPIC_RECREATED, ({ payload }) => recreated.push(payload))
+    wire.world.withheld.add(DOOMED)
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, HEALTHY).length >= 1, 'a healthy record')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => recreated.length === 1, 'the recreation')
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.world.withheld.delete(DOOMED)
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the takeover')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('consumer: an owed reset survives a stop and a run whose first heartbeat has no target', async () => {
+    const wire = scenario('consumer', {}, { committed: { 0: '73' } })
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.world.joinsWithoutTarget = true
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => offsets(wire.observed, DOOMED).includes('0'), 'the new log start')
+
+    await wire.consumer.stop()
+    wire.observed.records.length = 0
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the restart')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('0')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('classic: a partition regained by a run after a stop follows the commit a peer made on the new topic', async () => {
+    // Metadata stays fresh across the stop and the peer leads, so only the first Fetch finds out.
+    const wire = scenario('classic', { metadataMaxAge: 300000 }, { committed: { 0: '73' } })
+    const join = wire.cluster.answerers.get('JoinGroup')
+    const sync = wire.cluster.answerers.get('SyncGroup')
+    let share
+    wire.cluster.answer('SyncGroup', (fields) =>
+      fields.groupAssignment.length > 0 ? (share = sync(fields)) : share
+    )
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+
+    await wire.consumer.stop()
+    wire.observed.records.length = 0
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.cluster.answer('JoinGroup', (...args) => ({
+      ...join(...args),
+      leaderId: 'peer',
+      members: [],
+    }))
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the restart')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
 
   describe('consumer: a topic the coordinator assigns that a lookup by name does not know yet', () => {
     const NEW = 'lifecycle-new'

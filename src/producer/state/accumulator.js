@@ -1395,8 +1395,8 @@ class PendingSend {
  * Only a firing timer pulls batches that are not yet due: a full batch leaves with the batches
  * already due, `linger: 0` sends in the same tick, and `flush()` hands every batch on. The Java
  * client readies a node on more triggers (a full batch, a flush, a transaction that is completing)
- * and stops draining a node at `max.request.size`, 1 MB by default; this client has no such cap,
- * so one hand-off can carry every batch a node leads. `linger` is when a batch becomes due, not a
+ * and stops draining a node at `max.request.size`; here one hand-off can carry every batch a node
+ * leads, and the send path divides it by `maxRequestSize`. `linger` is when a batch becomes due, not a
  * bound on when its send settles. A held batch neither goes out that way nor makes its node ready:
  * holding a partition behind its batch in flight is this client's rule (one unacknowledged batch
  * per partition), stricter than the Java default. Each pending batch holds at most one timer,

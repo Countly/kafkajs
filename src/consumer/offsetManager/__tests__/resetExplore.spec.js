@@ -169,7 +169,8 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
  * was applied to their cell, or by a barrier, before they completed. A mutation (an accepted seek
  * included) publishes its value unless a newer-begun mutation applied first or a barrier came first; a read writes an unresolved cell
  * only if neither happened; an owed cell stays owed through any write of a read and is settled
- * only by a confirmed seek, commit or publication. An applied seek is also the cell's position until
+ * only by a confirmed seek, commit or publication, and a revoke ends its reset: it is then read
+ * from the coordinator. An applied seek is also the cell's position until
  * a barrier, whatever is committed after it.
  * @returns {{ before: object[], after: string[], obligations: number }} each cell's state before
  *   and after quiescence, and how many topics still owe a reset
@@ -230,6 +231,7 @@ const expectedState = (shape, partitionCount, order) => {
       Object.assign(cells[partition], {
         cache: undefined,
         shared: undefined,
+        owed: false,
         fenced: true,
         barrier: true,
         position: undefined,

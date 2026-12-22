@@ -269,6 +269,7 @@ module.exports = class OffsetManager {
     ownership = null,
     onCommitError = null,
     obligations = new ResetObligations(),
+    partial = false,
     membershipProtocol = 'classic',
     staleEpochTimeout = 300000,
     membership = null,
@@ -340,7 +341,7 @@ module.exports = class OffsetManager {
      */
     this.resetRefusals = new Map()
     this.topics = keys(memberAssignment)
-    this.obligations.claimAssignment(this.topics)
+    this.obligations.claimAssignment(this.assignedPartitions, partial)
     this.clearAllOffsets()
     this.obligations.retireUnowned()
   }
@@ -781,13 +782,14 @@ module.exports = class OffsetManager {
    *   it already names every added topic, so the keys they need are created from it
    * @param {number} options.generationId
    * @param {string} options.memberId
+   * @param {boolean} [options.partial] see `ResetObligations#claimAssignment`
    * @returns {void}
    */
-  updateAssignment({ revoked, memberAssignment, generationId, memberId }) {
+  updateAssignment({ revoked, memberAssignment, generationId, memberId, partial = false }) {
     this.memberAssignment = memberAssignment
     this.assignedPartitions = OffsetManager.indexAssignment(memberAssignment)
     this.topics = keys(memberAssignment)
-    this.obligations.claimAssignment(this.topics)
+    this.obligations.claimAssignment(this.assignedPartitions, partial)
     this.resolvedCount = null
     this.generationId = generationId
     this.memberId = memberId
@@ -1900,9 +1902,10 @@ module.exports = class OffsetManager {
    * local position supplies stays private to this manager. The leader epochs the coordinator committed are seeded in the same
    * step, under the same check.
    *
-   * A topic recreated while this member is subscribed owes a reset on every partition (see
-   * `ResetObligations`). The reset is applied here, after the OffsetFetch answer, to the owed
-   * partitions: their offset becomes the invalid sentinel, so they resolve through ListOffsets per
+   * A topic recreated while this member is subscribed owes a reset on the partitions the member
+   * held at that moment and still holds (see `ResetObligations`); any other partition of it starts
+   * from the group's committed offset. The reset is applied here, after the OffsetFetch answer, to
+   * the owed partitions: their offset becomes the invalid sentinel, so they resolve through ListOffsets per
    * the topic's `fromBeginning`. Reading an obligation does not consume it: a partition settles
    * only when a concrete new-incarnation commit is confirmed, so local publication, local seek
    * and a failed ListOffsets leave the reset owed.
@@ -1952,10 +1955,7 @@ module.exports = class OffsetManager {
       }))
       .filter((t) => t.partitions.length > 0)
 
-    if (pendingPartitions.length === 0) {
-      this.settleObligations()
-      return true
-    }
+    if (pendingPartitions.length === 0) return true
 
     const ticket = this.operations.begin(this.coveredCells(pendingPartitions), { owner: this })
 
@@ -2237,22 +2237,6 @@ module.exports = class OffsetManager {
   }
 
   /**
-   * The partitions the metadata cache holds for a topic, for the reset debt deletion guard.
-   * @private
-   * @param {string} topic
-   * @returns {number[]|undefined} undefined when the cluster has no metadata to offer (an isolated
-   *   manager), an empty list when it has none for this topic
-   */
-  knownPartitions(topic) {
-    if (typeof this.cluster.findTopicPartitionMetadata !== 'function') return undefined
-    try {
-      return this.cluster.findTopicPartitionMetadata(topic).map(({ partitionId }) => partitionId)
-    } catch {
-      return []
-    }
-  }
-
-  /**
    * Cancels all explicit sentinel seeks on stop or rebuild and fences this manager's own in-flight
    * resolutions of their cells, so a held boundary is never published for a cancelled intent. The
    * fence is an owner barrier: no other participant's ticket is affected. A cancelled sentinel
@@ -2342,8 +2326,8 @@ module.exports = class OffsetManager {
 
   /**
    * The resolution's single final step, synchronous after both awaits: writes each answered cell
-   * that is still current and unresolved, retains recreation debt until a concrete commit,
-   * deletes obligations every assigned partition has durably discharged, and seeds epochs.
+   * that is still current and unresolved, retains recreation debt until a concrete commit, and
+   * seeds epochs.
    * @private
    * @param {object} ticket the resolution's read ticket
    * @param {{topic: string, partitions: {partition: number, offset: string}[]}[]} offsets
@@ -2380,11 +2364,6 @@ module.exports = class OffsetManager {
         if (!isInvalidOffset(this.heldOffsetAt(topic, partition))) {
           this.settleSentinel(topic, partition)
         }
-      }
-
-      const assigned = this.assignedPartitions.get(topic)
-      if (assigned) {
-        this.obligations.settle(topic, assigned, this.knownPartitions(topic))
       }
     }
 
@@ -2426,27 +2405,6 @@ module.exports = class OffsetManager {
       }
 
       epochs[partition] = epoch
-    }
-  }
-
-  /**
-   * Deletes the reset obligations that every partition this member holds has discharged, so a
-   * reset another consumer or a confirmed transaction settled leaves no entry behind. A no-op
-   * when nothing is owed, which is the steady state.
-   * @private
-   * @returns {void}
-   */
-  settleObligations() {
-    if (this.obligations.size() === 0) {
-      return
-    }
-
-    for (const topic of this.topics) {
-      this.obligations.settle(
-        topic,
-        this.assignedPartitions.get(topic),
-        this.knownPartitions(topic)
-      )
     }
   }
 
