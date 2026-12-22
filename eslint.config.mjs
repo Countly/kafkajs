@@ -33,7 +33,6 @@ export default [
       // block below (merged with this repo's ^UNSAFE_ allowance), and `no-new-symbol` is
       // deliberately dropped: it is deprecated in ESLint 9 and superseded by
       // `no-new-native-nonconstructor`, which `js.configs.recommended` already sets to 'error'.
-      // See the task header for the measurement.
       'no-var': 'warn',
       'object-shorthand': ['warn', 'properties'],
       'accessor-pairs': ['error', { setWithoutGet: true, enforceForClassMembers: true }],
@@ -101,9 +100,8 @@ export default [
 
       // --- standard's option objects for rules `recommended` also sets ---------------------
       // Stated explicitly rather than inherited: ESLint 9 changed `no-unused-vars` defaults
-      // to caughtErrors:'all' / args:'after-used', which would flag the six intentional
-      // `catch (e) {}` / `catch (_)` sites in src/ (brokerPool.js:277,:299,
-      // runner.js:189, broker/index.js:100, consumer/index.js:345,:401).
+      // to caughtErrors:'all' / args:'after-used', which would flag the
+      // intentional empty catch sites in src/.
       'no-unused-vars': [
         'error',
         { args: 'none', caughtErrors: 'none', ignoreRestSiblings: true, vars: 'all' },
@@ -197,17 +195,6 @@ export default [
             'Never detach or shrink an ArrayBuffer in the client: it slows typed arrays process-wide.',
         })),
       ],
-    },
-  },
-  {
-    files: ['src/producer/partitioners/legacy/randomBytes.js'],
-    rules: {
-      // This file feature-detects `global.crypto` (the WebCrypto global) with a fallback to
-      // `require('crypto')`. Node's own stability index keeps that global at "Experimental"
-      // until 23.0.0 (eslint-plugin-n's data confirms this), even though it has been enabled
-      // by default since 19.0.0 and works fine across this repo's >=22.0.0 engines range —
-      // the feature-detection here is deliberate, not a bug to fix.
-      'n/no-unsupported-features/node-builtins': 'off',
     },
   },
   {
