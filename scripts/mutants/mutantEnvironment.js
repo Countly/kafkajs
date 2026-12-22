@@ -79,6 +79,7 @@ class EventEnvironment extends Base {
         workerData: { file, nonce, limit },
       })
       this.memoryGuard.unref()
+      this.memoryGuardExit = new Promise((resolve) => this.memoryGuard.once('exit', resolve))
     }
   }
 
@@ -122,12 +123,16 @@ class EventEnvironment extends Base {
   }
 
   /**
-   * Stops the memory guard, writes the evidence from private state, then lets the project's
-   * environment tear down.
+   * Has the memory guard kill the run's detached processes and end, writes the evidence from private
+   * state, then lets the project's environment tear down.
    * @returns {Promise<void>}
    */
   async teardown() {
-    await this.memoryGuard?.terminate()
+    if (this.memoryGuard) {
+      this.memoryGuard.ref() // or Jest could exit while waiting for it
+      this.memoryGuard.postMessage('stop')
+      await this.memoryGuardExit
+    }
     if (process.env.MUTANT_EVIDENCE_FILE) {
       fs.writeFileSync(
         process.env.MUTANT_EVIDENCE_FILE,

@@ -232,24 +232,37 @@ describe('scripts/mutants/runner.js', () => {
     }, 120000)
 
     test.each([
-      ['in its process group', '{}'],
-      ['in a session of its own', '{ detached: true }'],
+      ['child in its process group', "spawn(process.execPath, ['hoard.js'])"],
+      ['detached child', "spawn(process.execPath, ['hoard.js'], { detached: true })"],
+      [
+        'detached grandchild, left by a parent that exited,',
+        "spawn(process.execPath, ['helper.js'])",
+      ],
     ])(
-      'a mutant whose child process, %s, allocates past it is killed with the child',
-      async (_, options) => {
+      'a mutant whose %s allocates past it is killed with that process',
+      async (_, start) => {
         const pidFile = path.join(probeDir(), 'child.pid')
         const root = tree({
           'hoard.js': [
             `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))`,
+            '// Started by the helper, it allocates only once the helper has exited.',
+            'while (process.ppid === Number(process.argv[2]));',
             HOARD,
+          ].join('\n'),
+          // Lives for several samples of the guard, so the grandchild is seen while still linked.
+          'helper.js': [
+            "const { spawn } = require('child_process')",
+            "const options = { detached: true, stdio: 'ignore' }",
+            "spawn(process.execPath, ['hoard.js', String(process.pid)], options).unref()",
+            'setTimeout(() => {}, 1500)',
           ].join('\n'),
           [SPEC]: [
             "const { spawn } = require('child_process')",
             "test('w', async () => {",
             "  if (require('./value') === 1) return",
-            `  const child = spawn(process.execPath, ['hoard.js'], ${options})`,
-            "  await new Promise((resolve) => child.on('exit', resolve))",
-            '})',
+            `  ${start}`,
+            '  await new Promise((resolve) => setTimeout(resolve, 12000))',
+            '}, 30000)',
             '',
           ].join('\n'),
         })
@@ -995,33 +1008,30 @@ describe('scripts/mutants/runner.js', () => {
       '',
     ].join('\n')
 
-  test("a descendant left in its command's process group is killed when the command ends, and no other process", async () => {
-    const probe = probeDir()
-    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-      stdio: 'ignore',
-    })
-    const root = tree({ [SPEC]: launching(probe, '{ env: {} }'), 'writer.js': writer(probe) })
-    const before = snapshot(root)
-    try {
-      expect(new MutantRunner().runOne(record(), root, root).verdict).toBe('killed')
-      await until(() => !alive(orphan(probe)), 5000)
-      expect(alive(bystander.pid)).toBe(true)
-      expect(snapshot(root)).toEqual(before)
-      expect(leftovers(root)).toEqual([])
-    } finally {
-      stop(orphan(probe), bystander.pid)
-    }
-  }, 120000)
-
-  test('a descendant that leaves its session with an empty environment changes neither the checkout nor a later record', async () => {
-    const probe = probeDir()
-    const root = twoRecordTree(probe, { [SPEC]: launching(probe, '{ detached: true, env: {} }') })
-    const ledger = await twoRecords(root, probe)
-    expect(ledger.map((l) => [l.id, l.verdict, l.reason])).toEqual([
-      ['fixture/M1', 'killed', ''],
-      ['fixture/M2', 'killed', ''],
-    ])
-  }, 120000)
+  test.each([
+    ["left in its command's process group", '{ env: {} }'],
+    ['that leaves its session with an empty environment', '{ detached: true, env: {} }'],
+  ])(
+    'a descendant %s is killed when the command ends, and no other process',
+    async (_, options) => {
+      const probe = probeDir()
+      const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+        stdio: 'ignore',
+      })
+      const root = tree({ [SPEC]: launching(probe, options), 'writer.js': writer(probe) })
+      const before = snapshot(root)
+      try {
+        expect(new MutantRunner().runOne(record(), root, root).verdict).toBe('killed')
+        await until(() => !alive(orphan(probe)), 5000)
+        expect(alive(bystander.pid)).toBe(true)
+        expect(snapshot(root)).toEqual(before)
+        expect(leftovers(root)).toEqual([])
+      } finally {
+        stop(orphan(probe), bystander.pid)
+      }
+    },
+    120000
+  )
 
   test('a descendant of a crashed Jest environment changes neither the checkout nor a later record', async () => {
     const probe = probeDir()

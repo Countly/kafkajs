@@ -24,10 +24,11 @@
  * Spec bytes must equal the control's before, between and after both runs.
  * Target bytes must equal the patched bytes after the mutant run.
  *
- * Memory rule. Each run, its Jest process and every process it starts together, may hold at most
- * MEMORY_LIMIT_BYTES resident (see `memoryGuard.js`), so a mutant that allocates without end cannot take the machine down. The
- * control passed under the same bound, so a mutant killed at it is `killed`, by the spec that ran, with
- * the memory it reached as the reason. A control that reaches the bound is `invalid`.
+ * Memory rule. Each run, its Jest process and the processes it starts together, may hold at most
+ * MEMORY_LIMIT_BYTES resident, so a mutant that allocates without end cannot take the machine down;
+ * `memoryGuard.js` states which processes that covers. The control passed under the same bound, so a
+ * mutant killed at it is `killed`, by the spec that ran, with the memory it reached as the reason. A
+ * control that reaches the bound is `invalid`.
  *
  * A mutation never edits its witness spec. Self-targeting records and spec-changing patches are invalid.
  * Stale hunks, absent or ambiguous witnesses, survivors and missing event evidence cannot be kills.
@@ -70,7 +71,9 @@
  * refused before anything runs. The packages `node_modules` shares with the copy are trusted.
  *
  * Each command runs in a new session whose process group is killed when the command returns. That is
- * hygiene, not a safety proof: a descendant that leaves the group lives on until it ends by itself.
+ * hygiene, not a safety proof: a descendant that leaves the group is killed by `memoryGuard.js` when
+ * Jest tears down or reaches the memory bound, but lives on when Jest crashes or is killed, or when the
+ * guard never saw it (see there).
  *
  * The CLI runs the records in a worker in its own session. On SIGTERM, SIGINT or SIGHUP it kills the
  * worker. It exits with the worker's status, or 128 + the signal that stopped the worker.

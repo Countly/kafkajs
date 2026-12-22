@@ -1,8 +1,15 @@
 /**
- * Worker thread of `mutantEnvironment.js` that bounds the resident memory of a mutation run: the Jest
- * process together with every process of its group and every descendant, also one that left the group.
- * Past `limit` bytes it writes `{ nonce, memoryExceeded: <bytes> }` to `file` as the event record and
- * kills them all. The runner starts each run in a process group of its own, so nothing else is killed.
+ * Worker thread of `mutantEnvironment.js` that bounds the resident memory of a mutation run. Past `limit`
+ * bytes it writes `{ nonce, memoryExceeded: <bytes> }` to `file` as the event record and kills the run.
+ * On a message, sent at teardown, it kills the run's detached process groups and ends.
+ *
+ * The run is the Jest process, its process group, their live descendants, and every detached process
+ * group seen among those in an earlier sample, also after the parent that linked it to the run has
+ * exited. The runner starts each run in a process group of its own, so nothing else is killed.
+ *
+ * Not covered: a daemon that forks twice and whose parent exits before the first sample that could see
+ * it. Nothing then links it to the run, and POSIX offers no way to find it without cgroups. Nor are
+ * detached groups killed when Jest itself crashes or is killed, since this thread ends with it.
  *
  * It is a thread because a runaway loop starves the event loop, and it reads resident memory because a
  * V8 heap limit does not count Buffers. Its own process, the usual offender, is read often; the others
@@ -10,11 +17,14 @@
  */
 const { spawnSync } = require('child_process')
 const fs = require('fs')
-const { workerData } = require('worker_threads')
+const { parentPort, workerData } = require('worker_threads')
 
 const SELF_EVERY_MS = 50
 const RUN_EVERY_MS = 200
 const { file, nonce, limit } = workerData
+
+/** The process groups of the latest sample other than the run's own. */
+const detachedGroups = new Set()
 
 /**
  * @returns {{ pid: number, ppid: number, pgid: number, rss: number }[]} the run's processes, `rss` in bytes
@@ -31,7 +41,7 @@ const processesOfRun = () => {
       return { pid, ppid, pgid, rss: kib * 1024 }
     })
   const { pgid } = all.find(({ pid }) => pid === process.pid)
-  const run = new Set(all.filter((p) => p.pgid === pgid || p.pid === process.pid))
+  const run = new Set(all.filter((p) => p.pgid === pgid || detachedGroups.has(p.pgid)))
   const pids = new Set([...run].map(({ pid }) => pid))
   // A set visits what is added to it on the way, so this reaches descendants of every depth.
   for (const parent of run)
@@ -40,23 +50,36 @@ const processesOfRun = () => {
         pids.add(p.pid)
         run.add(p)
       }
+  // Only groups that are alive now: the id of one that has ended can be given to a foreign process.
+  detachedGroups.clear()
+  for (const p of run) if (p.pgid !== pgid) detachedGroups.add(p.pgid)
   return [...run]
+}
+
+/** Kills the detached groups of the latest sample, which never include the run's own group. */
+const killDetachedGroups = () => {
+  for (const group of detachedGroups)
+    try {
+      process.kill(-group, 'SIGKILL')
+    } catch {} // it has ended
 }
 
 const stop = (memoryExceeded, processes) => {
   try {
     fs.writeFileSync(file, JSON.stringify({ nonce, memoryExceeded }))
   } finally {
+    killDetachedGroups()
     const { pgid } = processes.find(({ pid }) => pid === process.pid)
-    for (const p of processes) {
-      if (p.pgid === pgid) continue
-      try {
-        process.kill(p.pid, 'SIGKILL')
-      } catch {} // it has ended
-    }
     process.kill(-pgid, 'SIGKILL') // this process included
   }
 }
+
+// The environment's teardown: the runner kills the run's own group, but does not know the detached ones.
+parentPort.once('message', () => {
+  processesOfRun()
+  killDetachedGroups()
+  process.exit() // ends this thread only
+})
 
 setInterval(() => {
   const own = process.memoryUsage.rss()
