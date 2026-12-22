@@ -51,7 +51,8 @@ describe('exit gate manifest', () => {
     const jobs = yaml.load(workflow).jobs
     const check = gate.checks.find(({ id }) => id === 'decoder-count-performance')
     expect(check.partitions).toEqual(['frame-1m', 'frame-other', 'batch-array'])
-    expect(check.capMinutes).toBe(30)
+    // Three rounds of at most 25 minutes each, and five for the setup.
+    expect(check.capMinutes).toBe(3 * 25 + 5)
     expect(check.command).toContain('--partition "$PARTITION"')
     expect(check.command).toMatch(/\|\| exit 1$/)
     const planStep = jobs.plan.steps.find(({ id }) => id === 'plan')
@@ -97,7 +98,7 @@ describe('exit gate manifest', () => {
     ).include
     expect(matrix.map(({ partition }) => partition)).toEqual(check.partitions)
     expect(new Set(matrix.map(({ id }) => id)).size).toBe(3)
-    expect(matrix.every(({ capMinutes }) => capMinutes === 30)).toBe(true)
+    expect(matrix.every(({ capMinutes }) => capMinutes === check.capMinutes)).toBe(true)
     expect(jobs.check.strategy['fail-fast']).toBe(false)
     expect(jobs['decoder-combine'].needs).toContain('check')
     expect(jobs['decoder-combine']['timeout-minutes']).toBeGreaterThan(0)

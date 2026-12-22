@@ -41,7 +41,8 @@ jobs:
     needs: node
     name: decoder-drift-${{ matrix.partition }}
     runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
-    timeout-minutes: 30
+    # A partition whose first round is not clean is measured in two more, each of at most 25 minutes.
+    timeout-minutes: 80
     strategy:
       fail-fast: false
       matrix:

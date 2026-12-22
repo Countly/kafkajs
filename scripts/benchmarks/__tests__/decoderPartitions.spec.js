@@ -12,6 +12,7 @@ const {
   createSchedule,
   formatReport,
   main,
+  measureRounds,
   parseArgs,
 } = require('../compareDecoderBounds')
 
@@ -114,6 +115,29 @@ const collectorFor = (partition, now = () => 0, advance = () => {}) => {
     },
   })
   return { collector, calls, saved }
+}
+
+/** Changes one round makes to its partition's first row, by what the round then shows. */
+const SHOWS = {
+  clean: () => {},
+  slow: ({ arms }) => setSamples(arms[0], 'B', Array(30).fill(107)),
+  unmeasured: ({ arms }) => setSamples(arms[0], 'C', Array(30).fill(106)),
+  'another row slow': ({ arms }) => setSamples(arms[1], 'B', Array(30).fill(107)),
+  error: ({ arms }) => (arms[0].invocations[0].error = 'control failed'),
+}
+
+/** @param {...string} shows keys of `SHOWS`, one per round @returns {object[]} batch-array rounds */
+const roundsOf = (...shows) =>
+  shows.map((show) => {
+    const round = evidence()[2]
+    SHOWS[show](round)
+    return round
+  })
+
+/** @param {...string} shows keys of `SHOWS` @returns {object[]} evidence with batch-array repeated */
+const repeatedEvidence = (...shows) => {
+  const [first, ...repeats] = roundsOf(...shows)
+  return [...evidence().slice(0, 2), { ...first, repeats }]
 }
 
 describe('Decoder measurement partitions', () => {
@@ -579,6 +603,78 @@ describe('Decoder measurement partitions', () => {
       },
     ]
     expect(combine(absent).pass).toBe(false)
+  })
+
+  it.each([
+    [false, 'a loss of 7 % in every round', ['slow', 'slow', 'slow']],
+    [false, 'a loss in two rounds', ['slow', 'clean', 'slow']],
+    [false, 'two rounds without a valid measurement', ['unmeasured', 'unmeasured', 'clean']],
+    [false, 'one round with a loss and one unmeasured', ['slow', 'unmeasured', 'clean']],
+    [true, 'a loss in one round', ['slow', 'clean', 'clean']],
+    [true, 'one round without a valid measurement', ['unmeasured', 'clean', 'clean']],
+    [true, 'another row in each noisy round', ['slow', 'another row slow', 'clean']],
+  ])('three rounds pass %s: %s', (pass, _, shows) => {
+    const inputs = repeatedEvidence(...shows)
+    expect(compare(inputs[2])).toMatchObject({ pass, problems: [] })
+    expect(combine(inputs)).toMatchObject({ pass, problems: [] })
+    expect(combine(inputs).arms).toHaveLength(15)
+  })
+
+  it('three rounds fail on an error in any round, a missing round, a clean first one or other commits', () => {
+    const other = repeatedEvidence('slow', 'clean', 'clean')
+    other[2].repeats[1].candidateSha = 'c'.repeat(40)
+    for (const [inputs, problem] of [
+      [repeatedEvidence('slow', 'clean', 'error'), /^round 3: .*invalid invocation 0/],
+      [repeatedEvidence('slow', 'clean'), /needs 3 rounds/],
+      [repeatedEvidence('clean', 'clean', 'clean'), /clean first round is not repeated/],
+      [other, /candidateSha differs across rounds/],
+    ]) {
+      expect(combine(inputs).pass).toBe(false)
+      expect(combine(inputs).problems).toEqual([expect.stringMatching(problem)])
+    }
+  })
+
+  it('measures two more rounds only after a complete first round that is not clean', async () => {
+    for (const [first, measured] of [
+      ['clean', [0]],
+      ['error', [0]],
+      ['slow', [0, 1, 2]],
+    ]) {
+      const rounds = roundsOf(first, 'clean', 'clean')
+      const calls = []
+      const input = await measureRounds(async (round) => {
+        calls.push(round)
+        return rounds[round]
+      })
+      expect(calls).toEqual(measured)
+      expect(input).toEqual(
+        measured.length === 1 ? rounds[0] : { ...rounds[0], repeats: rounds.slice(1) }
+      )
+    }
+  })
+
+  it('keeps every round in the combined record, the report and the job summary', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-rounds-'))
+    try {
+      const inputs = repeatedEvidence('slow', 'clean', 'unmeasured')
+      const argv = inputs.flatMap((input) => {
+        const file = path.join(dir, `${input.partition}.json`)
+        fs.writeFileSync(file, JSON.stringify(input))
+        return ['--input', file]
+      })
+      const [out, summary] = [path.join(dir, 'combined.json'), path.join(dir, 'summary.md')]
+      const lines = []
+      const env = { GITHUB_STEP_SUMMARY: summary }
+      expect(await main([...argv, '--out', out], (line) => lines.push(line), env)).toBe(1)
+      expect(JSON.parse(fs.readFileSync(out, 'utf8')).partitions).toEqual(inputs)
+      const rounds = ['regression +7.00% (not clean)', 'pass +0.00%', 'invalid +0.00% (not clean)']
+      expect(lines.join('\n')).toContain(`${rounds.join(' | ')} => rejected`)
+      const text = fs.readFileSync(summary, 'utf8')
+      expect(text).toContain(`| record-batch:uncompressed | ${rounds.join(' | ')} | rejected |`)
+      expect(text.match(/\| accepted \|/g)).toHaveLength(9)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
   })
 
   it('starts a separate twenty-five minute clock per partition and propagates one timeout globally', async () => {
