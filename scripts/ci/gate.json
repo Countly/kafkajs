@@ -5965,6 +5965,8 @@
         "src/cluster/__tests__/ordinaryTopology.spec.js \u203a OrdinaryTopology distinct keeps the first row of every id in image order",
         "src/cluster/__tests__/ordinaryTopology.spec.js \u203a OrdinaryTopology remove drops a handle under every id that holds it, and clear hands back the rest",
         "src/cluster/__tests__/ordinaryTopology.spec.js \u203a OrdinaryTopology rows repeated under one id keep the first, and an omitted id is detached",
+        "src/cluster/__tests__/rebootstrap.spec.js \u203a Admin > metadata for every topic without a connected broker a known broker that can still be reached answers the one request, with no rebootstrap",
+        "src/cluster/__tests__/rebootstrap.spec.js \u203a Admin > metadata for every topic without a connected broker many calls at once share one rebootstrap when every known broker is gone",
         "src/cluster/__tests__/rebootstrap.spec.js \u203a BrokerPool > rebootstrap teardown and state a REBOOTSTRAP listener that throws cannot fail the rebootstrap",
         "src/cluster/__tests__/rebootstrap.spec.js \u203a BrokerPool > rebootstrap teardown and state a REBOOTSTRAP listener that throws null does not fail the rebootstrap",
         "src/cluster/__tests__/rebootstrap.spec.js \u203a BrokerPool > rebootstrap teardown and state a concurrent rebootstrap mid-refresh publishes none of the answer it overtook",

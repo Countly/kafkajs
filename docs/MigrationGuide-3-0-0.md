@@ -2393,6 +2393,10 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   `incrementalAlterConfigs`. An empty name is allowed for a `BROKER` resource, where it means the
   default of all brokers. *What to do:* check your input before the call, and do not log the message
   of this error.
+- **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not
+  recover when every broker address it knows is gone,** for example after all brokers were replaced
+  with new addresses. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1. *What to do:* call
+  `disconnect()` and then `connect()`, or any method that names a topic.
 - **`deleteTopics({ topics })` deletes whatever topic has that name when the broker handles it.** If
   the topic is deleted and recreated just before, the new topic is deleted. The client never sends a
   deletion by name a second time (after a quota refusal it continues by topic id), but it cannot

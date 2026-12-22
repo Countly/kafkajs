@@ -17,9 +17,12 @@ After an unclean leader election, the consumer normally detects that records it 
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
 
+An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
+
 ### Bug fixes
 
 - The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object once, at the start of every login. A password that you change inside it is used at the next login, also by the telemetry connection, and a change while a login is running no longer mixes old and new values in that login. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
+- `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover when every broker address the client knows is gone, for example after all brokers were replaced with new addresses. The client then reads your configured `brokers` list again, as it already did for calls that name a topic, unless `metadataRecoveryStrategy` is `'none'`. In the release candidates these calls kept failing until a reconnect or a call that names a topic.
 
 ### Installation
 
