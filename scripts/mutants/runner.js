@@ -23,6 +23,13 @@
  * raised loading a module (parse, transform or resolution). A mutation that does not compile is invalid.
  * Spec bytes must equal the control's before, between and after both runs.
  * Target bytes must equal the patched bytes after the mutant run.
+ *
+ * Memory rule. Each run, its Jest process and the processes it starts together, may hold at most
+ * MEMORY_LIMIT_BYTES resident, so a mutant that allocates without end cannot take the machine down;
+ * `memoryGuard.js` states which processes that covers. The control passed under the same bound, so a
+ * mutant killed at it is `killed`, by the spec that ran, with the memory it reached as the reason. A
+ * control that reaches the bound is `invalid`.
+ *
  * A mutation never edits its witness spec. Self-targeting records and spec-changing patches are invalid.
  * Stale hunks, absent or ambiguous witnesses, survivors and missing event evidence cannot be kills.
  *
@@ -64,7 +71,9 @@
  * refused before anything runs. The packages `node_modules` shares with the copy are trusted.
  *
  * Each command runs in a new session whose process group is killed when the command returns. That is
- * hygiene, not a safety proof: a descendant that leaves the group lives on until it ends by itself.
+ * hygiene, not a safety proof: a descendant that leaves the group is killed by `memoryGuard.js` when
+ * Jest tears down or reaches the memory bound, but lives on when Jest crashes or is killed, or when the
+ * guard never saw it (see there).
  *
  * The CLI runs the records in a worker in its own session. On SIGTERM, SIGINT or SIGHUP it kills the
  * worker. It exits with the worker's status, or 128 + the signal that stopped the worker.
@@ -86,6 +95,11 @@ const { LiveEvidence } = require('./liveEvidence')
 const CLASSES = ['unit', 'live']
 const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
 const NOT_COPIED = ['.git', '.tmp', 'coverage', 'node_modules']
+/**
+ * The most resident memory a run's processes may hold together: three times what any witness needs, and
+ * below both the default V8 heap limit and the memory of a 16 GiB CI runner.
+ */
+const MEMORY_LIMIT_BYTES = 3 * 1024 ** 3
 const POPULATION_CHANGED = "the mutant run's tests are not the control's"
 const sha256 = (data) => crypto.createHash('sha256').update(data).digest('hex')
 /**
@@ -151,8 +165,9 @@ class MutantRunner {
    * @param {{ spec: string, title?: string }} record
    * @param {string} root the record's copy of the tree
    * @param {string} outFile the Jest JSON file to write
-   * @param {{ evidence: string, nonce: string, cache: string }} run the parent-chosen event file, the
-   *   run's nonce and the Jest cache directory
+   * @param {{ evidence: string, nonce: string, cache: string, memoryLimit?: number }} run the
+   *   parent-chosen event file, the run's nonce, the Jest cache directory and the bytes of resident
+   *   memory the run may hold, `MEMORY_LIMIT_BYTES` when absent
    * @returns {{ status: number, signal: string|null }} the exit status (124 or 137 for a timeout or kill) and any signal
    */
   static jestExec(record, root, outFile, run) {
@@ -191,6 +206,7 @@ class MutantRunner {
         MUTANT_BASE_ENVIRONMENT: baseEnvironment,
         MUTANT_EVIDENCE_FILE: run.evidence,
         MUTANT_NONCE: run.nonce,
+        MUTANT_MEMORY_LIMIT: String(run.memoryLimit ?? MEMORY_LIMIT_BYTES),
       },
     })
     return { status: r.status ?? -1, signal: r.signal || null }
@@ -455,6 +471,21 @@ class MutantRunner {
   }
 
   /**
+   * @param {string} eventsFile the environment's event record
+   * @param {string} nonce the run's nonce, which the record must carry
+   * @returns {string|null} that the run was killed at its memory bound, or null when it was not
+   */
+  static memoryExceeded(eventsFile, nonce) {
+    try {
+      const evidence = JSON.parse(fs.readFileSync(eventsFile, 'utf8'))
+      if (evidence.nonce !== nonce || !(evidence.memoryExceeded > 0)) return null
+      return `the run exceeded its memory bound (${Math.round(evidence.memoryExceeded / 1024 ** 2)} MiB resident)`
+    } catch {
+      return null
+    }
+  }
+
+  /**
    * @param {string} file the target, relative or absolute
    * @param {string} text its source
    * @returns {string|null} why a JavaScript or JSON source does not compile, or null (other files are not checked)
@@ -707,11 +738,13 @@ class MutantRunner {
         signal: run.signal || null,
         specSha: shaOf(specFile),
         targetSha: shaOf(target),
+        memory: MutantRunner.memoryExceeded(evidence, nonce),
         verdict: this.witness(report, evidence, record, root, nonce),
       }
     }
     const control = execute('control')
     const c = control.verdict
+    if (control.memory) return decided('invalid', `the control: ${control.memory}`)
     if (control.exit !== 0 || control.signal || c.status !== 'passed')
       return decided(
         'invalid',
@@ -730,13 +763,14 @@ class MutantRunner {
       return decided('invalid', `the mutation does not compile: ${broken}`)
     const mutant = execute('mutant')
     const m = mutant.verdict
+    const untouched = mutant.specSha === specSha && mutant.targetSha === patchedSha
+    if (mutant.memory && untouched) return decided('killed', mutant.memory, record.spec)
     if (mutant.exit === 124 || mutant.exit === 137 || mutant.signal)
       return decided(
         'invalid',
         `the mutant run was cut off (exit ${mutant.exit}${mutant.signal ? `, ${mutant.signal}` : ''})`
       )
-    if (mutant.specSha !== specSha || mutant.targetSha !== patchedSha)
-      return decided('invalid', 'the spec or the target changed while the mutant ran')
+    if (!untouched) return decided('invalid', 'the spec or the target changed while the mutant ran')
     if (
       (m.status === 'failed' || m.status === 'passed') &&
       m.tests.join('\n') !== c.tests.join('\n')

@@ -1,4 +1,6 @@
 const Decoder = require('../../decoder')
+const { RECORD_CEILING_BYTES, HEADER_CEILING_BYTES } = require('./decoder')
+const { ExpansionBudget } = require('../../message/compression/expansionBudget')
 const {
   KafkaJSCorruptRecordError,
   KafkaJSInvalidVarIntError,
@@ -215,6 +217,24 @@ describe('Protocol > RecordBatch > v0 > bounds inside a record batch', () => {
       expect(messages[1].key).toEqual(Buffer.from('k'))
       expect(messages[1].headers).toEqual({ x: Buffer.from('y') })
       expect(readName).toHaveBeenCalledTimes(1)
+    })
+
+    test("the headers decoded are charged to the answer's budget beside their records", async () => {
+      const expansion = new ExpansionBudget()
+      const headers = [
+        ['a', '1'],
+        ['b', '2'],
+      ]
+
+      const { messages } = await decodeRecords(
+        [record({ headers }), record({ offsetDelta: 1, headers })],
+        { expansion }
+      )
+
+      expect(messages).toHaveLength(2)
+      expect(expansion.limit - expansion.recordsRemaining).toBe(
+        2 * RECORD_CEILING_BYTES + 4 * HEADER_CEILING_BYTES
+      )
     })
   })
 

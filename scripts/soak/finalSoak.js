@@ -89,6 +89,12 @@ const KILL_WAIT_MS = 10000
 const FINAL_DRAIN_MS = 300000
 /** How long each step of the supervisor's finish after the children's exits may take. */
 const FINISH_STEP_MS = 30000
+/** How often, and how far apart, the cleanup tries a deletion whose outcome stays unknown. */
+const CLEANUP_ATTEMPTS = 5
+const CLEANUP_RETRY_MS = 2000
+/** The broker's codes for a topic and for a group that does not exist. */
+const UNKNOWN_TOPIC_CODE = 3
+const GROUP_ID_NOT_FOUND_CODE = 69
 /** The driver's own work before its readiness barrier, beyond the planned window and the teardown. */
 const DRIVER_START_MS = 1800000
 /** Probe offers per recreation or regex probe. */
@@ -1899,25 +1905,87 @@ const originOf = (out) => {
 }
 
 /**
- * Removes the run's topics and groups after the run, from `config.json`. Called by the runbook;
- * failures are reported and leave the artifact untouched.
- * @param {{ out: string }} options
- * @returns {Promise<void>}
+ * What a log line keeps of an error: the fields the client's errors carry, when present, its stack
+ * and its chain of causes.
+ * @param {*} error @param {number} [depth] how many more causes to follow
+ * @returns {object}
  */
-async function cleanup({ out }) {
+function describeError(error, depth = 8) {
+  if (!(error instanceof Error)) return { thrown: String(error) }
+  const { name, message, code, type, retriable, broker, host, port } = error
+  const { outcome, requests, groups, topicErrors, stack, cause } = error
+  return {
+    ...{ name, message, code, type, retriable, broker, host, port },
+    ...{ outcome, requests, topicErrors, stack },
+    groups: groups?.map(({ groupId, errorCode, errorMessage }) => ({
+      groupId,
+      errorCode,
+      errorMessage,
+    })),
+    cause: cause && depth > 0 ? describeError(cause, depth - 1) : undefined,
+  }
+}
+
+/**
+ * Whether a failed deletion says only that its topics or groups do not exist, which is what the
+ * cleanup wants: an earlier attempt with no answer had deleted them.
+ * @param {Error} error @returns {boolean}
+ */
+const alreadyDeleted = ({ groups = [], topicErrors = [] }) =>
+  groups.length + topicErrors.length > 0 &&
+  groups.every(({ errorCode }) => errorCode === GROUP_ID_NOT_FOUND_CODE) &&
+  topicErrors.every(({ errorCode }) => errorCode === UNKNOWN_TOPIC_CODE)
+
+/**
+ * Removes the run's topics and groups after the run, from `config.json`. Called by the runbook;
+ * failures are reported and leave the artifact untouched. The client never resends a deletion that
+ * got no answer, as it may have been applied; here that is harmless, so such a deletion is tried
+ * again and topics or groups found already gone count as deleted. Each failure is logged as one
+ * JSON line with everything the error carries.
+ * @param {{ out: string }} options
+ * @param {{ createAdmin?: (config: object) => object, wait?: (ms: number) => Promise<void>,
+ *   log?: (line: string) => void }} [seams]
+ * @returns {Promise<void>}
+ * @throws {Error} the last failure of a step that did not succeed
+ */
+async function cleanup({ out }, seams = {}) {
   const config = JSON.parse(fs.readFileSync(path.join(out, 'config.json'), 'utf8'))
-  const { Kafka, logLevel } = require('../../index')
-  const admin = new Kafka({
-    clientId: 'final-soak-cleanup',
-    brokers: config.brokers,
-    logLevel: logLevel.NOTHING,
-  }).admin()
-  await admin.connect()
+  const {
+    createAdmin = ({ brokers }) => {
+      const { Kafka, logLevel } = require('../../index')
+      const clientId = 'final-soak-cleanup'
+      return new Kafka({ clientId, brokers, logLevel: logLevel.NOTHING }).admin()
+    },
+    wait = (ms) => new Promise((resolve) => harnessWait(resolve, ms)),
+    log = console.error,
+  } = seams
+  const admin = createAdmin(config)
+  const step = async (operation, work) => {
+    for (let attempt = 1; ; attempt++) {
+      const startedAt = performance.now()
+      try {
+        return await work()
+      } catch (error) {
+        const deleted = attempt > 1 && alreadyDeleted(error)
+        const retry = error.name === 'KafkaJSUnknownOutcomeError' && attempt < CLEANUP_ATTEMPTS
+        const elapsedMs = Math.round(performance.now() - startedAt)
+        const next = deleted ? 'already deleted' : retry ? 'retry' : 'failed'
+        const line = { operation, attempt, elapsedMs, next, error: describeError(error) }
+        log(`final soak cleanup: ${JSON.stringify(line)}`)
+        if (deleted) return undefined
+        if (!retry) throw error
+      }
+      await wait(CLEANUP_RETRY_MS)
+    }
+  }
+  await step('connect', () => admin.connect())
   try {
-    const topics = (await admin.listTopics()).filter((t) => t.startsWith(`fs-${config.runId}-`))
-    if (topics.length > 0) await admin.deleteTopics({ topics })
+    await step('deleteTopics', async () => {
+      const topics = (await admin.listTopics()).filter((t) => t.startsWith(`fs-${config.runId}-`))
+      if (topics.length > 0) await admin.deleteTopics({ topics })
+    })
     const groups = [...new Set(config.clients.map((c) => c.group).filter(Boolean))]
-    if (groups.length > 0) await admin.deleteGroups(groups)
+    if (groups.length > 0) await step('deleteGroups', () => admin.deleteGroups(groups))
   } finally {
     await admin.disconnect()
   }
@@ -2266,6 +2334,7 @@ module.exports = {
   digestFile,
   recordOuterExit,
   finalize,
+  cleanup,
   summarize,
   workloadProblems,
   checkWorkload,
