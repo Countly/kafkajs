@@ -2574,8 +2574,8 @@ it is fixed.
 - **`producer.disconnect()` can leave one connection open.** This can happen when a send has failed
   with its delivery timeout because brokers were unreachable or slow. `disconnect()` resolves
   normally and no record is lost, but a process that waits for its connections to close then does
-  not exit until the broker closes the connection. A fix is planned for 3.0.1. *What to do:* call
-  `process.exit()` after `disconnect()`.
+  not exit until the broker closes the connection. Fixed in 3.0.1. *What to do:* upgrade to 3.0.1.
+  On 3.0.0, call `process.exit()` after `disconnect()`.
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with
