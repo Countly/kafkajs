@@ -1824,8 +1824,9 @@ now logged.
   `topics[].partitions[]` of an auto-commit, or of a commit of resolved offsets
   (`commitOffsetsIfNecessary()` in `eachBatch`), now carries `leaderEpoch` (a number, `-1` when the
   epoch is unknown) alongside `partition` and `offset`, and the entries returned by
-  `uncommittedOffsets()` in `eachBatch` gain the same key. Offsets you pass to `commitOffsets(offsets)`
-  are forwarded as given and carry no `leaderEpoch`. Every key
+  `uncommittedOffsets()` in `eachBatch` gain the same key. A commit of
+  offsets you pass, with `consumer.commitOffsets(offsets)` or `commitOffsetsIfNecessary(offsets)`,
+  adds no `leaderEpoch`. Every key
   those payloads already had is unchanged, so only code that deep-equality-compares a whole payload
   is affected — the same kind of additive change
   `groupInstanceId` was ("The `COMMIT_OFFSETS` event's payload gains `groupInstanceId`.").
@@ -2319,7 +2320,28 @@ The runtime is unchanged by these; they can fail `tsc` on an existing codebase.
   needs a `default`.
 - **`subscribe()`'s three shapes are now mutually exclusive.** `{ regex, topics }`,
   `{ regex, topic }` and `{ topic, topics }` are compile errors, matching the runtime, which has
-  always thrown for them.
+  always thrown for them. `'topics' in subscription` no longer narrows `ConsumerSubscribeTopic |
+  ConsumerSubscribeTopics`, because each shape now declares the other's key: test the value instead,
+  `if (subscription.topics)`.
+- **`maxInFlightRequests` of `ProducerConfig` and `ConsumerConfig` can be `null`**, which means no
+  limit. Under `strictNullChecks`, code that reads it as `number | undefined` no longer compiles:
+  handle `null`.
+- **`memberAssignment` in the result of `Assigner.assign()` is `Buffer | string | null | undefined`.**
+  An assigner you write still compiles. Code that calls `assign()` of another assigner, such as a
+  wrapper around `PartitionAssigners.roundRobin`, and reads the value as a `Buffer` does not: check it
+  with `Buffer.isBuffer(memberAssignment)`.
+- **Some methods accept more, so their parameter types are wider.** Calls are unaffected. Code that
+  *reads* the declared type, such as a wrapper that takes `Parameters<Consumer['commitOffsets']>[0]`,
+  no longer compiles for these:
+  - `offset` of `consumer.commitOffsets()`, `consumer.seek()` and `commitOffsetsIfNecessary()`, and
+    the argument of `resolveOffset()`, are `string | number | bigint`: use `String(offset)`.
+  - `groupId` of `kafka.consumer()`, `topics` of `admin.deleteTopics()` and
+    `admin.fetchTopicMetadata()`, and `consumerGroupId` of `transaction.sendOffsets()` can be
+    `undefined`: check for it, or declare the narrower type yourself, such as `ConsumerConfig`.
+  - `producerId` of `broker.produce()` can be a string, and `topics` of
+    `broker.listPartitionReassignments()` can be `null`.
+- **The result of `admin.alterConfigs()` is typed `{ resources }`.** It was `any`, so a read of
+  another field compiled and gave `undefined`; it is now a compile error.
 - **`Kafka`, `Admin`, `Producer`, `Consumer`, `Broker`, `Cluster`, `typeof Partitioners`,
   `typeof PartitionAssigners` and `KafkaJSError` gained required members**: `producer.flush()`; the consumer's `groupMetadata`, `assign`, `unsubscribe`, `assignment`,
   `subscription`, `position`, `committed` and `enforceRebalance`; the client telemetry methods

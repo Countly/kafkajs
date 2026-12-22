@@ -2238,6 +2238,12 @@ export type ConsumerCommitOffsetsEvent = InstrumentationEvent<{
        * kafkajs 2.2.4; as given for `commitOffsets(offsets)`. Convert it with `Number(partition)`.
        */
       partition: number | string
+      /**
+       * A string for an automatic commit and for `commitOffsetsIfNecessary()` without offsets. For
+       * `consumer.commitOffsets(offsets)` it is an object at run time, as in kafkajs 2.2.4, and for
+       * `commitOffsetsIfNecessary(offsets)` the string, number or bigint you passed. Read it with
+       * `String(offset)`, which works for all of them.
+       */
       offset: string
       leaderEpoch?: number
       metadata?: string | null
