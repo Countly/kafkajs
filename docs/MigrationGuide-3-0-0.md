@@ -2388,6 +2388,12 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
   lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
   give topics with one replica a consumer of their own, in a group of its own.
+- **A member that joins an eager group can crash once and restart.** This happens with the default
+  (eager) protocol when the handler of another member runs longer than the rebalance timeout
+  (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with
+  `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. A fix is
+  planned for 3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then
+  start the consumer again.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
   member's session expires: the group then removes it, and records are delivered again. With the
