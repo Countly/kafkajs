@@ -322,9 +322,13 @@ notice and what, if anything, to do.
   is one unit on the wire: when the broker rejects it, every send whose records it carries rejects
   with that error, and when it is written, every one of them resolves — each with the
   `baseOffset` of its own first record.
-  *What to do:* treat a rejected send as before. Keep `batchSize` below the topic's
-  `max.message.bytes`, so a merged batch is never refused for its size; header bytes are not
-  counted in `batchSize`.
+  *What to do:* treat a rejected send as before. If a topic's `max.message.bytes` is below 1 MiB,
+  set the producer's `maxRequestSize` to that limit or lower; it applies to every topic of that
+  producer. Without it, many small records sent at the same time can merge into a batch the broker
+  refuses for its size, and every send in that batch rejects with `MESSAGE_TOO_LARGE`, although
+  each record alone would fit. 2.2.4 stored them, because each `send()` was its own request. A low
+  `batchSize` is not enough: it counts only keys and values, not headers or the bytes that frame
+  each record. The Java client splits a refused batch and sends it again; this client does not.
 
 - **A record that cannot be encoded rejects its own send with `KafkaJSInvalidConfigurationError`**
   (`category` `'invalidConfiguration'`), before it joins a batch, instead of a `TypeError` failing
@@ -1799,8 +1803,8 @@ now logged.
   matched 47 should match `error.category` or both codes. Outside a transaction,
   `KafkaJSNumberOfRetriesExceeded` means the send ran out of its retry budget; the producer remains
   usable. The client's own retries keep the batch's producer id, epoch and sequence, so the broker
-  drops a duplicate. After this error the outcome is unknown, and a new `send()` may write the
-  records again: deduplicate in the application, or use a transaction where that matters.
+  drops a duplicate. After this error, or a `KafkaJSDeliveryTimeout` with `outcome: 'unknown'`, the
+  outcome is unknown, and a new `send()` may write the records again: deduplicate in the application, or use a transaction where that matters.
 - **Instrumentation events are also published on `node:diagnostics_channel`.** Each of the 45
   events is on the channel `kafkajs.<event name>`, with the same event object an `on()` listener
   receives; when an event has both, channel subscribers run first. Subscribers run synchronously and
