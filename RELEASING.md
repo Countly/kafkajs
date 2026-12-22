@@ -31,8 +31,8 @@ git push origin v3.0.0
         v
   +----------+     +------------+     +-------------------------------+
   |  verify  | --> |    pack    | --> |  publish (main package)       |
-  | rules    |     | main .tgz  |     |  environment: npm-release     |
-  | 1-11     |     | clean, SRI |     |  -> a person approves         |
+  | rules 1-8|     | main .tgz  |     |  environment: npm-release     |
+  | and 11-13|     | clean, SRI |     |  -> a person approves         |
   +----------+     +------------+     +-------------------------------+
                          |
                          v
@@ -40,6 +40,7 @@ git push origin v3.0.0
                    | pack-otel  | --> |  publish-otel (v3.0.0 only)   |
                    | otel .tgz  |     |  needs publish and pack-otel  |
                    | guard,smoke|     |  environment: npm-release     |
+                   | rules 9-10 |     |  -> a person approves         |
                    +------------+     +-------------------------------+
 ```
 
@@ -110,7 +111,17 @@ A mismatch blocks the release candidate tag until it is corrected in Settings.
 ### npm account
 
 1. The publisher's npm account can publish to the `@countly` scope. Create the `@countly` organisation if it does not exist.
-2. If a package requires a manual bootstrap, create a short-lived granular token for that publish. Revoke it right after the attempt.
+2. Two-factor authentication is on for that account. A manual bootstrap uses an interactive `npm login`, not an access token: npm does not document that a token limited to a scope may create a new package name. Install the dependencies of the checkout first, so that no install runs while you are logged in. Then log in with a temporary npm config file, so the session never reaches your own `~/.npmrc`:
+
+   ```sh
+   export npm_config_userconfig=$(mktemp)
+   npm login
+   npm whoami               # expected: the publisher's user name
+   npm org ls countly       # expected: that user is listed as owner, admin or developer
+   ```
+
+   The session lasts two hours, and npm asks for the second factor again at each publish. It can only ask when both stdin and stdout are a terminal, so run the bootstrap scripts in a terminal and do not pipe or redirect them.
+3. Right after the last bootstrap publish, end the session, also when a publish failed: `npm logout`, then `rm -f "$npm_config_userconfig"; unset npm_config_userconfig`.
 
 ## First npm publish of the main package
 
@@ -120,7 +131,7 @@ npm accepts a trusted publisher only for a package that already exists, so the f
 |---|---|---|---|---|
 | U1 | Release owner | Read back the `npm-release` Environment and the repository settings as above. | The read-back matches. | Correct the settings; read back again. |
 | U1b | Release owner | Negative control: push the throwaway tag `v0.0.0-release-check` with an account on the `release tags` bypass list, then delete it: `git push origin --delete v0.0.0-release-check`. | The `release.yml` run shows `verify` failing and no deployment. | Stop. Fix the workflow or Environment before any real tag. |
-| U2 | Release owner | Confirm npm access to `@countly` and create the short-lived token. | Access confirmed. | Fix the npm account first. |
+| U2 | Release owner | Run `npm ci --ignore-scripts --include=dev` in the checkout, then log in and confirm npm access to `@countly` as in "npm account". | Access confirmed. | Fix the npm account first. |
 | U3 | Release owner | Publish the released `3.0.0-rc.1` archive with the checked bootstrap below. | The registry integrity matches. | Stop at the first failure. |
 | U4 | Release owner | Immediately before U5: npmjs.com → `@countly/kafkajs` settings → Trusted Publisher → GitHub Actions. Owner `Countly`, repository `kafkajs`, workflow `release.yml`, environment `npm-release`. **Allowed actions: tick `npm publish`. Leave `npm dist-tag` off.** | Saved. | npm does not check it on save; a wrong value shows as a refused publish in U5. |
 | U5 | Release owner | Push `v3.0.0` on the verified commit and approve the `npm-release` deployment. | `publish` is green. | See "When the release run fails". |
@@ -128,10 +139,14 @@ npm accepts a trusted publisher only for a package that already exists, so the f
 
 ### U3. Checked bootstrap from 3.0.0-rc.1
 
-This publishes the exact archive of the GitHub pre-release, never a new pack: a rebuilt archive is not the one that was checked. `SRI` is the integrity recorded in that release's notes and `integrity.txt`. npm may assign `latest` on the initial publish even with `--tag next`; `3.0.0` takes `latest` over when it is published. Run the commands from a checkout of this repository, with `gh` signed in. Stop at the first failure.
+This publishes the exact archive of the GitHub pre-release, never a new pack: a rebuilt archive is not the one that was checked. `SRI` is the integrity recorded in that release's notes and `integrity.txt`. npm may assign `latest` on the initial publish even with `--tag next`; `3.0.0` takes `latest` over when it is published.
 
-```sh
-set -eu
+Before you log in to npm, run `npm ci --ignore-scripts --include=dev` in a checkout of this repository: the smoke test uses its TypeScript compiler. Save the script outside the checkout, for example as `../u3.sh`, and run `bash ../u3.sh` from the root of the checkout, in a terminal and with `gh` signed in. It stops at the first failure.
+
+```bash
+#!/bin/bash
+set -euo pipefail
+[ -t 0 ] && [ -t 1 ] || { echo "run this in a terminal: npm must ask for the second factor" >&2; exit 1; }
 version=3.0.0-rc.1
 SRI='sha512-KDfKbEn+X3Mlm+DipVcucrwZtfAZXGHvZ5xuJYKayjQrxuY2hPI4n0g+vpyyTiEVuOhaOdyn91/T5Ot4IdcZXA=='
 dir=$(mktemp -d)
@@ -143,11 +158,17 @@ grep -Fx "commit: $(git rev-parse "$version^{commit}")" "$dir/integrity.txt"
 ./scripts/assertCleanTarball.sh "$tgz"
 ./scripts/packSmoke.sh "$tgz"
 npm publish "$tgz" --access public --tag next --ignore-scripts
-test "$(npm view "@countly/kafkajs@$version" dist.integrity)" = "$SRI"
+echo "published $version, integrity $SRI"
+```
+
+Then read it back. The first value must equal `SRI`:
+
+```sh
+npm view @countly/kafkajs@3.0.0-rc.1 dist.integrity
 npm view @countly/kafkajs dist-tags --json
 ```
 
-Revoke the token immediately after the attempt. If the integrity read-back fails, allow for registry lag and repeat the read. A persistent mismatch blocks the release. Never overwrite a published version.
+If OT1 does not follow at once, log out now. If the integrity read-back fails, allow for registry lag and repeat the read. A persistent mismatch blocks the release. Never overwrite a published version.
 
 Why U4 is late: npm requires a new trusted-publisher configuration to complete its first successful publish within 2 days, and does not check the configuration when you save it. Configurations created after 2026-09-03 allow `npm stage publish` by default, so a direct `npm publish` is refused unless it is ticked.
 
@@ -163,29 +184,51 @@ Tag names:
 
 | Step | Who | Action | Expected | On failure |
 |---|---|---|---|---|
-| OT1 | Release owner | **Only if npm needs a manual first publish to set up trusted publishing for the new name.** Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | `integrity OK`. | Stop; nothing more is published until the cause is fixed. |
+| OT1 | Release owner | **Only if npm needs a manual first publish to set up trusted publishing for the new name.** Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | The registry integrity matches. | Stop; nothing more is published until the cause is fixed. |
 | OT2 | Release owner | Trusted Publisher for `@countly/opentelemetry-instrumentation-kafkajs`, same values as U4 (`npm publish` ticked, `npm dist-tag` off), right before pushing `v3.0.0`. | Saved. | A wrong value shows as a refused `publish-otel`. |
 | OT3 | Release owner | Push `v3.0.0` (release gate box 13). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
 
 ### OT1: checked bootstrap of B
 
-In a separate clean checkout of the `v3.0.0` candidate, with a short-lived token. The final tag's checkout keeps F; only this bootstrap checkout changes:
+Use a separate clean checkout of the `v3.0.0` commit. The final tag's checkout keeps F; only this bootstrap checkout changes. Before you log in to npm, install its dependencies:
 
 ```sh
-npm ci --ignore-scripts
-main=$(npm pack --silent)                                        # the main tarball to smoke against
-./scripts/assertCleanTarball.sh "$main"
-cd otel && npm version 0.1.1-rc.0 --no-git-tag-version && cd ..  # B, in otel/package.json and its lockfile
-(cd otel && npm ci --ignore-scripts)
-otel=$(cd otel && npm pack --silent --pack-destination ..)       # pack once
-./scripts/assertCleanOtelTarball.sh "$otel"                      # expected: exit 0
-./scripts/otelPackSmoke.sh "$otel" "$main"                       # expected: exit 0
-SRI=$(./scripts/sri.sh "$otel"); echo "$SRI"                     # record it
-npm publish "./$otel" --access public --tag next --ignore-scripts
-test "$(npm view @countly/opentelemetry-instrumentation-kafkajs@0.1.1-rc.0 dist.integrity)" = "$SRI" && echo "integrity OK"
+npm ci --ignore-scripts --include=dev
+(cd otel && npm ci --ignore-scripts --include=dev)
 ```
 
-Revoke the token. B has no provenance and does not replace the final CI publication of F.
+Save the script outside the checkout, for example as `../ot1.sh`, and run `bash ../ot1.sh` from the root of the checkout, in a terminal. It stops at the first failure; start again from a clean checkout.
+
+```bash
+#!/bin/bash
+set -euo pipefail
+[ -t 0 ] && [ -t 1 ] || { echo "run this in a terminal: npm must ask for the second factor" >&2; exit 1; }
+F=0.1.1
+B=0.1.1-rc.0
+version_of() { node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version'; }
+test "$(version_of < package.json)" = 3.0.0
+test "$(version_of < otel/package.json)" = "$F"
+main=$(npm pack --silent)                                        # the main tarball to smoke against
+./scripts/assertCleanTarball.sh "$main"
+(cd otel && npm version "$B" --no-git-tag-version)               # B, in otel/package.json and its lockfile
+otel=$(cd otel && npm pack --silent --pack-destination ..)       # pack once
+test "$(tar -xOzf "$otel" package/package.json | version_of)" = "$B"
+./scripts/assertCleanOtelTarball.sh "$otel"
+./scripts/otelPackSmoke.sh "$otel" "$main"
+SRI=$(./scripts/sri.sh "$otel")
+echo "$SRI" | tee ../otel-bootstrap.sri                          # record it
+npm publish "./$otel" --access public --tag next --ignore-scripts
+echo "published $B, integrity $SRI"
+```
+
+Then read it back; the two values must be equal:
+
+```sh
+cat ../otel-bootstrap.sri
+npm view @countly/opentelemetry-instrumentation-kafkajs@0.1.1-rc.0 dist.integrity
+```
+
+Log out as in "npm account". B has no provenance and does not replace the final CI publication of F.
 
 ## After every CI publish
 
