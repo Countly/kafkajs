@@ -19,6 +19,8 @@ const PARTITIONS = [0, 1]
  * @param {{kind: string, durationMs?: number}} [options.policy] the call's reset policy
  * @param {Record<string, string>} [options.catalog] topic name to topic id, two partitions each
  * @param {string} [options.committed] what the coordinator holds for every partition before a commit
+ * @param {boolean} [options.byId] whether it answers by topic id, as Kafka 4.2 and later do: what it
+ *   holds was committed under the `catalog` ids, and a read by another id finds none
  * @param {object} [options.group] overrides for the `ConsumerGroup` options
  * @returns {object} `group`, `subscription`, `cluster`, `catalog` (a Map), `set(name, id)`,
  *   `drop(name)`, `metadata()`, `refresh()` (one discovery refresh), `round()` (a full
@@ -30,6 +32,7 @@ const createPatternGroup = ({
   policy = { kind: 'earliest' },
   catalog: initial = {},
   committed: initialCommit = '99',
+  byId = false,
   group: groupOptions = {},
 } = {}) => {
   const catalog = new Map(Object.entries(initial))
@@ -59,11 +62,14 @@ const createPatternGroup = ({
     isConnected: () => true,
     nodeId: 0,
     offsetFetch: jest.fn(async ({ topics }) => ({
-      responses: topics.map(({ topic, partitions }) => ({
+      responses: topics.map(({ topic, topicId, partitions }) => ({
         topic,
         partitions: partitions.map(({ partition }) => ({
           partition,
-          offset: heldAt(topic, partition),
+          offset:
+            byId && topicId !== undefined && topicId !== initial[topic]
+              ? '-1'
+              : heldAt(topic, partition),
           committedLeaderEpoch: -1,
           metadata: null,
           errorCode: 0,

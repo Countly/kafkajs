@@ -628,7 +628,8 @@ module.exports = (params) => {
   /**
    * Returns the lifetime that serves a connect, run or start, beginning a new one when an explicit
    * disconnect has started on the current one, and subscribes it to the cluster's topic-recreation
-   * event, at most once per lifetime. A recreation of any selected topic is owed a reset: a
+   * event, at most once per lifetime. A recreation of any selected topic is recorded, and owed a
+   * reset on the partitions this consumer holds at that moment (`ResetObligations#owe`): a
    * subscribed name, a client-pattern match, an assigned topic, or a name a broker-side pattern
    * resolved to. Called at construction and again from connect(), run() and
    * start(), so a consumer reused after disconnect() - including the restart onCrash schedules,
@@ -659,7 +660,9 @@ module.exports = (params) => {
           return
         }
 
-        owned.obligations.owe(topic, topicId)
+        // A manual assignment is held from assign() on, also while no run is live.
+        const assigned = manual?.partitions.find((row) => row.topic === topic)?.partitions
+        owned.obligations.owe(topic, topicId, assigned)
         offsetOperations().touchTopic(topic)
         consumerGroup && consumerGroup.invalidateTopic(topic)
       } catch (e) {

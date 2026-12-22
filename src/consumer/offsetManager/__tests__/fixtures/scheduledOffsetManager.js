@@ -52,7 +52,9 @@ const listOffsetsAnswer = (offsets) => [
 /**
  * A real `OffsetManager` over a stub cluster and coordinator whose OffsetFetch, ListOffsets and
  * OffsetCommit are holdable through a `Schedule`. The coordinator behaves like a broker: a commit
- * is stored when it arrives, and OffsetFetch answers what is stored.
+ * is stored when it arrives, and OffsetFetch answers what is stored. A case that needs a broker
+ * that keeps the topic's id with a commit (Kafka 4.2 and later) sets `storedIds`: a read by another
+ * id then finds none.
  *
  * @param {object} [options]
  * @param {number[]} [options.partitions] the assigned partitions of the one topic
@@ -80,6 +82,8 @@ const createScheduledOffsetManager = ({
   const schedule = new Schedule()
   const state = { topicId }
   const stored = Object.fromEntries(partitions.map((partition) => [partition, committed]))
+  /** @type {Record<number, string>} the id a commit was stored under, none by default */
+  const storedIds = {}
   const cache = {}
 
   const coordinator = {
@@ -88,8 +92,13 @@ const createScheduledOffsetManager = ({
       schedule.run({ api: 'OffsetFetch', topics }, () =>
         offsetFetchAnswer(
           Object.fromEntries(
-            topics.flatMap(({ partitions: asked }) =>
-              asked.map(({ partition }) => [partition, stored[partition]])
+            topics.flatMap(({ topicId: askedId, partitions: asked }) =>
+              asked.map(({ partition }) => [
+                partition,
+                askedId && storedIds[partition] && askedId !== storedIds[partition]
+                  ? '-1'
+                  : stored[partition],
+              ])
             )
           )
         )
@@ -152,6 +161,7 @@ const createScheduledOffsetManager = ({
     coordinator,
     cache,
     stored,
+    storedIds,
     /**
      * Publishes through the real cluster cache writer, including revision invalidation.
      * @param {number|string} partition partition id

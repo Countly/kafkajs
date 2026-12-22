@@ -563,7 +563,9 @@ describe('recreation debt after a confirmed commit', () => {
       })
       gate.release()
     })
-    expect(left.owed).toBe(true)
+    // The revoke ended the reset; the late commit settled nothing.
+    expect(left.owed).toBe(false)
+    expect(revoked.obligations.entries.get(TOPIC).discharged.size).toBe(0)
 
     const ownership = new GroupOwnership()
     const lost = owing()
@@ -592,11 +594,14 @@ describe('recreation debt after a confirmed commit', () => {
   test('partial and empty assignments cannot erase another partition debt', async () => {
     const ctx = owing({ partitions: [0, 1] })
     ctx.cluster.findTopicPartitionMetadata = () => [{ partitionId: 0 }, { partitionId: 1 }]
-    const holder = ctx.build({ memberAssignment: { [TOPIC]: [0] } })
-    await holder.commitOffsets(commitOf('1'))
-    await holder.resolveOffsets()
+    await ctx.manager.commitOffsets(commitOf('1'))
+    await ctx.manager.resolveOffsets()
     expect(ctx.obligations.isOwed(TOPIC, 0)).toBe(false)
     expect(ctx.obligations.isOwed(TOPIC, 1)).toBe(true)
+    // Partition 1 goes to another member: no reset is left, and its next read goes by topic id.
+    const holder = ctx.build({ memberAssignment: { [TOPIC]: [0] } })
+    await holder.resolveOffsets()
+    expect(ctx.obligations.isOwed(TOPIC, 1)).toBe(false)
     expect(ctx.obligations.size()).toBe(1)
 
     const table = new ResetObligations()

@@ -69,9 +69,10 @@ const createCluster = ({ topicIds = {} } = {}) => {
   })
 }
 
-/** A table that owes `topic` a reset for the incarnation `topicId`. */
+/** A consumer's table that holds partition 0 of `topic` and owes it a reset for `topicId`. */
 const owing = (topic, topicId) => {
   const obligations = new ResetObligations()
+  obligations.claimAssignment(new Map([[topic, new Set([0])]]))
   obligations.owe(topic, topicId)
   return obligations
 }
@@ -223,6 +224,7 @@ describe('Consumer > topic recreation', () => {
       await consumer.disconnect()
 
       expect(obligations.size()).toEqual(0)
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       obligations.owe(TOPIC, ID_B)
       const ticket = operations.begin([{ topic: TOPIC, partition: 0 }], { mutation: true })
       operations.apply(ticket, TOPIC, 0)
@@ -247,6 +249,7 @@ describe('Consumer > topic recreation', () => {
       // this shape with zero listeners and the reset silently inert.
       const cluster = createCluster({ topicIds: { [TOPIC]: ID_B } })
       const { obligations } = await runConsumer(cluster)
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       expect(cluster.listenerCount()).toEqual(1)
 
       cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
@@ -393,6 +396,7 @@ describe('Consumer > topic recreation', () => {
   describe('OffsetManager#resolveOffsets drain', () => {
     const manager = ({ obligations, topicIds = {}, committed = '99' }) => {
       const cluster = createCluster({ topicIds })
+      const asked = []
       const fetched = []
       cluster.fetchTopicsOffset = async (topics) => {
         fetched.push(topics)
@@ -404,14 +408,17 @@ describe('Consumer > topic recreation', () => {
 
       cluster.findGroupCoordinator = async () => ({
         isConnected: () => true,
-        offsetFetch: async () => ({
-          responses: [
-            {
-              topic: TOPIC,
-              partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
-            },
-          ],
-        }),
+        offsetFetch: async ({ topics }) => {
+          asked.push(topics[0].topicId)
+          return {
+            responses: [
+              {
+                topic: TOPIC,
+                partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
+              },
+            ],
+          }
+        },
       })
       const offsetManager = new OffsetManager({
         cluster,
@@ -425,12 +432,16 @@ describe('Consumer > topic recreation', () => {
         obligations,
       })
 
-      return { offsetManager, fetched }
+      return { offsetManager, fetched, asked }
     }
 
-    test('without a pending reset the coordinator offset is used', async () => {
-      const { offsetManager, fetched } = manager({ obligations: new ResetObligations() })
+    test('without a pending reset the coordinator offset is used, asked for by name', async () => {
+      const { offsetManager, fetched, asked } = manager({
+        obligations: new ResetObligations(),
+        topicIds: { [TOPIC]: ID_B },
+      })
       await offsetManager.resolveOffsets()
+      expect(asked).toEqual([undefined])
       expect(fetched).toEqual([])
       expect(offsetManager.committedOffsets()[TOPIC][0]).toEqual('99')
     })
@@ -480,17 +491,19 @@ describe('Consumer > topic recreation', () => {
       expect(offsetManager.heldOffsetAt(TOPIC, 0)).toEqual('0')
     })
 
-    test('a subscribed-but-unassigned topic keeps its pending entry until a sync assigns it', async () => {
-      const obligations = owing('not-assigned', ID_B)
+    test('a topic recreated while it was not assigned is read by topic id, and starts at the group commit, once a sync assigns it', async () => {
+      const obligations = new ResetObligations()
+      obligations.owe('not-assigned', ID_B)
       const { offsetManager } = manager({ obligations, topicIds: { 'not-assigned': ID_B } })
 
       await offsetManager.resolveOffsets()
 
       expect(obligations.current('not-assigned')).toEqual(ID_B)
 
-      // …and is resolved at the first resolveOffsets() after a sync assigns it - a fresh
-      // OffsetManager, as a sync would build, sharing the same table by reference.
+      // …and a sync that assigns it later builds a fresh OffsetManager over the same table. The
+      // commit another member made on the new topic is where it starts.
       const cluster = createCluster({ topicIds: { 'not-assigned': ID_B } })
+      const asked = []
       const fetched = []
       cluster.fetchTopicsOffset = async (topics) => {
         fetched.push(topics)
@@ -502,14 +515,17 @@ describe('Consumer > topic recreation', () => {
 
       cluster.findGroupCoordinator = async () => ({
         isConnected: () => true,
-        offsetFetch: async () => ({
-          responses: [
-            {
-              topic: 'not-assigned',
-              partitions: [{ partition: 0, offset: '99', metadata: null, errorCode: 0 }],
-            },
-          ],
-        }),
+        offsetFetch: async ({ topics: [{ topicId }] }) => {
+          asked.push(topicId)
+          return {
+            responses: [
+              {
+                topic: 'not-assigned',
+                partitions: [{ partition: 0, offset: '50', metadata: null, errorCode: 0 }],
+              },
+            ],
+          }
+        },
       })
       const assignedManager = new OffsetManager({
         cluster,
@@ -525,9 +541,9 @@ describe('Consumer > topic recreation', () => {
 
       await assignedManager.resolveOffsets()
 
-      expect(fetched).toHaveLength(1)
-      expect(assignedManager.heldOffsetAt('not-assigned', 0)).toEqual('0')
-      expect(obligations.size()).toEqual(1)
+      expect(asked).toEqual([ID_B])
+      expect(fetched).toEqual([])
+      expect(assignedManager.heldOffsetAt('not-assigned', 0)).toEqual('50')
     })
   })
 

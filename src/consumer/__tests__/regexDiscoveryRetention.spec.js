@@ -160,6 +160,7 @@ describe('declaration checkpoints and retained debts', () => {
 
   test('retaining a set of topics drops every other debt and leaves the kept ones as they are', () => {
     const obligations = new ResetObligations()
+    obligations.claimAssignment(new Map([['kept', new Set([0, 1])]]))
     obligations.owe('kept', ID_A)
     obligations.discharge('kept', 0, ID_A)
     obligations.owe('dropped', ID_B)
@@ -300,36 +301,42 @@ describe('discovery through a consumer group', () => {
     expect(harness.subscription.needsApply()).toBe(true)
   })
 
-  test('the oldest recreated discovery ignores a stale group commit after more than 1024 removals', async () => {
-    const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99' })
-    await harness.refresh()
-    await harness.round()
-    expect(harness.applied()).toEqual(['orders-0'])
-    await harness.group.offsetManager.resolveOffsets()
-    expect(nextOffset(harness, 'orders-0')).toBe('99')
-
-    for (let index = 1; index <= 1100; index++) {
-      harness.catalog.clear()
-      harness.set(`orders-${index}`, `id-${index}`)
+  test.each([
+    ['an older broker still holds', false, '99'],
+    ['stored under the old topic id, which reads as none', true, '0'],
+  ])(
+    'a match that returns recreated after more than 1024 removals follows the group commit %s',
+    async (_, byId, start) => {
+      const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99', byId })
       await harness.refresh()
       await harness.round()
-      expect(harness.subscription.observed.size).toBe(1)
-      expect(harness.group.obligations.size()).toBeLessThanOrEqual(1)
+      expect(harness.applied()).toEqual(['orders-0'])
+      await harness.group.offsetManager.resolveOffsets()
+      expect(nextOffset(harness, 'orders-0')).toBe('99')
+
+      for (let index = 1; index <= 1100; index++) {
+        harness.catalog.clear()
+        harness.set(`orders-${index}`, `id-${index}`)
+        await harness.refresh()
+        await harness.round()
+        expect(harness.subscription.observed.size).toBe(1)
+        expect(harness.group.obligations.size()).toBeLessThanOrEqual(1)
+      }
+
+      harness.catalog.clear()
+      harness.set('orders-0', ID_B)
+      await harness.refresh()
+      await harness.round()
+      await harness.group.offsetManager.resolveOffsets()
+
+      expect(harness.brokerHolds('orders-0', 0)).toBe('99')
+      expect(nextOffset(harness, 'orders-0')).toBe(start)
+      expect(harness.group.obligations.size()).toBe(1)
+
+      harness.subscription.clear()
+      expect(harness.subscription.observed.size).toBe(0)
     }
-
-    harness.catalog.clear()
-    harness.set('orders-0', ID_B)
-    await harness.refresh()
-    await harness.round()
-    await harness.group.offsetManager.resolveOffsets()
-
-    expect(harness.brokerHolds('orders-0', 0)).toBe('99')
-    expect(nextOffset(harness, 'orders-0')).toBe('0')
-    expect(harness.group.obligations.size()).toBe(1)
-
-    harness.subscription.clear()
-    expect(harness.subscription.observed.size).toBe(0)
-  })
+  )
 
   test.each([
     [undefined, false],
@@ -377,9 +384,7 @@ describe('discovery through a consumer group', () => {
     await harness.group.offsetManager.resolveOffsets()
     expect(nextOffset(harness, 'orders-0')).toBe('99')
 
-    harness.drop('orders-0')
-    await harness.refresh()
-    await harness.round()
+    // Recreated between two refreshes, so this member still holds it when it notices.
     harness.set('orders-0', ID_B)
     await harness.refresh()
     await harness.round()
@@ -406,9 +411,6 @@ describe('discovery through a consumer group', () => {
     'a current-incarnation %s wins over a discovery reset still being answered',
     async (kind) => {
       const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99' })
-      await harness.refresh()
-      await harness.round()
-      harness.drop('orders-0')
       await harness.refresh()
       await harness.round()
       harness.set('orders-0', ID_B)

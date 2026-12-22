@@ -2511,7 +2511,7 @@ module.exports = class ConsumerGroup {
   /**
    * Drops every piece of state this member holds for one topic, because that topic was deleted
    * and recreated: its offsets, its preferred read replicas, any pending seek and any halt of its
-   * partitions, which belonged to the old incarnation. The corresponding reset is owed
+   * partitions, which belonged to the old incarnation. The reset of the partitions it holds is owed
    * (`ResetObligations`) and applied at the next offset resolution.
    *
    * A no-op before the first sync (`offsetManager` is null until then) and for a topic outside

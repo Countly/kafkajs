@@ -2506,7 +2506,7 @@ describe('Consumer churn profile > offset state', () => {
     first.attachTo(entry.ledger)
     second.attachTo(entry.ledger)
     first.claimSubscription(['s2', 's1'])
-    first.claimAssignment(['assigned'])
+    first.claimAssignment(new Map([['assigned', new Set([0])]]))
     second.claimSubscription(['s1', 's3'])
     second.owe('owed', 'id-1')
     entry.offsets.s1 = {}

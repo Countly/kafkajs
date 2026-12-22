@@ -168,7 +168,7 @@ describe('Crash cleanup lifetime', () => {
     await consumer.disconnect()
   })
 
-  test('recreation during the cleanup gap survives and resolves 0 instead of committed 99', async () => {
+  test('recreation during the cleanup gap is recorded, so the restart reads by the new topic id and finds no old commit', async () => {
     const deciding = gate()
     const entered = gate()
     const { start, cluster, consumer, runner } = await started({
@@ -193,6 +193,7 @@ describe('Crash cleanup lifetime', () => {
         committed: '99',
         listOffset: '0',
       })
+      after.storedIds[0] = ID_A
       await after.manager.resolveOffsets()
       expect(after.next()).toBe('0')
       expect(cluster.listenerCount()).toBe(1)

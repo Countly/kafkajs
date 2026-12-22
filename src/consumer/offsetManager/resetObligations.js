@@ -2,12 +2,19 @@
  * The resets a consumer owes the topics that were deleted and recreated while it was subscribed.
  *
  * Owned by the `Consumer` and shared by reference with every `ConsumerGroup` and `OffsetManager`
- * it builds, so an obligation survives the rebuilds a rebalance or a crash restart causes. An
- * obligation is not consumed by reading it: a partition settles only when a confirmed
- * current-incarnation durable commit (an explicit or automatic commit, or a confirmed
- * transaction's offsets) is applied to it. A local resolution, a seek with auto-commit off, a
- * sentinel boundary, a failed ListOffsets or a dropped answer leave it owed. Only a user
- * disconnect, through `clear()`, ends the obligations.
+ * it builds, so an obligation survives a stop and the rebuilds a rebalance or a crash restart
+ * causes. Only the partitions the consumer holds when it notices the recreation owe a reset, and an
+ * assignment without one of them ends its reset: another member may have committed on the new topic
+ * since, so whoever gets it next starts from the group's committed offset. An obligation is not
+ * consumed by reading it: a partition settles only when a confirmed current-incarnation durable
+ * commit (an explicit or automatic commit, or a confirmed transaction's offsets) is applied to it.
+ * A local resolution, a seek with auto-commit off, a sentinel boundary, a failed ListOffsets or a
+ * dropped answer leave it owed.
+ *
+ * The entry outlives the resets: while it exists, the topic's committed offsets are asked for by
+ * topic id (`OffsetManager#withTopicIds`), so a commit left over from the deleted topic is refused
+ * by a broker that stores the id with the offset. Only a user disconnect, through `clear()`, ends
+ * every entry.
  *
  * The table is also the consumer's ownership record in the group's ledger: the topics it
  * subscribes to, the topics its live offset manager is assigned and the topics it owes a reset keep
@@ -16,15 +23,15 @@
  */
 class ResetObligations {
   constructor() {
-    /** @type {Map<string, {stamp: string, discharged: Set<number>}>} */
+    /** @type {Map<string, {stamp: string, held: Set<number>, discharged: Set<number>}>} */
     this.entries = new Map()
     this.detach = null
     /** @type {import('./offsetOperations')|null} the ledger this table is linked to */
     this.ledger = null
     /** @type {Set<string>} the consumer's subscribed names */
     this.subscribed = new Set()
-    /** @type {Set<string>} the topics of the consumer's live assignment */
-    this.assigned = new Set()
+    /** @type {Map<string, Set<number>>} the partitions of the consumer's live assignment */
+    this.assigned = new Map()
   }
 
   /**
@@ -47,21 +54,27 @@ class ResetObligations {
   }
 
   /**
-   * Replaces the live assignment's topics. The offset manager asks for retirement itself, once it
-   * has applied the assignment.
-   * @param {Iterable<string>} topics copied, never retained
+   * Replaces the live assignment and ends the reset of every partition it no longer holds. The
+   * offset manager asks for retirement itself, once it has applied the assignment.
+   * @param {Map<string, Set<number>>} assignment the partitions held by topic; copied, never retained
    * @returns {void}
    */
-  claimAssignment(topics) {
-    this.assigned = new Set(topics)
+  claimAssignment(assignment) {
+    this.assigned = new Map(Array.from(assignment, ([topic, held]) => [topic, new Set(held)]))
+    for (const [topic, { held }] of this.entries) {
+      for (const partition of held) {
+        if (!this.assigned.get(topic)?.has(partition)) held.delete(partition)
+      }
+    }
   }
 
   /**
-   * Ends assignment ownership when the run stopped and no manager is live, then retires.
+   * Ends assignment ownership when the run stopped and no manager is live, then retires. The
+   * resets stay owed: only the next assignment tells whether the partitions went to another member.
    * @returns {void}
    */
   releaseAssignment() {
-    this.assigned = new Set()
+    this.assigned = new Map()
     this.retireUnowned()
   }
 
@@ -74,14 +87,21 @@ class ResetObligations {
   }
 
   /**
-   * A recreation was observed: the topic owes a reset on every partition for its new incarnation.
-   * A newer recreation replaces the entry of an older one.
+   * A recreation was observed: the topic owes a reset, for its new incarnation, on every partition
+   * this consumer holds now. A newer recreation replaces the entry of an older one, and the
+   * partitions that still owed the older reset owe the newer one.
    * @param {string} topic
    * @param {string} topicId the id of the new incarnation
+   * @param {Iterable<number>} [assigned] the partitions held; those of the live assignment by default
    * @returns {void}
    */
-  owe(topic, topicId) {
-    this.entries.set(topic, { stamp: topicId, discharged: new Set() })
+  owe(topic, topicId, assigned = this.assigned.get(topic) ?? []) {
+    const held = new Set(assigned)
+    for (const partition of this.entries.get(topic)?.held ?? []) {
+      if (this.isOwed(topic, partition)) held.add(partition)
+    }
+
+    this.entries.set(topic, { stamp: topicId, held, discharged: new Set() })
   }
 
   /**
@@ -113,7 +133,7 @@ class ResetObligations {
    */
   isOwed(topic, partition) {
     const entry = this.entries.get(topic)
-    return entry !== undefined && !entry.discharged.has(partition)
+    return entry !== undefined && entry.held.has(partition) && !entry.discharged.has(partition)
   }
 
   /**
@@ -220,7 +240,7 @@ class ResetObligations {
   clear() {
     this.entries.clear()
     this.subscribed = new Set()
-    this.assigned = new Set()
+    this.assigned = new Map()
     this.unlink()
   }
 

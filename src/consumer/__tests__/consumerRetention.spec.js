@@ -315,6 +315,7 @@ describe('independent holders and durable reset debt', () => {
     registry.acquire('shared', producer)
     const empty = shared.ledger.begin([])
     const debt = new ResetObligations()
+    debt.claimAssignment(new Map([['orders', new Set([0])]]))
     debt.owe('orders', 'new-incarnation')
     debt.attachTo(shared.ledger)
     await Promise.all([run.setOffsets('shared'), run.setOffsets('other')])
@@ -352,6 +353,7 @@ describe('recreation debt', () => {
   it('recreation debt survives stop and partial assignment until a confirmed commit', () => {
     const debt = new ResetObligations()
     const known = [0, 1, 2]
+    debt.claimAssignment(new Map([['orders', new Set(known)]]))
     debt.owe('orders', 'new-id')
     debt.unlink()
     expect(debt.isOwed('orders', 0)).toBe(true)
@@ -378,6 +380,7 @@ describe('recreation debt', () => {
   })
   it('owes a newer incarnation after an ambiguous or recreated answer', () => {
     const debt = new ResetObligations()
+    debt.claimAssignment(new Map([['orders', new Set([0])]]))
     debt.owe('orders', 'first')
     expect(debt.current('orders', 'second')).toBeUndefined()
     expect(debt.size()).toBe(0)

@@ -814,4 +814,253 @@ describeRecreation('Consumer > topic recreation (live)', () => {
     }),
     caseTimeout(CASE_BUDGET_MS)
   )
+
+  /**
+   * Each member has its own `Kafka` instance, as in two processes. Consumers of one instance share
+   * their committed offsets, so there the survivor would learn of the other's commit without
+   * asking the coordinator.
+   */
+  describe('a partition taken over after two clients committed on the recreated topic', () => {
+    const RECORDS = 10
+    /** Longer than the 45 s session of a consumer protocol member that stopped without leaving. */
+    const REJOIN_MS = 60000
+    let members, handled, crashes
+
+    beforeEach(() => {
+      members = []
+      handled = []
+      crashes = []
+    })
+
+    afterEach(async () => {
+      if (members.length === 0) return
+      for (const { consumer } of members) await consumer.disconnect().catch(() => {})
+      await admin.deleteTopics({ topics: [topic] }).catch(() => {})
+    })
+
+    const startMember = async (groupProtocol, fromBeginning) => {
+      const consumer = new Kafka({
+        clientId: `test-${secureRandom()}`,
+        brokers: plainTextBrokers(),
+        logLevel: logLevel.NOTHING,
+      }).consumer({
+        groupId,
+        groupProtocol,
+        allowAutoTopicCreation: false,
+        // Rebalances wait for the Fetch in flight, for the next heartbeat and, after a member that
+        // stopped without leaving, for its session.
+        maxWaitTimeInMs: 500,
+        ...(groupProtocol === 'classic' && { heartbeatInterval: 500, sessionTimeout: 10000 }),
+      })
+      const member = { consumer, held: [], recreations: 0 }
+      members.push(member)
+      member.start = async () => {
+        await consumer.connect()
+        await consumer.subscribe({ topic, fromBeginning })
+        await consumer.run({
+          autoCommitThreshold: 1,
+          eachMessage: async ({ partition, message }) => {
+            handled.push({
+              member,
+              partition,
+              offset: Number(message.offset),
+              value: message.value.toString(),
+            })
+          },
+        })
+      }
+      consumer.on(consumer.events.GROUP_JOIN, ({ payload }) => {
+        member.held = payload.memberAssignment[topic] ?? []
+      })
+      consumer.on(consumer.events.TOPIC_RECREATED, () => {
+        member.recreations += 1
+      })
+      consumer.on(consumer.events.CRASH, ({ payload: { error } }) => crashes.push(error))
+      await member.start()
+    }
+
+    /** `pollUntil` that ends with the crash of a member instead of waiting for its time-out. */
+    const waitUntil = (scope, label, check, ms = WAIT_MS) =>
+      pollUntil(
+        scope,
+        ms,
+        () => {
+          if (crashes.length > 0) throw crashes[0]
+          return check()
+        },
+        { delayMs: POLL_MS, label }
+      )
+
+    const send = (partition, prefix) =>
+      producer.send({
+        topic,
+        messages: Array.from({ length: RECORDS }, (_, i) => ({
+          partition,
+          value: `${prefix}-${partition}-${i}`,
+        })),
+      })
+
+    /** @returns {Promise<Map<number, number>>} what the coordinator holds, by partition */
+    const committedOffsets = async () => {
+      const [{ partitions }] = await admin.fetchOffsets({ groupId, topics: [topic] })
+      return new Map(partitions.map(({ partition, offset }) => [partition, Number(offset)]))
+    }
+
+    /**
+     * Sends markers to each partition until the member that holds it has handled one and the
+     * coordinator holds that commit. The group's position is then past everything sent before, so
+     * an earlier record is either handled by now or lost.
+     */
+    const passMarkers = (scope, marker, partitions) =>
+      waitUntil(scope, `The ${marker} markers`, async () => {
+        await producer.send({
+          topic,
+          messages: partitions.map((partition) => ({ partition, value: marker })),
+        })
+        const committed = await committedOffsets()
+        return partitions.every((partition) => {
+          const last = handled.findLast((r) => r.partition === partition && r.value === marker)
+          return last?.member.held.includes(partition) && committed.get(partition) > last.offset
+        })
+      })
+
+    /** @returns {boolean} whether each of the partitions has one holder, and no member has two */
+    const split = (partitions = partitionRange()) => {
+      const held = members.flatMap((member) => member.held.filter((p) => partitions.includes(p)))
+      return (
+        held.length === partitions.length &&
+        new Set(held).size === partitions.length &&
+        members.every((member) => member.held.length <= 1 || partitions.length === 1)
+      )
+    }
+
+    const deleteTopic = async () => {
+      await admin.deleteTopics({ topics: [topic], timeout: 10000 })
+      expect(await waitForCondition(async () => !(await admin.listTopics()).includes(topic))).toBe(
+        true
+      )
+    }
+
+    const createTopic = (numPartitions) =>
+      admin.createTopics({ topics: [{ topic, numPartitions }], waitForLeaders: true })
+
+    /** @param {number} times the recreations every member must have reported by now */
+    const noticed = (scope, times, partitions) =>
+      waitUntil(
+        scope,
+        'Both members to see the recreation',
+        () => members.every(({ recreations }) => recreations >= times) && split(partitions),
+        REJOIN_MS
+      )
+
+    /** Each way the topic comes back; the value is the partition count it has then. */
+    const RECREATIONS = {
+      'recreated once': async (scope) => {
+        expect(await recreateTopic([])).toBe(true)
+        await noticed(scope, 1, partitionRange())
+        return PARTITIONS
+      },
+      'recreated twice in a row': async (scope) => {
+        expect(await recreateTopic([])).toBe(true)
+        await noticed(scope, 1, partitionRange())
+        expect(await recreateTopic([])).toBe(true)
+        await noticed(scope, 2, partitionRange())
+        return PARTITIONS
+      },
+      'recreated with fewer partitions': async (scope) => {
+        await deleteTopic()
+        await createTopic(1)
+        await noticed(scope, 1, [0])
+        return 1
+      },
+      'recreated while the group was down': async (scope) => {
+        for (const member of members) {
+          await member.consumer.disconnect()
+          member.held = []
+        }
+        await deleteTopic()
+        await createTopic(PARTITIONS)
+        for (const member of members) await member.start()
+        await waitUntil(scope, 'One partition each', split, REJOIN_MS)
+        return PARTITIONS
+      },
+    }
+
+    test.each([
+      { groupProtocol: 'classic', fromBeginning: false, how: 'recreated once' },
+      { groupProtocol: 'classic', fromBeginning: true, how: 'recreated once' },
+      { groupProtocol: 'consumer', fromBeginning: false, how: 'recreated once' },
+      { groupProtocol: 'consumer', fromBeginning: true, how: 'recreated once' },
+      { groupProtocol: 'classic', fromBeginning: false, how: 'recreated twice in a row' },
+      { groupProtocol: 'consumer', fromBeginning: false, how: 'recreated twice in a row' },
+      { groupProtocol: 'classic', fromBeginning: false, how: 'recreated with fewer partitions' },
+      { groupProtocol: 'consumer', fromBeginning: false, how: 'recreated with fewer partitions' },
+      { groupProtocol: 'classic', fromBeginning: false, how: 'recreated while the group was down' },
+      {
+        groupProtocol: 'consumer',
+        fromBeginning: false,
+        how: 'recreated while the group was down',
+      },
+    ])(
+      '$groupProtocol protocol, fromBeginning $fromBeginning, $how: continues at the committed offset',
+      liveCase(CASE_BUDGET_MS, async (scope, { groupProtocol, fromBeginning, how }) => {
+        await admin.connect()
+        await admin.createTopics({
+          topics: [{ topic, numPartitions: PARTITIONS }],
+          waitForLeaders: true,
+        })
+        producer = kafka.producer({ allowAutoTopicCreation: false })
+        await producer.connect()
+        await startMember(groupProtocol, fromBeginning)
+        await startMember(groupProtocol, fromBeginning)
+        await waitUntil(scope, 'One partition each', split)
+        await passMarkers(scope, 'old', partitionRange())
+
+        const partitions = partitionRange().slice(0, await RECREATIONS[how](scope))
+        // Nothing before this point is asserted. Until the group has a commit on the new topic,
+        // `fromBeginning: false` starts after records already there, and `fromBeginning: true` may
+        // read a record again.
+        await passMarkers(scope, 'new', partitions)
+
+        const ends = new Map()
+        for (const partition of partitions) {
+          const [{ baseOffset }] = await send(partition, 'committed')
+          ends.set(partition, Number(baseOffset) + RECORDS)
+        }
+        let committed
+        await waitUntil(scope, 'The commits of both members', async () => {
+          committed = await committedOffsets()
+          return partitions.every((p) => committed.get(p) === ends.get(p)) && split(partitions)
+        })
+
+        // The leaving member is paused, so the late records are in the log, not committed, before
+        // the other member looks up where to start.
+        const leaving = members.find(({ held }) => held.some((p) => partitions.includes(p)))
+        const staying = members.find((member) => member !== leaving)
+        const moved = leaving.held.find((p) => partitions.includes(p))
+        leaving.consumer.pause([{ topic, partitions: [moved] }])
+        await send(moved, 'late')
+        const takeover = handled.length
+        await leaving.consumer.disconnect()
+        leaving.held = []
+        await waitUntil(scope, 'The takeover', () =>
+          partitions.every((p) => staying.held.includes(p))
+        )
+        await passMarkers(scope, 'end', [moved])
+
+        const delivered = new Set(handled.map(({ value }) => value))
+        const lost = [...partitions.map((partition) => `committed-${partition}`), `late-${moved}`]
+          .flatMap((prefix) => Array.from({ length: RECORDS }, (_, i) => `${prefix}-${i}`))
+          .filter((value) => !delivered.has(value))
+        const repeated = handled
+          .slice(takeover)
+          .filter(({ partition, offset }) => offset < committed.get(partition))
+          .map(({ partition, offset, value }) => `${partition}:${offset} ${value}`)
+
+        expect({ lost, repeated }).toEqual({ lost: [], repeated: [] })
+        expect(crashes).toEqual([])
+      }),
+      caseTimeout(CASE_BUDGET_MS)
+    )
+  })
 })

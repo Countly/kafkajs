@@ -1259,7 +1259,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
   })
 
   describe('what fences an answer, and what ends a ticket', () => {
-    test('a full-topic revoke during ListOffsets drops the answer and preserves the reset for reassignment', async () => {
+    test('a full-topic revoke during ListOffsets drops the answer and ends the reset, and the partition returns at the commit made meanwhile', async () => {
       const ctx = createScheduledOffsetManager({ topicId: NEW_ID })
       ctx.recreate(NEW_ID)
       const held = ctx.schedule.hold({ api: 'ListOffsets' })
@@ -1277,18 +1277,20 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       await expect(resolving).resolves.toBe(false)
       expect(ctx.committedAt()).toBeUndefined()
       expect(ctx.manager.resolvedOffsetAt(TOPIC, 0)).toBeUndefined()
-      expect(ctx.owed()).toBe(true)
+      expect(ctx.owed()).toBe(false)
       expect(ctx.operations.size()).toBe(0)
 
+      // Another member owned it and committed on the new topic.
+      ctx.stored[0] = '7'
       ctx.manager.updateAssignment({
         revoked: [],
         memberAssignment: { [TOPIC]: [0] },
         ...membership,
       })
       await expect(ctx.manager.resolveOffsets()).resolves.toBe(true)
-      expect(ctx.next()).toEqual('0')
-      expect(ctx.heldAt()).toEqual('0')
-      expect(ctx.committedAt()).toBeUndefined()
+      expect(ctx.next()).toEqual('7')
+      expect(ctx.heldAt()).toEqual('7')
+      expect(ctx.committedAt()).toEqual('7')
       expect(ctx.obligations.size()).toBe(1)
       expect(ctx.operations.size()).toBe(0)
     })

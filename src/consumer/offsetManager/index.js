@@ -340,7 +340,7 @@ module.exports = class OffsetManager {
      */
     this.resetRefusals = new Map()
     this.topics = keys(memberAssignment)
-    this.obligations.claimAssignment(this.topics)
+    this.obligations.claimAssignment(this.assignedPartitions)
     this.clearAllOffsets()
     this.obligations.retireUnowned()
   }
@@ -598,16 +598,18 @@ module.exports = class OffsetManager {
   /**
    * The topic entries of a request, each with its topic's id under the consumer group protocol, so
    * the broker can key the request by id (OffsetCommit and OffsetFetch v10) when it knows every
-   * one. The classic protocol and every admin read send names, as they always did. Returns a new
+   * one. The classic protocol sends names, except for an offset read that covers a recreated topic
+   * (see `fetchCommittedOffsets`); every admin read sends names. Returns a new
    * list and new entries: the originals are the `COMMIT_OFFSETS` payload a listener receives, which
    * stays as it was. An id the metadata cache has not seen is `undefined`, which keeps the whole
    * request by name.
    * @private
    * @param {{topic: string}[]} topics
+   * @param {boolean} [byId] whether to add the ids
    * @returns {object[]}
    */
-  withTopicIds(topics) {
-    return this.membershipProtocol === 'consumer'
+  withTopicIds(topics, byId = this.membershipProtocol === 'consumer') {
+    return byId
       ? topics.map((entry) => ({ ...entry, topicId: this.cluster.topicId(entry.topic) }))
       : topics
   }
@@ -787,7 +789,7 @@ module.exports = class OffsetManager {
     this.memberAssignment = memberAssignment
     this.assignedPartitions = OffsetManager.indexAssignment(memberAssignment)
     this.topics = keys(memberAssignment)
-    this.obligations.claimAssignment(this.topics)
+    this.obligations.claimAssignment(this.assignedPartitions)
     this.resolvedCount = null
     this.generationId = generationId
     this.memberId = memberId
@@ -1900,9 +1902,10 @@ module.exports = class OffsetManager {
    * local position supplies stays private to this manager. The leader epochs the coordinator committed are seeded in the same
    * step, under the same check.
    *
-   * A topic recreated while this member is subscribed owes a reset on every partition (see
-   * `ResetObligations`). The reset is applied here, after the OffsetFetch answer, to the owed
-   * partitions: their offset becomes the invalid sentinel, so they resolve through ListOffsets per
+   * A topic recreated while this member is subscribed owes a reset on the partitions the member
+   * held at that moment and still holds (see `ResetObligations`); any other partition of it starts
+   * from the group's committed offset. The reset is applied here, after the OffsetFetch answer, to
+   * the owed partitions: their offset becomes the invalid sentinel, so they resolve through ListOffsets per
    * the topic's `fromBeginning`. Reading an obligation does not consume it: a partition settles
    * only when a concrete new-incarnation commit is confirmed, so local publication, local seek
    * and a failed ListOffsets leave the reset owed.
@@ -2465,6 +2468,11 @@ module.exports = class OffsetManager {
    * may yet roll back (KIP-447).
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-447%3A+Producer+scalability+for+exactly+once+semantics
    *
+   * A read that covers a topic this consumer saw recreated is keyed by topic id under the classic
+   * protocol too, on a broker that offers it (v10, Kafka 4.2): the coordinator then answers "no
+   * offset" for a commit stored under another id of the topic. By name it would return it.
+   * @see https://github.com/apache/kafka/blob/4.4/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/OffsetMetadataManager.java (`isMismatchedTopicId`)
+   *
    * Two answers are re-sent until the deadline (`staleEpochTimeout`, on a monotonic clock)
    * passes. UNSTABLE_OFFSET_COMMIT, under both protocols, until the transaction resolves: 100 ms
    * apart at first, doubling to a 1 000 ms ceiling, and each re-send counts as a poll
@@ -2504,6 +2512,9 @@ module.exports = class OffsetManager {
       }
     }
 
+    const byId =
+      this.membershipProtocol === 'consumer' ||
+      topics.some(({ topic }) => this.obligations.current(topic) !== undefined)
     const deadline = performance.now() + this.staleEpochTimeout
     let unstableInterval = RETRY_INTERVAL
 
@@ -2524,7 +2535,7 @@ module.exports = class OffsetManager {
             this.refuse(preparation)
             return await coordinator.offsetFetch({
               groupId: this.groupId,
-              topics: this.withTopicIds(topics),
+              topics: this.withTopicIds(topics, byId),
               ...memberFields,
               requireStable: true,
               ...(preparation && { guard: preparation.guard }),

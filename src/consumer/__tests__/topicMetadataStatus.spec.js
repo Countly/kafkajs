@@ -103,6 +103,8 @@ class World {
     this.withheld = new Set()
     /** @type {Map<string, string>} the id the coordinator still assigns for a name */
     this.lagged = new Map()
+    /** @type {Map<string, string>} what the group committed on a recreated topic, by topic id */
+    this.recommitted = new Map()
     /** Whether the coordinator repeats an unchanged assignment instead of answering null. */
     this.repeat = false
   }
@@ -187,6 +189,23 @@ class World {
     }
   }
 
+  /**
+   * As a coordinator of Kafka 4.2 or later: what the script holds was committed under the ids the
+   * topics had at first, and a read by the id of a recreated topic does not find it.
+   * @param {object} answer the script's OffsetFetch answer
+   * @param {{ topicId?: string }[]} asked the topics of the request
+   * @returns {object} the answer
+   */
+  committed(answer, asked) {
+    answer.topics.forEach((entry, at) => {
+      const { topicId } = asked[at]
+      entry.topicId = topicId
+      if (topicId === undefined || topicId === HEALTHY_ID || topicId === DOOMED_ID) return
+      for (const cell of entry.partitions) cell.offset = this.recommitted.get(topicId) ?? '-1'
+    })
+    return answer
+  }
+
   /** @param {{ topicId: string, partitions: { partition: number, fetchOffset: string }[] }[]} topics */
   async fetch(topics) {
     await sleep(5)
@@ -254,13 +273,16 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
    * @param {'classic'|'consumer'} protocol
    * @param {object} [options] consumer options over the scenario's
    * @param {object} [script] options of the group script, `committed` say
+   * @param {Record<string, [number, number]>} [advertise] versions over the profile's. A classic
+   *   group's coordinator answers OffsetFetch by name only unless v10 is named here.
    * @returns {object} the world, the wire, the consumer and what it observed
    */
-  const scenario = (protocol, options = {}, script = {}) => {
+  const scenario = (protocol, options = {}, script = {}, advertise = {}) => {
     const world = new World()
     let cluster = createScriptedCluster({
       nodes: NODES,
       profile: protocol === 'consumer' ? 'consumer' : 'default',
+      advertise,
     })
     cluster =
       protocol === 'consumer'
@@ -268,6 +290,10 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
         : groupScript(cluster, { topic: HEALTHY, ...script })
     cluster.answer('Metadata', ({ topics }) => world.metadata(topics))
     cluster.answer('Fetch', ({ topics }) => world.fetch(topics))
+    const committed = cluster.answerers.get('OffsetFetch')
+    cluster.answer('OffsetFetch', (fields, record) =>
+      world.committed(committed(fields, record), fields.topics)
+    )
     if (protocol === 'consumer') {
       cluster.answer('ConsumerGroupHeartbeat', (request) => world.heartbeat(request))
     } else {
@@ -678,17 +704,18 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
   }, 30000)
 
   test.each([
-    ['classic', 'a literal subscription', { topics: [HEALTHY, DOOMED] }],
-    ['consumer', 'a literal subscription', { topics: [HEALTHY, DOOMED] }],
-    ['classic', 'a client-side pattern', { topics: [/^lifecycle-/] }],
-    ['consumer', 'a broker-side pattern', { regex: '^lifecycle-.*' }],
+    ['classic', 'a literal subscription', { topics: [HEALTHY, DOOMED] }, {}],
+    ['consumer', 'a literal subscription', { topics: [HEALTHY, DOOMED] }, {}],
+    ['classic', 'a client-side pattern', { topics: [/^lifecycle-/] }, { OffsetFetch: [9, 10] }],
+    ['consumer', 'a broker-side pattern', { regex: '^lifecycle-.*' }, {}],
   ])(
     '%s: %s reads a recreated topic from its start, never from the offset committed for the deleted one',
-    async (protocol, kind, subscription) => {
+    async (protocol, kind, subscription, advertise) => {
       const wire = scenario(
         protocol,
         { groupId: `lifecycle-stale-${protocol}-${kind.split(' ')[1]}` },
-        { committed: { 0: '73' } }
+        { committed: { 0: '73' } },
+        advertise
       )
       await wire.consumer.connect()
       await wire.consumer.subscribe(subscription)
@@ -719,6 +746,26 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
     },
     30000
   )
+
+  test('consumer: a partition gained after the recreation starts at the commit another member made on the new topic', async () => {
+    const wire = scenario('consumer', {}, { committed: { 0: '73' } })
+    const recreated = []
+    wire.consumer.on(wire.consumer.events.TOPIC_RECREATED, ({ payload }) => recreated.push(payload))
+    wire.world.withheld.add(DOOMED)
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, HEALTHY).length >= 1, 'a healthy record')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => recreated.length === 1, 'the recreation')
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.world.withheld.delete(DOOMED)
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the takeover')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
 
   describe('consumer: a topic the coordinator assigns that a lookup by name does not know yet', () => {
     const NEW = 'lifecycle-new'

@@ -169,16 +169,18 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
  * was applied to their cell, or by a barrier, before they completed. A mutation (an accepted seek
  * included) publishes its value unless a newer-begun mutation applied first or a barrier came first; a read writes an unresolved cell
  * only if neither happened; an owed cell stays owed through any write of a read and is settled
- * only by a confirmed seek, commit or publication. An applied seek is also the cell's position until
+ * only by a confirmed seek, commit or publication, and a revoke ends its reset: it is then read
+ * from the coordinator. An applied seek is also the cell's position until
  * a barrier, whatever is committed after it.
  * @returns {{ before: object[], after: string[], obligations: number }} each cell's state before
- *   and after quiescence, and how many topics still owe a reset
+ *   and after quiescence, and how many topics still have a reset entry
  */
 const expectedState = (shape, partitionCount, order) => {
   const cells = Array.from({ length: partitionCount }, () => ({
     cache: undefined,
     shared: undefined,
     owed: true,
+    settled: false,
     fenced: false,
     barrier: false,
     newest: 0,
@@ -211,6 +213,7 @@ const expectedState = (shape, partitionCount, order) => {
         cell.newest = own
         cell.fenced = true
         cell.owed = false
+        cell.settled = true
         cell.cache = value
         cell.shared = value
         if (kind.startsWith('seek')) cell.position = value
@@ -221,6 +224,7 @@ const expectedState = (shape, partitionCount, order) => {
           cache: undefined,
           shared: undefined,
           owed: true,
+          settled: false,
           fenced: true,
           barrier: true,
           position: undefined,
@@ -230,6 +234,7 @@ const expectedState = (shape, partitionCount, order) => {
       Object.assign(cells[partition], {
         cache: undefined,
         shared: undefined,
+        owed: false,
         fenced: true,
         barrier: true,
         position: undefined,
@@ -246,7 +251,7 @@ const expectedState = (shape, partitionCount, order) => {
   const committed = cells.map(({ cache, shared, owed }, partition) =>
     cache === undefined && !owed ? stored[partition] : shared
   )
-  return { before, after, committed, obligations: cells.some(({ owed }) => owed) ? 1 : 0 }
+  return { before, after, committed, obligations: cells.every(({ settled }) => settled) ? 0 : 1 }
 }
 
 /** Runs one ordering of one shape and returns what the manager holds, before and after quiescence. */

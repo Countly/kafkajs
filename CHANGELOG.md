@@ -4,7 +4,7 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fix below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
 ### Known issues
 
@@ -15,6 +15,13 @@ After an unclean leader election, the consumer normally detects that records it 
 - **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+
+**A recreated topic and a broker that lags behind.** After a subscribed topic was deleted and created again, a broker that has not caught up can still answer a metadata request with the old topic id. The consumer then sees another recreation and resets the partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet, with `true` it can read records again. A fix is planned for 3.0.1. Workaround: stop the group's consumers before you delete the topic, and start them again once every broker shows the new one.
+
+### Bug fixes
+
+- After a topic was deleted and created again, a consumer no longer ignores the offsets that other members of its group committed on the new topic. Before, each member marked every partition of the topic for a reset, also the partitions of other members. A member that later took over such a partition skipped the records waiting there (`fromBeginning: false`) or read the partition again (`true`). Now a member resets only the partitions it holds when it notices the recreation, and a partition it gets later starts from the group's committed offset. On Kafka 4.2 and later the classic protocol also reads the committed offsets of a recreated topic by topic id, so the broker does not return an offset that belongs to the old topic.
+- **Changed with this fix:** a topic matched by a client-side `RegExp` that disappears and comes back recreated also starts from the group's committed offset, because no member holds its partitions in between. It was always reset before. See [Topic recreation](docs/Consuming.md#topic-recreation) for the case where Kafka still holds an offset of the old topic.
 
 ### Installation
 
