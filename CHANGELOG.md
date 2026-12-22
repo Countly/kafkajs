@@ -30,10 +30,16 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 - The README, Getting Started, Pre-releases and OpenTelemetry pages give npm install steps instead of the release candidate archive.
 - The [proxy example](docs/Configuration.md#proxy-support) verifies the broker's certificate and closes its tunnel with the connection. If your `socketFactory` is based on the earlier example, which is also in the kafkajs 2.x documentation, replace it with the new one. The earlier example did not verify the certificate, so also replace the passwords, tokens and keys that your clients logged in with through it: they may have been exposed.
 
+- No maximum scale was tested for this release. The [producing guide](docs/Producing.md#high-throughput) no longer refers to one.
+
 ### Tests and tooling
 
 - Two tests cover the decode budget charge of record headers and the new secure context built when a TLS option entry is replaced.
 - The final soak retries a cleanup deletion whose outcome is unknown and logs the cause of each failure. Mutation runs have a memory bound that counts child processes. The exit gate judges each check by its newest attempt after a rerun and fails when the decoder combine job fails.
+
+### Credits
+
+- This release builds on work by kafkajs contributors. Pull requests #1779, #1695, #1738, #1576, #1558 and #1594 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. The request queue fix is informed by #1755, #1768, #1667 and #1572, and the heartbeat timer by ideas from #1778. Thank you to their authors.
 
 ## 3.0.0-rc.1 — 2026-12-20
 
