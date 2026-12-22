@@ -58,6 +58,25 @@ describe('Network > socketFactory', () => {
     expect(contextOf().secureContext).not.toBe(second)
   })
 
+  it.each([
+    ['bytes', Buffer.from('first')],
+    ['a string', 'first'],
+    ['null', null],
+    ['an array', []],
+  ])('builds a new secure context when a pfx entry held as %s becomes an object', (_, entry) => {
+    tls.createSecureContext.mockImplementation(() => ({})) // the pfx here is a placeholder
+    const factory = socketFactory()
+    const ssl = { pfx: [entry] }
+    factory({ host: 'a', port: 9093, ssl })
+    ssl.pfx[0] = { buf: 'rotated' }
+    factory({ host: 'a', port: 9093, ssl })
+
+    expect(tls.createSecureContext).toHaveBeenCalledTimes(2)
+    expect(tls.createSecureContext).toHaveBeenLastCalledWith(
+      expect.objectContaining({ pfx: [{ buf: 'rotated' }] })
+    )
+  })
+
   // eslint-disable-next-line n/no-unsupported-features/node-builtins -- feature detection, not a call
   const settable = typeof tls.setDefaultCACertificates === 'function'
   ;(settable ? it : it.skip)('builds a new secure context when the default CAs change', () => {
