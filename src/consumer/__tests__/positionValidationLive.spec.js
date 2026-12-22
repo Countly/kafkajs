@@ -475,7 +475,7 @@ class TruncationArm {
   /**
    * Pauses, stops or starts a broker container within its operation budget, recording the action
    * first.
-   * @param {'pause'|'stop'|'start'} action
+   * @param {'pause'|'unpause'|'stop'|'start'} action
    * @param {string} service
    * @returns {Promise<object>} broker control output
    * @throws {Error} when the control fails, times out or the scope aborts
@@ -625,10 +625,11 @@ class TruncationArm {
   /**
    * Subscribes and starts the consumer, retaining deliveries, batch completions, membership
    * events and request outcomes so a failed election run identifies the requests that settled.
+   * @param {object} [run] options of `consumer.run`; by default each record is retained
    * @returns {Promise<void>}
    * @throws {Error} when connecting, subscribing or starting fails or exceeds its step budget
    */
-  async start() {
+  async start(run = { eachMessage: async (record) => this.retain(record) }) {
     this.consumer = this.kafka.consumer({
       groupId: this.groupId,
       // Only affects how quickly the consumer notices the new leader after its old one goes away;
@@ -657,18 +658,125 @@ class TruncationArm {
     await this.step('The subscription', () =>
       consumer.subscribe({ topic: this.topic, ...this.subscription })
     )
-    await this.step('The consumer run', () =>
-      consumer.run({
-        eachMessage: async ({ topic, partition, message }) => {
-          this.received.push({
-            topic,
-            partition,
-            offset: message.offset,
-            value: message.value.toString(),
-          })
-        },
-      })
+    await this.step('The consumer run', () => consumer.run(run))
+  }
+
+  /**
+   * @param {{topic: string, partition: number, message: object}} record a delivered record
+   * @returns {void}
+   */
+  retain({ topic, partition, message }) {
+    this.received.push({
+      topic,
+      partition,
+      offset: message.offset,
+      value: message.value.toString(),
+    })
+  }
+
+  /**
+   * Stops kafka3 and waits until kafka2 leads alone, so what is produced next exists only there.
+   * @returns {Promise<void>}
+   */
+  async isolateLeader() {
+    // kafka3 goes away and is waited out of the ISR, so what follows exists only on kafka2.
+    this.at('stop kafka3')
+    await this.broker('stop', 'kafka3')
+    await this.waitTolerating(
+      'Broker 3 leaving the ISR',
+      { attempts: (REPLICA_LAG_TIME_MAX_MS + 30000) / 1000, delay: 1000 },
+      async () => {
+        await this.step('The ISR metadata refresh', () => this.cluster.refreshMetadata())
+        const partition = this.cluster
+          .findTopicPartitionMetadata(this.topic)
+          .find(({ partitionId }) => partitionId === 0)
+        return partition.leader === 2 && !partition.isr.includes(3)
+      }
     )
+  }
+
+  /**
+   * Freezes kafka2 and brings the stale kafka3 back as the leader by an unclean election.
+   * @param {(label: string, detail?: object) => void} phase reports each stage
+   * @returns {Promise<{leaderAfterElection: number|null, endOffsetAfterElection: string|null}>}
+   */
+  async electStaleReplica(phase) {
+    // The only replica holding the second batch is paused, and the stale one comes back.
+    // Paused rather than stopped: see the note on the suite.
+    this.at('swap the brokers')
+    await this.broker('pause', 'kafka2')
+    await this.broker('start', 'kafka3')
+    this.at('wait for kafka3')
+    await this.waitTolerating('Broker 3', BROKER_RESTART_BUDGET, async () => {
+      await this.cluster.findBroker({ nodeId: 3 })
+      return true
+    })
+    phase('kafka2 paused, kafka3 back and reachable')
+
+    // Until the controller fences it, the paused node is still an alive broker, and the
+    // election tool can send its request there and time out.
+    this.at('wait for the controller to fence kafka2')
+    await this.waitTolerating('The fence of broker 2', METADATA_BUDGET, async () => {
+      const { brokers } = await this.step('The cluster description', () =>
+        this.admin.describeCluster({ includeFencedBrokers: true })
+      )
+      return brokers.some(({ nodeId, fenced }) => nodeId === 2 && fenced)
+    })
+    phase('kafka2 fenced')
+
+    // `kafka-leader-election.sh` exits 0 in more than one situation, so the exit status alone
+    // proves nothing - the printed outcome is what says which one happened. Two of them are
+    // expected here: the command performed the election ("Successfully completed leader
+    // election"), or the controller had already performed it ("Valid replica already
+    // elected"), which is the common case because the topic carries
+    // `unclean.leader.election.enable=true` and the controller may unclean-elect the returning
+    // replica the moment it registers, before this line runs. A failed election prints "Error
+    // completing leader election" and throws. Which of the two ran is not the point; the
+    // leader and end offset below are what prove the replica that won is the one with the
+    // shorter log.
+    // @see tools/src/main/java/org/apache/kafka/tools/LeaderElectionCommand.java (Apache Kafka 4.3)
+    this.at('trigger the election')
+    // A returning voter may not reach the controller yet ("channel manager timed out" in its
+    // log), and an election routed through it then times out, so the command is retried. The
+    // leader and end offset checked below are what prove the outcome.
+    let electionOutput
+    for (let attempt = 1; electionOutput === undefined; attempt++) {
+      this.scope.throwIfAborted()
+      try {
+        electionOutput = triggerUncleanElection(this.topic).toString()
+      } catch (error) {
+        if (attempt === ELECTION_ATTEMPTS) throw error
+        await delay(this.scope, 2000)
+      }
+    }
+    this.facts.electionOutput = electionOutput.trim()
+    expect(electionOutput).toMatch(
+      /(Successfully completed leader election|Valid replica already elected)/i
+    )
+
+    // Read through `cluster`, refreshed by hand on every attempt: any client that still has
+    // node 2 cached as the leader would route this to a paused container until its own
+    // `metadataMaxAge` expires.
+    this.at('wait for the election to settle')
+    let endOffsetAfterElection = null
+    let leaderAfterElection = null
+    await this.waitTolerating('The election', METADATA_BUDGET, async () => {
+      await this.step('The metadata refresh', () => this.cluster.refreshMetadata())
+      leaderAfterElection = this.leaderOf()
+      if (leaderAfterElection !== 3) {
+        return false
+      }
+      const [{ partitions }] = await this.step('The offsets read', () =>
+        this.cluster.fetchTopicsOffset([
+          { topic: this.topic, fromBeginning: false, partitions: [{ partition: 0 }] },
+        ])
+      )
+      endOffsetAfterElection = partitions[0].offset
+      return true
+    })
+    this.facts.leaderAfterElection = leaderAfterElection
+    this.facts.endOffsetAfterElection = endOffsetAfterElection
+    return { leaderAfterElection, endOffsetAfterElection }
   }
 
   /**
@@ -716,7 +824,9 @@ class TruncationArm {
       const truth = await this.readTruth()
       writeEvidence(TRUNCATION_EVIDENCE, {
         scenario: TRUNCATION_EVIDENCE,
-        case: this.subscription.offsetReset === 'none' ? 'none-policy' : 'from-beginning',
+        case:
+          this.facts.offsetForm ??
+          (this.subscription.offsetReset === 'none' ? 'none-policy' : 'from-beginning'),
         stage: this.stage,
         error: describeError(failure),
         topic: this.topic,
@@ -844,20 +954,7 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
         )
         phase('first batch consumed')
 
-        // kafka3 goes away and is waited out of the ISR, so what follows exists only on kafka2.
-        arm.at('stop kafka3')
-        await arm.broker('stop', 'kafka3')
-        await arm.waitTolerating(
-          'Broker 3 leaving the ISR',
-          { attempts: (REPLICA_LAG_TIME_MAX_MS + 30000) / 1000, delay: 1000 },
-          async () => {
-            await arm.step('The ISR metadata refresh', () => arm.cluster.refreshMetadata())
-            const partition = arm.cluster
-              .findTopicPartitionMetadata(topic)
-              .find(({ partitionId }) => partitionId === 0)
-            return partition.leader === 2 && !partition.isr.includes(3)
-          }
-        )
+        await arm.isolateLeader()
         phase('kafka3 stopped and waited out of the ISR')
 
         arm.at('produce the second batch')
@@ -879,81 +976,7 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
         )
         phase('second batch consumed', { received: arm.received.length })
 
-        // The only replica holding the second batch is paused, and the stale one comes back.
-        // Paused rather than stopped: see the note on the suite.
-        arm.at('swap the brokers')
-        await arm.broker('pause', 'kafka2')
-        await arm.broker('start', 'kafka3')
-        arm.at('wait for kafka3')
-        await arm.waitTolerating('Broker 3', BROKER_RESTART_BUDGET, async () => {
-          await arm.cluster.findBroker({ nodeId: 3 })
-          return true
-        })
-        phase('kafka2 paused, kafka3 back and reachable')
-
-        // Until the controller fences it, the paused node is still an alive broker, and the
-        // election tool can send its request there and time out.
-        arm.at('wait for the controller to fence kafka2')
-        await arm.waitTolerating('The fence of broker 2', METADATA_BUDGET, async () => {
-          const { brokers } = await arm.step('The cluster description', () =>
-            arm.admin.describeCluster({ includeFencedBrokers: true })
-          )
-          return brokers.some(({ nodeId, fenced }) => nodeId === 2 && fenced)
-        })
-        phase('kafka2 fenced')
-
-        // `kafka-leader-election.sh` exits 0 in more than one situation, so the exit status alone
-        // proves nothing - the printed outcome is what says which one happened. Two of them are
-        // expected here: the command performed the election ("Successfully completed leader
-        // election"), or the controller had already performed it ("Valid replica already
-        // elected"), which is the common case because the topic carries
-        // `unclean.leader.election.enable=true` and the controller may unclean-elect the returning
-        // replica the moment it registers, before this line runs. A failed election prints "Error
-        // completing leader election" and throws. Which of the two ran is not the point; the
-        // leader and end offset below are what prove the replica that won is the one with the
-        // shorter log.
-        // @see tools/src/main/java/org/apache/kafka/tools/LeaderElectionCommand.java (Apache Kafka 4.3)
-        arm.at('trigger the election')
-        // A returning voter may not reach the controller yet ("channel manager timed out" in its
-        // log), and an election routed through it then times out, so the command is retried. The
-        // leader and end offset checked below are what prove the outcome.
-        let electionOutput
-        for (let attempt = 1; electionOutput === undefined; attempt++) {
-          arm.scope.throwIfAborted()
-          try {
-            electionOutput = triggerUncleanElection(topic).toString()
-          } catch (error) {
-            if (attempt === ELECTION_ATTEMPTS) throw error
-            await delay(arm.scope, 2000)
-          }
-        }
-        arm.facts.electionOutput = electionOutput.trim()
-        expect(electionOutput).toMatch(
-          /(Successfully completed leader election|Valid replica already elected)/i
-        )
-
-        // Read through `cluster`, refreshed by hand on every attempt: any client that still has
-        // node 2 cached as the leader would route this to a paused container until its own
-        // `metadataMaxAge` expires.
-        arm.at('wait for the election to settle')
-        let endOffsetAfterElection = null
-        let leaderAfterElection = null
-        await arm.waitTolerating('The election', METADATA_BUDGET, async () => {
-          await arm.step('The metadata refresh', () => arm.cluster.refreshMetadata())
-          leaderAfterElection = arm.leaderOf()
-          if (leaderAfterElection !== 3) {
-            return false
-          }
-          const [{ partitions }] = await arm.step('The offsets read', () =>
-            arm.cluster.fetchTopicsOffset([
-              { topic, fromBeginning: false, partitions: [{ partition: 0 }] },
-            ])
-          )
-          endOffsetAfterElection = partitions[0].offset
-          return true
-        })
-        arm.facts.leaderAfterElection = leaderAfterElection
-        arm.facts.endOffsetAfterElection = endOffsetAfterElection
+        const { leaderAfterElection, endOffsetAfterElection } = await arm.electStaleReplica(phase)
         phase('election settled', { leaderAfterElection, endOffsetAfterElection })
 
         // The stale replica won, and it won with the log it had: everything produced while it was
@@ -1061,6 +1084,106 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
     truncationCase({ offsetReset: 'none' }, ({ admin, topic, groupId }) =>
       admin.setOffsets({ groupId, topic, partitions: [{ partition: 0, offset: '0' }] })
     ),
+    caseTimeout(TRUNCATION_BUDGET_MS)
+  )
+
+  /**
+   * A handler that resolves its offsets itself, in one form, and is still inside a batch when the
+   * election truncates the log below it: it resolved offset 16 of a log that ends at 19, and the new
+   * leader's log goes past 17 by the time it returns. Without the epoch of record 16 the position 17
+   * is a valid offset of the new log, and records 10 to 16 of that log are skipped with no event.
+   * It pauses the partition meanwhile, so no fetch meets the new log while it still ends below 17.
+   */
+  it.each([
+    ['string', (offset) => offset],
+    ['number', (offset) => Number(offset)],
+    ['bigint', (offset) => BigInt(offset)],
+    ['zero-padded', (offset) => `00${offset}`],
+  ])(
+    'detects the truncation below a position resolved mid-batch by %s offsets and skips no record of the new log',
+    (offsetForm, form) =>
+      liveCase(TRUNCATION_BUDGET_MS, (scope) => {
+        const arm = new TruncationArm(scope, { fromBeginning: true })
+        arm.facts.offsetForm = offsetForm
+        return arm.guarded(async () => {
+          const phase = phaseLogger(arm.startedAt)
+          await arm.open()
+          const firstBatch = await arm.produce('first', 10)
+          const stopAt = '16'
+          const handler = { stopped: false, released: false }
+          arm.at('start the consumer')
+          await arm.start({
+            eachBatchAutoResolve: false,
+            eachBatch: async ({ batch, resolveOffset, heartbeat, pause }) => {
+              for (const message of batch.messages) {
+                arm.retain({ topic: batch.topic, partition: batch.partition, message })
+                resolveOffset(form(message.offset))
+                if (handler.stopped || message.offset !== stopAt) continue
+                handler.stopped = true
+                const resume = pause()
+                while (!handler.released && !scope.aborted) {
+                  await sleep(500)
+                  await heartbeat()
+                }
+                resume()
+                return
+              }
+            },
+          })
+          arm.at('wait for the first batch')
+          await arm.wait(
+            'The first batch',
+            DELIVERY_BUDGET,
+            () => arm.received.length >= firstBatch.length
+          )
+          await arm.isolateLeader()
+          arm.at('produce the second batch')
+          await arm.produce('second', 10)
+          arm.at('wait for the handler to stop inside the second batch')
+          await arm.wait('The mid-batch stop', DELIVERY_BUDGET, () => handler.stopped)
+          phase('handler inside the second batch', { received: arm.received.length })
+
+          const { leaderAfterElection, endOffsetAfterElection } = await arm.electStaleReplica(phase)
+          expect(leaderAfterElection).toEqual(3)
+          expect(endOffsetAfterElection).toEqual(String(firstBatch.length))
+
+          arm.at('rebuild the producer')
+          await arm.rebuildProducer()
+          arm.at('produce the replacement batch')
+          const replacement = await arm.produce('third', 12)
+          // The frozen node returns and follows the new leader, so what the consumer meets next is
+          // the new log and not a broker that answers nothing.
+          arm.at('return kafka2')
+          await arm.broker('unpause', 'kafka2')
+          await arm.waitTolerating(
+            'Broker 2 following the new leader',
+            METADATA_BUDGET,
+            async () => {
+              await arm.step('The metadata refresh', () => arm.cluster.refreshMetadata())
+              const [partition] = arm.cluster.findTopicPartitionMetadata(arm.topic)
+              return partition.leader === 3 && partition.isr.includes(2)
+            }
+          )
+          phase('replacement batch produced, kafka2 follows, handler released')
+          const deliveredBefore = arm.received.length
+          handler.released = true
+
+          const last = replacement[replacement.length - 1].value
+          arm.at('wait for the end of the new log')
+          await arm.wait('The end of the new log', DELIVERY_BUDGET, () =>
+            arm.received.some(({ value }) => value === last)
+          )
+
+          arm.at('assert')
+          expect(arm.received.slice(deliveredBefore).map(positionOf)).toEqual(
+            expectedPositions(arm.acknowledged.third, firstBatch.length)
+          )
+          expect(arm.truncations).toMatchObject([
+            { topic: arm.topic, partition: 0, offset: '17', divergingOffset: '10' },
+          ])
+          expect(arm.crashes).toEqual([])
+        })
+      })(),
     caseTimeout(TRUNCATION_BUDGET_MS)
   )
 })
