@@ -442,6 +442,20 @@ describe('discovery through a consumer group', () => {
     expect(group.obligations.isOwed('orders-0', 0)).toBe(kind !== 'an assignment in force')
   })
 
+  test('a topic revoked while another name is unknown and then recreated follows the group commit', async () => {
+    const { group, ...harness } = createPatternGroup({ catalog: { 'orders-0': ID_A } })
+    await harness.refresh()
+    await harness.round()
+    group.obligations.markRead('orders-0', 0)
+    const partial = { assignment: {} }
+    group.groupMembership.partialResults = new WeakSet([partial])
+    await group.applyRebalanceResult(partial)
+    harness.set('orders-0', ID_B)
+    await harness.refresh()
+    await harness.round()
+    expect(group.obligations.isOwed('orders-0', 0)).toBe(false)
+  })
+
   test.each(['seek', 'commit'])(
     'a current-incarnation %s wins over a discovery reset still being answered',
     async (kind) => {
