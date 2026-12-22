@@ -77,16 +77,16 @@ describe('Producer > finished sends while other sends are always in flight', () 
   }
 
   test.each([
-    ['answered', false],
-    ['failed', true],
+    ['written and answered', false],
+    ['failed before the write', true],
   ])('are let go: %s', async (_name, fails) => {
     const waiting = []
     const cluster = createFakeCluster({
       partitions: 2,
-      produce: async ({ topicData: [{ topic, partitions }] }) => {
-        const chained = partitions.length === 2
+      produce: async ({ guard, topicData: [{ topic, partitions }] }) => {
+        const refusal = fails ? new KafkaJSConnectionError('refused') : guard(100)
         await new Promise((resolve) => waiting.push(resolve))
-        if (fails && chained) throw new KafkaJSConnectionError('refused')
+        if (refusal) throw refusal
         return {
           topics: [
             {
