@@ -6,7 +6,18 @@ fork for Apache Kafka 4.0 and later. It is derived from
 0.32.0, tag `instrumentation-kafkajs-v0.32.0` of
 [open-telemetry/opentelemetry-js-contrib](https://github.com/open-telemetry/opentelemetry-js-contrib/tree/instrumentation-kafkajs-v0.32.0/packages/instrumentation-kafkajs)
 (commit `cc263ac4e94320402ac3afe50d50eb00905e1bb8`), by the OpenTelemetry Authors and Aspecto, and
-is licensed under Apache-2.0 like it (see [LICENSE](LICENSE)).
+is licensed under Apache-2.0 like it (see [LICENSE](LICENSE)). Countly modified every source file; see
+"Differences" below. The upstream NOTICE file reads:
+
+> [Based on the instrumentation written by Aspecto](https://github.com/aspecto-io/opentelemetry-ext-js/tree/master/packages/instrumentation-kafkajs).
+>
+> The library contains the following changes compared to the original:
+>
+> - The codebase was converted to TypeScript.
+> - bufferTextMapGetter compares propagation headers in a case insensitive manner.
+> - Removed `moduleVersionAttributeName` configuration option.
+> - Changed the function signature of `producerHook` and `consumerHook`.
+> - Removed `messaging.destination_kind` attribute.
 
 The upstream package does not instrument this client: it hooks the package `kafkajs` at versions
 below 3. Replace it with this one; spans and metrics keep their names.
