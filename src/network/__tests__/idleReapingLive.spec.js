@@ -1,5 +1,11 @@
 const { Kafka, logLevel } = require('../../../index')
-const { plainTextBrokers, secureRandom, createTopic, newLogger } = require('testHelpers')
+const {
+  plainTextBrokers,
+  secureRandom,
+  createTopic,
+  newLogger,
+  retryNotLeader,
+} = require('testHelpers')
 const { instrument } = require('../../../scripts/soak/soak')
 const { readLog } = require('../../../testHelpers/rawLog')
 const { writeEvidence, wireVersionsOf } = require('../../../testHelpers/e2eEvidence')
@@ -183,11 +189,13 @@ live('Idle reaping live', () => {
         broker = new Broker({ connectionPool: pool, logger })
         await broker.connect()
       }
-      pending = broker.fetch({
-        minBytes: 1,
-        maxWaitTime: 10000,
-        topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
-      })
+      const poll = () =>
+        broker.fetch({
+          minBytes: 1,
+          maxWaitTime: 10000,
+          topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
+        })
+      pending = retryNotLeader(poll, { maxWait: 1000 })
       pending.catch(() => {})
       await waitFor(
         () => pool.pool.some((connection) => connection.requestQueue.inflight.size > 0),

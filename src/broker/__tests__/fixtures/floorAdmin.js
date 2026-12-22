@@ -29,6 +29,7 @@ const {
   newLogger,
   plainTextBrokers,
   waitForTopicPropagation,
+  retryNotLeader,
   saslBrokers,
   saslConnectionOpts,
   wireVersionsOf,
@@ -1957,14 +1958,14 @@ class FloorAdminCases {
     expect(dialed).toHaveLength(1)
     const [primary] = dialed
     let settled = false
+    const poll = () =>
+      broker.fetch({
+        minBytes: 1,
+        maxWaitTime: 10000,
+        topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
+      })
     const outcome = p
-      .invoke(() =>
-        broker.fetch({
-          minBytes: 1,
-          maxWaitTime: 10000,
-          topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
-        })
-      )
+      .invoke(() => retryNotLeader(poll, { maxWait: 1000 }))
       .then(
         (response) => ({ response }),
         (error) => ({ error })
