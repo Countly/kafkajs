@@ -28,8 +28,10 @@ const ENDPOINT_BYTES = 2 * 1024 * 1024
  *   `WeakMap`, and the engine does not shrink it after a burst of errors;
  * - 15 KiB of everything else. No more sends, records, batches or connections than before.
  *
- * It does not grow with every outage: five outage phases in a row ended 1,773, 1,968, 2,116, 2,175
- * and 2,221 KiB above the steady phase, and the table kept its size from the first on.
+ * It grows less with every outage phase, and the limit is for the one phase of this check. In two
+ * runs of 20 outage phases in a row it grew by 131 and 113 KiB a phase over the first five and by 13
+ * and 24 KiB a phase over the last five. From the tenth phase on the growth was mostly compiled
+ * code, and the table kept its size.
  */
 const RETAINED_BYTES = 2269 * 1024
 
