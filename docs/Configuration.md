@@ -660,8 +660,8 @@ top. Closing one of these connections can fail, for example when a custom socket
 throws. A failure of the background drain is logged. A failure of the close the `disconnect()`
 itself starts on them is reported once every drain it waits for has settled, as a failure on a
 current connection is: a consumer's `disconnect()` rejects with it unless its timeout forced the
-close, an admin client's `disconnect()` without a timeout and the share consumer's `disconnect()`
-reject with it, and a producer's `disconnect()` or an admin `disconnect({ timeout })` logs it and
+close, an admin client's `disconnect()` without a timeout
+rejects with it, and a producer's `disconnect()` or an admin `disconnect({ timeout })` logs it and
 resolves.
 
 SASL authentication state (the blackout applied after a rejected credential) is preserved across a
@@ -873,6 +873,6 @@ and [Client Telemetry](ClientTelemetry.md).
 
 ## Client telemetry options
 
-`enableMetricsPush` defaults to `false`; it is boolean only. `telemetryMaxBytes` defaults to `1048576` and accepts integers from 1 through 1048576. Both options apply to Kafka, producer, consumer, admin and shareConsumer. Each factory inherits an omitted/undefined root value; explicit true/false or an explicit byte limit overrides it. Null and other invalid values reject with `KafkaJSInvalidConfigurationError` before construction, even when disabled. Options are copied; later caller mutation cannot change them.
+`enableMetricsPush` defaults to `false`; it is boolean only. `telemetryMaxBytes` defaults to `1048576` and accepts integers from 1 through 1048576. Both options apply to Kafka, producer, consumer and admin. Each factory inherits an omitted/undefined root value; explicit true/false or an explicit byte limit overrides it. Null and other invalid values reject with `KafkaJSInvalidConfigurationError` before construction, even when disabled. Options are copied; later caller mutation cannot change them.
 
 Enabling telemetry can open one additional authenticated broker connection per returned client. Unsupported brokers leave foreground operations usable. There is no relationship to consumer maxBytes, maxResponseSize or decompression limits. See [Client Telemetry](ClientTelemetry.md) for the getter, registration, limits, disclosure and disable/timeout-zero escapes.

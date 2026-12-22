@@ -1118,7 +1118,7 @@ On brokers supporting DeleteGroups v3, each result includes `errorMessage: strin
 
 ## <a name="describe-share-groups"></a> Describe share groups
 
-Kafka 4.2+ share administration adds four methods. Each accepts the admin client's end-to-end `apiTimeout` budget (default 60000 ms). An unsupported API or version, or a disabled share feature, rejects with `KafkaJSShareGroupsNotSupportedError`. A local timeout after transmission leaves a mutation's remote outcome unknown.
+Kafka 4.2+ share administration adds four methods. They do not need a share consumer: version 3.0.0 has none. Each accepts the admin client's end-to-end `apiTimeout` budget (default 60000 ms). An unsupported API or version, or a disabled share feature, rejects with `KafkaJSShareGroupsNotSupportedError`. A local timeout after transmission leaves a mutation's remote outcome unknown.
 
 ```javascript
 const { groups } = await admin.describeShareGroups(['orders-workers'], {

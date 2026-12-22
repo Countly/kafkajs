@@ -359,6 +359,7 @@ class ClientRig {
    */
   async construct(factory, capture = null) {
     const { Kafka, logLevel } = require('../../index')
+    require('../../testHelpers/shareConsumerAccess')
     const { runtime, slot } = this
     this.kafka = runtime.context.run(
       this.id,

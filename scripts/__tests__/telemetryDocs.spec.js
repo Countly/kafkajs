@@ -47,9 +47,7 @@ describe('telemetry protocol documentation', () => {
 describe('numeric telemetry documentation', () => {
   test('records bounded snapshots on the public client factories', () => {
     const guide = read('docs/ClientTelemetry.md')
-    expect(guide).toContain(
-      'Producer, ordinary consumer, admin and ShareConsumer each expose the methods below'
-    )
+    expect(guide).toContain('Producer, consumer and admin each expose the methods below')
     expect(guide).toContain('registerMetricForSubscription')
     expect(guide).not.toContain('The collector is internal at this milestone.')
     expect(guide).toContain('257 series in total')

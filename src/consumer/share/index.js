@@ -2,6 +2,9 @@ const { inspect } = require('util')
 const { KafkaJSInvalidConfigurationError, KafkaJSNonRetriableError } = require('../../errors')
 const { ShareRunner } = require('./shareRunner')
 
+/** Key of the share consumer factory on the Kafka client. The factory is not part of the public API. */
+const SHARE_CONSUMER = Symbol('private:Kafka:shareConsumer')
+
 const MAX_INT = 2147483647
 const REJECTED = Object.freeze({
   fromBeginning: 'use the group config share.auto.offset.reset',
@@ -109,11 +112,16 @@ const validateShareConsumerOptions = (input, inheritedRetry = {}) => {
 }
 
 /**
- * Creates the public share consumer from validated factory dependencies.
+ * Creates the share consumer from validated factory dependencies.
  * @param {object} options Cluster, emitter, logger, requestTimeout, and normalized config.
- * @returns {import('../../../types').ShareConsumer} An independent public client facade.
+ * @returns {object} An independent client facade.
  */
 const createShareConsumer = (options) =>
   new ShareRunner({ ...options, logger: options.logger.namespace('ShareConsumer') }).api()
 
-module.exports = { createShareConsumer, validateShareConsumerOptions, SHARE_CONSUMER_FIELDS }
+module.exports = {
+  createShareConsumer,
+  validateShareConsumerOptions,
+  SHARE_CONSUMER,
+  SHARE_CONSUMER_FIELDS,
+}

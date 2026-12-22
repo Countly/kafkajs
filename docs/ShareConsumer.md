@@ -1,5 +1,7 @@
 # Share consumer
 
+> **Not in 3.0.0.** The published package has no `kafka.shareConsumer()`. It was in the release candidates and was taken out because it could lose records. It is planned for 3.1, with the fixes. This page describes code that is still in development and is kept here for its maintainers. The [admin calls for share groups](Admin.md#describe-share-groups) are available.
+
 Share groups require Kafka 4.2 or later with share groups enabled. Use `kafka.shareConsumer({ groupId })`. This is a separate client from `kafka.consumer()`; existing consumer, producer and admin behavior is unchanged. Import from `@countly/kafkajs` in CommonJS or ESM. Internal source paths are not public exports.
 
 ```js

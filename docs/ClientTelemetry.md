@@ -15,8 +15,7 @@ See [Testing](Testing.md#telemetry-wire-evidence) for the broker-free wire check
 
 ## Numeric metric model
 
-Producer, ordinary consumer, admin and ShareConsumer each expose the methods below
-and own independent numeric state; ShareConsumer uses the consumer names.
+Producer, consumer and admin each expose the methods below and own independent numeric state.
 
 | Name | Type | Unit | Measurement |
 |---|---|---|---|
@@ -56,7 +55,7 @@ Sum values are nonnegative BigInts through 9223372036854775807; timestamps use e
 unsigned 64-bit nanoseconds. Gauges use finite Numbers. No absolute nanosecond time
 or Sum passes through Number. Resource attributes are limited to applicable nonempty
 client_rack, group_id, group_instance_id, group_member_id and transactional_id.
-ShareConsumer omits group_instance_id; admin omits group and transaction fields.
+Admin omits group and transaction fields.
 Strings over 512 UTF-8 bytes are omitted intact and counted as dropped attributes.
 Client identity and software context supplied by the broker are not duplicated.
 
@@ -84,7 +83,7 @@ Unregistration of an absent valid identity is a no-op. Unregistration invalidate
 unsent snapshot; an already written sample cannot be retracted. Descriptions survive
 explicit disconnect/reconnect while transient snapshots and latency windows clear.
 
-All four returned client kinds expose numeric registration methods. Existing
+Producer, consumer and admin expose numeric registration methods. Existing
 instrumentation and the optional OTel package remain available for application
 metrics; no callback equivalence or SDK bridge is claimed here.
 
@@ -234,7 +233,7 @@ An already-authenticated final can write once within the original close budget.
 
 ## Configuration and public methods
 
-Broker client metrics (KIP-714) are available with `enableMetricsPush: true`; the default remains false. Kafka-wide defaults can be overridden on producer, consumer, admin and share consumer.
+Broker client metrics (KIP-714) are available with `enableMetricsPush: true`; the default remains false. Kafka-wide defaults can be overridden on producer, consumer and admin.
 
 | Option | Kafka default | Per-client override | Validation |
 |---|---|---|---|
@@ -257,7 +256,6 @@ const kafka = new Kafka({
 const producer = kafka.producer()
 const consumer = kafka.consumer({ groupId: 'orders', enableMetricsPush: false })
 const admin = kafka.admin({ enableMetricsPush: true, telemetryMaxBytes: 4096 })
-const share = kafka.shareConsumer({ groupId: 'workers', enableMetricsPush: true })
 await producer.connect()
 try {
   const id = await producer.clientInstanceId({ timeout: 60000 })
@@ -270,7 +268,7 @@ try {
 
 Each client exposes an asynchronous stable `clientInstanceId({ timeout })`; disabled/unsupported/closed/unavailable calls reject with `KafkaJSTelemetryError`.
 
-The getter is available on producer, consumer, admin and share consumer, and is absent from the Kafka factory and transaction handles. It returns a lowercase canonical UUID belonging to that returned object. Siblings have independent IDs even with the same client ID, group or transaction ID. It never enables telemetry, connects, starts a stopped loop or resets a lifecycle.
+The getter is available on producer, consumer and admin, and is absent from the Kafka factory and transaction handles. It returns a lowercase canonical UUID belonging to that returned object. Siblings have independent IDs even with the same client ID, group or transaction ID. It never enables telemetry, connects, starts a stopped loop or resets a lifecycle.
 
 Omitted options or timeout use 60000 ms. Timeout is an integer 0..2147483647; 0 is cached-only. Invalid options, including null, arrays, signal strings and throwing accessors, return a rejected Promise with `KafkaJSInvalidConfigurationError`; the call never throws synchronously. Validation precedes state checks. After validation: disabled wins; then a cached ID resolves even while closed, suspended or stopped; otherwise closed rejects `closed`, suspended or not foreground connected rejects `not-connected`, established unsupported rejects `unsupported`, and a fatally stopped telemetry stream rejects `stopped`. Eligible uncached callers wait independently and can reject `timeout`; a 65th concurrent waiter rejects `limit`. There are at most 64 waiters and one earliest-deadline timer. Expiry detaches only that caller and does not cancel the shared Get.
 
@@ -287,7 +285,7 @@ producer.registerMetricForSubscription({ name: 'com.example.processed.total', ty
 producer.unregisterMetricFromSubscription({ name: 'com.example.queue.depth' })
 ```
 
-The methods are synchronous and return void. They work on all four kinds. Registering while disabled throws telemetry `disabled`; unregistering an absent valid identity remains a no-op while disabled. Enabled registration stores bounded values before connect, after disconnect and while stopped; it opens no socket, restarts no machine, and survives explicit reconnect. Invalid descriptors throw `KafkaJSInvalidConfigurationError` before mutation. No callback or OTel SDK is sampled. Use existing instrumentation or optional OTel instead if you do not want to register broker metrics.
+The methods are synchronous and return void. They work on producer, consumer and admin. Registering while disabled throws telemetry `disabled`; unregistering an absent valid identity remains a no-op while disabled. Enabled registration stores bounded values before connect, after disconnect and while stopped; it opens no socket, restarts no machine, and survives explicit reconnect. Invalid descriptors throw `KafkaJSInvalidConfigurationError` before mutation. No callback or OTel SDK is sampled. Use existing instrumentation or optional OTel instead if you do not want to register broker metrics.
 
 Telemetry buffers, metric identities, labels and timers have fixed bounds; `telemetryMaxBytes` may lower the 1 MiB default. Small limits may omit metrics or send an empty blob.
 
@@ -297,7 +295,7 @@ At most 64 node slots and 128 custom series are retained. The 65th ID waiter's r
 
 Telemetry includes only applicable rack/group/static-member/current-member/transaction identity attributes, library scope/version and per-node metric labels.
 
-The whitelist is `client_rack`, `group_id`, `group_instance_id`, `group_member_id`, `transactional_id`. Consumer without a group omits all group fields; ShareConsumer has no ordinary static-member field; admin omits group and transaction fields. Current membership comes from the lifecycle owner, with issued revision checks. Values over 512 UTF-8 bytes are omitted intact and increase `dropped_attributes_count`. Scope name is `countly-kafkajs`, with the package version. Node IDs label the destination broker's RTT, separately from broker exporter context. Credentials, records, headers, arbitrary options, environment and principal are never collected. Treat group/transaction identities as information disclosed to the configured receiver. Disable telemetry to opt out of the standard attributes; no per-attribute opt-out is added.
+The whitelist is `client_rack`, `group_id`, `group_instance_id`, `group_member_id`, `transactional_id`. Consumer without a group omits all group fields; admin omits group and transaction fields. Current membership comes from the lifecycle owner, with issued revision checks. Values over 512 UTF-8 bytes are omitted intact and increase `dropped_attributes_count`. Scope name is `countly-kafkajs`, with the package version. Node IDs label the destination broker's RTT, separately from broker exporter context. Credentials, records, headers, arbitrary options, environment and principal are never collected. Treat group/transaction identities as information disclosed to the configured receiver. Disable telemetry to opt out of the standard attributes; no per-attribute opt-out is added.
 
 Disconnect sends a best-effort terminating telemetry push on an active connected subscription, for at most 1000 ms within the existing close budget; timeout0 sends no final. The push uses telemetry's own socket when it is open, or when an open that began before close finishes within that budget. A client that closes while no listed broker is connected, before its first successful Get, or while telemetry's socket cannot finish opening in time, sends no final.
 
@@ -311,7 +309,7 @@ Internal consumer/share crash cleanup suspends telemetry without a final. Expire
 
 The test reporter implements Kafka's MetricsReporter and ClientTelemetryExporterProvider and independently decodes OTLP v1.9.0. Its pinned source, build provenance, jar and toolchain identities are recorded in `scripts/e2e/telemetry/fixtures/manifest.json`; the six retained reporter and Java client jars are committed as checksum-pinned test fixtures and verified offline before startup. CI never rebuilds these jars; source building remains historical provenance. The fixture and jars stay out of the npm tarball. The single configured compose file installs the matching jar on every broker with a 4096-byte telemetry cap. Host clients follow Metadata to the published plaintext endpoints on ports 19092, 19095 and 19098; the test socket selects IPv4 for those loopback listeners. This is fixture setup, with no change to the library socket defaults.
 
-Create the test subscription through the public CLIENT_METRICS configuration-resource APIs with `metrics=org.apache.kafka.`, `interval.ms=1000` and an anchored match for the test client IDs. The four public client kinds must produce distinct stable instance IDs and independently decoded accepted pushes. The exporter must report push-interval context 1000. A successful handshake with no matching resource is different from a broker without the exporter; a zero-byte payload is proved on the wire because it need not reach the exporter.
+Create the test subscription through the public CLIENT_METRICS configuration-resource APIs with `metrics=org.apache.kafka.`, `interval.ms=1000` and an anchored match for the test client IDs. Every client kind must produce distinct stable instance IDs and independently decoded accepted pushes. The exporter must report push-interval context 1000. A successful handshake with no matching resource is different from a broker without the exporter; a zero-byte payload is proved on the wire because it need not reach the exporter.
 
 The test-only export reader joins all three broker sinks by UUID and a separate sequence cursor for each node. The observer matches full independently decoded Push data to the sink hash, node and successful response. A truncated detail record cannot prove every value. Bounded sink overflow and missing or mismatched evidence fail the fixture. Helper admins disable telemetry, and cleanup verifies resource deletion, natural client and child close and removal of the project resources. The fixture and observer add no client runtime dependency or behavior when telemetry is disabled. See the fixture README and Testing guide for exact tooling and cleanup requirements.
 
@@ -327,7 +325,7 @@ An explicit reconnect keeps the accepted client instance ID and uses fresh local
 
 Telemetry is opt-in through `enableMetricsPush`. Benchmark evidence compares disabled observation with the accepted previous snapshot and enabled observation with the same candidate's disabled arm. Serialization uses production-validated descriptors and the configured byte cap. Reports contain actual encoded byte lengths, complete point identities and any omissions; the configured cap is not an expected payload size.
 
-The public producer, consumer, admin and share-consumer clients deliver telemetry; see the lifecycle checks above. Its CPU, latency and throughput overhead is reported by the benchmark report, not gated; its memory bounds are gated (see [Resource bounds and natural shutdown](#resource-bounds-and-natural-shutdown)): `.github/workflows/bench.yml` runs the telemetry request, payload and delivery rows, and no threshold fails a build or a release on those numbers.
+The public producer, consumer and admin clients deliver telemetry; see the lifecycle checks above. Its CPU, latency and throughput overhead is reported by the benchmark report, not gated; its memory bounds are gated (see [Resource bounds and natural shutdown](#resource-bounds-and-natural-shutdown)): `.github/workflows/bench.yml` runs the telemetry request, payload and delivery rows, and no threshold fails a build or a release on those numbers.
 
 The benchmark suite uses separate request, serialization and delivery workloads. It keeps message counts separate from batch callbacks and actual delivery-gap samples. Noise controls, full identity checks and same-path overhead controls must pass before a measured comparison is valid. The driver spec checks correctness without asserting elapsed-time limits. See the Testing guide for session evidence and CI execution. No measured tuning recommendation follows from a broker-free test pass.
 
@@ -347,8 +345,7 @@ an empty requested list polls without Push. Wire evidence distinguishes them.
 | Java client 4.3.1 producer, consumer and admin | Distinct stable instance IDs, four-metric exports, producer/consumer finals and the pinned admin checkpoint/close/cessation proof |
 
 These are fixture-specific checks, not a claim that an older broker version can
-never support telemetry. Unsupported ShareConsumer connections retain their own
-capability error. Tests of telemetry do not require unsupported share success.
+never support telemetry.
 The designated lines, the 4.0.2 floor and Node 22, 24 and 26 are judged by the
 CI lanes. Only retained CI receipts establish an observed result; readiness or
 a listed scenario is not a passing result.
@@ -378,7 +375,7 @@ Telemetry retains the registered numeric descriptors, lifetime counters and assi
 
 One native compression or authentication supplier operation can still be outstanding after its transport closes. The client keeps one occupied shell and suspends new telemetry work until the original operation settles, while foreground operations and the cached instance ID remain usable. Repeated close/reopen attempts cannot queue another job or retain a new payload on every cycle. Late results cannot install into a replacement lifecycle.
 
-The telemetry resource screen uses `node --expose-gc scripts/soak/soak.js --profile telemetry` (`soak:telemetry`). It runs the four client kinds with a 1000 ms subscription interval, 60 seconds of warm-up, 300 seconds of measurement and at most 120 seconds of cleanup inside a 540-second case. It is a development command against the configured telemetry fixture, which CI prepares under its isolated ownership contract. Each target client has its own worker process and memory evidence; a four-client average cannot conceal one client's growth.
+The telemetry resource screen uses `node --expose-gc scripts/soak/soak.js --profile telemetry` (`soak:telemetry`). It runs four client kinds (producer, consumer, admin and the share consumer, which is not in this release) with a 1000 ms subscription interval, 60 seconds of warm-up, 300 seconds of measurement and at most 120 seconds of cleanup inside a 540-second case. It is a development command against the configured telemetry fixture, which CI prepares under its isolated ownership contract. Each target client has its own worker process and memory evidence; a four-client average cannot conceal one client's growth.
 
 Post-GC heap plus external memory is measured against the same retained descriptor/UUID baseline. The five-minute verdict keeps active incremental retention at most 8 MiB; the five-minute verdict does not judge closed growth. Growth across lifecycles after close is judged by the data trend of the resources gate. The long-window lane judges slope at most 64 KiB/min and its endpoint at most 1 MiB above baseline. Resource counts and exact identities, normal pushes after immediate public reconnect, record and handler identities, and natural child exit within 10 seconds are separate required observations. Timeouts and forced exit do not count as clean shutdown.
 

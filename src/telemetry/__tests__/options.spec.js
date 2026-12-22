@@ -1,4 +1,5 @@
 const { Kafka, logLevel, KafkaJSInvalidConfigurationError } = require('../../..')
+require('../../../testHelpers/shareConsumerAccess')
 const { snapshotOptions, TelemetryFactory } = require('../factory')
 const TelemetryMetrics = require('../metrics')
 const ClientTelemetry = require('../client')

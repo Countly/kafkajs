@@ -6,6 +6,7 @@ const path = require('path')
 const { performance } = require('perf_hooks')
 const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const {
   assertJavaRows,
   assertJsCounter,

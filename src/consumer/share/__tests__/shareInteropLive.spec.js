@@ -7,6 +7,7 @@ const { EventEmitter } = require('events')
 const { StringDecoder } = require('string_decoder')
 const { spawn, spawnSync } = require('child_process')
 const { Kafka, logLevel, ConfigResourceTypes } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const {
   createTopic,
   plainTextBrokers,

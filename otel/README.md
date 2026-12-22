@@ -94,7 +94,6 @@ message's `headers` (the caller's message object), and the consumer reads it bac
 
 ## Differences from `@opentelemetry/instrumentation-kafkajs` 0.32.0
 
-- ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.
 - **`disable()` stops instrumenting clients that already exist.** Upstream restores only the
   factories, so producers and consumers created while it was enabled keep producing spans,
   metrics and header changes after `disable()`. This package's wrappers and `REQUEST` listener

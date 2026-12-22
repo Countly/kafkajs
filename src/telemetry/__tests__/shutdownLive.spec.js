@@ -7,6 +7,7 @@ const { exposedGc } = require('../../../testHelpers/exposedGc')
 const yaml = require('js-yaml')
 const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const {
   SHUTDOWN_SEAMS: STRICT_SEAMS,
   episodeLogs,

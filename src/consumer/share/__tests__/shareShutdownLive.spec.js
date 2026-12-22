@@ -8,12 +8,9 @@ const {
   pollSharePosition,
 } = require('../../../../testHelpers/shareLiveDiagnostics')
 const { EventEmitter } = require('events')
-const {
-  Kafka,
-  KafkaJSNonRetriableError,
-  KafkaJSShareAcknowledgementError,
-  logLevel,
-} = require('../../../../index')
+const { Kafka, KafkaJSNonRetriableError, logLevel } = require('../../../../index')
+const { KafkaJSShareAcknowledgementError } = require('../../../errors')
+require('../../../../testHelpers/shareConsumerAccess')
 const CONFIG_RESOURCE_TYPES = require('../../../protocol/configResourceTypes')
 const ALTER_CONFIG_OP_TYPES = require('../../../protocol/alterConfigOpTypes')
 const defaultSocketFactory = require('../../../network/socketFactory')

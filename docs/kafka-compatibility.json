@@ -1454,7 +1454,7 @@
       "gap": "current",
       "onFloor": true,
       "belowFloor": [],
-      "notes": "KIP-932 share group membership: joins, keeps and leaves a share group, sends the subscribed topic names and receives the partitions assigned to the member. v1 is the only version."
+      "notes": "KIP-932 share group membership: joins, keeps and leaves a share group, sends the subscribed topic names and receives the partitions assigned to the member. v1 is the only version. No public client uses it yet."
     },
     {
       "kafkaName": "ShareGroupDescribe",
@@ -1496,7 +1496,7 @@
       "gap": "current",
       "onFloor": false,
       "belowFloor": [],
-      "notes": "Fetches records for a share group member and carries its acknowledgements; the response names the acquired offset ranges with their delivery counts. v2 is the only implemented version; v1 is not implemented."
+      "notes": "Fetches records for a share group member and carries its acknowledgements; the response names the acquired offset ranges with their delivery counts. v2 is the only implemented version; v1 is not implemented. No public client uses it yet."
     },
     {
       "kafkaName": "ShareAcknowledge",
@@ -1517,7 +1517,7 @@
       "gap": "current",
       "onFloor": false,
       "belowFloor": [],
-      "notes": "Acknowledges the records a share group member acquired: accept, release, reject or renew. v2 is the only implemented version; v1 is not implemented."
+      "notes": "Acknowledges the records a share group member acquired: accept, release, reject or renew. v2 is the only implemented version; v1 is not implemented. No public client uses it yet."
     },
     {
       "kafkaName": "DescribeShareGroupOffsets",
