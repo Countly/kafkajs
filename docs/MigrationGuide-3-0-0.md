@@ -827,11 +827,11 @@ says so, `groupProtocol: 'consumer'`.
   background task: when a partition's leader epoch
   changes, that partition is held out of the next fetch request until the new leader has answered
   for it. The check has its own small budget — at most two retries, capped at five seconds of
-  backoff — and is not governed by your `retry` options; if it has not resolved by then, the round
-  fetches that partition unvalidated rather than stalling. After an unclean leader election, that
-  fetch can skip valid replacement records without a `LOG_TRUNCATION` event (see
-  [Known issues](#known-issues)). Partitions whose epoch did not change are
-  fetched throughout. In practice this is a latency change measured in milliseconds, visible only
+  backoff — and is not governed by your `retry` options. If the check fails, the round fetches that
+  partition unvalidated. One failed connection or one unexpected answer is enough. After an unclean
+  leader election, that fetch can skip valid replacement records without a `LOG_TRUNCATION` event
+  (see [Known issues](#known-issues)). Other partitions fetched from the same broker wait for the
+  check too; partitions on other brokers are fetched throughout. In practice this is a latency change measured in milliseconds, visible only
   around leader elections and at the first fetch of a new assignment. Each of its requests waits
   for an answer up to `requestTimeout`, like any other request, and without a limit when
   `enforceRequestTimeout` is false.
@@ -2357,18 +2357,22 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
-  replacement records without a `LOG_TRUNCATION` event. A fix for these two cases is planned for
-  3.0.1:
+  replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
   - In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like
     `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch,
     or the leader changes while the handler is running. *What to do:* call
     `resolveOffset(message.offset)`.
-  - The first position check of the new leader and both retries get no usable answer while a
-    running handler moves the position. The client has no workaround.
+  - The position check of the new leader fails. The partition is then fetched from its current
+    position without the check. One failed connection, one answer that leaves the partition out, or
+    one unexpected error code is enough. Only an error that asks for a retry, such as another
+    leader change, is asked again, at most twice. It can also happen when a running handler moves
+    the position during the check. The client has no workaround.
+  - A leader answered an earlier check with an unexpected error code, for any one partition. The
+    consumer then stops checking all its partitions until its next full assignment, and logs
+    `Positions cannot be validated, continuing without validation`. *What to do:* restart the
+    consumer when you see that warning.
 
-  Separately, and by design, a partition whose three checks all get no usable answer is fetched
-  without the check. This can skip the same records even when no handler moves the position. Keep
-  `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
+  Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
   setting does not stop a forced election.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,

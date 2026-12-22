@@ -302,8 +302,9 @@ If the partition's leader changes and the new leader's log diverges from what th
 <a name="log-truncation-exceptions"></a>In these cases the consumer can miss the divergence after an unclean leader election. It then skips valid replacement records and emits no `LOG_TRUNCATION`:
 
 * In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Pass `message.offset` to avoid this. It is a [known issue](MigrationGuide-3-0-0.md#known-issues) in 3.0.0.
-* The new leader gives no usable answer to the check or to its two retries. The consumer then fetches from its current position without the check, rather than stalling the partition. In 3.0.0 this can also happen when a running handler moves the position during those checks, which is a known issue. The client has no workaround.
-* The leader cannot answer the check at all: it does not support the request, or it refuses it with an error that is not retriable. The consumer then fetches without the check.
+* The check of the new leader fails. The consumer then fetches from its current position without the check. One failed connection, one answer that leaves the partition out, or one unexpected error code is enough. Only an error that asks for a retry, such as another leader change, is asked again, at most twice. This can also happen when a running handler moves the position during the check. The client has no workaround. It is a [known issue](MigrationGuide-3-0-0.md#known-issues) in 3.0.0.
+* The leader answered an earlier check with an unexpected error code, for any one partition. The consumer then stops checking all its partitions until its next full assignment, and logs `Positions cannot be validated, continuing without validation`. Restart the consumer to turn the checks on again. This is a known issue in 3.0.0 too.
+* The leader does not support the request. The consumer then fetches from that broker without the check.
 
 Keep `unclean.leader.election.enable=false`, [Kafka's default](https://kafka.apache.org/43/configuration/topic-configs/), and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election.
 

@@ -8,11 +8,12 @@ This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4
 
 ### Known issues
 
-After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix for the first two is planned for 3.0.1.
+After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix is planned for 3.0.1.
 
 - **`eachBatch` with an offset not written exactly like `message.offset`.** This happens when `resolveOffset` gets a number, a bigint or a string such as `"006"`, and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Workaround: call `resolveOffset(message.offset)`.
-- **A handler that moves the position while the position checks go unanswered.** This happens when the first check of the new leader and both retries get no usable answer while a running handler resolves an offset. The client has no workaround.
-- **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
+- **A position check that fails.** When the partition's leader changes, the client asks the new leader whether its position is still valid. If the check fails, the client fetches from its current position without it. One failed connection, one answer that leaves the partition out, or one unexpected error code is enough. Only an error that asks for a retry, such as another leader change, is asked again, at most twice. The client has no workaround.
+- **Other partitions after an unexpected error code.** After such a code for one partition, the consumer stops checking all its partitions until its next full assignment. It logs `Positions cannot be validated, continuing without validation`. Restart the consumer to turn the checks on again.
+- **A handler that moves the position while a check fails.** This happens when a running handler resolves an offset during the check. The client has no workaround.
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
 
