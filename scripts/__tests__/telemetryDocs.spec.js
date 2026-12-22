@@ -166,7 +166,7 @@ describe('public telemetry documentation', () => {
       'group_member_id',
       '512 UTF-8',
       'dropped_attributes_count',
-      'timeout0 sends no final',
+      '`disconnect({ timeout: 0 })` sends no final',
       'concurrently with core draining',
       'Get cannot replenish',
       'registerMetricForSubscription',
