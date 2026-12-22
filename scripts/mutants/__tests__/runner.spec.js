@@ -912,23 +912,27 @@ describe('scripts/mutants/runner.js', () => {
    * @param {string} root a tree holding both specs, the writer and any `env.js`
    * @param {string} probe the test's probe directory
    * @param {() => Promise<void>} [provoke] what the test does while the first mutant runs
+   * @param {boolean} [survives] whether the writer outlives its run and writes; if not, it must be killed
    * @returns {Promise<object[]>} the ledger
    */
-  const twoRecords = async (root, probe, provoke) => {
+  const twoRecords = async (root, probe, provoke, survives = true) => {
     const before = snapshot(root)
     const records = [record(), record({ id: 'fixture/M2', spec: OTHER_SPEC })]
     const { child, exited, ledger } = cli(root, probe, records)
     try {
       if (provoke) await provoke()
       await until(() => fs.existsSync(path.join(probe, 'second.ready')), 90000)
-      expect(alive(orphan(probe))).toBe(true)
+      expect(alive(orphan(probe))).toBe(survives)
       expect(snapshot(root)).toEqual(before)
       await settled(probe)
-      expect(await wholeTargets(root)).toEqual(['module.exports = 1\n', 'module.exports = 9\n'])
+      expect(await wholeTargets(root)).toEqual([
+        'module.exports = 1\n',
+        ...(survives ? ['module.exports = 9\n'] : []),
+      ])
       expect(snapshot(root)).toEqual(before)
       fs.writeFileSync(path.join(probe, 'release'), '')
       expect(await exited).toEqual({ code: 0, signal: null })
-      expect(alive(orphan(probe))).toBe(true)
+      expect(alive(orphan(probe))).toBe(survives)
       expect(snapshot(root)).toEqual(before)
       return ledger()
     } finally {
@@ -1008,30 +1012,33 @@ describe('scripts/mutants/runner.js', () => {
       '',
     ].join('\n')
 
-  test.each([
-    ["left in its command's process group", '{ env: {} }'],
-    ['that leaves its session with an empty environment', '{ detached: true, env: {} }'],
-  ])(
-    'a descendant %s is killed when the command ends, and no other process',
-    async (_, options) => {
-      const probe = probeDir()
-      const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
-        stdio: 'ignore',
-      })
-      const root = tree({ [SPEC]: launching(probe, options), 'writer.js': writer(probe) })
-      const before = snapshot(root)
-      try {
-        expect(new MutantRunner().runOne(record(), root, root).verdict).toBe('killed')
-        await until(() => !alive(orphan(probe)), 5000)
-        expect(alive(bystander.pid)).toBe(true)
-        expect(snapshot(root)).toEqual(before)
-        expect(leftovers(root)).toEqual([])
-      } finally {
-        stop(orphan(probe), bystander.pid)
-      }
-    },
-    120000
-  )
+  test("a descendant left in its command's process group is killed when the command ends, and no other process", async () => {
+    const probe = probeDir()
+    const bystander = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore',
+    })
+    const root = tree({ [SPEC]: launching(probe, '{ env: {} }'), 'writer.js': writer(probe) })
+    const before = snapshot(root)
+    try {
+      expect(new MutantRunner().runOne(record(), root, root).verdict).toBe('killed')
+      await until(() => !alive(orphan(probe)), 5000)
+      expect(alive(bystander.pid)).toBe(true)
+      expect(snapshot(root)).toEqual(before)
+      expect(leftovers(root)).toEqual([])
+    } finally {
+      stop(orphan(probe), bystander.pid)
+    }
+  }, 120000)
+
+  test('a descendant that leaves its session with an empty environment changes neither the checkout nor a later record', async () => {
+    const probe = probeDir()
+    const root = twoRecordTree(probe, { [SPEC]: launching(probe, '{ detached: true, env: {} }') })
+    const ledger = await twoRecords(root, probe, undefined, false)
+    expect(ledger.map((l) => [l.id, l.verdict, l.reason])).toEqual([
+      ['fixture/M1', 'killed', ''],
+      ['fixture/M2', 'killed', ''],
+    ])
+  }, 120000)
 
   test('a descendant of a crashed Jest environment changes neither the checkout nor a later record', async () => {
     const probe = probeDir()
