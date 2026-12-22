@@ -1310,6 +1310,16 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
   consumer that restarts as the same static member needs nothing. `stop()` takes no option, a
   crash restart keeps the default, and an options object whose `leaveGroup` is not a boolean throws
   `KafkaJSNonRetriableError` before anything is stopped.
+- **A topic named beside a `RegExp` in one `subscribe()` is no longer created.** In 2.2.4,
+  `subscribe({ topics: ['orders', /^events-/] })` made the broker create `orders` when it did not
+  exist and `allowAutoTopicCreation` was on. Now the call resolves, the topic is not created, and the
+  consumer reads it once somebody creates it. *What to do:* create the topic before you subscribe.
+- **`subscribe()` to a topic that does not exist rejects later and with another class.** With automatic
+  topic creation off, 2.2.4 rejected at once with a retriable `KafkaJSProtocolError`. Now the call
+  retries first and rejects after about 7 seconds with the default `retry`, with
+  `KafkaJSNumberOfRetriesExceeded`: `retriable` is `false`, `type` is still
+  `UNKNOWN_TOPIC_OR_PARTITION`, and `cause` is the earlier error. *What to do:* check `error.type`
+  instead of the class or `retriable`.
 - **A regex `subscribe()` no longer fails while a partition elsewhere has no leader.**
   `consumer.subscribe({ topics: [/re/] })` reads the metadata of every topic, which used to fail
   with `LEADER_NOT_AVAILABLE`, once the cluster's retries ran out, whenever any partition had no

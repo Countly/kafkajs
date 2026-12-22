@@ -64,6 +64,8 @@ Idempotence costs a little when each send is awaited before the next is made, at
 
 `KafkaJSDeliveryTimeout.outcome` is `'unsent'` only when no attempt carrying the records could have been written; otherwise it is `'unknown'`. An earlier written attempt keeps the result unknown even if a later answer was retriable. A send rejects with `outcome: 'unsent'` only when every batch carrying its records failed unsent: when its error says `'unsent'` but another of its batches was acknowledged or may have been written, it rejects with a new error of the same class, `outcome: 'unknown'`, whose `cause` is that batch's error. Its absence says nothing about delivery: retry exhaustion, connection errors and broker answers do not carry this annotation. A timeout copies the last cause's `type` and `code` when present. With `acks: 0` a batch whose request was written and then failed with a retriable error is not sent again, since the broker may have it: its send rejects at once with `KafkaJSDeliveryTimeout`, `outcome: 'unknown'`, that error as `cause`. Resending an unknown delivery may duplicate records.
 
+The deadline does not cover the first metadata load of a topic. While one partition of the topic has no leader, a producer that has not sent to the topic before retries that load with the general `retry` options only. Its sends to every partition of the topic then fail after about 13 to 19 seconds with the defaults. A producer that already sent to the topic keeps waiting until the deadline.
+
 With `enforceRequestTimeout: false`, an outstanding request can retain its records until its answer or connection failure even though the send has already rejected. The deadline fences later work; it does not cancel the socket request.
 
 ```javascript

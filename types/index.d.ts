@@ -2795,7 +2795,11 @@ export interface EachShareMessagePayload {
   topic: string
   partition: number
   message: ShareMessage
-  /** The last call before the handler returns decides; a call after it returned throws. Without a type: `'accept'`. */
+  /**
+   * The last call before the handler returns decides; a call after it returned throws. A forced
+   * close sends the decision already made, so call it only after the work is finished. Without a
+   * type: `'accept'`.
+   */
   acknowledge(type?: ShareAcknowledgeType): void
   /** Extends the lock; resolves with the lock duration the broker applied, in ms. Needs Kafka 4.2+. */
   renew(): Promise<number>
