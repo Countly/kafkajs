@@ -2554,15 +2554,15 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
 - **A producer asks the brokers for metadata often while partitions have no leader.** This happens
   while it keeps sending to such partitions, for example of topics with one replica on a broker that
   is down. At first it asks about once a second for each such partition. After the first delivery
-  deadline (120 seconds by default) the number grows with your sends. With one such partition and
-  `idempotent: false` we then measured about 60 metadata requests per second at 50 sends per second,
-  and about 4 at one send per second. The default idempotent producer made about 1 per second with
-  one such partition, and 20 to 56 with 50 of them, at 50 sends per second. With records larger than
-  `batchSize` and a `deliveryTimeout` of 5 seconds it made one for each send. kafkajs 2.2.4 makes
-  fewer than 1 per second after a burst in the first 20 seconds. No record is lost, sends to other
-  partitions go on, and the requests end when the partitions have a leader again. 3.0.1 will limit
-  them. *What to do:* give these topics more than one replica, or stop sending to a partition whose
-  sends reject with `KafkaJSDeliveryTimeout`.
+  deadline (120 seconds by default) the number grows with your sends. At 50 sends per second we then
+  measured about 60 metadata requests per second with one such partition and about 190 with 50 of
+  them for a producer with `idempotent: false`; at one send per second it was about 4 with one. The
+  default idempotent producer made about 1 per second with one such partition and 20 to 56 with 50,
+  and one for each send when the records were larger than `batchSize` and the `deliveryTimeout` was
+  5 seconds. kafkajs 2.2.4 makes fewer than 1 per second after a burst in the first 20 seconds. No
+  record is lost, sends to other partitions go on, and the requests end when the partitions have a
+  leader again. 3.0.1 will limit them. *What to do:* give these topics more than one replica, or
+  stop sending to a partition whose sends reject with `KafkaJSDeliveryTimeout`.
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with
