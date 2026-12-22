@@ -28,12 +28,14 @@ const {
 const {
   isBrokerUnreachable,
   isConnectionFailure,
+  isConnectionLoss,
   isIllegalSaslState,
   illegalSaslStateFailure,
 } = require('../network/connectionFailure')
 const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const { checkPartitions } = require('../protocol/requests/metadata')
+const apiKeys = require('../protocol/requests/apiKeys')
 
 /** The code a consumer's named refresh isolates for an established target. */
 const UNKNOWN_TOPIC_OR_PARTITION = 3
@@ -45,6 +47,12 @@ const ISOLATED_RECHECK_MS = 1000
  * error always comes first; the line's bound only ends a request the connection does not time out.
  */
 const METADATA_BOUND_MARGIN_MS = 200
+/**
+ * The connection a Metadata request uses. A broker is chosen for one only while this connection is
+ * up. Its fetch connection alone says nothing: a broker that stopped answering keeps an idle one
+ * open, and would be chosen, dialled and time out again while other brokers answer.
+ */
+const METADATA_CONNECTION = { apiKey: apiKeys.Metadata }
 
 /** Topic errors that drop an earlier producer target the broker no longer serves. */
 const DROPPED_TOPIC_ERRORS = new Set([
@@ -1053,11 +1061,11 @@ module.exports = class BrokerPool {
 
   /**
    * @private
-   * @returns {Broker|null} a connected ordinary broker, else the bootstrap broker when it is
-   *   connected, else null
+   * @returns {Broker|null} an ordinary broker whose request connection is up, else the bootstrap
+   *   broker when it is connected, else null
    */
   connectedBroker() {
-    const ordinary = values(this.brokers).find((broker) => broker.isConnected())
+    const ordinary = values(this.brokers).find((broker) => broker.isConnected(METADATA_CONNECTION))
     if (ordinary) return ordinary
     return this.seedBroker?.isConnected() ? this.seedBroker : null
   }
@@ -1402,7 +1410,13 @@ module.exports = class BrokerPool {
     let stoppingFailure = null
     for (const nodeId of pass.nodeIds) {
       try {
-        const broker = await this.findBroker({ nodeId, fence, ...preDial })
+        const broker = await this.findBroker({
+          nodeId,
+          fence,
+          ...preDial,
+          ...METADATA_CONNECTION,
+          discovering: true,
+        })
         const refusal = evaluateGuard(guard)
         if (refusal) return bail(refusal)
         this.versions = broker.versions
@@ -1940,7 +1954,7 @@ module.exports = class BrokerPool {
     const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
     return (
       preferred.find(eligible) ??
-      candidates.find((broker) => eligible(broker) && broker.isConnected()) ??
+      candidates.find((broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)) ??
       null
     )
   }
@@ -2479,7 +2493,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey, discovering }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -2495,6 +2509,7 @@ module.exports = class BrokerPool {
             ...(preDialGuard ? { preDialGuard } : null),
             ...(preDialCancel ? { preDialCancel } : null),
             ...(apiKey !== undefined ? { apiKey } : null),
+            ...(discovering ? { discovering } : null),
           }
         : null
     await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
@@ -2566,9 +2581,9 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * A connected ordinary broker when there is one, else the broker discovery connects
-   * (`connectDiscovery`), under the retry policy; discovery owns the all-brokers-unavailable
-   * rebootstrap.
+   * An ordinary broker whose request connection is up when there is one, else the broker discovery
+   * connects (`connectDiscovery`), under the retry policy; discovery owns the
+   * all-brokers-unavailable rebootstrap.
    * @public
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
@@ -2593,7 +2608,7 @@ module.exports = class BrokerPool {
           }
         : null
     const connectedBrokerId = shuffle(keys(this.brokers)).find((nodeId) =>
-      this.brokers[nodeId].isConnected()
+      this.brokers[nodeId].isConnected(METADATA_CONNECTION)
     )
     if (connectedBrokerId) {
       return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })
@@ -2617,9 +2632,13 @@ module.exports = class BrokerPool {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
    * @param {number} [options.apiKey] see `findBroker`
+   * @param {boolean} [options.discovering] a discovery pass asks, which has other brokers to try: a
+   *   setup that lost its connection, a request timeout included, is not tried again here, and the
+   *   broker's other connections stay open. The failed connection has closed itself.
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, preDialGuard, preDialCancel, apiKey } = {}) {
+  async connectBroker(broker, options = {}) {
+    const { fence, preDialGuard, preDialCancel, apiKey, discovering = false } = options
     if (broker.isConnected(apiKey === undefined ? undefined : { apiKey })) {
       return
     }
@@ -2651,7 +2670,7 @@ module.exports = class BrokerPool {
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
+        if ((isConnectionFailure(e) && !discovering) || isIllegalSaslState(e)) {
           try {
             await broker.disconnect()
           } catch (closeError) {
@@ -2665,7 +2684,7 @@ module.exports = class BrokerPool {
 
         // To avoid reconnecting to an unavailable host, we bail on connection errors
         // and refresh metadata on a higher level before reconnecting
-        if (isConnectionFailure(e)) {
+        if (isConnectionFailure(e) || (discovering && isConnectionLoss(e))) {
           return bail(e)
         }
 
@@ -2741,7 +2760,8 @@ module.exports = class BrokerPool {
       this.rebootstrapArmed &&
       this.recoveries === recoveries &&
       this.metadataPublications === publications &&
-      this.connectedBroker() === null
+      this.connectedBroker() === null &&
+      !values(this.brokers).some((broker) => broker.isConnected())
     )
   }
 

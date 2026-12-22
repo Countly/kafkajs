@@ -4,7 +4,7 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fix below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
 ### Known issues
 
@@ -15,6 +15,10 @@ After an unclean leader election, the consumer normally detects that records it 
 - **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+
+### Bug fixes
+
+- A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. The client now looks for a broker whose request connection is up. When there is none, it tries the known brokers in turn. One that does not answer costs one connection attempt per pass, and its fetch connection stays open. The fix covers consumers, producers and the admin client. Calls that try every broker in turn, such as `admin.fetchTopicMetadata`, are unchanged and can still wait for a silent broker.
 
 ### Installation
 
