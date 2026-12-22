@@ -127,6 +127,16 @@ describe('Consumer > OffsetManager > resolveOffsets > committed-epoch seeding', 
     expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(4)
   })
 
+  it('reads a committed 00100 as the position 100 that a fetch asks for', async () => {
+    const { manager } = setup()
+    await manager.commitOffsets({
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '00100' }] }],
+    })
+
+    expect(manager.nextOffset(TOPIC, 0).toString()).toEqual('100')
+    expect(manager.positionOf(TOPIC, 0)).toEqual('100')
+  })
+
   it.each([
     ['string', '0'],
     ['number', 0],

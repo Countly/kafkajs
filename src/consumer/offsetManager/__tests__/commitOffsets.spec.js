@@ -126,7 +126,7 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
   })
 
   it('commits any provided offsets', async () => {
-    const offset = Math.random().toString()
+    const offset = '42'
     const offsets = { topics: [{ topic: topic1, partitions: [{ partition: '0', offset }] }] }
     await offsetManager.commitOffsets(offsets)
 
