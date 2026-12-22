@@ -187,8 +187,9 @@ class StandaloneKdc {
       20000
     )
     const times = this.tgtOf(inside)
+    // `klist` shows whole seconds, so a second that ends while the ticket is issued shifts one time.
     if (
-      times.expiresAtMs - times.issuedAtMs !== LIFETIMES[name] * 1000 ||
+      Math.abs(times.expiresAtMs - times.issuedAtMs - LIFETIMES[name] * 1000) > 1000 ||
       Math.abs(times.issuedAtMs - this.now()) > MAX_SKEW_MS
     )
       throw new Error('Ticket lifetime or clock does not match the request')
