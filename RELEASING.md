@@ -111,7 +111,7 @@ A mismatch blocks the release candidate tag until it is corrected in Settings.
 ### npm account
 
 1. The publisher's npm account can publish to the `@countly` scope. Create the `@countly` organisation if it does not exist.
-2. Two-factor authentication is on for that account. A manual bootstrap uses an interactive `npm login`, not an access token: npm does not document that a token limited to a scope may create a new package name. Install the dependencies of the checkout first, so that no install runs while you are logged in. Then log in with a temporary npm config file, so the session never reaches your own `~/.npmrc`:
+2. Two-factor authentication is on for that account. A manual bootstrap uses an interactive `npm login`, not an access token: npm does not document that a token limited to a scope may create a new package name. Install the dependencies of the checkout first, so that its own installs finish before you log in. The smoke scripts still install packages while you are logged in, with `--ignore-scripts`. Then log in with a temporary npm config file, so the session never reaches your own `~/.npmrc`:
 
    ```sh
    export npm_config_userconfig=$(mktemp)
@@ -186,7 +186,7 @@ Tag names:
 |---|---|---|---|---|
 | OT1 | Release owner | **Only if npm needs a manual first publish to set up trusted publishing for the new name.** Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | The registry integrity matches. | Stop; nothing more is published until the cause is fixed. |
 | OT2 | Release owner | Trusted Publisher for `@countly/opentelemetry-instrumentation-kafkajs`, same values as U4 (`npm publish` ticked, `npm dist-tag` off), right before pushing `v3.0.0`. | Saved. | A wrong value shows as a refused `publish-otel`. |
-| OT3 | Release owner | Push `v3.0.0` (release gate box 13). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
+| OT3 | Release owner | Push `v3.0.0` (release gate box 14). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
 
 ### OT1: checked bootstrap of B
 

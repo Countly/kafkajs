@@ -6,6 +6,16 @@
 
 This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
+### Known issues
+
+After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix for the first two is planned for 3.0.1.
+
+- **`eachBatch` with an offset not written exactly like `message.offset`.** This happens when `resolveOffset` gets a number, a bigint or a string such as `"006"`, and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Workaround: call `resolveOffset(message.offset)`.
+- **A handler that moves the position while the position checks go unanswered.** This happens when the first check of the new leader and both retries get no usable answer while a running handler resolves an offset. The client has no workaround.
+- **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
+
+Keep `unclean.leader.election.enable=false`, Kafka's default, to avoid all three. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+
 ### Installation
 
 - The package installs from npm with `npm install @countly/kafkajs`. The OpenTelemetry instrumentation is a separate package, `@countly/opentelemetry-instrumentation-kafkajs`.

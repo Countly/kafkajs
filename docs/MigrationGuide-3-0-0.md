@@ -733,7 +733,7 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
+  consumed. [Known issues](#known-issues) lists the cases where it can miss a truncation. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
   the divergence point is known, as the Java client raises `LogTruncationException`: one
   `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
   `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
@@ -768,11 +768,13 @@ says so, `groupProtocol: 'consumer'`.
   as it did before.
 
 - **Fetched records are used only at the leader epoch they were fetched at.** A partition is
-  fetched only after its position was checked against the current leader epoch, and its records
+  fetched only after its position was checked against the current leader epoch, or after that check
+  could not be completed, and its records
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
-  position again against the new leader, and fetches the same records again from there: none are
-  skipped, and none are committed twice because of this. A running `eachMessage` handler finishes
+  position again against the new leader, and fetches the same records again from there. None are
+  committed twice because of this, and none are skipped, except when an unclean leader election is
+  missed as described in [Known issues](#known-issues). A running `eachMessage` handler finishes
   the message it is on; the rest of that batch is not delivered and is fetched again. A batch
   already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
   2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
@@ -826,7 +828,9 @@ says so, `groupProtocol: 'consumer'`.
   changes, that partition is held out of the next fetch request until the new leader has answered
   for it. The check has its own small budget — at most two retries, capped at five seconds of
   backoff — and is not governed by your `retry` options; if it has not resolved by then, the round
-  fetches that partition unvalidated rather than stalling. Partitions whose epoch did not change are
+  fetches that partition unvalidated rather than stalling. After an unclean leader election, that
+  fetch can skip valid replacement records without a `LOG_TRUNCATION` event (see
+  [Known issues](#known-issues)). Partitions whose epoch did not change are
   fetched throughout. In practice this is a latency change measured in milliseconds, visible only
   around leader elections and at the first fetch of a new assignment. Each of its requests waits
   for an answer up to `requestTimeout`, like any other request, and without a limit when
@@ -2352,6 +2356,19 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
+- **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
+  replacement records without a `LOG_TRUNCATION` event. A fix for these two cases is planned for
+  3.0.1:
+  - In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like
+    `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch,
+    or the leader changes while the handler is running. *What to do:* call
+    `resolveOffset(message.offset)`.
+  - The first position check of the new leader and both retries get no usable answer while a
+    running handler moves the position. The client has no workaround.
+
+  Separately, and by design, a partition whose three checks all get no usable answer is fetched
+  without the check. This can skip the same records even when no handler moves the position. Keep
+  `unclean.leader.election.enable=false`, Kafka's default, to avoid all of these.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 65 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
