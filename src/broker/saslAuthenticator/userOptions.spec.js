@@ -1,3 +1,4 @@
+const crypto = require('crypto')
 const { Kafka } = require('../../..')
 const Encoder = require('../../protocol/encoder')
 const { createScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -72,6 +73,59 @@ describe('Broker > SASLAuthenticator > the sasl object of the user', () => {
       expect(logins()).toEqual([ALICE, [name, expect.stringMatching(bytes)]])
     }
   )
+
+  /**
+   * A SCRAM-SHA-256 server (RFC 5802) that refuses a proof made with another password.
+   * @param {Object<string, string>} passwords by user name
+   * @returns {(fields: { authBytes: Buffer }) => { authBytes: Buffer }}
+   */
+  const scramServer = (passwords) => {
+    const salt = Buffer.from('salt')
+    const hmac = (key, data) => crypto.createHmac('sha256', key).update(data).digest()
+    let clientFirst, serverFirst
+    const reply = (message) => {
+      if (message.startsWith('n,,')) {
+        clientFirst = message.slice(3)
+        const nonce = clientFirst.split(',r=')[1]
+        return (serverFirst = `r=${nonce}server,s=${salt.toString('base64')},i=4096`)
+      }
+      const [withoutProof, proof] = message.split(',p=')
+      const exchange = [clientFirst, serverFirst, withoutProof].join(',')
+      const password = passwords[/^n=([^,]+)/.exec(clientFirst)[1]]
+      const salted = crypto.pbkdf2Sync(password, salt, 4096, 32, 'sha256')
+      const clientKey = hmac(salted, 'Client Key')
+      const signature = hmac(crypto.createHash('sha256').update(clientKey).digest(), exchange)
+      const expected = clientKey.map((byte, i) => byte ^ signature[i]).toString('base64')
+      if (proof !== expected) return 'e=invalid-proof'
+      return `v=${hmac(hmac(salted, 'Server Key'), exchange).toString('base64')}`
+    }
+    return ({ authBytes }) => ({ authBytes: Buffer.from(reply(authBytes.toString())) })
+  }
+
+  test('a PLAIN login keeps its values when the object changes after the handshake', async () => {
+    const sasl = alice()
+    cluster.answer('SaslHandshake', ({ mechanism }) => {
+      Object.assign(sasl, { username: 'bob', password: 'two', authorizationIdentity: 'carol' })
+      return { enabledMechanisms: [mechanism] }
+    })
+    await connect(sasl)
+    await connect(sasl)
+    expect(logins()).toEqual([ALICE, ['PLAIN', 'carol\0bob\0two']])
+  })
+
+  test('a SCRAM login keeps its values when the object changes between its two steps', async () => {
+    const sasl = { ...alice(), mechanism: 'scram-sha-256' }
+    const server = scramServer({ alice: 'one', bob: 'two' })
+    cluster.answer('SaslAuthenticate', (fields) => {
+      Object.assign(sasl, { username: 'bob', password: 'two' })
+      return server(fields)
+    })
+    await connect(sasl)
+    await connect(sasl)
+    const sent = cluster.requests().filter(({ api }) => api === 'SaslAuthenticate')
+    const users = sent.map(({ fields }) => /^n,,n=(\w+)/.exec(fields.authBytes.toString())?.[1])
+    expect(users).toEqual(['alice', undefined, 'bob', undefined])
+  })
 
   test.each(['PLAIN', 'OWN'])(
     'a provider of the user is called on its own object under the mechanism name %s',

@@ -17,6 +17,19 @@ const BUILT_IN_AUTHENTICATION_PROVIDERS = {
   'SCRAM-SHA-512': scram512AuthenticatorProvider,
 }
 
+/** Every credential property of the `sasl` object that a built-in provider reads. */
+const BUILT_IN_FIELDS = [
+  'authorizationIdentity',
+  'username',
+  'password',
+  'accessKeyId',
+  'secretAccessKey',
+  'sessionToken',
+  'oauthBearerProvider',
+  'serviceName',
+  'principal',
+]
+
 const UNLIMITED_SESSION_LIFETIME = '0'
 
 // src/protocol/error.js: SASL_AUTHENTICATION_FAILED
@@ -67,7 +80,15 @@ module.exports = class SASLAuthenticator {
    * @throws {Error} original protocol/provider error or invocation refusal
    */
   async authenticate() {
-    const mechanism = this.connection.sasl.mechanism.toUpperCase()
+    const { sasl } = this.connection
+    const mechanism = sasl.mechanism.toUpperCase()
+    const builtIn =
+      !sasl.authenticationProvider &&
+      Object.keys(BUILT_IN_AUTHENTICATION_PROVIDERS).includes(mechanism)
+    // Read once per login and through the user's own object, which may use getters: a change made
+    // while this login waits is used by the next one, and never mixes with the values read here.
+    const credentials =
+      builtIn && Object.fromEntries(BUILT_IN_FIELDS.map((field) => [field, sasl[field]]))
     let refusal = null
     const check = () => {
       const error = this.guard()
@@ -155,12 +176,9 @@ module.exports = class SASLAuthenticator {
 
     // A built-in provider is not stored on `sasl`: the object is the user's, and a copy of it with
     // other credentials would carry the provider along and log in with these.
-    const { sasl } = this.connection
-    const createProvider =
-      !sasl.authenticationProvider &&
-      Object.keys(BUILT_IN_AUTHENTICATION_PROVIDERS).includes(mechanism)
-        ? BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism](sasl)
-        : (args) => sasl.authenticationProvider(args)
+    const createProvider = builtIn
+      ? BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism](credentials)
+      : (args) => sasl.authenticationProvider(args)
     this.check()
     const provider = createProvider({
       host: this.connection.host,
