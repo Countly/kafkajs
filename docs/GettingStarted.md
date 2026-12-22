@@ -48,7 +48,7 @@ await consumer.subscribe({ topic: 'test-topic', fromBeginning: true })
 await consumer.run({
   eachMessage: async ({ topic, partition, message }) => {
     console.log({
-      value: message.value.toString(),
+      value: message.value?.toString(),
     })
   },
 })

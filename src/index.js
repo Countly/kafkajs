@@ -586,8 +586,8 @@ module.exports = class Client {
    * @param {number} [options.linger=0] ms a batch waits for more records; 0 sends it at once
    * @param {number} [options.batchSize=16384] bytes of keys and values at which a batch is sent
    * @param {number} [options.deliveryTimeout] ms bounding the waiting and the retries of one send,
-   *   at least `linger + requestTimeout`. A request already sent settles on its answer or on
-   *   `requestTimeout`, so a send can end up to `requestTimeout` after `deliveryTimeout`
+   *   at least `linger + requestTimeout`. A queued or on-wire send settles at the deadline; a late
+   *   answer does not settle it again
    * @param {number} [options.maxRequestSize=1048576] maximum encoded Produce frame bytes,
    *   from the minimum for this client and transaction id to 2147483647
    * @param {{ gzip?: number, zstd?: number }} [options.compressionLevels] gzip (-1 or 1..9)

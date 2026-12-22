@@ -16,7 +16,7 @@ describe('Producer > Partitioner > Default > murmur2', () => {
   })
 })
 
-// Generated with src/producer/partitioners/defaultJava/Test.java
+// Generated with src/producer/partitioners/default/Test.java
 const testData = {
   0: 971027396,
   1: -1993445489,

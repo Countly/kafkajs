@@ -164,7 +164,7 @@ describe('public telemetry documentation', () => {
       'group_member_id',
       '512 UTF-8',
       'dropped_attributes_count',
-      'timeout0 sends no final',
+      '`disconnect({ timeout: 0 })` sends no final',
       'concurrently with core draining',
       'Get cannot replenish',
       'registerMetricForSubscription',
@@ -460,8 +460,8 @@ describe('telemetry resource documentation', () => {
     expect(testing).toContain('first runs its catalogue and idle window once before C0')
     expect(testing).toContain('legacy unseeded arm is a contamination-positive control')
     expect(testing).toContain('live-flags control')
-    expect(testing).toContain('23,192,560')
-    expect(testing).toContain('123,855,856')
+    expect(testing).toContain('23,193,584')
+    expect(testing).toContain('123,856,880')
     expect(testing).not.toContain('one-minute load per CPU above')
     expect(testing).not.toContain('load-per-CPU threshold')
     expect(testing).toContain('The one-minute load is recorded and required but never judged')

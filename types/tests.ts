@@ -124,6 +124,28 @@ consumer.on(consumer.events.COMMIT_OFFSETS, e => {
   const committedLeaderEpoch: number | undefined = e.payload.topics[0].partitions[0].leaderEpoch
   const committedOffset: string = e.payload.topics[0].partitions[0].offset
   console.log(committedLeaderEpoch, committedOffset)
+
+  // An automatic commit gives the partition as a string.
+  const committedPartition: number = Number(e.payload.topics[0].partitions[0].partition)
+  // @ts-expect-error the partition can be a string
+  const numericPartition: number = e.payload.topics[0].partitions[0].partition
+  console.log(committedPartition, numericPartition)
+})
+
+// A batch with no record at or after the fetch offset has no first offset.
+consumer.on(consumer.events.END_BATCH_PROCESS, e => {
+  const first: string | null = e.payload.firstOffset
+  // @ts-expect-error the first offset can be null
+  const firstOffset: string = e.payload.firstOffset
+  console.log(first, firstOffset)
+})
+
+// The key is always there; a consumer without a group has no group id.
+consumer.on(consumer.events.HANDLER_WAIT_EXCEEDED, e => {
+  const waitingGroup: string = e.payload.groupId ?? ''
+  // @ts-expect-error a consumer without a group gives undefined
+  const waitingGroupId: string = e.payload.groupId
+  console.log(waitingGroup, waitingGroupId)
 })
 
 const runConsumer = async () => {
@@ -265,6 +287,26 @@ runProducer().catch(console.error)
 
 // ADMIN
 const admin = kafka.admin({ retry: { retries: 10 } })
+
+// Options that default to false may be left out, so a value read from them may be undefined.
+void admin.resetOffsets({ groupId: 'group', topic })
+void admin.describeConfigs({ resources: [] })
+void admin.alterConfigs({ resources: [] })
+const readAdminOptions = (
+  reset: Parameters<kafkajs.Admin['resetOffsets']>[0],
+  describe: Parameters<kafkajs.Admin['describeConfigs']>[0],
+  alter: Parameters<kafkajs.Admin['alterConfigs']>[0]
+) => {
+  const flags: boolean[] = [reset.earliest ?? false, describe.includeSynonyms ?? false, alter.validateOnly ?? false]
+  // @ts-expect-error earliest is optional
+  const earliest: boolean = reset.earliest
+  // @ts-expect-error includeSynonyms is optional
+  const includeSynonyms: boolean = describe.includeSynonyms
+  // @ts-expect-error validateOnly is optional
+  const validateOnly: boolean = alter.validateOnly
+  return [...flags, earliest, includeSynonyms, validateOnly]
+}
+void readAdminOptions
 admin.logger().warn('Instantiated admin')
 
 removeListener = admin.on(admin.events.CONNECT, e => console.log(`Admin connect at ${e.timestamp}`))

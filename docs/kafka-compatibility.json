@@ -479,7 +479,7 @@
       "gap": "current",
       "onFloor": false,
       "belowFloor": [],
-      "notes": "v6 can delete by topic ID; the fork sends each topic name with the zero uuid, as the Java client does when it is given names."
+      "notes": "v6 can delete by topic ID. Topics given by name go with the zero uuid, as in the Java client; admin.deleteTopics({ topicIds }), and the resend of topics a controller mutation quota refused, send the topic ID with a null name."
     },
     {
       "kafkaName": "DeleteRecords",

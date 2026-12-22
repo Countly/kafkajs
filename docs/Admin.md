@@ -296,7 +296,7 @@ failures are all retriable.
 ```javascript
 await admin.createTopics({
     validateOnly: <boolean>,
-    waitForLeaders: <boolean>
+    waitForLeaders: <boolean>,
     timeout: <Number>,
     topics: <ITopicConfig[]>,
 })
@@ -374,14 +374,15 @@ await admin.createPartitions({
 
 ### Throttled requests
 
-A controller-mutation quota can return `THROTTLING_QUOTA_EXCEEDED` (89) and a throttle time. The controller checks the quota before it records anything for a topic, so `createTopics`, `createPartitions` and `deleteTopics` (DeleteTopics v6) send only the refused topics again within the call's retry budget; `deleteTopics` and `createPartitions` do so only when every topic that failed in the answer was refused by the quota. `deleteTopics` sends a refused topic again by the topic ID the answer gave for it, even when the call named it, so a topic deleted and recreated under that name meanwhile is not touched; a refusal that gives no ID is final. kafkajs 2.2.4 sent DeleteTopics v1, which a broker with quotas throttles but does not refuse. The connection that received a throttle time holds its next request until it has passed; a retry that goes to another broker's connection is not held by it. A refusal that outlasts `retry.retries` rejects with `KafkaJSNumberOfRetriesExceeded` (`KafkaJSDeliveryTimeout` when a configured `retry.maxTotalTime` would end before the next attempt). An admin call's `apiTimeout` bounds the whole invocation.
+A controller-mutation quota can return `THROTTLING_QUOTA_EXCEEDED` (89) and a throttle time. The controller checks the quota before it records anything for a topic, so `createTopics`, `createPartitions` and `deleteTopics` (DeleteTopics v6) send only the refused topics again within the call's retry budget; `deleteTopics` and `createPartitions` do so only when every topic that failed in the answer was refused by the quota. `deleteTopics` sends a refused topic again by the topic ID the answer gave for it, even when the call named it, so a topic deleted and recreated under that name meanwhile is not touched; a refusal that gives no ID is final. kafkajs 2.2.4 sent DeleteTopics v1, which a broker with quotas throttles but does not refuse. The connection that received a throttle time holds its next request until it has passed, for at most 60 seconds; a retry that goes to another broker's connection is not held by it. A refusal that outlasts `retry.retries` rejects with `KafkaJSNumberOfRetriesExceeded` (`KafkaJSDeliveryTimeout` when a configured `retry.maxTotalTime` would end before the next attempt). An admin call's `apiTimeout` bounds the whole invocation.
 
 ## <a name="fetch-topic-metadata"></a> Fetch topic metadata
 
 ```javascript
 await admin.fetchTopicMetadata({
     topics: <Array<String>>,
-    useDescribeTopicPartitions: <boolean> // default: false
+    useDescribeTopicPartitions: <boolean>, // default: false
+    includeTopicAuthorizedOperations: <boolean> // default: false
 })
 ```
 
@@ -398,9 +399,10 @@ await admin.fetchTopicMetadata({
 ```javascript
 {
     name: <String>,
-    partitions: <Array<PartitionMetadata>>, // default: 1
+    partitions: <Array<PartitionMetadata>>,
     topicId: <String|null>,                 // the topic's uuid, null when the broker sends none
-    isInternal: <Boolean>
+    isInternal: <Boolean>,
+    authorizedOperations: <Number|null>     // null unless requested
 }
 ```
 
@@ -536,17 +538,17 @@ await admin.fetchOffsets({ groupId, topics: ['topic1', 'topic2'] })
 //   {
 //     topic: 'topic1',
 //     partitions: [
-//       { partition: 0, offset: '31004' },
-//       { partition: 1, offset: '54312' },
-//       { partition: 2, offset: '32103' },
-//       { partition: 3, offset: '28' },
+//       { partition: 0, offset: '31004', metadata: null },
+//       { partition: 1, offset: '54312', metadata: null },
+//       { partition: 2, offset: '32103', metadata: null },
+//       { partition: 3, offset: '28', metadata: null },
 //     ],
 //   },
 //   {
 //     topic: 'topic2',
 //     partitions: [
-//       { partition: 0, offset: '1234' },
-//       { partition: 1, offset: '4567' },
+//       { partition: 0, offset: '1234', metadata: null },
+//       { partition: 1, offset: '4567', metadata: null },
 //     ],
 //   },
 // ]
@@ -560,19 +562,29 @@ Include the optional `resolveOffsets` flag to resolve the offsets without having
 await admin.resetOffsets({ groupId, topic })
 await admin.fetchOffsets({ groupId, topics: [topic], resolveOffsets: false })
 // [
-//   { partition: 0, offset: '-1' },
-//   { partition: 1, offset: '-1' },
-//   { partition: 2, offset: '-1' },
-//   { partition: 3, offset: '-1' },
+//   {
+//     topic: 'topic1',
+//     partitions: [
+//       { partition: 0, offset: '-1', metadata: null },
+//       { partition: 1, offset: '-1', metadata: null },
+//       { partition: 2, offset: '-1', metadata: null },
+//       { partition: 3, offset: '-1', metadata: null },
+//     ],
+//   },
 // ]
 
 await admin.resetOffsets({ groupId, topic })
 await admin.fetchOffsets({ groupId, topics: [topic], resolveOffsets: true })
 // [
-//   { partition: 0, offset: '31004' },
-//   { partition: 1, offset: '54312' },
-//   { partition: 2, offset: '32103' },
-//   { partition: 3, offset: '28' },
+//   {
+//     topic: 'topic1',
+//     partitions: [
+//       { partition: 0, offset: '31004', metadata: null },
+//       { partition: 1, offset: '54312', metadata: null },
+//       { partition: 2, offset: '32103', metadata: null },
+//       { partition: 3, offset: '28', metadata: null },
+//     ],
+//   },
 // ]
 ```
 
@@ -770,7 +782,7 @@ The `name` of a resource is a topic name, a group id, a client-metrics subscript
 
 `includeDocumentation: true` asks the broker for the documentation of each entry, which it leaves out otherwise (`documentation` is `null`). Every entry also carries `configType`, the type of its value: a number, see `ConfigTypes` (`BOOLEAN`, `STRING`, `INT`, `SHORT`, `LONG`, `DOUBLE`, `LIST`, `CLASS` or `PASSWORD`). Both keys need DescribeConfigs v3, which every Kafka 4.x broker offers. The documentation makes the response large, so ask for it only when you show it.
 
-A `configValue` is `null` for a sensitive config and for one that has no value, and a resource's `errorMessage` is `null` unless the broker sent one.
+A `configValue` is `null` for a sensitive config and for one that has no value, and a resource's `errorMessage` is what the broker sent: Kafka 4.x sends an empty string for a resource without an error, and the type also allows `null`. Check `errorCode`.
 
 Example response:
 
@@ -786,10 +798,11 @@ Example response:
                 isSensitive: false,
                 readOnly: false,
                 configType: 7,
-                documentation: null
+                documentation: null,
+                configSynonyms: []
             }],
             errorCode: 0,
-            errorMessage: null,
+            errorMessage: '',
             resourceName: 'topic-name',
             resourceType: 2
         }
@@ -799,7 +812,7 @@ Example response:
 
 ## Validation-only requests and broker messages
 
-`createTopics`, `createPartitions`, `alterConfigs`, `incrementalAlterConfigs` and `updateFeatures` accept `validateOnly: true`. Their validation request does not apply a mutation or make a follow-up request to wait for effects. Other methods support it only when their request schema has that field; a read-only or destructive method without the field does not gain validation behavior. Broker `errorMessage` is a separate `string | null` on legacy AlterConfigs errors/results and on `KafkaJSCreateTopicError`; stable `message`, class, type, code and retry properties retain their meanings. An empty broker message remains an empty string.
+`createTopics`, `createPartitions`, `alterConfigs`, `incrementalAlterConfigs`, `alterClientQuotas` and `updateFeatures` accept `validateOnly: true`. Their validation request does not apply a mutation or make a follow-up request to wait for effects. Other methods support it only when their request schema has that field; a read-only or destructive method without the field does not gain validation behavior. Broker `errorMessage` is a separate `string | null` on legacy AlterConfigs errors/results and on `KafkaJSCreateTopicError`; stable `message`, class, type, code and retry properties retain their meanings. An empty broker message remains an empty string.
 
 | Method | Wire validation field | Minimum version |
 | --- | --- | --- |
@@ -807,7 +820,8 @@ Example response:
 | `createPartitions` | `ValidateOnly` | v0 |
 | `alterConfigs` | `ValidateOnly` | v0 |
 | `incrementalAlterConfigs` | `ValidateOnly` | v0 |
-| `updateFeatures` | UpdateFeatures v1+ | `validateOnly: true` validates without applying the change; no follow-up mutation or local cache update. |
+| `alterClientQuotas` | `ValidateOnly` | v0 |
+| `updateFeatures` | `ValidateOnly` | v1 |
 
 Destructive methods such as `deleteTopics`, `deleteTopicRecords` and offset deletion have no validation flag. Membership changes, ACL mutations and partition reassignments likewise have no validation field; reads and lifecycle calls do not validate mutations.
 
@@ -869,7 +883,6 @@ Example response:
         resourceName: 'topic-name',
         resourceType: 2,
     }],
-    throttleTime: 0,
 }
 ```
 
@@ -1067,13 +1080,21 @@ Errors are reported per group id, not per call:
 - Rows follow the first occurrence of each encoded group ID in the input, even across coordinators, retries, and classic fallback. All rows for the same encoded ID appear together in caller spelling order.
 
 These calls model classic groups and KIP-848 consumer groups. A group id neither of those paths recognises falls back to `DescribeGroups`, so whatever that API answers for it is what you get, on a row carrying `groupType: 'classic'` because that is the API the row came from — against a 4.x broker expect a `Dead` row with `errorCode: 69` rather than a description. Streams groups are not modelled here. Share groups have their own call, [`describeShareGroups`](#describe-share-groups); `describeGroups` with a share group id is not modelled either and returns whatever the broker answers for that id.
-Helper function to decode `memeberMetadata` and `memberAssignment` is available in `AssignerProtocol`
 
-Example: 
+`AssignerProtocol` has helpers that decode a member's `memberMetadata` and `memberAssignment`. `memberMetadata` is empty for a member of a consumer-protocol group, and decoding an empty buffer throws, so check its length first:
 
-`const memberMetadata = AssignerProtocol.MemberMetadata.decode(memberMetadata)`
+```javascript
+const { AssignerProtocol } = require('@countly/kafkajs')
 
-`const memberAssignment = AssignerProtocol.MemberAssignment.decode(memberAssignment)`
+const { groups } = await admin.describeGroups(['testgroup'])
+for (const member of groups[0].members) {
+  const metadata =
+    member.memberMetadata.length > 0
+      ? AssignerProtocol.MemberMetadata.decode(member.memberMetadata)
+      : null
+  const assignment = AssignerProtocol.MemberAssignment.decode(member.memberAssignment)
+}
+```
 
 
 ## <a name="delete-groups"></a> Delete groups
@@ -1096,7 +1117,7 @@ Example response:
 
 ```javascript
 [
-    {groupId: 'testgroup', errorCode: 'consumer'}
+    {groupId: 'group-test', errorCode: 0, errorMessage: null}
 ]
 ```
 
@@ -1108,7 +1129,9 @@ try {
 } catch (error) {
   // error.name 'KafkaJSDeleteGroupsError'
   // error.groups = [{
-  //   groupId: a
+  //   groupId: 'a',
+  //   errorCode: 69,
+  //   errorMessage: null, // DeleteGroups v3 and later
   //   error: KafkaJSProtocolError
   // }]
 }
@@ -1345,7 +1368,7 @@ const {
 } = require('@countly/kafkajs')
 
 const acl = {
-  resourceName: 'topic-name,
+  resourceName: 'topic-name',
   resourceType: AclResourceTypes.TOPIC,
   host: '*',
   permissionType: AclPermissionTypes.ALLOW,
@@ -1394,18 +1417,18 @@ const {
 } = require('@countly/kafkajs')
 
 await admin.describeAcls({
-  resourceName: 'topic-name,
+  resourceName: 'topic-name',
   resourceType: AclResourceTypes.TOPIC,
   host: '*',
   permissionType: AclPermissionTypes.ALLOW,
   operation: AclOperationTypes.ANY,
-  resourcePatternTypeFilter: ResourcePatternTypes.LITERAL,
+  resourcePatternType: ResourcePatternTypes.LITERAL,
 })
 // {
 //   resources: [
 //     {
 //       resourceType: AclResourceTypes.TOPIC,
-//       resourceName: 'topic-name,
+//       resourceName: 'topic-name',
 //       resourcePatternType: ResourcePatternTypes.LITERAL,
 //       acls: [
 //         {
@@ -1446,7 +1469,7 @@ PartitionReassignment Structure:
 ```typescript
 {
   topic: <String>,
-  partitionAssignment: <Number[]> // Example: [{ partition: 0, replicas: [0,1,2] }]
+  partitionAssignment: <ReplicaAssignment[]> // Example: [{ partition: 0, replicas: [0,1,2] }]
 }
 ```
 
@@ -1579,7 +1602,7 @@ const credentials = await admin.describeUserScramCredentials({ users: ['service'
 
 `describeDelegationToken({ owners, apiTimeout }?)` selects all visible owners when owners is omitted. An explicit empty list returns no results without a request. Owner/renewer lists reject duplicate principals. A token has `tokenId`, Buffer `hmac`, `owner`, `renewers`, and decimal-string `issueTimestampMs`, `expiryTimestampMs`, `maxTimestampMs`.
 
-HMAC is returned only to the authorized caller and is not cached or logged by the client. Token-admin diagnostics omit response data and failure payloads even when buffer diagnostics are enabled. A broker without token authentication returns the typed `DELEGATION_TOKEN_AUTH_DISABLED` error. Use an authenticated SASL listener on a broker with delegation tokens configured.
+HMAC is returned only to the authorized caller and is not cached or logged by the client. Token-admin diagnostics omit response data and failure payloads even when buffer diagnostics are enabled. A broker without token authentication returns the typed `DELEGATION_TOKEN_AUTH_DISABLED` error. Use an authenticated SASL listener on a broker with delegation tokens configured. This client manages delegation tokens but cannot log in with one: it does not send the SCRAM extension `tokenauth=true` that Kafka requires for it.
 
 ```js
 const token = await admin.createDelegationToken({ renewers: [{ principalType: 'User', principalName: 'service' }] })

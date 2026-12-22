@@ -138,7 +138,7 @@ for (const { partition, offset } of partitions) {
 
 // After
 const topics = await admin.fetchOffsets({ groupId, topics: ['topic-a', 'topic-b'] })
-for (const topic of topics) {
+for (const { topic, partitions } of topics) {
     for (const { partition, offset } of partitions) {
         admin.logger().info(`${groupId} is at offset ${offset} of ${topic}:${partition}`)
     }

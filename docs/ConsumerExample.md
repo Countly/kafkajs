@@ -78,6 +78,10 @@ A similar example in TypeScript
 ```typescript
 import { Consumer, ConsumerSubscribeTopics, EachBatchPayload, Kafka, EachMessagePayload } from '@countly/kafkajs'
 
+interface ExampleMessageProcessor {
+  process(payload: EachMessagePayload): Promise<void>
+}
+
 export default class ExampleConsumer {
   private kafkaConsumer: Consumer
   private messageProcessor: ExampleMessageProcessor

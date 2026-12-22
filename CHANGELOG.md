@@ -84,7 +84,7 @@ This release candidate adds security limits, performance work and OpenTelemetry 
 ### Bug fixes
 
 - Producer sends reject invalid message, topic and header array lengths with a non-retriable error. Captured records ignore later prototype changes, preserve header holes and use buffer lengths after record conversions.
-- `consumer()` and `shareConsumer()` keep a client-level `retry: { retries: 0 }` when they get no retry option of their own; before, both reset it to 5. Retries settle on unusual rejection values. Queued share lock renewals keep their eligibility after the handler decides.
+- `consumer()` and `shareConsumer()` use the client-level `retry.retries` when they set none of their own; before, and in kafkajs 2.2.4, a consumer without a `retry` option reset it to 5. This also changes how often a failing handler is called before the consumer crashes. Retries settle on unusual rejection values. Queued share lock renewals keep their eligibility after the handler decides.
 
 ### Documentation and TypeScript
 
@@ -128,7 +128,7 @@ See [Pre-releases](docs/PreReleases.md) for the GitHub package and the [migratio
 - Classic groups gain range, sticky and cooperative sticky assignment. Follow the [two-stage cooperative rollout](docs/MigrationGuide-3-0-0.md#consumer). Retained partitions can keep delivering during a cooperative rebalance. Automatic commits defer until the new assignment applies, and explicit commits can wait for SyncGroup. Stale commits fail with `KafkaJSCommitFailedError`.
 - Background heartbeats cannot extend the processing deadline. The default `maxPollInterval` and rebalance timeout are five minutes. A slow handler can lose its partitions. Review `disconnect({ leaveGroup })` when using static membership.
 - `consumer.seek()` accepts safe-integer numbers, bigints, objects with a bigint `value`, and decimal integer strings. Valid offsets are 0 through 9223372036854775807 plus the sentinels `-1` and `-2`. Invalid inputs throw `KafkaJSNonRetriableError` before changing state. Use strings or bigints above `Number.MAX_SAFE_INTEGER`.
-- Fetches check CRC32C by default, bound decompression and track leader epochs and topic IDs. A leader change can trigger a position check for log truncation. Recreating a topic resets its offsets. A partition error no longer discards successful partitions in the same fetch. Fetch sessions and prefetch are configurable.
+- Fetches check CRC32C by default, bound decompression and track leader epochs and topic IDs. A leader change can trigger a position check for log truncation. Recreating a topic resets its offsets. A partition error no longer discards successful partitions in the same fetch. Fetch sessions are opt-in with `fetchSessions: true`. `maxPrefetchBatches` is reserved and has no effect in this release.
 
 ### Share groups
 

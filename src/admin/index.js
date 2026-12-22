@@ -1719,8 +1719,8 @@ module.exports = ({
    * and DELETE restores the default. The `value` of a DELETE is ignored.
    *
    * Resources are routed as {@link groupResourcesByBroker} does, one request per broker. Only a
-   * result of `NOT_CONTROLLER` is retried, by sending the whole call again, which is safe because
-   * every operation can be repeated; any other code is a result and is never retried. A transport
+   * result of `NOT_CONTROLLER` with `validateOnly: true` is retried, by sending the whole call
+   * again, which is safe because nothing is changed; any other code is a result and is never retried. A transport
    * failure rejects as it is.
    *
    * @see https://cwiki.apache.org/confluence/display/KAFKA/KIP-339%3A+Create+a+new+IncrementalAlterConfigs+API

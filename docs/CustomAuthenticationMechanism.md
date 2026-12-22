@@ -64,6 +64,7 @@ type SaslAuthenticationResponse<ParseResult> = {
 * `saslAuthenticate` - an async function to make [`SaslAuthenticate`](https://kafka.apache.org/protocol.html#The_Messages_SaslAuthenticate)
 requests towards the broker. The `request` and `response` functions are used to encode the `auth_bytes` of the request, and to optionally
 decode and parse the `auth_bytes` in the response. `response` can be omitted if no response `auth_bytes` are expected.
+A response with more than 65536 `auth_bytes` fails the login with a `KafkaJSSASLAuthenticationError`.
 ### Example
 In this example we will create a custom authentication mechanism called `simon`. The general
 flow will be:
@@ -77,7 +78,7 @@ should equal `says`, if it does not start with "Simon says", it should be an emp
 It is a non-existent authentication mechanism just made up to show how to implement the expected interface. It is not a real authentication mechanism. 
 
 ```js
-const simonAuthenticator = says = ({ host, port, logger, saslAuthenticate }) => {
+const simonAuthenticator = says => ({ host, port, logger, saslAuthenticate }) => {
     const INT32_SIZE = 4
   
     const request = {
@@ -165,7 +166,7 @@ In the example above, we expect the client to be configured as such:
 ```js
 const config = {
   sasl: {
-    mechanism: 'simon'
+    mechanism: 'simon',
     authenticationProvider: simonAuthenticator('Simon says authenticate me')
   }
 }

@@ -13,7 +13,7 @@ A pure-JavaScript [Apache Kafka](https://kafka.apache.org/) client for Node.js, 
 - Producer, with idempotent and transactional modes
 - Consumer groups with pause, resume and seek
 - Message headers
-- GZIP, Snappy, LZ4 and ZSTD compression built in (LZ4 needs the optional `lz4-napi` dependency); registered codecs take precedence
+- GZIP, Snappy, LZ4 and ZSTD compression built in (LZ4 needs the optional `lz4-napi` dependency, ZSTD needs Node.js 22.15 or later, or 23.8 or later on 23.x); registered codecs take precedence
 - PLAINTEXT, SSL and SASL_SSL connections
 - SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, AWS IAM and GSSAPI (optional `kerberos` peer)
 - OAuth bearer token helpers and recipes ([OAuth.md](docs/OAuth.md))
@@ -50,7 +50,7 @@ const run = async () => {
 
   await consumer.run({
     eachMessage: async ({ topic, partition, message }) => {
-      console.log({ partition, offset: message.offset, value: message.value.toString() })
+      console.log({ partition, offset: message.offset, value: message.value?.toString() })
     },
   })
 }

@@ -8,6 +8,8 @@ title: Development Environment
 - [Node.js](https://nodejs.org/) 22 or later (npm 10+, bundled with Node)
 - [`docker`](https://docs.docker.com/) 20.10.4 or later, with the `docker compose` plugin (Compose v2 — not the standalone `docker-compose` binary)
 
+Run `npm ci` once after cloning.
+
 ## Running Kafka
 
 The test suite runs against a local 3-node Kafka cluster (KRaft mode, no ZooKeeper) started with `docker compose`. See [Running Kafka in Development](DockerLocal.md) for the cluster layout.
@@ -48,7 +50,6 @@ const kafka = new Kafka({
   clientId: 'example-producer',
   ssl: {
     servername: 'localhost',
-    rejectUnauthorized: false,
     ca: [fs.readFileSync('./testHelpers/certs/cert-signed', 'utf-8')],
   },
   sasl: {
