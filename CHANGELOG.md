@@ -27,7 +27,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 ### Documentation
 
 - The README, Getting Started, Pre-releases and OpenTelemetry pages give npm install steps instead of the release candidate archive.
-- The [proxy example](docs/Configuration.md#proxy-support) verifies the broker's certificate and closes its tunnel with the connection. If your `socketFactory` is based on the earlier example, which is also in the kafkajs 2.x documentation, replace it with the new one.
+- The [proxy example](docs/Configuration.md#proxy-support) verifies the broker's certificate and closes its tunnel with the connection. If your `socketFactory` is based on the earlier example, which is also in the kafkajs 2.x documentation, replace it with the new one. The earlier example did not verify the certificate, so also replace the passwords, tokens and keys that your clients logged in with through it: they may have been exposed.
 
 ### Tests and tooling
 

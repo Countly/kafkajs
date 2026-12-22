@@ -858,7 +858,7 @@ const socketFactory = ({ host, port, ssl, onConnect }) => {
 }
 ```
 
-If you copied an earlier version of this example, from this package or from kafkajs 2.x, replace it: it used `new tls.TLSSocket()`, which does not verify the broker's certificate.
+If you copied an earlier version of this example, from this package or from kafkajs 2.x, replace it: it used `new tls.TLSSocket()`, which does not verify the broker's certificate. The passwords, tokens and keys that your clients logged in with through it may have been exposed, so replace those too.
 
 ## Telemetry transport cost
 
