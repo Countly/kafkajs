@@ -837,26 +837,28 @@ const net = require('net')
 const { createTunnel, closeTunnel } = require('proxy-chain')
 
 const socketFactory = ({ host, port, ssl, onConnect }) => {
-  const socket = ssl ? new tls.TLSSocket() : new net.Socket()
+  const tunnel = new net.Socket()
+  // `tls.connect` verifies the broker's certificate; a bare `new tls.TLSSocket()` does not.
+  const socket = ssl
+    ? tls.connect({ servername: net.isIP(host) ? '' : host, ...ssl, host, socket: tunnel }, onConnect)
+    : tunnel.once('connect', onConnect)
 
   createTunnel(process.env.HTTP_PROXY, `${host}:${port}`)
     .then((tunnelAddress) => {
+      const close = () => closeTunnel(tunnelAddress, true).catch(() => {})
+      if (socket.destroyed) return close()
+      socket.once('close', close)
       const [tunnelHost, tunnelPort] = tunnelAddress.split(':')
-      socket.setKeepAlive(true, 60000)
-      socket.connect(
-        Object.assign({ host: tunnelHost, port: tunnelPort, servername: host }, ssl),
-        onConnect
-      )
-
-      socket.on('close', () => {
-        closeTunnel(tunnelServer, true)
-      })
+      tunnel.setKeepAlive(true, 60000)
+      tunnel.connect({ host: tunnelHost, port: Number(tunnelPort) })
     })
-    .catch(error => socket.emit('error', error))
+    .catch((error) => socket.destroy(error))
 
   return socket
 }
 ```
+
+If you copied an earlier version of this example, from this package or from kafkajs 2.x, replace it: it used `new tls.TLSSocket()`, which does not verify the broker's certificate.
 
 ## Telemetry transport cost
 
