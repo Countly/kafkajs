@@ -3359,9 +3359,9 @@ export class KafkaJSBufferExhaustedError extends KafkaJSError {
  * `groupProtocol: 'consumer'` it also covers a commit built under a member epoch of 0 or below (a
  * member joining, or one that left the group). It is also the `cause` of the
  * `KafkaJSTransactionAbortableError` that refuses a transaction carrying offsets of such a batch.
- * Reason `assignment-refused` means the consumer refused the assignment the work began under and
- * holds no partitions until it installs a usable one; it keeps its group membership, and `cause` is
- * the refusal.
+ * Reason `assignment-refused` is reserved: this release never sets it. When a classic group member
+ * refuses an assignment it cannot use, a later commit by a handler of the partitions it held is
+ * refused with `stale-assignment`, or with `membership-lost` and the refusal as `cause`.
  */
 export class KafkaJSCommitFailedError extends KafkaJSNonRetriableError {
   readonly reason:
