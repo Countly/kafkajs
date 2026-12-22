@@ -7666,6 +7666,7 @@
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply a generation this member has already left records the generation an offset commit was sent under on what it throws",
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery commits nothing when a caller-supplied payload names only revoked partitions",
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery commits the kept partitions of a caller-supplied payload and drops the revoked ones",
+        "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery commits what uncommittedOffsets() returned, and drops a revoked partition of it",
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery does not resolve or auto-commit from the control-batch fast-forward of a revoked partition",
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery drops a queued batch for a partition this member no longer holds",
         "src/consumer/__tests__/cooperativeRebalance.spec.js \u203a Consumer > cooperative rebalance apply in-flight delivery refuses an explicit payload from a revoked batch even when it names a retained partition",

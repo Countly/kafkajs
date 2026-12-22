@@ -314,6 +314,7 @@ Client changes since `3.0.0-rc.1`:
 - A producer lets go of finished sends and their records.
 - The client no longer writes to the `sasl` object, and reads its values once per login.
 - `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover after all brokers were replaced.
+- `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` commits the offsets again.
 - `consumer.pause()` and `consumer.resume()` no longer throw in work that a handler of an ended run left behind.
 - `kafka.shareConsumer()`, its types and its error class are no longer part of the package.
 
