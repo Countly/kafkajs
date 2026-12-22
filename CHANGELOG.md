@@ -11,7 +11,7 @@ This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4
 After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix is planned for 3.0.1.
 
 - **`eachBatch` with an offset not written exactly like `message.offset`.** This happens when `resolveOffset` gets a number, a bigint or a string such as `"006"`, and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Workaround: call `resolveOffset(message.offset)`.
-- **A position check that fails.** When the partition's leader changes, the client asks the new leader whether its position is still valid. If the check fails, the client fetches from its current position without it. One failed connection, one answer that leaves the partition out, or one unexpected error code is enough. Only an error that asks for a retry, such as another leader change, is asked again, at most twice. The client has no workaround.
+- **A position check that fails.** When the partition's leader changes, the client asks the new leader whether its position is still valid. If the check fails, the client fetches from its current position without it. One failure is enough if the client cannot connect to the new leader, or if the answer leaves the partition out or has an unexpected error code. The check is asked again, at most twice, if its connection closes, if it times out, or if the answer asks for a retry, such as after another leader change. The client has no workaround.
 - **Other partitions after an unexpected error code.** After such a code for one partition, the consumer stops checking all its partitions until its next full assignment. It logs `Positions cannot be validated, continuing without validation`. Restart the consumer to turn the checks on again.
 - **A handler that moves the position while a check fails.** This happens when a running handler resolves an offset during the check. The client has no workaround.
 
@@ -19,7 +19,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 ### Bug fixes
 
-- The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object at every login, so a password that you change inside it is used at the next login, also by the telemetry connection. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
+- The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object once, at the start of every login. A password that you change inside it is used at the next login, also by the telemetry connection, and a change while a login is running no longer mixes old and new values in that login. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
 
 ### Installation
 
@@ -39,7 +39,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 ### Credits
 
-- This release builds on work by kafkajs contributors. Pull requests #1779, #1695, #1738, #1576, #1558 and #1594 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. The request queue fix is informed by #1755, #1768, #1667 and #1572, and the heartbeat timer by ideas from #1778. Thank you to their authors.
+- This release builds on work by kafkajs contributors. Pull requests #1779, #1695, #1738, #1576 and #1558 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. From #1594, static membership uses the part that passes `groupInstanceId` from the consumer to the group requests. The request queue fix is informed by #1755, #1768, #1667 and #1572. Thank you to their authors.
 
 ## 3.0.0-rc.1 — 2026-12-20
 

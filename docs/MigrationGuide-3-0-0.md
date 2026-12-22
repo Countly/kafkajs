@@ -823,17 +823,17 @@ says so, `groupProtocol: 'consumer'`.
   converged.
 
 - **A fetch round can pause briefly after a leader election while positions are checked.** The
-  truncation check ("Log truncation is detected and acted on.") is a gate rather than a
-  background task: when a partition's leader epoch
-  changes, that partition is held out of the next fetch request until the new leader has answered
-  for it. The check has its own small budget — at most two retries, capped at five seconds of
-  backoff — and is not governed by your `retry` options. If the check fails, the round fetches that
-  partition unvalidated. One failed connection or one unexpected answer is enough. After an unclean
-  leader election, that fetch can skip valid replacement records without a `LOG_TRUNCATION` event
-  (see [Known issues](#known-issues)). Other partitions fetched from the same broker wait for the
-  check too; partitions on other brokers are fetched throughout. In practice this is a latency change measured in milliseconds, visible only
-  around leader elections and at the first fetch of a new assignment. Each of its requests waits
-  for an answer up to `requestTimeout`, like any other request, and without a limit when
+  truncation check ("Log truncation is detected and acted on.") is a gate rather than a background
+  task: when a partition's leader epoch changes, that partition is held out of the next fetch
+  request until the new leader has answered for it. The check has its own small budget — at most two
+  retries, capped at five seconds of backoff — and is not governed by your `retry` options. If the
+  check fails, the round fetches that partition unvalidated. One failure to connect to the new
+  leader, or one unexpected answer, is enough. After an unclean leader election, that fetch can skip
+  valid replacement records without a `LOG_TRUNCATION` event (see [Known issues](#known-issues)).
+  Other partitions fetched from the same broker wait for the check too; partitions on other brokers
+  are fetched throughout. In practice this is a latency change measured in milliseconds, visible
+  only around leader elections and at the first fetch of a new assignment. Each of its requests
+  waits for an answer up to `requestTimeout`, like any other request, and without a limit when
   `enforceRequestTimeout` is false.
 
 - **`maxPollInterval` must be an integer from 1 to 2147483647; other values throw when the consumer
@@ -2363,10 +2363,11 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
     or the leader changes while the handler is running. *What to do:* call
     `resolveOffset(message.offset)`.
   - The position check of the new leader fails. The partition is then fetched from its current
-    position without the check. One failed connection, one answer that leaves the partition out, or
-    one unexpected error code is enough. Only an error that asks for a retry, such as another
-    leader change, is asked again, at most twice. It can also happen when a running handler moves
-    the position during the check. The client has no workaround.
+    position without the check. One failure is enough if the client cannot connect to the new
+    leader, or if the answer leaves the partition out or has an unexpected error code. The check is
+    asked again, at most twice, if its connection closes, if it times out, or if the answer asks
+    for a retry, such as after another leader change. It can also happen when a running handler
+    moves the position during the check. The client has no workaround.
   - A leader answered an earlier check with an unexpected error code, for any one partition. The
     consumer then stops checking all its partitions until its next full assignment, and logs
     `Positions cannot be validated, continuing without validation`. *What to do:* restart the
@@ -2380,21 +2381,23 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   same in 2.2.4. A fix is planned for 3.1. *What to do:* call it in the handler without `await`,
   and return. See [the example](Consuming.md#stop-in-handler).
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
-  sends no heartbeats until the clock has caught up. The group removes it when its session expires,
-  and records are delivered again. With the classic protocol this can repeat until the clock has
-  caught up, as in 2.2.4. After the clock is set forward, a send in progress can fail early with
-  `KafkaJSDeliveryTimeout`, although its records may have been written, and other requests can time
-  out early. *What to do:* let your time service correct the clock gradually, and restart the
-  consumers after the clock was set back.
+  sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
+  member's session expires: the group then removes it, and records are delivered again. With the
+  classic protocol this can repeat until the clock has caught up, as in 2.2.4. After the clock is
+  set forward, a send in progress can fail early with `KafkaJSDeliveryTimeout`, although its records
+  may have been written, and other requests can time out early. *What to do:* let your time service
+  correct the clock gradually, and restart the consumers after the clock was set back.
 - **`alterConfigs` can put configuration values into an error text.** If an entry has a name or a
   value that is not a string, the error contains all entries of that resource, passwords included.
   The same happens for a resource with an unknown type or an empty name, also in
-  `incrementalAlterConfigs`. *What to do:* check your input before the call, and do not log the
-  message of this error.
-- **A call that names a topic acts on whatever topic has that name when the broker handles it.** If
-  the topic is deleted and recreated just before, the new topic is affected. The client never
-  repeats such a request, but it cannot prevent the first one. *What to do:* to delete exactly the
-  topic you looked up, use `deleteTopics({ topicIds })` with the id from `fetchTopicMetadata`.
+  `incrementalAlterConfigs`. An empty name is allowed for a `BROKER` resource, where it means the
+  default of all brokers. *What to do:* check your input before the call, and do not log the message
+  of this error.
+- **`deleteTopics({ topics })` deletes whatever topic has that name when the broker handles it.** If
+  the topic is deleted and recreated just before, the new topic is deleted. The client never sends a
+  deletion by name a second time (after a quota refusal it continues by topic id), but it cannot
+  prevent the first one. *What to do:* to delete exactly the topic you looked up, use
+  `deleteTopics({ topicIds })` with the id from `fetchTopicMetadata`.
 - **An offset write that was already sent when a topic was recreated can be stored for the new
   topic.** This covers consumer commits, `sendOffsets` in a transaction and admin offset changes.
   *What to do:* after a recreation, stop every writer of the group's offsets, check the committed

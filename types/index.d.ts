@@ -2529,8 +2529,8 @@ export type Consumer = ClientTelemetry & {
   ): Promise<void>
   /**
    * Stops fetching, waits for running handlers, commits what auto-commit still owes and leaves the
-   * group. Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so
-   * neither ever finishes. Call it there without `await`, and return.
+   * group (a static member keeps its place). Do not await it inside `eachMessage` or `eachBatch`:
+   * it waits for that handler, so neither ever finishes. Call it there without `await`, and return.
    */
   stop(): Promise<void>
   run(config?: ConsumerRunConfig): Promise<void>
