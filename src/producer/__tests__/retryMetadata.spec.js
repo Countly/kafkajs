@@ -1,11 +1,13 @@
 const createProducer = require('../index')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { KafkaJSConnectionError } = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
 
 const TOPIC = 'topic-a'
 const PARTITIONS = 20
 const BACKOFF = 1000
+const LEADER_NOT_AVAILABLE = 5
 
 describe('Producer > metadata of a retry', () => {
   let leaders
@@ -91,5 +93,133 @@ describe('Producer > metadata of a retry', () => {
     answer()
     await expect(retried).resolves.toBe('sent')
     expect(requests.at(-1)).toBe('2: 0')
+  })
+})
+
+describe.each([
+  ['idempotent', true],
+  ['not idempotent', false],
+])('Producer > metadata of partitions without a leader, %s', (_name, idempotent) => {
+  const COUNT = 60
+  let leaders
+  let known
+  let producer
+  let cluster
+  let results
+
+  /** No partition has a leader, and the producer knows it. */
+  const start = async (options) => {
+    leaders = Array(COUNT).fill(-1)
+    known = [...leaders]
+    results = []
+    cluster = createFakeCluster({ partitions: COUNT })
+    const { broker } = cluster
+    cluster.findLeaderForPartitions = (_topic, ids) => {
+      if (ids.some((id) => known[id] === -1)) throw createErrorFromCode(LEADER_NOT_AVAILABLE)
+      return Object.groupBy(ids.map(Number), (id) => known[id])
+    }
+    cluster.cachedLeader = (_topic, id) => known[id]
+    cluster.refreshMetadata.mockImplementation(async () => {
+      known = [...leaders]
+    })
+    cluster.findBroker = async ({ nodeId }) => ({
+      nodeId: Number(nodeId),
+      produce: async (request) => {
+        if (Number(nodeId) === 1) throw new KafkaJSConnectionError('connect ECONNREFUSED')
+        return broker.produce(request)
+      },
+    })
+    producer = createProducer({ cluster, logger: newLogger(), idempotent, ...options })
+    await producer.connect()
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] })
+  }
+  const send = (partition, value = 'a') => {
+    const sent = { partition, at: Date.now() }
+    results.push(sent)
+    const end = (result) => Object.assign(sent, { result, took: Date.now() - sent.at })
+    producer.send({ topic: TOPIC, messages: [{ partition, value }] }).then(
+      () => end('sent'),
+      (error) => end(error.name)
+    )
+    return sent
+  }
+  /** One send every `every` ms, to `partitions` in turn. */
+  const sendFor = async (ms, partitions, { every = 20, value } = {}) => {
+    for (let t = 0; t < ms; t += every) {
+      send(partitions[(t / every) % partitions.length], value)
+      await jest.advanceTimersByTimeAsync(every)
+    }
+  }
+  const range = (from, to) => Array.from({ length: to - from }, (_, index) => from + index)
+  const asked = () => cluster.refreshMetadata.mock.calls.length
+  const BACKOFFS = { initialRetryTime: 100, maxRetryTime: 1000, factor: 0, multiplier: 2 }
+
+  afterEach(async () => {
+    leaders.fill(0)
+    await jest.advanceTimersByTimeAsync(120000)
+    jest.useRealTimers()
+    await producer.disconnect()
+  })
+
+  test.each([
+    ['1 partition', 1, { deliveryTimeout: 5000 }],
+    ['50 partitions', 50, { deliveryTimeout: 5000 }],
+    ['a short delivery timeout', 1, { deliveryTimeout: 200 }],
+    ['records larger than batchSize', 1, { deliveryTimeout: 200, batchSize: 100 }],
+  ])(
+    'is asked for about once a second at 50 sends a second, and a leader that is back is used: %s',
+    async (_case, partitions, options) => {
+      await start({ retry: BACKOFFS, ...options })
+      const targets = range(0, partitions)
+      const value = 'v'.repeat(300)
+      await sendFor(6000, targets, { value })
+      const before = asked()
+      await sendFor(5000, targets, { value })
+
+      expect(asked() - before).toBeGreaterThanOrEqual(4)
+      expect(asked() - before).toBeLessThanOrEqual(6)
+      expect(results.map(({ result }) => result)).not.toContain('sent')
+
+      leaders.fill(0)
+      await sendFor(2500, targets, { value })
+      expect(results.at(-20).result).toBe('sent')
+    }
+  )
+
+  test.each([1, 2, 3])(
+    'a send with %d retries is delivered when its leader is back, whatever the others ask',
+    async (retries) => {
+      await start({ retry: { ...BACKOFFS, retries } })
+      await sendFor(5000, range(1, COUNT), { every: 100 })
+      leaders[0] = 0
+      const sent = send(0)
+      await sendFor(1200, range(1, COUNT), { every: 100 })
+
+      expect(sent).toMatchObject({ result: 'sent' })
+    }
+  )
+
+  test('a long backoff is not started again when the leader is back', async () => {
+    const retry = { retries: 8, initialRetryTime: 5000, maxRetryTime: 30000, factor: 0 }
+    await start({ retry, deliveryTimeout: 7000 })
+    const first = send(0)
+    await sendFor(4900, range(1, COUNT), { every: 100 })
+    leaders[0] = 0
+    await sendFor(1300, range(1, COUNT), { every: 100 })
+
+    expect(first).toMatchObject({ result: 'sent' })
+    expect(first.took).toBeLessThanOrEqual(6100)
+  })
+
+  test('a retry after a lost connection does not wait for that pace', async () => {
+    await start({ retry: BACKOFFS })
+    await sendFor(5000, range(1, COUNT), { every: 100 })
+    known[0] = leaders[0] = 1
+    const moved = send(0)
+    await jest.advanceTimersByTimeAsync(50)
+    leaders[0] = 0
+    await jest.advanceTimersByTimeAsync(300)
+
+    expect(moved).toMatchObject({ result: 'sent' })
   })
 })

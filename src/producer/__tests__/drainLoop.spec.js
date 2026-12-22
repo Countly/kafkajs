@@ -3117,7 +3117,7 @@ describe('Producer > the idempotent drain loop', () => {
       expect(harness.produced).toHaveLength(1)
     })
 
-    test('a partition with no leader is refreshed and waited on exactly retry.retries times before its batches are rejected', async () => {
+    test('a partition with no leader is waited on exactly retry.retries times, with a metadata request for each attempt, before its batches are rejected', async () => {
       const harness = createHarness({ layout: { [TOPIC]: {} } })
       await harness.start()
       jest.useFakeTimers({ now: 0 })
@@ -3138,7 +3138,7 @@ describe('Producer > the idempotent drain loop', () => {
 
       expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
       expect(error.retryCount).toBe(RETRY.retries)
-      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(RETRY.retries)
+      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(RETRY.retries + 1)
       expect(harness.produced).toEqual([])
       expect(harness.manager.sequencer.entry(TOPIC, 0)).toBeNull()
     })
