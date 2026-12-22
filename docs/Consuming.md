@@ -474,7 +474,7 @@ In order to pause and resume consuming from one or more topics, the `Consumer` p
 
 Pausing partitions of a topic that is paused as a whole keeps the whole topic paused; only `resume` of the topic clears it. A pause for a topic outside the subscription is retained until the next subscription lifecycle point. paused() lists only assigned partitions. Pause state survives ordinary eager, cooperative and consumer-protocol rebalances, and is retired when the topic leaves the subscription, the run ends or the topic is recreated. Calling `resume` with a topic that is not paused is also a no-op.
 
-> Note: Calling `resume` or `pause` while the consumer is not running will throw an error.
+> Note: Calling `resume` or `pause` while the consumer is not running will throw an error. The exception is work that a message handler started, such as the timer in the example below: if the consumer has stopped by then, the call does nothing. If the consumer has restarted, the call applies to the new run, which starts with nothing paused.
 
 resume(), seek(), an applied assignment or routing change, a topic reset and stop wake idle fetchers immediately. maxWaitTimeInMs still defaults to 5000 and continues to bound broker long polling; waking an idle fetcher does not cancel an in-flight Fetch. Admin offset operations release idle local group state after their last overlapping operation, while other holders and pending ledger work continue to protect shared state. A routing change that arrives while a fetcher is preparing its positions is picked up by one retry in the same round; during continuous routing churn a round prepares at most twice, and an idle round whose routing changed returns to the fetch loop instead of sleeping.
 
