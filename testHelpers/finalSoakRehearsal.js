@@ -50,6 +50,7 @@ Module._resolveFilename = function (request, ...rest) {
   )
 }
 const kafkajs = require('../index')
+require('./shareConsumerAccess')
 const CONFIG_RESOURCE_TYPES = require('../src/protocol/configResourceTypes')
 const CONFIG_SOURCE = require('../src/protocol/configSource')
 const { createScriptedCluster } = require('./scriptedCluster')

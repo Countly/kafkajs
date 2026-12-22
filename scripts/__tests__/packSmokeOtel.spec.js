@@ -62,7 +62,6 @@ describe('scripts/assertCleanTarball.sh', () => {
         'package.json',
         'src/index.js',
         'types/index.d.ts',
-        'docs/ShareConsumer.md',
         'docs/ClientTelemetry.md',
         ...ATTRIBUTION,
       ])
@@ -93,7 +92,6 @@ describe('scripts/assertCleanTarball.sh', () => {
         'src/hotel/index.js',
         'src/otel/index.js',
         'otel.js',
-        'docs/ShareConsumer.md',
         'docs/ClientTelemetry.md',
         ...ATTRIBUTION,
       ])
@@ -102,12 +100,20 @@ describe('scripts/assertCleanTarball.sh', () => {
     expect(result.status).toBe(0)
   })
 
-  it.each(['ShareConsumer', 'ClientTelemetry'])('fails without the %s guide', (guide) => {
-    const otherGuide = guide === 'ShareConsumer' ? 'ClientTelemetry' : 'ShareConsumer'
-    const result = run(pack(['index.js', `docs/${otherGuide}.md`]))
+  it('fails without the ClientTelemetry guide', () => {
+    const result = run(pack(['index.js']))
 
     expect(result.status).toBe(1)
-    expect(result.stderr).toContain(`tarball is missing the ${guide} guide`)
+    expect(result.stderr).toContain('tarball is missing the ClientTelemetry guide')
+  })
+
+  it('fails with the ShareConsumer guide, which describes no released client', () => {
+    const result = run(
+      pack(['index.js', 'docs/ClientTelemetry.md', 'docs/ShareConsumer.md', ...ATTRIBUTION])
+    )
+
+    expect(result.status).toBe(1)
+    expect(result.stderr).toContain('tarball contains unintended documentation')
   })
 
   it.each([
@@ -130,7 +136,7 @@ describe('scripts/assertCleanTarball.sh', () => {
     ['a mutation record report', '.tmp/mutants/record-abc123/mutant.json'],
     ['the local run-state directory alone', '.tmp/'],
   ])('fails on %s', (_, file) => {
-    const result = run(pack(['index.js', 'docs/ShareConsumer.md', 'docs/ClientTelemetry.md', file]))
+    const result = run(pack(['index.js', 'docs/ClientTelemetry.md', file]))
 
     expect(result.status).toBe(1)
     expect(result.stdout).toContain(`package/${file}`)

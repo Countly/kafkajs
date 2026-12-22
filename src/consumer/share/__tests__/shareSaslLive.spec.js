@@ -1,4 +1,5 @@
 const { Kafka, logLevel, KafkaJSSASLAuthenticationError } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const defaultSocketFactory = require('../../../network/socketFactory')
 const { createChaosSocketFactory } = require('../../../../testHelpers/chaosSocket')
 const { SaslAuthenticate } = require('../../../protocol/requests/apiKeys')

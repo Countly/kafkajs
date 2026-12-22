@@ -235,45 +235,12 @@ test('share capability errors keep the unsupported API class across entry points
   assert.equal(error.reason, 'api-version-range')
 })
 
-test('the compact acknowledgement error has one constructor in both packed entry points', async () => {
+test('the share consumer is not offered in CommonJS, ESM or the types', async () => {
   const cjs = require(PKG)
   const esm = await import(PKG)
-  assert.equal(typeof cjs.KafkaJSShareAcknowledgementError, 'function')
-  assert.equal(esm.KafkaJSShareAcknowledgementError, cjs.KafkaJSShareAcknowledgementError)
-  const cause = new Error('lost acknowledgement answer')
-  const error = new esm.KafkaJSShareAcknowledgementError('not confirmed', {
-    reason: 'session-lost',
-    topic: 'topic',
-    partition: 0,
-    ranges: [{ firstOffset: '9007199254740993', lastOffset: '9223372036854775807' }],
-    cause,
-  })
-  assert(error instanceof cjs.KafkaJSError)
-  assert.equal(error.retriable, false)
-  assert.equal(error.cause, cause)
-  assert.deepEqual(error.ranges, [
-    { firstOffset: '9007199254740993', lastOffset: '9223372036854775807' },
-  ])
-})
-
-test('the share consumer is additive in CommonJS and ESM', async () => {
-  const cjs = require(PKG)
-  const esm = await import(PKG)
-  const kafka = new cjs.Kafka({ brokers: [] })
-  const share = kafka.shareConsumer({ groupId: 'pack-share' })
-  assert.equal(typeof esm.Kafka.prototype.shareConsumer, 'function')
-  assert.equal(typeof share.connect, 'function')
-  assert.equal(typeof share.disconnect, 'function')
-  assert.equal(typeof share.run, 'function')
-  assert.equal(typeof share.on, 'function')
-  assert.deepEqual(share.subscription(), [])
-  assert.deepEqual(share.assignment(), [])
-  assert.equal(share.acquisitionLockTimeoutMs(), null)
-  assert.equal(Object.keys(share.events).length, 18)
-  assert.throws(
-    () => kafka.shareConsumer({ groupId: 'pack-share', readUncommitted: true }),
-    cjs.KafkaJSInvalidConfigurationError
-  )
+  assert.equal('shareConsumer' in new cjs.Kafka({ brokers: [] }), false)
+  assert.equal('KafkaJSShareAcknowledgementError' in cjs, false)
+  assert.equal('KafkaJSShareAcknowledgementError' in esm, false)
   assert.throws(() => require(`${PKG}/src/consumer/share`), {
     code: 'ERR_PACKAGE_PATH_NOT_EXPORTED',
   })
@@ -295,7 +262,6 @@ test('telemetry errors and public stubs share root module identity', async () =>
     kafka.producer(),
     kafka.consumer({ groupId: 'smoke' }),
     kafka.admin(),
-    kafka.shareConsumer({ groupId: 'smoke' }),
   ]) {
     await assert.rejects(
       client.clientInstanceId(),

@@ -4,7 +4,11 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the removal and the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+
+### Removed since 3.0.0-rc.1
+
+- **The share consumer is not in 3.0.0.** `kafka.shareConsumer()`, its types and `KafkaJSShareAcknowledgementError` were in the release candidates 3.0.0-rc.0 and 3.0.0-rc.1. We took them out because the share consumer could lose records: with a slow handler, for example, the broker could archive records that no handler ever saw. It is planned for 3.1, with the fixes. Do not use the share consumer of the release candidates for data that you must not lose. `kafka.consumer()` does not have this problem. The admin calls for share groups stay and are stable: `describeShareGroups`, `listShareGroupOffsets`, `alterShareGroupOffsets` and `deleteShareGroupOffsets`.
 
 ### Known issues
 
@@ -125,6 +129,7 @@ See [Pre-releases](docs/PreReleases.md) for the GitHub package and the [migratio
 
 ### Share groups
 
+- The share consumer described here is not in 3.0.0; see [Removed since 3.0.0-rc.1](#removed-since-300-rc1).
 - Share groups require Kafka 4.2+ with share groups enabled. [`kafka.shareConsumer()`](docs/ShareConsumer.md) supports message and batch handlers, implicit or explicit acknowledgements, lock renewal and delivery counts. Accept, release or reject individual records. In implicit mode, a successful return accepts undecided records and a thrown error releases them.
 - Share consumers filter assignments to subscribed topics and enforce `record_limit` before delivery. The per-node decompression budget (`maxDecompressedBatchBytes`) defaults to 64 MiB.
 - Large responses decode in parts. Records whose locks expire before decoding are skipped for redelivery. Admin APIs describe share groups and list, alter or delete their offsets.

@@ -4,6 +4,7 @@ const net = require('net')
 const path = require('path')
 const { performance } = require('perf_hooks')
 const { Kafka, logLevel, KafkaJSTelemetryError } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const { runCase } = require('../../../scripts/e2e/telemetry/evidence')
 const {
   TelemetryExportReader,

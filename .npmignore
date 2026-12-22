@@ -12,7 +12,6 @@ scripts/
 /otel/
 examples/
 docs/*
-!docs/ShareConsumer.md
 !docs/ClientTelemetry.md
 docker-compose.yml
 docker-compose.*.yml

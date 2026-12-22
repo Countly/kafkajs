@@ -363,6 +363,7 @@ const verifierMember = async (
   const { NEVER, bounded, delay, pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
   const { CleanupStack } = require('../src/producer/__tests__/fixtures/liveProbe')
   const { Kafka, logLevel } = require('../index')
+  require('./shareConsumerAccess')
   const owner = signal || NEVER
   const client = (
     kafka || new Kafka({ brokers: helpers.plainTextBrokers(), logLevel: logLevel.NOTHING })

@@ -1,5 +1,6 @@
 jest.mock('../../../cluster')
 const { Kafka } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const Cluster = require('../../../cluster')
 const { validateShareConsumerOptions } = require('..')
 const { KafkaJSInvalidConfigurationError, KafkaJSNonRetriableError } = require('../../../errors')
@@ -187,7 +188,7 @@ describe('public share option contract', () => {
     const root = require('../../../../index')
     for (const internal of ['ShareRunner', 'ShareRun', 'ShareHandlerCall', 'ShareCloseEpisode'])
       expect(root[internal]).toBeUndefined()
-    expect(typeof root.Kafka.prototype.shareConsumer).toBe('function')
+    expect(root.KafkaJSShareAcknowledgementError).toBeUndefined()
   })
 
   test('returns an idempotent remover for every public event name', () => {

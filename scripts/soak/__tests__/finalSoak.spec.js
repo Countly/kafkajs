@@ -15,6 +15,7 @@ const dictionary = require('../../../src/utils/dictionary')
 const handlerContext = require('../../../src/consumer/handlerContext')
 const ISOLATION = require('../../../src/protocol/isolationLevel')
 const { ShareAckLedger } = require('../../../src/consumer/share/shareAckLedger')
+require('../../../testHelpers/shareConsumerAccess')
 const shareFetchV2 = require('../../../testHelpers/wire/shareFetchV2')
 const {
   CLIENT_KINDS,
