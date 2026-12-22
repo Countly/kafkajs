@@ -629,14 +629,22 @@ describe.each(['tv1', 'tv2'])('plain late failure identity profile %s', (profile
 })
 
 describe('Non-idempotent producer and a partition without a leader', () => {
+  let cluster, producer, leaderId, results
   beforeEach(() => jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] }))
-  afterEach(() => jest.useRealTimers())
+  afterEach(async () => {
+    leaderId = 0
+    await wait(2000)
+    await producer.disconnect()
+    cluster.assertClean()
+    jest.useRealTimers()
+  })
 
-  it('asks for metadata at the pace of the backoff while sends expire, and sends once a leader is back', async () => {
-    const cluster = producerScript(
+  const start = async (partitions, options) => {
+    cluster = producerScript(
       createScriptedCluster({ nodes: [{ id: 0, host: 'node0', port: 9092 }] })
     )
-    let leaderId = -1
+    leaderId = -1
+    results = []
     cluster.answer('Metadata', () => ({
       brokers: [{ nodeId: 0, host: 'node0', port: 9092, rack: null }],
       controllerId: 0,
@@ -647,51 +655,97 @@ describe('Non-idempotent producer and a partition without a leader', () => {
           errorCode: 0,
           isInternal: false,
           topicAuthorizedOperations: -2147483648,
-          partitions: [
-            {
-              partitionIndex: 0,
-              errorCode: leaderId === -1 ? 5 : 0,
-              leaderId,
-              leaderEpoch: 1,
-              replicas: [0],
-              isr: [0],
-              offlineReplicas: [],
-            },
-          ],
+          partitions: Array.from({ length: partitions }, (_, partitionIndex) => ({
+            partitionIndex,
+            errorCode: leaderId === -1 ? 5 : 0,
+            leaderId,
+            leaderEpoch: 1,
+            replicas: [0],
+            isr: [0],
+            offlineReplicas: [],
+          })),
         },
       ],
     }))
-    const producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 1000 }).producer({
+    producer = new Kafka({ ...cluster.kafkaOptions(), requestTimeout: 100 }).producer({
       idempotent: false,
-      deliveryTimeout: 5000,
-      retry: { initialRetryTime: 100, maxRetryTime: 1000 },
+      ...options,
     })
     await producer.connect()
-    const results = []
-    const sendFor = async (ms) => {
-      for (let t = 0; t < ms; t += 20) {
-        const send = producer.send({ topic: TOPIC, messages: [{ partition: 0, value: 'v' }] })
-        send.then(
-          () => results.push('sent'),
-          (error) => results.push(error.name)
-        )
-        await jest.advanceTimersByTimeAsync(20)
-        await new Promise((resolve) => setImmediate(resolve))
-      }
+  }
+  const send = (partition) =>
+    producer.send({ topic: TOPIC, messages: [{ partition, value: 'v' }] }).then(
+      () => results.push('sent'),
+      (error) => results.push(error.name)
+    )
+  const wait = async (ms) => {
+    for (let t = 0; t < ms; t += 20) {
+      await jest.advanceTimersByTimeAsync(20)
+      await new Promise((resolve) => setImmediate(resolve))
     }
-    const asked = () => cluster.requests().filter(({ api }) => api === 'Metadata').length
+  }
+  const sendFor = async (ms, partitions = 1) => {
+    for (let t = 0; t < ms; t += 20) {
+      send((t / 20) % partitions)
+      await wait(20)
+    }
+  }
+  const asked = () => cluster.requests().filter(({ api }) => api === 'Metadata').length
 
-    await sendFor(6000)
-    const before = asked()
-    await sendFor(5000)
-    expect(asked() - before).toBeGreaterThanOrEqual(3)
-    expect(asked() - before).toBeLessThanOrEqual(6)
-    expect(new Set(results)).toEqual(new Set(['KafkaJSDeliveryTimeout']))
+  it.each([
+    [1, 5000],
+    [50, 5000],
+    [1, 200],
+  ])(
+    'asks for metadata about once a second (partitions %d, deadline %d ms) while sends expire, and sends once a leader is back',
+    async (partitions, deliveryTimeout) => {
+      await start(partitions, {
+        deliveryTimeout,
+        retry: { initialRetryTime: 100, maxRetryTime: 1000 },
+      })
+      await sendFor(6000, partitions)
+      const before = asked()
+      await sendFor(5000, partitions)
+      expect(asked() - before).toBeGreaterThanOrEqual(3)
+      expect(asked() - before).toBeLessThanOrEqual(6)
+      expect(new Set(results)).toEqual(new Set(['KafkaJSDeliveryTimeout']))
+
+      leaderId = 0
+      await sendFor(2000, partitions)
+      expect(results).toContain('sent')
+    }
+  )
+
+  it('asks again within the few retries of a later send when an earlier one waited long', async () => {
+    await start(1, {
+      retry: { initialRetryTime: 400, maxRetryTime: 30000, multiplier: 2, factor: 0, retries: 3 },
+    })
+    send(0)
+    await wait(3000)
+    expect(results).toEqual(['KafkaJSNumberOfRetriesExceeded'])
 
     leaderId = 0
-    await sendFor(2000)
-    expect(results).toContain('sent')
+    send(0)
+    await wait(3500)
+    expect(results[1]).toBe('sent')
+  })
+
+  it('asks at once again after a disconnect', async () => {
+    await start(1, {
+      deliveryTimeout: 3000,
+      retry: { initialRetryTime: 100, maxRetryTime: 1000, factor: 0 },
+    })
+    send(0)
+    await wait(3000)
+    expect(results).toEqual(['KafkaJSDeliveryTimeout'])
     await producer.disconnect()
-    cluster.assertClean()
+    await producer.connect()
+    const before = asked()
+    send(0)
+    await wait(500)
+    expect(asked() - before).toBeGreaterThanOrEqual(3)
+    leaderId = 0
+    await wait(1000)
+    expect(results[1]).toBe('sent')
   })
 })

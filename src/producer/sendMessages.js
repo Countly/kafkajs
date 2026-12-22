@@ -45,6 +45,9 @@ const PRODUCE_TOPIC_NAMES_MAX_VERSION = 11
 
 const NO_PARTITION_METADATA = 'Producing to a partition without metadata'
 
+/** The longest wait (ms) between two metadata requests for a partition without a leader. */
+const MAX_LEADER_WAIT = 1000
+
 /**
  * The error a send rejects with while the producer is not connected: the one `send()` raises up
  * front for that status.
@@ -146,6 +149,14 @@ const publishAnswerHints = (cluster, results, request, fence, logger) => {
     logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
   }
 }
+
+/**
+ * Whether a lookup failed because the partition has no leader in the metadata.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+const lacksLeader = ({ name, type }) =>
+  type === 'LEADER_NOT_AVAILABLE' || name === 'KafkaJSMetadataNotLoaded'
 
 /**
  * The leaders of a topic's partitions: one cluster lookup answers for them all. That lookup
@@ -2303,21 +2314,25 @@ const createSendMessages = ({
     return surfaced
   }
 
-  /** @type {Map<string, { at: number, wait: number }>} the last ask per partition without a leader */
-  const leaderAsks = new Map()
+  /** The last metadata request for a missing leader, and the wait after it. */
+  let leaderAsk = { at: -Infinity, wait: 0, generation: undefined }
   /**
-   * Whether a partition without a leader may ask for metadata now: at once the first time, then at
-   * the pace of the retry backoff. The partition keeps the pace, not its batches: each batch starts
-   * a backoff of its own, so when many reach their deadline each next one would ask at once.
-   * @param {string} key topic and partition
+   * Whether the producer may ask for metadata because partitions have no leader: at once the first
+   * time, then at the pace of the retry backoff, at most `MAX_LEADER_WAIT` apart. The pace is the
+   * producer's: one answer covers all its topics, while each batch starts a backoff of its own. So
+   * the wait also grows by itself, by less than a batch's own backoff, which keeps its turn. It
+   * starts again after a quiet period and with a new lifecycle.
    * @param {number} retryTime the wait before the asking batch's next attempt
+   * @param {import('./generation')} [generation] the producer lifecycle that asks
    * @returns {boolean}
    */
-  const mayAskForLeader = (key, retryTime) => {
+  const mayAskForLeader = (retryTime, generation) => {
     const now = performance.now()
-    const { at, wait } = leaderAsks.get(key) ?? { at: now, wait: 0 }
-    if (now < at + wait) return false
-    leaderAsks.set(key, { at: now, wait: Math.max(wait, retryTime) })
+    const again = leaderAsk.generation === generation && now < leaderAsk.at + 2 * MAX_LEADER_WAIT
+    const wait = again ? leaderAsk.wait : 0
+    if (now < leaderAsk.at + wait) return false
+    const next = Math.min(MAX_LEADER_WAIT, Math.max(1.5 * wait, retryTime))
+    leaderAsk = { at: now, wait: next, generation }
     return true
   }
 
@@ -3199,13 +3214,13 @@ const createSendMessages = ({
               const deferred = new Set()
               liveLeft = () =>
                 left.filter(({ batches }) => batches.some((batch) => unsettled.has(batch)))
-              const leave = (lost, error, ask = true) => {
+              const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
                 live.forEach((batch) => {
                   deliveries.get(batch).lastError = error
                 })
-                if (error.retriable) left.push({ error, batches: live, ask })
+                if (error.retriable) left.push({ error, batches: live })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
               /**
@@ -3233,12 +3248,9 @@ const createSendMessages = ({
                 for (const { partition, error } of lookup.failed)
                   leave(
                     eligible.filter((batch) => Number(batch.partition) === Number(partition)),
-                    error,
-                    mayAskForLeader(`${topic}:${partition}`, retryTime)
+                    error
                   )
                 for (const nodeId of keys(lookup.leaders)) {
-                  if (leaderAsks.size > 0)
-                    lookup.leaders[nodeId].forEach((id) => leaderAsks.delete(`${topic}:${id}`))
                   const candidates = eligible.filter((batch) =>
                     lookup.leaders[nodeId].some(
                       (partition) => Number(partition) === Number(batch.partition)
@@ -3373,7 +3385,13 @@ const createSendMessages = ({
             while (lookupFailure !== undefined) {
               generation?.check()
               try {
-                if (genuine === undefined && !liveLeft().some(({ ask }) => ask))
+                // With only leaders missing, the refresh waits for the producer's pace.
+                if (
+                  genuine === undefined &&
+                  cluster.isConnected() &&
+                  liveLeft().every(({ error }) => lacksLeader(error)) &&
+                  !mayAskForLeader(retryTime, generation)
+                )
                   throw lookupFailure.error
                 await recover(lookupFailure.error, bail, retryCount, retryTime, generation)
               } catch (recovered) {
