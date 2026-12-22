@@ -25,21 +25,16 @@ const until = async (predicate, label) => {
  * incarnation, the log starts at `earliest`, and every OffsetCommit it confirms is kept in `commits`.
  * @param {object} [options]
  * @param {string} [options.committed='99'] the old incarnation's committed offset, partition 0 and 1
- * @param {boolean} [options.byId=false] whether it answers by topic id, as Kafka 4.2 and later do:
- *   what it holds was committed under `TOPIC_ID`, and a read by another id finds none
  * @returns {{ cluster: object, kafka: Kafka, broker: { topicId: string, committed: object, commits: object[], failCommit: boolean } }}
  */
-const scripted = ({ committed = '99', byId = false } = {}) => {
+const scripted = ({ committed = '99' } = {}) => {
   const broker = {
     topicId: TOPIC_ID,
     committed: { 0: committed, 1: committed },
     commits: [],
     failCommit: false,
   }
-  const cluster = groupScript(
-    createScriptedCluster({ nodes: [NODE], ...(byId && { advertise: { OffsetFetch: [9, 10] } }) }),
-    { partitions: 3 }
-  )
+  const cluster = groupScript(createScriptedCluster({ nodes: [NODE] }), { partitions: 3 })
     .answer('Metadata', () => ({
       brokers: [{ nodeId: NODE.id, host: NODE.host, port: NODE.port, rack: null }],
       controllerId: NODE.id,
@@ -65,13 +60,10 @@ const scripted = ({ committed = '99', byId = false } = {}) => {
     .answer('OffsetFetch', ({ groupId, topics }) => ({
       groupId,
       topics: topics.map((entry) => ({
-        ...entry,
+        topic: entry.topic,
         partitions: entry.partitions.map(({ partition }) => ({
           partition,
-          offset:
-            entry.topicId === undefined || entry.topicId === TOPIC_ID
-              ? (broker.committed[partition] ?? '-1')
-              : '-1',
+          offset: broker.committed[partition] ?? '-1',
           leaderEpoch: -1,
           metadata: null,
           errorCode: 0,
@@ -280,11 +272,7 @@ describe('A recreated topic keeps owing its reset through manual assignment', ()
     expect(await position(handle.consumer)).toBe('0')
   })
 
-  test.each([
-    ['by topic id finds none and starts at the new log start', true, '0'],
-    ['by name starts at the commit an older broker still holds', false, '99'],
-  ])('a partition assigned after the recreation and read %s', async (_, byId, start) => {
-    wire = scripted({ byId })
+  test('a partition assigned after the recreation follows the group commit', async () => {
     const handle = await started()
     await recreate()
     await position(handle.consumer)
@@ -292,7 +280,7 @@ describe('A recreated topic keeps owing its reset through manual assignment', ()
     await handle.consumer.stop()
     await handle.consumer.assign([{ topic: TOPIC, partitions: [1] }], { offsetReset: 'earliest' })
     await handle.run()
-    expect(await handle.consumer.position({ topic: TOPIC, partition: 1 })).toBe(start)
+    expect(await handle.consumer.position({ topic: TOPIC, partition: 1 })).toBe('99')
   })
 
   describe('without a group', () => {

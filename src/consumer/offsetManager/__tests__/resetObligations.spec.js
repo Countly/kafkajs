@@ -30,7 +30,7 @@ describe('Consumer > ResetObligations', () => {
     expect(obligations.isOwed(T, 7)).toBe(false)
   })
 
-  test('an assignment without a partition ends its reset for good and keeps the entry', () => {
+  test('an assignment without a partition ends its reset for good and leaves the others owed', () => {
     obligations.owe(T, NEW)
 
     hold(1)
@@ -130,55 +130,40 @@ describe('Consumer > ResetObligations', () => {
     })
   })
 
-  describe('settle', () => {
-    test('deletes the entry once every assigned partition has discharged it', () => {
+  describe('what ends an entry', () => {
+    test('it leaves with its last owed partition', () => {
       obligations.owe(T, NEW)
       obligations.discharge(T, 0)
-      obligations.settle(T, new Set([0, 1]))
       expect(obligations.size()).toBe(1)
-
       obligations.discharge(T, 1)
-      obligations.settle(T, new Set([0, 1]))
-
       expect(obligations.size()).toBe(0)
-    })
 
-    test('a partial or empty assignment does not delete a debt another known partition owes', () => {
       obligations.owe(T, NEW)
-      obligations.discharge(T, 0)
-
-      obligations.settle(T, [], [0, 1])
-      obligations.settle(T, [0], [0, 1])
-      expect(obligations.size()).toBe(1)
-
-      obligations.discharge(T, 1)
-      obligations.settle(T, [], [0, 1])
+      hold()
       expect(obligations.size()).toBe(0)
     })
 
-    test('metadata that could not be verified keeps the debt', () => {
+    test('a recreation of a topic with nothing to reset leaves none', () => {
+      obligations.owe('other', NEW)
+      expect(obligations.size()).toBe(0)
+      expect(obligations.holds('other')).toBe(false)
+    })
+
+    test('an assignment that is not in force ends no reset', () => {
       obligations.owe(T, NEW)
-      obligations.discharge(T, 0)
+      obligations.claimAssignment(new Map([['other', new Set([0])]]), true)
 
-      obligations.settle(T, [0], [])
-      expect(obligations.size()).toBe(1)
-
-      obligations.settle(T, [0])
-      expect(obligations.size()).toBe(0)
+      expect(obligations.isOwed(T, 0)).toBe(true)
+      expect(obligations.holds('other')).toBe(true)
     })
 
-    test('a partition no longer assigned does not hold the entry', () => {
-      obligations.owe(T, NEW)
-      obligations.discharge(T, 1)
+    test('a topic whose id is not known yet stays recorded until it is', () => {
+      obligations.owe('other', null)
+      obligations.discharge('other', 0)
+      hold(0)
+      expect(obligations.current('other')).toBeNull()
 
-      obligations.settle(T, [1])
-
-      expect(obligations.size()).toBe(0)
-    })
-
-    test('a topic that owes nothing is a no-op', () => {
-      obligations.settle('other', [0])
-
+      obligations.owe('other', NEW)
       expect(obligations.size()).toBe(0)
     })
   })

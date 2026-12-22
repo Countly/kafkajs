@@ -43,6 +43,9 @@ const createCluster = ({ topicIds = {} } = {}) => {
     disconnect: async () => {},
     metadata: async () => ({ topicMetadata: [] }),
     addMultipleTargetTopics: async () => {},
+    useConsumerMetadataScope: () => {},
+    resetTargetTopics: async () => true,
+    releaseConsumerMetadataScope: () => {},
     refreshMetadata: async () => {},
     refreshMetadataIfNecessary: async () => {},
     // Backed by the map, exactly as Cluster#committedOffsets is, so a test can assert that a
@@ -148,16 +151,17 @@ describe('Consumer > topic recreation', () => {
      * `ResetObligations` the consumer passes into the `ConsumerGroup` constructor and the group
      * stores as `this.obligations`.
      */
-    const runConsumer = async (cluster) => {
+    const runConsumer = async (cluster, topics = [TOPIC]) => {
       const start = jest.spyOn(Runner.prototype, 'start').mockResolvedValue()
       const invalidateTopic = jest.spyOn(ConsumerGroup.prototype, 'invalidateTopic')
 
       const consumer = build(cluster)
-      await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+      await consumer.subscribe({ topics, fromBeginning: true })
       await consumer.run({ eachMessage: async () => {} })
 
       const runner = start.mock.instances[0]
       const consumerGroup = runner.consumerGroup
+      consumerGroup.obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
 
       return {
         consumer,
@@ -214,6 +218,21 @@ describe('Consumer > topic recreation', () => {
       )
     })
 
+    test('a discovery after the event does not take the same recreation for another one', async () => {
+      const cluster = createCluster()
+      const { obligations, consumerGroup } = await runConsumer(cluster, [/^test-/])
+      const discover = (topicId) =>
+        consumerGroup.observeDiscovery({ topicMetadata: [{ topic: TOPIC, topicId }] })
+      discover(ID_A)
+      cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
+      expect(obligations.isOwed(TOPIC, 0)).toBe(true)
+      obligations.discharge(TOPIC, 0, ID_B)
+
+      discover(ID_B)
+
+      expect(obligations.isOwed(TOPIC, 0)).toBe(false)
+    })
+
     test('disconnect() empties the obligations and unlinks them, and the next run links them again', async () => {
       const cluster = createCluster()
       const { consumer, obligations } = await runConsumer(cluster)
@@ -249,7 +268,6 @@ describe('Consumer > topic recreation', () => {
       // this shape with zero listeners and the reset silently inert.
       const cluster = createCluster({ topicIds: { [TOPIC]: ID_B } })
       const { obligations } = await runConsumer(cluster)
-      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       expect(cluster.listenerCount()).toEqual(1)
 
       cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
@@ -396,7 +414,6 @@ describe('Consumer > topic recreation', () => {
   describe('OffsetManager#resolveOffsets drain', () => {
     const manager = ({ obligations, topicIds = {}, committed = '99' }) => {
       const cluster = createCluster({ topicIds })
-      const asked = []
       const fetched = []
       cluster.fetchTopicsOffset = async (topics) => {
         fetched.push(topics)
@@ -408,17 +425,14 @@ describe('Consumer > topic recreation', () => {
 
       cluster.findGroupCoordinator = async () => ({
         isConnected: () => true,
-        offsetFetch: async ({ topics }) => {
-          asked.push(topics[0].topicId)
-          return {
-            responses: [
-              {
-                topic: TOPIC,
-                partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
-              },
-            ],
-          }
-        },
+        offsetFetch: async () => ({
+          responses: [
+            {
+              topic: TOPIC,
+              partitions: [{ partition: 0, offset: committed, metadata: null, errorCode: 0 }],
+            },
+          ],
+        }),
       })
       const offsetManager = new OffsetManager({
         cluster,
@@ -432,16 +446,12 @@ describe('Consumer > topic recreation', () => {
         obligations,
       })
 
-      return { offsetManager, fetched, asked }
+      return { offsetManager, fetched }
     }
 
-    test('without a pending reset the coordinator offset is used, asked for by name', async () => {
-      const { offsetManager, fetched, asked } = manager({
-        obligations: new ResetObligations(),
-        topicIds: { [TOPIC]: ID_B },
-      })
+    test('without a pending reset the coordinator offset is used', async () => {
+      const { offsetManager, fetched } = manager({ obligations: new ResetObligations() })
       await offsetManager.resolveOffsets()
-      expect(asked).toEqual([undefined])
       expect(fetched).toEqual([])
       expect(offsetManager.committedOffsets()[TOPIC][0]).toEqual('99')
     })
@@ -489,61 +499,6 @@ describe('Consumer > topic recreation', () => {
 
       expect(fetched).toHaveLength(1)
       expect(offsetManager.heldOffsetAt(TOPIC, 0)).toEqual('0')
-    })
-
-    test('a topic recreated while it was not assigned is read by topic id, and starts at the group commit, once a sync assigns it', async () => {
-      const obligations = new ResetObligations()
-      obligations.owe('not-assigned', ID_B)
-      const { offsetManager } = manager({ obligations, topicIds: { 'not-assigned': ID_B } })
-
-      await offsetManager.resolveOffsets()
-
-      expect(obligations.current('not-assigned')).toEqual(ID_B)
-
-      // …and a sync that assigns it later builds a fresh OffsetManager over the same table. The
-      // commit another member made on the new topic is where it starts.
-      const cluster = createCluster({ topicIds: { 'not-assigned': ID_B } })
-      const asked = []
-      const fetched = []
-      cluster.fetchTopicsOffset = async (topics) => {
-        fetched.push(topics)
-        return topics.map(({ topic, partitions }) => ({
-          topic,
-          partitions: partitions.map(({ partition }) => ({ partition, offset: '0' })),
-        }))
-      }
-
-      cluster.findGroupCoordinator = async () => ({
-        isConnected: () => true,
-        offsetFetch: async ({ topics: [{ topicId }] }) => {
-          asked.push(topicId)
-          return {
-            responses: [
-              {
-                topic: 'not-assigned',
-                partitions: [{ partition: 0, offset: '50', metadata: null, errorCode: 0 }],
-              },
-            ],
-          }
-        },
-      })
-      const assignedManager = new OffsetManager({
-        cluster,
-        memberAssignment: { 'not-assigned': [0] },
-        autoCommit: false,
-        topicConfigurations: { 'not-assigned': { fromBeginning: true } },
-        instrumentationEmitter: cluster.instrumentationEmitter,
-        groupId: 'test-group',
-        generationId: 0,
-        memberId: 'm',
-        obligations,
-      })
-
-      await assignedManager.resolveOffsets()
-
-      expect(asked).toEqual([ID_B])
-      expect(fetched).toEqual([])
-      expect(assignedManager.heldOffsetAt('not-assigned', 0)).toEqual('50')
     })
   })
 
@@ -631,11 +586,11 @@ describe('Consumer > topic recreation', () => {
       await waitFor(() => starts === 4)
       expect(cluster.listenerCount()).toEqual(1)
 
+      const { obligations } = Runner.prototype.start.mock.instances.at(-1).consumerGroup
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
       expect(invalidateTopic).toHaveBeenCalledWith(TOPIC)
-      expect(
-        Runner.prototype.start.mock.instances.at(-1).consumerGroup.obligations.current(TOPIC)
-      ).toEqual(ID_B)
+      expect(obligations.current(TOPIC)).toEqual(ID_B)
     })
 
     describe('a reset the topic still owes when the consumer crashes', () => {
@@ -840,6 +795,8 @@ describe('Consumer > topic recreation', () => {
       const consumer = build(cluster, { logger })
       await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
       await consumer.run({ eachMessage: async () => {} })
+      const { obligations } = start.mock.instances[0].consumerGroup
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
 
       expect(() =>
         cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
@@ -852,8 +809,7 @@ describe('Consumer > topic recreation', () => {
       // The refresh "completes": the listener is still armed and the reset was still recorded
       // before the throw, so the reset itself is not lost even though invalidateTopic failed.
       expect(cluster.listenerCount()).toEqual(1)
-      const runner = start.mock.instances[0]
-      expect(runner.consumerGroup.obligations.current(TOPIC)).toEqual(ID_B)
+      expect(obligations.current(TOPIC)).toEqual(ID_B)
     })
   })
 

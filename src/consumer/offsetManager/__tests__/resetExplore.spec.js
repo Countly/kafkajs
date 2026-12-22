@@ -173,14 +173,13 @@ const start = async (ctx, kind, { index, partition, partitions }) => {
  * from the coordinator. An applied seek is also the cell's position until
  * a barrier, whatever is committed after it.
  * @returns {{ before: object[], after: string[], obligations: number }} each cell's state before
- *   and after quiescence, and how many topics still have a reset entry
+ *   and after quiescence, and how many topics still owe a reset
  */
 const expectedState = (shape, partitionCount, order) => {
   const cells = Array.from({ length: partitionCount }, () => ({
     cache: undefined,
     shared: undefined,
     owed: true,
-    settled: false,
     fenced: false,
     barrier: false,
     newest: 0,
@@ -213,7 +212,6 @@ const expectedState = (shape, partitionCount, order) => {
         cell.newest = own
         cell.fenced = true
         cell.owed = false
-        cell.settled = true
         cell.cache = value
         cell.shared = value
         if (kind.startsWith('seek')) cell.position = value
@@ -224,7 +222,6 @@ const expectedState = (shape, partitionCount, order) => {
           cache: undefined,
           shared: undefined,
           owed: true,
-          settled: false,
           fenced: true,
           barrier: true,
           position: undefined,
@@ -251,7 +248,7 @@ const expectedState = (shape, partitionCount, order) => {
   const committed = cells.map(({ cache, shared, owed }, partition) =>
     cache === undefined && !owed ? stored[partition] : shared
   )
-  return { before, after, committed, obligations: cells.every(({ settled }) => settled) ? 0 : 1 }
+  return { before, after, committed, obligations: cells.some(({ owed }) => owed) ? 1 : 0 }
 }
 
 /** Runs one ordering of one shape and returns what the manager holds, before and after quiescence. */

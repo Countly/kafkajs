@@ -348,7 +348,7 @@ describe('Cluster > committed offset retirement', () => {
       table.owe('other', ID_B)
       const topicIds = { topic: ID_B, other: ID_B }
       const first = createManager(group, {
-        assignment: { topic: [0] },
+        assignment: { topic: [0], other: [0] },
         obligations: table,
         committed: () => '9',
         topicIds,
@@ -360,11 +360,11 @@ describe('Cluster > committed offset retirement', () => {
 
       expect(has(group.cache, 'topic')).toBe(false)
       expect(table.isOwed('topic', 0)).toBe(true)
-      expect(table.current('other')).toBe(ID_B)
+      expect(table.isOwed('other', 0)).toBe(true)
 
       table.attachTo(group.ledger)
       const rebuilt = createManager(group, {
-        assignment: { topic: [0] },
+        assignment: { topic: [0], other: [0] },
         obligations: table,
         committed: () => '9',
         topicIds,
@@ -385,7 +385,7 @@ describe('Cluster > committed offset retirement', () => {
         topics: [{ topic: 'topic', partitions: [{ partition: 0, offset: '5' }] }],
       })
       expect(table.isOwed('topic', 0)).toBe(false)
-      expect(table.current('other')).toBe(ID_B)
+      expect(table.isOwed('other', 0)).toBe(true)
     })
 
     test('a confirmed transaction publication keeps its topic until settled', () => {
@@ -908,7 +908,7 @@ describe('Cluster > committed offset retirement', () => {
     test('a debt that disappears through a contradicting topic id requests retirement', () => {
       const group = createGroup()
       const table = linkedTable(group.ledger)
-      table.owe('topic', ID_A)
+      table.owe('topic', ID_A, [0])
       group.cache.topic = { 0: '1' }
       group.ledger.retireUnowned()
       expect(has(group.cache, 'topic')).toBe(true)
@@ -1136,7 +1136,7 @@ describe('Cluster > committed offset retirement', () => {
       hold.commit = null
 
       ownership.renew()
-      table.claimAssignment(holding(['kept']))
+      table.claimAssignment(holding(['kept']), true)
       group.ledger.retireUnowned()
       expect(group.cache.topic).toEqual({ 1: '2' })
       expect(group.ledger.openTickets).toBe(1)
@@ -1150,9 +1150,10 @@ describe('Cluster > committed offset retirement', () => {
 
       expect(group.cache.topic).toEqual({ 1: '2' })
       expect(revisions.isCurrent('topic', 0, stamp)).toBe(true)
-      expect(table.entries.get('topic').discharged.size).toBe(0)
+      expect(table.isOwed('topic', 0)).toBe(true)
       expect(group.ledger.openTickets).toBe(0)
-      table.retain(new Set(['kept']))
+      table.claimAssignment(holding(['kept']))
+      group.ledger.retireUnowned()
       expect(has(group.cache, 'topic')).toBe(false)
       expect(revisions.isCurrent('topic', 0, stamp)).toBe(false)
       expect(group.cache.kept).toEqual({ 0: '3' })

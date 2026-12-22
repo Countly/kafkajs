@@ -1233,7 +1233,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
         })
         expect(operations.size()).toBe(0)
 
-        expect(obligations.size()).toBe(200)
+        expect(obligations.size()).toBe(0)
         await consumer.disconnect()
         expect(obligations.size()).toBe(0)
         expect(operations.size()).toBe(0)
@@ -1291,7 +1291,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       expect(ctx.next()).toEqual('7')
       expect(ctx.heldAt()).toEqual('7')
       expect(ctx.committedAt()).toEqual('7')
-      expect(ctx.obligations.size()).toBe(1)
+      expect(ctx.obligations.size()).toBe(0)
       expect(ctx.operations.size()).toBe(0)
     })
 
@@ -1712,17 +1712,6 @@ describe('Consumer > OffsetManager > reset edges', () => {
     expect([...manager.resetRefusals.get(TOPIC).keys()]).toEqual([1])
     manager.retireResetRefusals(TOPIC)
     expect(manager.resetRefusals.has(TOPIC)).toBe(false)
-  })
-
-  test('the known partitions of a topic the metadata cache cannot answer for are none', () => {
-    const { manager, cluster } = createScheduledOffsetManager()
-    expect(manager.knownPartitions(TOPIC)).toBeUndefined()
-    cluster.findTopicPartitionMetadata = jest.fn(() => {
-      throw new Error('no metadata')
-    })
-    expect(manager.knownPartitions(TOPIC)).toEqual([])
-    cluster.findTopicPartitionMetadata = () => [{ partitionId: 3 }]
-    expect(manager.knownPartitions(TOPIC)).toEqual([3])
   })
 
   test('forgetting an epoch or clearing offsets of a topic the manager never held is harmless', () => {

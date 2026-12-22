@@ -190,18 +190,19 @@ class World {
   }
 
   /**
-   * As a coordinator of Kafka 4.2 or later: what the script holds was committed under the ids the
-   * topics had at first, and a read by the id of a recreated topic does not find it.
+   * As a real coordinator, which deletes a topic's offsets with the topic: what the script holds
+   * was committed on the first incarnations, and a recreated topic has only what was committed since.
    * @param {object} answer the script's OffsetFetch answer
-   * @param {{ topicId?: string }[]} asked the topics of the request
+   * @param {{ topic?: string, topicId?: string }[]} asked the topics of the request, by name or by id
    * @returns {object} the answer
    */
   committed(answer, asked) {
     answer.topics.forEach((entry, at) => {
-      const { topicId } = asked[at]
+      const { topic, topicId } = asked[at]
       entry.topicId = topicId
-      if (topicId === undefined || topicId === HEALTHY_ID || topicId === DOOMED_ID) return
-      for (const cell of entry.partitions) cell.offset = this.recommitted.get(topicId) ?? '-1'
+      const id = topicId ?? this.ids.get(topic)
+      if (id === HEALTHY_ID || id === DOOMED_ID) return
+      for (const cell of entry.partitions) cell.offset = this.recommitted.get(id) ?? '-1'
     })
     return answer
   }
@@ -273,16 +274,13 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
    * @param {'classic'|'consumer'} protocol
    * @param {object} [options] consumer options over the scenario's
    * @param {object} [script] options of the group script, `committed` say
-   * @param {Record<string, [number, number]>} [advertise] versions over the profile's. A classic
-   *   group's coordinator answers OffsetFetch by name only unless v10 is named here.
    * @returns {object} the world, the wire, the consumer and what it observed
    */
-  const scenario = (protocol, options = {}, script = {}, advertise = {}) => {
+  const scenario = (protocol, options = {}, script = {}) => {
     const world = new World()
     let cluster = createScriptedCluster({
       nodes: NODES,
       profile: protocol === 'consumer' ? 'consumer' : 'default',
-      advertise,
     })
     cluster =
       protocol === 'consumer'
@@ -704,18 +702,17 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
   }, 30000)
 
   test.each([
-    ['classic', 'a literal subscription', { topics: [HEALTHY, DOOMED] }, {}],
-    ['consumer', 'a literal subscription', { topics: [HEALTHY, DOOMED] }, {}],
-    ['classic', 'a client-side pattern', { topics: [/^lifecycle-/] }, { OffsetFetch: [9, 10] }],
-    ['consumer', 'a broker-side pattern', { regex: '^lifecycle-.*' }, {}],
+    ['classic', 'a literal subscription', { topics: [HEALTHY, DOOMED] }],
+    ['consumer', 'a literal subscription', { topics: [HEALTHY, DOOMED] }],
+    ['classic', 'a client-side pattern', { topics: [/^lifecycle-/] }],
+    ['consumer', 'a broker-side pattern', { regex: '^lifecycle-.*' }],
   ])(
     '%s: %s reads a recreated topic from its start, never from the offset committed for the deleted one',
-    async (protocol, kind, subscription, advertise) => {
+    async (protocol, kind, subscription) => {
       const wire = scenario(
         protocol,
         { groupId: `lifecycle-stale-${protocol}-${kind.split(' ')[1]}` },
-        { committed: { 0: '73' } },
-        advertise
+        { committed: { 0: '73' } }
       )
       await wire.consumer.connect()
       await wire.consumer.subscribe(subscription)
@@ -746,6 +743,21 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
     },
     30000
   )
+
+  test('classic: a partition read before the recreation starts at the new log start, not at a commit made on the new topic', async () => {
+    const wire = scenario('classic', {}, { committed: { 0: '73' } })
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => offsets(wire.observed, DOOMED).includes('0'), 'the new log start')
+
+    expect(offsets(wire.observed, DOOMED)).not.toContain('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
 
   test('consumer: a partition gained after the recreation starts at the commit another member made on the new topic', async () => {
     const wire = scenario('consumer', {}, { committed: { 0: '73' } })

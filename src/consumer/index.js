@@ -661,8 +661,12 @@ module.exports = (params) => {
         }
 
         // A manual assignment is held from assign() on, also while no run is live.
-        const assigned = manual?.partitions.find((row) => row.topic === topic)?.partitions
+        const assigned = manual
+          ? manual.partitions.find((row) => row.topic === topic)?.partitions
+          : consumerGroup?.readPartitions(topic)
         owned.obligations.owe(topic, topicId, assigned)
+        // The next discovery then does not take the same recreation for another one.
+        if (declared.observed.has(topic)) declared.observed.set(topic, topicId)
         offsetOperations().touchTopic(topic)
         consumerGroup && consumerGroup.invalidateTopic(topic)
       } catch (e) {

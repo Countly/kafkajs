@@ -168,7 +168,7 @@ describe('Crash cleanup lifetime', () => {
     await consumer.disconnect()
   })
 
-  test('recreation during the cleanup gap is recorded, so the restart reads by the new topic id and finds no old commit', async () => {
+  test('recreation during the cleanup gap owes nothing: the restart starts at the group commit, which Kafka deleted with the topic', async () => {
     const deciding = gate()
     const entered = gate()
     const { start, cluster, consumer, runner } = await started({
@@ -190,10 +190,10 @@ describe('Crash cleanup lifetime', () => {
         obligations: restarted.obligations,
         operations: restarted.operations,
         topicId: ID_B,
-        committed: '99',
+        committed: '-1',
         listOffset: '0',
       })
-      after.storedIds[0] = ID_A
+      expect(after.owed()).toBe(false)
       await after.manager.resolveOffsets()
       expect(after.next()).toBe('0')
       expect(cluster.listenerCount()).toBe(1)
@@ -358,6 +358,8 @@ describe('A disconnect during crash cleanup', () => {
     })
     await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
     await consumer.run({ eachMessage: async () => {}, autoCommit: false })
+    const runner = start.mock.instances[0]
+    runner.consumerGroup.obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
     cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
     const order = []
     const crashes = []
@@ -366,7 +368,6 @@ describe('A disconnect during crash cleanup', () => {
       order.push('CRASH')
       crashes.push(event.payload)
     })
-    const runner = start.mock.instances[0]
     return { stop, transport, start, cluster, consumer, runner, order, crashes }
   }
 

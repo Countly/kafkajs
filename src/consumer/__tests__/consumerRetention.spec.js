@@ -352,29 +352,25 @@ describe('independent holders and durable reset debt', () => {
 describe('recreation debt', () => {
   it('recreation debt survives stop and partial assignment until a confirmed commit', () => {
     const debt = new ResetObligations()
-    const known = [0, 1, 2]
-    debt.claimAssignment(new Map([['orders', new Set(known)]]))
+    const assign = (...held) => debt.claimAssignment(new Map([['orders', new Set(held)]]))
+    assign(0, 1, 2)
     debt.owe('orders', 'new-id')
     debt.unlink()
     expect(debt.isOwed('orders', 0)).toBe(true)
 
-    debt.settle('orders', [], known)
-    debt.settle('orders', [0], undefined)
-    expect(debt.size()).toBe(1)
+    debt.releaseAssignment()
+    assign(0, 1)
+    expect(debt.isOwed('orders', 1)).toBe(true)
+    expect(debt.isOwed('orders', 2)).toBe(false)
     debt.discharge('orders', 0, 'stale-id')
     expect(debt.isOwed('orders', 0)).toBe(true)
     expect(debt.current('orders', undefined)).toBe('new-id')
 
     debt.discharge('orders', 0, 'new-id')
-    debt.settle('orders', [0], known)
     expect(debt.size()).toBe(1)
     expect(debt.isOwed('orders', 1)).toBe(true)
-    debt.settle('orders', [], [])
-    expect(debt.size()).toBe(1)
 
     debt.discharge('orders', 1, 'new-id')
-    debt.discharge('orders', 2)
-    debt.settle('orders', [0, 1, 2], known)
     expect(debt.size()).toBe(0)
     expect(debt.isOwed('orders', 0)).toBe(false)
   })

@@ -301,42 +301,36 @@ describe('discovery through a consumer group', () => {
     expect(harness.subscription.needsApply()).toBe(true)
   })
 
-  test.each([
-    ['an older broker still holds', false, '99'],
-    ['stored under the old topic id, which reads as none', true, '0'],
-  ])(
-    'a match that returns recreated after more than 1024 removals follows the group commit %s',
-    async (_, byId, start) => {
-      const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99', byId })
-      await harness.refresh()
-      await harness.round()
-      expect(harness.applied()).toEqual(['orders-0'])
-      await harness.group.offsetManager.resolveOffsets()
-      expect(nextOffset(harness, 'orders-0')).toBe('99')
+  test('a match that returns recreated after more than 1024 removals follows the group commit', async () => {
+    const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99' })
+    await harness.refresh()
+    await harness.round()
+    expect(harness.applied()).toEqual(['orders-0'])
+    await harness.group.offsetManager.resolveOffsets()
+    expect(nextOffset(harness, 'orders-0')).toBe('99')
 
-      for (let index = 1; index <= 1100; index++) {
-        harness.catalog.clear()
-        harness.set(`orders-${index}`, `id-${index}`)
-        await harness.refresh()
-        await harness.round()
-        expect(harness.subscription.observed.size).toBe(1)
-        expect(harness.group.obligations.size()).toBeLessThanOrEqual(1)
-      }
-
+    for (let index = 1; index <= 1100; index++) {
       harness.catalog.clear()
-      harness.set('orders-0', ID_B)
+      harness.set(`orders-${index}`, `id-${index}`)
       await harness.refresh()
       await harness.round()
-      await harness.group.offsetManager.resolveOffsets()
-
-      expect(harness.brokerHolds('orders-0', 0)).toBe('99')
-      expect(nextOffset(harness, 'orders-0')).toBe(start)
-      expect(harness.group.obligations.size()).toBe(1)
-
-      harness.subscription.clear()
-      expect(harness.subscription.observed.size).toBe(0)
+      expect(harness.subscription.observed.size).toBe(1)
+      expect(harness.group.obligations.size()).toBe(0)
     }
-  )
+
+    harness.catalog.clear()
+    harness.set('orders-0', ID_B)
+    await harness.refresh()
+    await harness.round()
+    await harness.group.offsetManager.resolveOffsets()
+
+    expect(harness.brokerHolds('orders-0', 0)).toBe('99')
+    expect(nextOffset(harness, 'orders-0')).toBe('99')
+    expect(harness.group.obligations.size()).toBe(0)
+
+    harness.subscription.clear()
+    expect(harness.subscription.observed.size).toBe(0)
+  })
 
   test.each([
     [undefined, false],
@@ -371,7 +365,9 @@ describe('discovery through a consumer group', () => {
     await harness.refresh()
     await harness.round()
     await group.offsetManager.resolveOffsets()
-    expect(nextOffset(harness, 'orders-1')).toBe('0')
+    // Nothing of it was read yet, so it follows the group's commit once its id is known.
+    expect(group.obligations.size()).toBe(0)
+    expect(nextOffset(harness, 'orders-1')).toBe('99')
     await group.validatePositions([{ topic: 'orders-1', partitions: [0, 1] }])
     expect(group.buildFetchRequests([{ topic: 'orders-1', partitions: [0, 1] }])).toHaveLength(1)
   })
@@ -384,7 +380,8 @@ describe('discovery through a consumer group', () => {
     await harness.group.offsetManager.resolveOffsets()
     expect(nextOffset(harness, 'orders-0')).toBe('99')
 
-    // Recreated between two refreshes, so this member still holds it when it notices.
+    // Recreated between two refreshes, so this member still holds what it read when it notices.
+    harness.group.obligations.markRead('orders-0', 0)
     harness.set('orders-0', ID_B)
     await harness.refresh()
     await harness.round()
@@ -407,12 +404,51 @@ describe('discovery through a consumer group', () => {
     expect(nextOffset(harness, 'orders-0')).toBe('4')
   })
 
+  test.each([
+    ['read by this member is reset', true, '0'],
+    ['not read yet follows the group commit', false, '99'],
+  ])('a recreated partition %s, also after a rebuild', async (_, read, start) => {
+    const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99' })
+    await harness.refresh()
+    await harness.round()
+    if (read) harness.group.obligations.markRead('orders-0', 0)
+    await harness.round()
+    harness.set('orders-0', ID_B)
+    await harness.refresh()
+    await harness.round()
+    await harness.group.offsetManager.resolveOffsets()
+    expect(nextOffset(harness, 'orders-0')).toBe(start)
+  })
+
+  test.each([
+    ['a refused answer', (group) => group.applyRebalanceResult({ assignment: {}, partial: true })],
+    ['a withheld assignment', (group) => group.withholdAssignment(new Error('refused'))],
+    [
+      'an answer with a topic id not known yet',
+      (group) => {
+        const result = { assignment: {} }
+        group.groupMembership.partialResults = new WeakSet([result])
+        return group.applyRebalanceResult(result)
+      },
+    ],
+    ['an assignment in force', (group) => group.applyRebalanceResult({ assignment: {} })],
+  ])('only an assignment in force ends a reset: %s without the topic', async (kind, apply) => {
+    const { group, ...harness } = createPatternGroup({ catalog: { 'orders-0': ID_A } })
+    await harness.refresh()
+    await harness.round()
+    group.obligations.owe('orders-0', ID_B)
+    await apply(group)
+    expect(group.assigned()).toEqual([])
+    expect(group.obligations.isOwed('orders-0', 0)).toBe(kind !== 'an assignment in force')
+  })
+
   test.each(['seek', 'commit'])(
     'a current-incarnation %s wins over a discovery reset still being answered',
     async (kind) => {
       const harness = createPatternGroup({ catalog: { 'orders-0': ID_A }, committed: '99' })
       await harness.refresh()
       await harness.round()
+      harness.group.obligations.markRead('orders-0', 0)
       harness.set('orders-0', ID_B)
       await harness.refresh()
       await harness.round()

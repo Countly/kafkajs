@@ -628,7 +628,7 @@ module.exports = class RebalanceCoordinator {
     const holdRound = { ...round, pin: null, guard: holdGuard }
     const applyNothing = () =>
       group.applyRebalanceResult(
-        { assignment: {}, userData: null, unionSnapshot: null },
+        { assignment: {}, userData: null, unionSnapshot: null, partial: true },
         { round: holdRound, ...(additionHold && { additionHold }) }
       )
     await applyNothing()

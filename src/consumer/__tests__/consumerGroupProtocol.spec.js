@@ -3489,14 +3489,16 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
           heartbeatResponse({ memberEpoch: 2, assignment: assignmentOf([[TOPIC_ID_A, [0]]]) }),
         ],
       })
-      await await startStep(h)
+      const result = await await startStep(h)
       expect(h.protocol.unresolvedTopicIds.has(TOPIC_ID_B)).toBe(true)
+      expect(h.protocol.partialResults.has(result)).toBe(true)
 
       jest.advanceTimersByTime(5000)
       await h.manager.tick()
       h.protocol.setOwned([{ topic: 'topic-a', partitions: [0] }])
 
       expect(h.protocol.unresolvedTopicIds.size).toEqual(0)
+      expect(h.protocol.partialResults.has(await h.protocol.rebalance(context()))).toBe(false)
       expect([...h.protocol.assignedTopicNames.keys()]).toEqual([TOPIC_ID_A])
     })
   })

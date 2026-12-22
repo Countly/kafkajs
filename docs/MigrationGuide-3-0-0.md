@@ -691,19 +691,20 @@ says so, `groupProtocol: 'consumer'`.
   say so. Now a metadata refresh that sees a subscribed topic come back with a different topic id
   emits `TOPIC_RECREATED`, drops the client's cached state for that topic, and resolves that
   topic's next offsets from the boundary the subscription configured (`fromBeginning`) instead of
-  from the coordinator's committed offset. The reset applies to the partitions the member holds when it
-  notices the recreation. It stays owed per partition until a confirmed commit of an offset for the
-  *new* incarnation settles it (a local resolution, or a seek with `autoCommit` off, does not) or
-  the partition moves to another member. A stop/run, a crash restart or an assignment rebuild before
-  that commit resolves the reset again instead of resuming the old topic's offset. A partition the
-  member gets later starts from the group's committed offset, so what another member committed on
-  the *new* incarnation is kept; so does a topic matched by a client-side `RegExp` that disappeared
-  and came back. The reset follows that subscription's `fromBeginning`; it is not a global reset.
+  from the coordinator's committed offset. The reset applies to the partitions the member holds, and
+  has already read from, when it notices the recreation. It stays owed per partition until a confirmed
+  commit of an offset for the *new* incarnation settles it (a local resolution, or a seek with
+  `autoCommit` off, does not) or the member's next assignment leaves the partition out. A stop/run, a
+  crash restart or an assignment rebuild before that commit resolves the reset again instead of
+  resuming the old topic's offset. Any other partition starts from the group's committed offset, so
+  what another member committed on the *new* incarnation is kept; so does a topic matched by a
+  client-side `RegExp` that disappeared and came back. The reset follows that subscription's
+  `fromBeginning`; it is not a global reset.
   [Topic recreation](Consuming.md#topic-recreation) describes when an offset of the old topic can
   still be used, and when a member that stopped before its first commit resets a partition that
   another member committed on. A pause belongs to one topic incarnation: a recreated topic starts unpaused, so pause it again after `consumer.cluster.topic_recreated` if needed. Ordinary rebalances still preserve pause state. There is no opt-out. An application that relied on offsets surviving a
   topic recreation must stop relying on it; it was never a guarantee the broker made.
-  A reset observed while crash cleanup or `restartOnFailure` is pending is kept for the next run. A public disconnect clears the pending resets and removes the listener. The group's shared cache and ledger remain while another participant, attached reset table or open operation still needs them; after the last lifetime ends, both entries are released.
+  A reset already owed is kept through crash cleanup and `restartOnFailure`. A recreation noticed in that gap adds none, because no partition is held then: the next run starts from the group's committed offset, which Kafka deletes with the topic. A public disconnect clears the pending resets and removes the listener. The group's shared cache and ledger remain while another participant, attached reset table or open operation still needs them; after the last lifetime ends, both entries are released.
 
 - **A fetch error on one partition no longer discards the whole response or rejoins the group.** A
   leader move, an unknown topic id, or an offset not yet available on a follower used to fail the
@@ -1232,9 +1233,8 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
   `groupProtocol: 'consumer'` against Kafka 4.2 or later sends OffsetCommit and OffsetFetch v10
   (topic ids, KIP-848) when it knows the id of every topic in the request; `UNKNOWN_TOPIC_ID`,
   which a deleted and recreated topic answers, is retried after a metadata refresh. Kafka 4.0 and
-  4.1 do not advertise v10, so nothing changes there. The classic protocol and the admin client keep
-  sending topic names, except that a classic consumer fetches the committed offsets of a topic it saw
-  recreated by topic id. *What to do:* nothing.
+  4.1 do not advertise v10, so nothing changes there, and the classic protocol and the admin client
+  keep sending topic names. *What to do:* nothing.
 - **JoinGroup v7 and SyncGroup v5 check the protocol the coordinator reports.** A coordinator that
   answers a join with a protocol type other than the one the consumer sent (`consumer`), or a sync
   with a protocol type or name other than the join's, now fails the rebalance with

@@ -303,6 +303,8 @@ module.exports = class ConsumerGroupProtocol {
     this.membershipRevision = Symbol('membership')
     this.targetRevision = Symbol('target')
     this.resultTargetRevisions = new WeakMap()
+    /** @type {WeakSet<object>} the step results that may leave out a topic the coordinator kept */
+    this.partialResults = new WeakSet()
     this.immediateResolutionRevision = null
     this.resolutionInFlight = null
     this.target = null
@@ -677,9 +679,7 @@ module.exports = class ConsumerGroupProtocol {
     }
 
     if (this.target == null) {
-      const result = { assignment: this.ownedAsObject(), userData: null }
-      this.resultTargetRevisions.set(result, this.targetRevision)
-      return result
+      return this.stepResult(this.ownedAsObject(), this.targetRevision, true)
     }
 
     let isCurrent, resolved
@@ -703,6 +703,7 @@ module.exports = class ConsumerGroupProtocol {
     const targetLocalEpoch = this.target.localEpoch
     resolved = this.resolveFromCache(this.target)
     this.recordResolution(resolved)
+    const partial = resolved.unresolved.length + resolved.held.length > 0
     this.cluster.retireFirstAddTopics?.([
       ...resolved.names,
       ...resolved.held.map(([, name]) => name),
@@ -730,9 +731,7 @@ module.exports = class ConsumerGroupProtocol {
         this.acknowledge()
       }
 
-      const result = { assignment: this.ownedAsObject(), userData: null }
-      this.resultTargetRevisions.set(result, targetRevision)
-      return result
+      return this.stepResult(this.ownedAsObject(), targetRevision, partial)
     }
 
     // Owned partitions the subscription dropped while the target still names them: the apply
@@ -743,8 +742,21 @@ module.exports = class ConsumerGroupProtocol {
     this.pendingResolved = { ...resolved, targetRevision }
     beforeSync()
 
-    const result = { assignment: resolved.assignment, userData: null }
+    return this.stepResult(resolved.assignment, targetRevision, partial)
+  }
+
+  /**
+   * @private
+   * @param {Object} assignment
+   * @param {symbol} targetRevision the target it was resolved from
+   * @param {boolean} partial whether it may leave out a topic the coordinator did not take away:
+   *   there is no target yet, or one of its ids has no accepted name yet
+   * @returns {{ assignment: Object, userData: null }}
+   */
+  stepResult(assignment, targetRevision, partial) {
+    const result = { assignment, userData: null }
     this.resultTargetRevisions.set(result, targetRevision)
+    if (partial) this.partialResults.add(result)
     return result
   }
 
