@@ -10,6 +10,10 @@ This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4
 
 - **The share consumer is not in 3.0.0.** `kafka.shareConsumer()`, its types and `KafkaJSShareAcknowledgementError` were in the release candidates 3.0.0-rc.0 and 3.0.0-rc.1. We took them out because the share consumer could lose records: with a slow handler, for example, the broker could archive records that no handler ever saw. It is planned for 3.1, with the fixes. Do not use the share consumer of the release candidates for data that you must not lose. `kafka.consumer()` does not have this problem. The admin calls for share groups stay and are stable: `describeShareGroups`, `listShareGroupOffsets`, `alterShareGroupOffsets` and `deleteShareGroupOffsets`.
 
+### Check before you upgrade from kafkajs 2.2.4
+
+- If you set `retry.retries` on `new Kafka()` or `producer()` without `retry.maxRetryTime`, a send gives up much sooner than in 2.2.4. A producer now waits at most 1 second between the retries of a send, where 2.2.4 waited up to 30 seconds: 8 retries end after about 5.5 seconds, before Kafka may have chosen a new leader for a failed broker. Remove `retries`, so that the delivery deadline (120 seconds by default) decides, or also set `maxRetryTime`. See [Rolling out and rolling back](docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
+
 ### Known issues
 
 After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix is planned for 3.0.1.

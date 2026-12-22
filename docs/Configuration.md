@@ -654,11 +654,14 @@ new Kafka({
   clientId: 'my-app',
   brokers: ['kafka1:9092', 'kafka2:9092'],
   retry: {
-    initialRetryTime: 100,
+    initialRetryTime: 300,
+    maxRetryTime: 30000,
     retries: 8
   }
 })
 ```
+
+When you set `retries`, also set `maxRetryTime`. Without it, a producer waits at most 1 second between the retries of a send, so 8 retries end after about 5.5 seconds. When a broker fails, Kafka can need longer than that to choose new leaders, and the sends in flight then fail. A producer needs no `retries`: without it, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
 
 ### `restartOnFailure`
 
