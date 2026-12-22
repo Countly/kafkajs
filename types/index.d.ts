@@ -1180,7 +1180,7 @@ fetchTopicOffsets(topic: string): Promise<Array<SeekEntry & { high: string; low:
   /** `timestamp` is milliseconds, a decimal string of milliseconds, or a named offset spec. */
   fetchTopicOffsetsByTimestamp(topic: string, timestamp?: number | OffsetSpecName | `${number}`, options?: ApiTimeoutOption & { isolationLevel?: 'read_committed' | 'read_uncommitted' }): Promise<Array<SeekEntry>>
 fetchTopicOffsetsByTimestamp(topic: string, timestamp?: number): Promise<Array<SeekEntry>>
-  /** Elects preferred or unclean leaders; retries only unresolved partitions. */
+  /** Elects preferred or unclean leaders. The request is sent once; each partition's answer is final. */
   electLeaders(
     options?: {
       electionType?: 'preferred' | 'unclean'
@@ -1237,19 +1237,19 @@ describeCluster(): Promise<{
     clusterId: string
   }>
   setOffsets(options: ({ groupId: string; topic: string; partitions: SeekEntry[] }) & ApiTimeoutOption): Promise<void>
-  resetOffsets(options: ({ groupId: string; topic: string; earliest: boolean }) & ApiTimeoutOption): Promise<void>
+  resetOffsets(options: ({ groupId: string; topic: string; earliest?: boolean }) & ApiTimeoutOption): Promise<void>
   describeConfigs(configs: ({
     resources: ResourceConfigQuery[]
-    includeSynonyms: boolean
+    includeSynonyms?: boolean
     /** Ask for each entry's `documentation`; sent from DescribeConfigs v3. */
     includeDocumentation?: boolean
   }) & ApiTimeoutOption): Promise<DescribeConfigResponse>
-  alterConfigs(configs: ({ validateOnly: boolean; resources: IResourceConfig[] }) & ApiTimeoutOption): Promise<{
+  alterConfigs(configs: ({ validateOnly?: boolean; resources: IResourceConfig[] }) & ApiTimeoutOption): Promise<{
     resources: Array<{ resourceType: number; resourceName: string; errorCode: number; errorMessage: string | null }>
   }>
   /**
    * A failed resource is a result with its own `errorCode`, not an error; `NOT_CONTROLLER` is
-   * retried. An invalid argument throws `KafkaJSNonRetriableError` before anything is sent.
+   * retried only with `validateOnly: true`. An invalid argument throws `KafkaJSNonRetriableError` before anything is sent.
    */
   incrementalAlterConfigs(configs: ({
     validateOnly?: boolean
@@ -1576,6 +1576,7 @@ export type Broker = {
     groupId: string
     groupGenerationId: number
     memberId: string
+    groupInstanceId?: string | null
     retentionTime?: number
     topics: Array<{
       topic: string
@@ -2044,6 +2045,7 @@ export type GroupDescription = {
   members: MemberDescription[]
   protocol: string
   protocolType: string
+  /** An empty string at run time when a consumer-protocol group's description failed. */
   state: ConsumerGroupState
   /** Group-level error for this id; `0` when the description succeeded. */
   errorCode: number
@@ -2231,7 +2233,8 @@ export type ConsumerCommitOffsetsEvent = InstrumentationEvent<{
   groupInstanceId: string | null
   topics: Array<{
     topic: string
-    partitions: Array<PartitionOffset & { leaderEpoch?: number }>
+    /** An automatic commit gives `partition` as a string at run time, as in kafkajs 2.2.4. */
+    partitions: Array<PartitionOffset & { leaderEpoch?: number; metadata?: string | null }>
   }>
 }>
 export interface IMemberAssignment {
@@ -2253,6 +2256,7 @@ export type ConsumerGroupJoinEvent = InstrumentationEvent<{
 }>
 export type ConsumerFetchStartEvent = InstrumentationEvent<{ nodeId: number }>
 export type ConsumerFetchEvent = InstrumentationEvent<{
+  /** Always 0; kept for compatibility. */
   numberOfBatches: number
   duration: number
   nodeId: number
@@ -2264,6 +2268,7 @@ interface IBatchProcessEvent {
   offsetLag: string
   offsetLagLow: string
   batchSize: number
+  /** `null` at run time for a batch with no record at or after the fetch offset, as after compaction. */
   firstOffset: string
   lastOffset: string
 }
@@ -2357,7 +2362,8 @@ export type ConsumerPollIntervalExceededEvent = InstrumentationEvent<{
   isStatic: boolean
 }>
 export type ConsumerHandlerWaitExceededEvent = InstrumentationEvent<{
-  groupId: string
+  /** Absent in a consumer without a group. */
+  groupId?: string | null
   /** `null` while this member has no id. */
   memberId: string | null
   /** Handlers still inside `eachMessage`/`eachBatch` when the wait passed `maxPollInterval`. */
@@ -2511,8 +2517,7 @@ export type Consumer = ClientTelemetry & {
    * options object is ignored at run time, as in 2.2.4; the signature rejects it, but passing
    * `consumer.disconnect` itself to a signal handler still compiles. The signature without
    * parameters comes last so that `Parameters<Consumer['disconnect']>` is `[]`, as in 2.2.4.
-   */
-  /**
+   *
    * Bounds this close in milliseconds when timeout is set (integer 0..2147483647).
    * Zero starts no final commit or leave; omitted preserves natural waiting.
    * Concurrent closes retain the first close's timeout and leave choice.
@@ -3085,6 +3090,12 @@ export class KafkaJSProtocolError extends KafkaJSError {
   readonly partition?: number
   /** The broker's own message for this error, when it sent one */
   readonly errorMessage?: string | null
+  /**
+   * The broker's top-level message, on what `electLeaders`, `updateFeatures`,
+   * `unregisterController`, `listConfigResources` and `describeCluster` with an option throw;
+   * `null` when the broker sent none
+   */
+  readonly brokerErrorMessage?: string | null
   /** The records the broker rejected individually out of a failed produce batch (KIP-467) */
   readonly recordErrors?: readonly ProduceRecordError[]
   /**
