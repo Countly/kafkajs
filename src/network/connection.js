@@ -332,8 +332,7 @@ module.exports = class Connection {
           host: this.host,
           port: this.port,
         })
-        const setup = this.setupAttempt
-        setup?.fail(setup.timeoutError('request timeout', requestTimeout))
+        this.setupAttempt?.fail(error)
         try {
           this.closeGeneration(error)
         } catch (reason) {

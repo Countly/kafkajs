@@ -28,6 +28,7 @@ const {
 const {
   isBrokerUnreachable,
   isConnectionFailure,
+  isConnectionLoss,
   isIllegalSaslState,
   illegalSaslStateFailure,
 } = require('../network/connectionFailure')
@@ -1409,7 +1410,13 @@ module.exports = class BrokerPool {
     let stoppingFailure = null
     for (const nodeId of pass.nodeIds) {
       try {
-        const broker = await this.findBroker({ nodeId, fence, ...preDial, ...METADATA_CONNECTION })
+        const broker = await this.findBroker({
+          nodeId,
+          fence,
+          ...preDial,
+          ...METADATA_CONNECTION,
+          discovering: true,
+        })
         const refusal = evaluateGuard(guard)
         if (refusal) return bail(refusal)
         this.versions = broker.versions
@@ -1927,13 +1934,13 @@ module.exports = class BrokerPool {
 
   /**
    * The broker a Metadata request goes out on when it starts. A broker is eligible while it is not
-   * retired and no send of these demands failed on it. The first eligible broker one of the demands
-   * selected comes first while its request connection is up. Otherwise any eligible connected
-   * ordinary broker, as the Java client's least loaded node, or the connected bootstrap broker while
-   * the ordinary table is empty. With none connected, the first eligible selected broker goes out
-   * again and reconnects on send: it negotiated when selected, so a broker `findConnectedBroker`
-   * hands a demand is never refused here unless it was retired or failed since. A broker that never
-   * connected is not chosen on the line's own, since its request versions are unknown.
+   * retired and no send of these demands failed on it; the one rule serves both choices, so a
+   * broker `findConnectedBroker` hands a demand is never refused here unless it was retired or
+   * failed since. The first eligible broker one of the demands selected comes first: it connected
+   * and negotiated when selected, and reconnects on send if it must. Otherwise any eligible
+   * connected ordinary broker, as the Java client's least loaded node, or the connected bootstrap
+   * broker while the ordinary table is empty. A broker that never connected is not chosen on the
+   * line's own, since its request versions are unknown.
    * @private
    * @param {Broker[]} preferred the brokers the request's demands selected, in arrival order
    * @param {Set<Broker>} avoided brokers a send of these demands already failed on
@@ -1944,9 +1951,12 @@ module.exports = class BrokerPool {
     const seed = this.seedBroker
     const eligible = (broker) =>
       !broker.retired && !this.retiredBrokers.has(broker) && !avoided.has(broker)
-    const ready = (broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)
     const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
-    return preferred.find(ready) ?? candidates.find(ready) ?? preferred.find(eligible) ?? null
+    return (
+      preferred.find(eligible) ??
+      candidates.find((broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)) ??
+      null
+    )
   }
 
   /**
@@ -2483,7 +2493,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey, discovering }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -2499,6 +2509,7 @@ module.exports = class BrokerPool {
             ...(preDialGuard ? { preDialGuard } : null),
             ...(preDialCancel ? { preDialCancel } : null),
             ...(apiKey !== undefined ? { apiKey } : null),
+            ...(discovering ? { discovering } : null),
           }
         : null
     await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
@@ -2621,9 +2632,13 @@ module.exports = class BrokerPool {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
    * @param {number} [options.apiKey] see `findBroker`
+   * @param {boolean} [options.discovering] a discovery pass asks, which has other brokers to try: a
+   *   setup that lost its connection, a request timeout included, is not tried again here, and the
+   *   broker's other connections stay open. The failed connection has closed itself.
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, preDialGuard, preDialCancel, apiKey } = {}) {
+  async connectBroker(broker, options = {}) {
+    const { fence, preDialGuard, preDialCancel, apiKey, discovering = false } = options
     if (broker.isConnected(apiKey === undefined ? undefined : { apiKey })) {
       return
     }
@@ -2655,7 +2670,7 @@ module.exports = class BrokerPool {
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
+        if ((isConnectionFailure(e) && !discovering) || isIllegalSaslState(e)) {
           try {
             await broker.disconnect()
           } catch (closeError) {
@@ -2669,7 +2684,7 @@ module.exports = class BrokerPool {
 
         // To avoid reconnecting to an unavailable host, we bail on connection errors
         // and refresh metadata on a higher level before reconnecting
-        if (isConnectionFailure(e)) {
+        if (isConnectionFailure(e) || (discovering && isConnectionLoss(e))) {
           return bail(e)
         }
 
@@ -2745,7 +2760,8 @@ module.exports = class BrokerPool {
       this.rebootstrapArmed &&
       this.recoveries === recoveries &&
       this.metadataPublications === publications &&
-      this.connectedBroker() === null
+      this.connectedBroker() === null &&
+      !values(this.brokers).some((broker) => broker.isConnected())
     )
   }
 

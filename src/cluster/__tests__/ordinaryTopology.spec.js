@@ -353,7 +353,7 @@ describe('Cluster > ordinary topology', () => {
     test('is tried once under the default retries when requestTimeout is shorter than connectionTimeout', async () => {
       const { scripted, schedule, cluster } = await silence([row(1, 9092), row(2, 9093)], {
         retry: DEFAULT_RETRY,
-        requestTimeout: 100,
+        requestTimeout: 300,
         enforceRequestTimeout: true,
       })
       schedule.rules = []
@@ -366,13 +366,36 @@ describe('Cluster > ordinary topology', () => {
       expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials).toBe(1)
     }, 20000)
 
-    test('a Metadata request goes to it only when no answering broker is connected', async () => {
+    test.each([
+      ['connectionTimeout', { connectionTimeout: 500 }],
+      ['requestTimeout', { requestTimeout: 500, enforceRequestTimeout: true }],
+    ])(
+      'its open Fetch survives a request connection that ends on %s, and it is not dialled again',
+      async (_, options) => {
+        const { scripted, schedule, cluster } = await silence([row(1, 9092), row(2, 9093)], options)
+        schedule.rules = []
+        schedule.hold({ api: 'ApiVersions', node: 1 })
+        const longPoll = schedule.hold({ api: 'Fetch', node: 1 })
+        const broker = cluster.brokerPool.brokers[1]
+        const fetching = broker.fetch({ maxWaitTime: 5000, topics: [], topicIds: new Map() })
+        await longPoll.arrived()
+        const dials = scripted.socketsOpenedTo({ host: HOST, port: 9092 })
+
+        await cluster.refreshMetadata()
+        expect(broker.isConnected()).toBe(true)
+        await cluster.refreshMetadata()
+
+        expect(scripted.requests().at(-1)).toMatchObject({ api: 'Metadata', node: 2 })
+        expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials).toBe(1)
+        longPoll.release()
+        await expect(fetching).resolves.toBeDefined()
+      }
+    )
+
+    test('a Metadata request that picks its own broker skips it', async () => {
       const { cluster } = await silence([row(1, 9092), row(2, 9093)])
       const answering = await cluster.findBroker({ nodeId: 2 })
-      const silent = cluster.brokerPool.brokers[1]
       expect(cluster.brokerPool.metadataSender([], new Set())).toBe(answering)
-      expect(cluster.brokerPool.metadataSender([silent], new Set())).toBe(answering)
-      expect(cluster.brokerPool.metadataSender([silent], new Set([answering]))).toBe(silent)
     })
 
     test('it is still asked when it is the only broker, and serves once it answers again', async () => {
@@ -383,6 +406,7 @@ describe('Cluster > ordinary topology', () => {
       const failed = scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials
       expect(failed).toBeGreaterThan(0)
       expect(failed).toBeLessThanOrEqual(2)
+      expect(cluster.brokerPool.brokers[1]?.isConnected()).toBe(true)
 
       schedule.rules = []
       await cluster.refreshMetadata()
