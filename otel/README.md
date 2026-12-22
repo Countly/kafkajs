@@ -14,7 +14,7 @@ below 3. Replace it with this one; spans and metrics keep their names.
 ## Installation
 
 ```bash
-npm install @countly/kafkajs @countly/opentelemetry-instrumentation-kafkajs '@opentelemetry/api@~1.10.0'
+npm install @countly/kafkajs @countly/opentelemetry-instrumentation-kafkajs '@opentelemetry/api@~1.10.0' @opentelemetry/sdk-node
 ```
 
 Supported: `@countly/kafkajs` `>=3.0.0-0 <4` (the 3.0.0 prereleases included), on Node.js 22.15 or
@@ -82,7 +82,7 @@ documents it.
 | --- | --- |
 | `messaging.process.duration` | each consumed message (in `eachBatch`, the whole batch's duration) |
 | `messaging.client.consumed.messages` | consumed messages |
-| `messaging.client.operation.duration` | every request the client sends, from its `REQUEST` event |
+| `messaging.client.operation.duration` | every request a producer or consumer completes, from its `REQUEST` event; a request that times out or fails, an admin client and a share consumer record nothing |
 | `messaging.client.sent.messages` | messages a producer attempted to send |
 
 Attributes: `messaging.system`, `messaging.destination.name`, `messaging.destination.partition.id`,
@@ -94,7 +94,7 @@ message's `headers` (the caller's message object), and the consumer reads it bac
 
 ## Differences from `@opentelemetry/instrumentation-kafkajs` 0.32.0
 
-- ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.
+- ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans. It records no metrics for it either.
 - **`disable()` stops instrumenting clients that already exist.** Upstream restores only the
   factories, so producers and consumers created while it was enabled keep producing spans,
   metrics and header changes after `disable()`. This package's wrappers and `REQUEST` listener

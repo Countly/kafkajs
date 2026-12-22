@@ -11,7 +11,7 @@ request and response vectors record independent bytes and literal fields.
 
 Runtime use requires both telemetry APIs and a working broker exporter. A broker
 version number alone does not establish telemetry support. The options and methods below enable the subscription loop and numeric registration API.
-See [Testing](Testing.md#telemetry-wire-evidence) for the broker-free wire checks.
+See [Testing](https://github.com/Countly/kafkajs/blob/master/docs/Testing.md#telemetry-wire-evidence) for the broker-free wire checks.
 
 ## Numeric metric model
 
@@ -97,9 +97,9 @@ templates remain implemented.
 |---|---|
 | `producer.connection.creation.rate` | excluded in this release: cumulative connection total lets the receiver calculate rate; a JS sampled rate would add a window convention. |
 | `consumer.connection.creation.rate` | excluded in this release: cumulative connection total lets the receiver calculate rate; a JS sampled rate would add a window convention. |
-| `producer.produce.throttle.time.avg` | excluded in this release: existing REQUEST payload has no throttle duration (`src/network/requestQueue/socketRequest.js:128–140`); no producer-response expansion for this optional metric. |
+| `producer.produce.throttle.time.avg` | excluded in this release: existing REQUEST payload has no throttle duration; no producer-response expansion for this optional metric. |
 | `producer.produce.throttle.time.max` | excluded in this release: the same missing throttle measurement cannot honestly supply a maximum. |
-| `producer.record.queue.time.avg` | excluded in this release: pending request duration is not record accumulator residence (`src/network/requestQueue/socketRequest.js:88–90`); no false equivalent. |
+| `producer.record.queue.time.avg` | excluded in this release: pending request duration is not record accumulator residence; no false equivalent. |
 | `producer.record.queue.time.max` | excluded in this release: request pending time likewise cannot supply maximum record accumulator residence. |
 | `consumer.poll.idle.ratio.avg` | excluded in this release: push callbacks have no Java application `poll()` boundary; callback gaps measure a different property. |
 | `consumer.coordinator.commit.latency.avg` | excluded in this release: network RTT is not the full coordinator commit measurement; ordinary-consumer lifecycle owns cadence and hooks. |
@@ -355,7 +355,7 @@ a listed scenario is not a passing result.
 
 Java producer and consumer each require at least two complete accepted normal exports and exactly one complete UUID-specific terminating export within their close episode. Java admin requires at least two complete accepted normal exports, including a fresh normal export collected after a successful public admin operation at its explicit pre-close checkpoint. The parent must independently validate that export before allowing admin close. Admin then calls public `close(Duration.ofSeconds(3))`, returns, exits naturally within the existing 10000 ms close-to-exit bound with drained pipes, and passes the fixed all-node drain/quiescence observation. Report every observed admin final, permitting zero or one; validate its complete payload and lifecycle if present. The admin exception is qualified by the pinned Java client identity and shutdown sources. Every Java role still exports exactly its connection counter and the three unchanged custom controls in four ResourceMetrics. All KafkaJS final/timeout/reopen requirements remain unchanged.
 
-Pinned Java 4.3.1 admin closes its metrics reporter before awaiting network shutdown, so public close supplies no guaranteed terminating push. The parent requires completed listTopics work, a strictly fresh four-metric export, one UUID/checkpoint/row-hash-bound close acknowledgement, natural exit and fixed 2000 ms drain plus 2000 ms quiet capture across all nodes. Optional finals are fully validated; exporter time is separate from collection time. Version-2 evidence replays the raw checkpoint, public close and cessation facts and validates the pinned jar/source identity. The Java `admin.client` counter and KafkaJS `admin` counter retain their respective double/empty-unit and integer/unit-1 encodings. Old evidence cannot pass this amended gate retroactively. CI still owes the corrected four-metric Java admin export and the complete same-candidate proof.
+Pinned Java 4.3.1 admin closes its metrics reporter before awaiting network shutdown, so public close supplies no guaranteed terminating push. The parent requires completed listTopics work, a strictly fresh four-metric export, one UUID/checkpoint/row-hash-bound close acknowledgement, natural exit and fixed 2000 ms drain plus 2000 ms quiet capture across all nodes. Optional finals are fully validated; exporter time is separate from collection time. Version-2 evidence replays the raw checkpoint, public close and cessation facts and validates the pinned jar/source identity. The Java `admin.client` counter and KafkaJS `admin` counter retain their respective double/empty-unit and integer/unit-1 encodings.
 
 Java and JS
 need not emit identical values, windows, scopes or timestamps. JS payloads use
