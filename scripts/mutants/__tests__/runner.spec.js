@@ -205,10 +205,15 @@ describe('scripts/mutants/runner.js', () => {
   describe('the memory bound', () => {
     const MIB = 1024 ** 2
     // Holds 1.5 GiB of Buffers without returning to the event loop: no timer or heap limit stops it.
+    // It keeps them for a while, so the outcome does not depend on when the guard samples.
+    const HOARD = [
+      'const held = []',
+      'while (held.length < 192) held.push(Buffer.alloc(8 << 20, 1))',
+      'for (const until = Date.now() + 10000; Date.now() < until; );',
+    ].join('\n')
     const HOARDER = [
       "test('w', () => {",
-      '  const held = []',
-      "  if (require('./value') !== 1) while (held.length < 192) held.push(Buffer.alloc(8 << 20, 1))",
+      `  if (require('./value') !== 1) { ${HOARD} }`,
       '  expect(true).toBe(true)',
       '})',
       '',
@@ -225,6 +230,47 @@ describe('scripts/mutants/runner.js', () => {
       expect(entry).toMatchObject({ verdict: 'killed', witness: SPEC })
       expect(entry.reason).toMatch(/^the run exceeded its memory bound \(\d+ MiB resident\)$/)
     }, 120000)
+
+    test.each([
+      ['in its process group', '{}'],
+      ['in a session of its own', '{ detached: true }'],
+    ])(
+      'a mutant whose child process, %s, allocates past it is killed with the child',
+      async (_, options) => {
+        const pidFile = path.join(probeDir(), 'child.pid')
+        const root = tree({
+          'hoard.js': [
+            `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))`,
+            HOARD,
+          ].join('\n'),
+          [SPEC]: [
+            "const { spawn } = require('child_process')",
+            "test('w', async () => {",
+            "  if (require('./value') === 1) return",
+            `  const child = spawn(process.execPath, ['hoard.js'], ${options})`,
+            "  await new Promise((resolve) => child.on('exit', resolve))",
+            '})',
+            '',
+          ].join('\n'),
+        })
+        const entry = bounded(700 * MIB).runOne(record(), root, root)
+        expect(entry).toMatchObject({ verdict: 'killed', witness: SPEC })
+        expect(entry.reason).toMatch(/^the run exceeded its memory bound/)
+        const pid = Number(fs.readFileSync(pidFile, 'utf8'))
+        const alive = () => {
+          try {
+            return process.kill(pid, 0)
+          } catch {
+            return false
+          }
+        }
+        // Killed, it goes once its memory is freed; left alone, it would run for 10 s.
+        const deadline = Date.now() + 3000
+        while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+        expect(alive()).toBe(false)
+      },
+      120000
+    )
 
     test('a control that reaches it is invalid', () => {
       const root = tree({ [SPEC]: HOARDER.replace('!== 1', '=== 1') })

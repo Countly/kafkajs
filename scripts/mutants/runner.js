@@ -24,8 +24,8 @@
  * Spec bytes must equal the control's before, between and after both runs.
  * Target bytes must equal the patched bytes after the mutant run.
  *
- * Memory rule. Each run's Jest process may hold at most MEMORY_LIMIT_BYTES resident (see
- * `mutantEnvironment.js`), so a mutant that allocates without end cannot take the machine down. The
+ * Memory rule. Each run, its Jest process and every process it starts together, may hold at most
+ * MEMORY_LIMIT_BYTES resident (see `memoryGuard.js`), so a mutant that allocates without end cannot take the machine down. The
  * control passed under the same bound, so a mutant killed at it is `killed`, by the spec that ran, with
  * the memory it reached as the reason. A control that reaches the bound is `invalid`.
  *
@@ -93,7 +93,7 @@ const CLASSES = ['unit', 'live']
 const SIGNALS = ['SIGTERM', 'SIGINT', 'SIGHUP']
 const NOT_COPIED = ['.git', '.tmp', 'coverage', 'node_modules']
 /**
- * The most resident memory a run's Jest process may hold: three times what any witness needs, and
+ * The most resident memory a run's processes may hold together: three times what any witness needs, and
  * below both the default V8 heap limit and the memory of a 16 GiB CI runner.
  */
 const MEMORY_LIMIT_BYTES = 3 * 1024 ** 3
