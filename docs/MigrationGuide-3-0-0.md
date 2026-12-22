@@ -1445,7 +1445,7 @@ Group visibility and the admin client.
   refuse. The broker checks the quota before it records anything for a topic, so the client sends
   only the refused topics again within the `retry` budget and the call's deadline; a topic the
   broker accepted is never sent again. The connection that received the refusal holds its next
-  request for the throttle time the broker reports; a retry that goes to another broker's
+  request for the throttle time the broker reports, for at most 60 seconds; a retry that goes to another broker's
   connection is not held by it. A call that succeeded under 2.2.4 still succeeds, a little later;
   one that outlives the budget rejects with `KafkaJSNumberOfRetriesExceeded`, whose `cause` is the
   quota error (`KafkaJSDeliveryTimeout` when a configured `retry.maxTotalTime` would end before the

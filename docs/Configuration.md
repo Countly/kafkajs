@@ -462,8 +462,9 @@ be processed closes its connection with `KafkaJSInvalidFrameError` (retriable; i
 `negative`, `too-short`, `too-large` or `unreadable`) and fails every request on that connection; the next request opens a new one. Raise
 `maxResponseSize` only for deliberately larger responses, such as a consumer `maxBytes` near the
 limit or a very large metadata response. A consumer whose `maxBytes` is above the limit logs one
-warning. Each connection can buffer up to this much, so the limit is not a memory ceiling for the
-process.
+warning. Each connection can buffer up to this much, and a decoded answer can take about ten times
+its frame size in heap (measured on a Metadata answer of very small partitions), so the limit is not
+a memory ceiling for the process.
 
 A Fetch frame is at most `maxResponseSize` bytes, but a compressed record batch inside it may
 decompress to far more. The consumer's `maxDecompressedBatchBytes` (1 GiB by default) bounds one
