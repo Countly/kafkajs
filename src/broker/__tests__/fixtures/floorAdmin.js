@@ -26,6 +26,7 @@ const { readLog, endOffsets, committedRecords } = require('../../../../testHelpe
 const { instrument } = require('../../../../scripts/soak/soak')
 const {
   createConnectionPool,
+  disconnectPropagationBrokers,
   newLogger,
   plainTextBrokers,
   waitForTopicPropagation,
@@ -1757,6 +1758,8 @@ class FloorAdminCases {
    */
   async connection() {
     const p = this.probe
+    // `topic` waits through connections the helper keeps for the file, each with a timer of its own.
+    p.cleanup.add('topic helper disconnect', disconnectPropagationBrokers)
     p.trackTimers()
     const facts = await this.capabilities(['ApiVersions', 'Fetch'])
     await p.start()
@@ -1938,6 +1941,8 @@ class FloorAdminCases {
    * A fetch waiting on the broker is not an idle connection: it stays pending past the idle limit on
    * the pool's dedicated Fetch socket, which stays open, while the primary socket, idle since its
    * setup exchange, is reaped; the fetch then completes normally for exactly the requested partition.
+   * A fetch that waits for nothing comes first: it opens that socket, learns its versions and waits
+   * until the leader serves the new partition, so the held one is a single request.
    * @returns {Promise<boolean>} whether the held Fetch socket was closed early; false on success
    * @throws {Error} when the fetch settles early, its socket is replaced or closed, the idle primary
    *   socket is not reaped, or the fetch fails
@@ -1957,15 +1962,16 @@ class FloorAdminCases {
     })
     expect(dialed).toHaveLength(1)
     const [primary] = dialed
-    let settled = false
-    const poll = () =>
+    const fetch = (maxWaitTime) =>
       broker.fetch({
         minBytes: 1,
-        maxWaitTime: 10000,
+        maxWaitTime,
         topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
       })
+    await p.invoke(() => retryNotLeader(() => fetch(0)))
+    let settled = false
     const outcome = p
-      .invoke(() => retryNotLeader(poll, { maxWait: 1000 }))
+      .invoke(() => fetch(10000))
       .then(
         (response) => ({ response }),
         (error) => ({ error })
