@@ -521,6 +521,7 @@ jobs:
           DECODER: ${{ needs.plan.outputs.decoder }}
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          DECODER_RESULT: ${{ needs.decoder-combine.result }}
           TELEMETRY: ${{ needs.plan.outputs.telemetry }}
           TELEMETRY_RESULT: ${{ needs.telemetry.result }}
         run: |
@@ -528,7 +529,8 @@ jobs:
           const fs = require('fs')
           const matrix = JSON.parse(process.env.MATRIX || '{"include":[]}')
           // Files are <check id>.<attempt>.json. A rerun of the failed jobs leaves the others' results
-          // in earlier attempts, so each check is judged by its own newest one.
+          // in earlier attempts, so each check is judged by its own newest one. A job that ended before
+          // it uploaded leaves only an older result, so the jobs' own results must be success as well.
           const newest = {}
           for (const file of fs.existsSync('results') ? fs.readdirSync('results') : []) {
             const [, id, attempt] = /^(.+)\.(\d+)\.json$/.exec(file) || []
@@ -536,7 +538,10 @@ jobs:
           }
           const rowOf = id => ({ id, result: newest[id] ? JSON.parse(fs.readFileSync(`results/${newest[id].file}`, 'utf8')).result : 'missing' })
           const rows = matrix.include.map(({ id }) => rowOf(id))
-          if (process.env.DECODER === 'true') rows.push(rowOf('decoder-count-performance'))
+          if (process.env.DECODER === 'true') {
+            const row = rowOf('decoder-count-performance')
+            rows.push(process.env.DECODER_RESULT === 'success' ? row : { ...row, result: process.env.DECODER_RESULT || 'missing' })
+          }
           if (process.env.TELEMETRY !== 'false') rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
           const summary = ['| Check id | Result |', '| --- | --- |', ...rows.map(({ id, result }) => `| ${id} | ${result} |`)]
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n')

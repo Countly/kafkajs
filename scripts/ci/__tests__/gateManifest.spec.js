@@ -74,6 +74,7 @@ describe('exit gate manifest', () => {
       DECODER: '$' + '{{ needs.plan.outputs.decoder }}',
       PLAN_RESULT: '$' + '{{ needs.plan.result }}',
       CHECK_RESULT: '$' + '{{ needs.check.result }}',
+      DECODER_RESULT: '$' + '{{ needs.decoder-combine.result }}',
       TELEMETRY: '$' + '{{ needs.plan.outputs.telemetry }}',
       TELEMETRY_RESULT: '$' + '{{ needs.telemetry.result }}',
     })
@@ -130,7 +131,7 @@ describe('exit gate manifest', () => {
       })
 
     /** The verdict over results recorded as `[check id, attempt, result]` by the jobs' own steps. */
-    const verdict = (results) => {
+    const verdict = (results, jobResults = {}) => {
       fs.mkdirSync(path.join(dir, 'results'))
       for (const [id, attempt, result] of results) {
         const [job, name] =
@@ -147,7 +148,9 @@ describe('exit gate manifest', () => {
         DECODER: 'true',
         PLAN_RESULT: 'success',
         CHECK_RESULT: 'success',
+        DECODER_RESULT: 'success',
         TELEMETRY: 'false',
+        ...jobResults,
         GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
       })
       return { status, summary: fs.readFileSync(path.join(dir, 'summary.md'), 'utf8') }
@@ -185,6 +188,21 @@ describe('exit gate manifest', () => {
       expect(summary).toContain(row)
       expect(status).toBe(1)
     })
+
+    test.each([
+      ['plan', { PLAN_RESULT: 'failure' }],
+      ['check', { CHECK_RESULT: 'failure' }],
+      ['decoder-combine', { DECODER_RESULT: 'failure' }],
+      ['decoder-combine', { DECODER_RESULT: 'cancelled' }],
+      ['decoder-combine', { DECODER_RESULT: 'skipped' }],
+      ['telemetry', { TELEMETRY: 'true', TELEMETRY_RESULT: 'failure' }],
+    ])(
+      'the verdict fails when %s ended before it uploaded, whatever an earlier attempt left (%j)',
+      (_, jobResults) => {
+        const passed = ['a', 'b', DECODER].map((id) => [id, 1, 'success'])
+        expect(verdict(passed, jobResults).status).toBe(1)
+      }
+    )
 
     test('the decoder rows combined are the newest of each partition', () => {
       for (const name of [
