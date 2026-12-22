@@ -3312,8 +3312,9 @@ export class KafkaJSRebalanceNotConvergedError extends KafkaJSError {
 }
 
 /**
- * A topic the consumer holds positions of came back under a new topic id (deleted and recreated).
- * The run stops with it and `CRASH` reports `restart: false`, whatever `restartOnFailure` returns.
+ * A topic came back under a new topic id (deleted and recreated). Reserved: no client of 3.0.0
+ * raises it. When your handler throws it, `CRASH` reports `restart: false`, whatever
+ * `restartOnFailure` returns.
  */
 export class KafkaJSTopicRecreatedError extends KafkaJSNonRetriableError {
   readonly topic: string

@@ -587,9 +587,9 @@ class ShareGroups {
   }
 
   /**
-   * Runs one offset operation on the group's coordinator. Loading (14) is retried in place; an
-   * answered moved coordinator (15/16) is looked up again once, for the list operation only; any
-   * other group-level code ends the call. A thrown 15/16 is retried under the retry budget, with a
+   * Runs one offset operation on the group's coordinator. For the list operation only, loading (14)
+   * is retried in place and an answered moved coordinator (15/16) is looked up again once. Any other
+   * group-level code ends the call, and so does every group-level code of alter and delete. A thrown 15/16 is retried under the retry budget, with a
    * new coordinator lookup before each retry. A coordinator lookup that ended spent its own budget:
    * the call rejects with it, never with a code it copied.
    * @param {string} groupId validated id
