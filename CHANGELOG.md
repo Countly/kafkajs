@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+## 3.0.0 — 2026-12-22
+
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+
+### Installation
+
+- The package installs from npm with `npm install @countly/kafkajs`. The OpenTelemetry instrumentation is a separate package, `@countly/opentelemetry-instrumentation-kafkajs`.
+
+### Documentation
+
+- The README, Getting Started, Pre-releases and OpenTelemetry pages give npm install steps instead of the release candidate archive.
+
+### Tests and tooling
+
+- Two tests cover the decode budget charge of record headers and the new secure context built when a TLS option entry is replaced.
+- The final soak retries a cleanup deletion whose outcome is unknown and logs the cause of each failure. Mutation runs have a memory bound that counts child processes. The exit gate judges each check by its newest attempt after a rerun and fails when the decoder combine job fails.
+
 ## 3.0.0-rc.1 — 2026-12-20
 
 This release candidate adds security limits, performance work and OpenTelemetry fixes on top of 3.0.0-rc.0. The main package's production dependencies are unchanged.

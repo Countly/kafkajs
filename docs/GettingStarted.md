@@ -4,11 +4,10 @@ title: Getting Started
 sidebar_label: Getting Started
 ---
 
-For `3.0.0-rc.1`, follow the [pre-release instructions](./PreReleases.md) to download
-the package from GitHub. Install the downloaded file in your application directory.
+Install the package from npm in your application directory.
 
 ```bash
-npm install ./countly-kafkajs-3.0.0-rc.1.tgz
+npm install @countly/kafkajs
 ```
 
 Let's start by instantiating the KafkaJS client by pointing it towards at least one broker:
