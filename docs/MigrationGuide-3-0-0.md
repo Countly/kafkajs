@@ -1759,7 +1759,7 @@ now logged.
   `topics[].partitions[]` of an auto-commit, or of a commit of resolved offsets
   (`commitOffsetsIfNecessary()` in `eachBatch`), now carries `leaderEpoch` (a number, `-1` when the
   epoch is unknown) alongside `partition` and `offset`, and the entries returned by
-  `consumer.uncommittedOffsets()` gain the same key. Offsets you pass to `commitOffsets(offsets)`
+  `uncommittedOffsets()` in `eachBatch` gain the same key. Offsets you pass to `commitOffsets(offsets)`
   are forwarded as given and carry no `leaderEpoch`. Every key
   those payloads already had is unchanged, so only code that deep-equality-compares a whole payload
   is affected — the same kind of additive change

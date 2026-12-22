@@ -401,7 +401,7 @@ kafka.consumer({
 | retry                  | See [retry](Configuration.md#default-retry) for more information                                                                                                                                                                                                                                                                                           | `{ retries: 5 }`                 |
 | readUncommitted | Configures transactional isolation. The default false selects read_committed and filters aborted transactional records. Set true for read_uncommitted. Committed reads alone do not provide end-to-end exactly-once processing. | `false` |
 | maxInFlightRequests | Maximum requests in progress per connection. `null` means unbounded; `0` is rejected. | `5` |
-| rackId                 | Configure the "rack" in which the consumer resides to enable [follower fetching](#follower-fetching)                 | `null` _(fetch from the leader always)_ |
+| rackId                 | Configure the "rack" in which the consumer resides to enable [follower fetching](#follower-fetching)                 | `''` _(fetch from the leader always)_ |
 | `rackAwareAssignment` | Match replica racks in the local `range` assigner, within range quotas. Other local assigners ignore it; consumer-protocol assignment is server-side. Requires a boolean. | `false` |
 | groupInstanceId        | Static membership id (KIP-345). See [Static membership](#static-membership)                                          | `null` _(dynamic membership)_ |
 | groupProtocol          | The group membership protocol: `'classic'` or `'consumer'` (KIP-848, Kafka 4.0+). See [Consumer group protocols](#group-protocols) | `'classic'` |

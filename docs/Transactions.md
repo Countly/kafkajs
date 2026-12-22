@@ -188,7 +188,7 @@ A commit that still fails retriably after a few attempts has an unknown outcome:
 
 ## <a name="transaction-versions"></a> Transaction versions
 
-Kafka 4.x brokers offer two versions of the transaction protocol, selected by the cluster's `transaction.version` feature (KIP-890). The producer reads it from the transaction coordinator at the start of every transaction; nothing needs configuring.
+Kafka 4.x brokers offer two versions of the transaction protocol, selected by the cluster's `transaction.version` feature (KIP-890). The producer reads it when it connects to the transaction coordinator; nothing needs configuring.
 
 - **Version 2** (the default on Kafka 4.x): a produce adds its partition to the transaction itself, and so does the offset commit, so no `AddPartitionsToTxn` or `AddOffsetsToTxn` request is sent. Every commit and abort gives the producer a new epoch: if you log `producerEpoch`, expect it to change with every transaction. A partition leader that offers no Produce v12 cannot take part: the send fails with `KafkaJSServerDoesNotSupportApiKey` naming the broker and its versions, and the producer becomes unusable, as the Java client treats an unsupported version.
 - **Version 1**: the producer adds each partition to the transaction before it writes to it, and the offsets before it commits them. After an abort that a failed send forced, or one that cancelled a batch already sent once (a re-send waiting out its backoff), the producer bumps its epoch (KIP-360), so the next transaction starts clean.
