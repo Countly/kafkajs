@@ -891,6 +891,16 @@ const deliveryOf = (batch) => batch.settlers[batch.settlers.length - 1]
  */
 const MAX_REQUESTS_PER_BROKER = 5
 
+/**
+ * How much older than the end of a backoff, in ms, the metadata of the retry after it may be. All
+ * retries that come due within it share one refresh, so however many partitions retry, they ask
+ * for metadata at most ten times a second - as often as Java's `retry.backoff.ms` lets it ask. The
+ * age counts from the end of a refresh: with every broker down one takes seconds to fail, and
+ * another right after it would only hold the send back.
+ * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/Metadata.java
+ */
+const RETRY_METADATA_AGE = 100
+
 const RESOLVED = Promise.resolve()
 const ignore = () => {}
 
@@ -951,6 +961,9 @@ class DrainLoop {
   #running = false
   #dirty = false
   #refresh = false
+  /** when the last metadata refresh ended, answered or not, epoch ms */
+  #refreshedAt = -Infinity
+  #renewing = false
   #wakeAt = Infinity
   #wake = null
   #timer = null
@@ -1304,7 +1317,8 @@ class DrainLoop {
    * refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
    * the cluster nor sends anything new. Otherwise it settles the queued batches
    * whose deadline passed, then drains every broker that leads a partition whose first queued
-   * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
+   * batch is out of its backoff and needs no newer metadata (`#awaitsMetadata`), a request per
+   * drain, until the manager has nothing left for it or
    * the broker holds `MAX_REQUESTS_PER_BROKER` requests. Arming an error state rejects the queued
    * batches itself, and the manager drains nothing while one is armed. When no producer id is
    * held after the drains - none yet, or a sequence reclaim gave it up at the epoch ceiling - it
@@ -1346,6 +1360,10 @@ class DrainLoop {
         this.#wakeAt = Math.min(this.#wakeAt, head.deadline)
         if (head.batch.backoffUntil > now) {
           this.#wakeAt = Math.min(this.#wakeAt, head.batch.backoffUntil)
+          continue
+        }
+        if (this.#awaitsMetadata(head)) {
+          this.#renewMetadata()
           continue
         }
         if (!ready.has(topic)) {
@@ -1394,6 +1412,32 @@ class DrainLoop {
       if (!delivery.settled && !delivery.dispatched) return delivery
     }
     return undefined
+  }
+
+  /**
+   * Whether a batch out of its backoff must wait for newer metadata before it is sent again. The
+   * refresh its failure asked for ran before the backoff, and an election takes seconds: with
+   * that answer the attempt would go to the broker that just failed, and could be the last one.
+   * @param {Delivery} head
+   * @returns {boolean}
+   */
+  #awaitsMetadata({ batch: { backoffUntil }, lastError }) {
+    if (backoffUntil === 0 || lastError === undefined || !refreshesMetadata(lastError)) return false
+    return this.#renewing || this.#refreshedAt < backoffUntil - RETRY_METADATA_AGE
+  }
+
+  /**
+   * Refreshes the metadata for every batch that waits for it, once at a time and beside the
+   * passes, which go on for the other partitions. A refresh that fails lets the batches go too.
+   * @returns {void}
+   */
+  #renewMetadata() {
+    if (this.#renewing) return
+    this.#renewing = true
+    this.#refreshMetadata().then(() => {
+      this.#renewing = false
+      this.#kick()
+    })
   }
 
   /**
@@ -2218,6 +2262,8 @@ class DrainLoop {
       }
     } catch (e) {
       this.#logger.debug(`Best-effort metadata refresh failed: ${e.message}`)
+    } finally {
+      this.#refreshedAt = Date.now()
     }
   }
 }
@@ -2303,6 +2349,36 @@ const createSendMessages = ({
     return surfaced
   }
 
+  /** The last metadata refresh of a non-idempotent send: when it ended, Infinity until then. */
+  let refreshed = { at: -Infinity, done: RESOLVED }
+
+  /**
+   * @param {import('./generation')} [generation]
+   * @returns {Promise<void>}
+   */
+  const refreshMetadata = (generation) => {
+    const refresh = Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation)))
+    const last = { at: Infinity, done: RESOLVED }
+    const ended = () => {
+      last.at = Date.now()
+    }
+    last.done = refresh.then(ended, ended)
+    refreshed = last
+    return refresh
+  }
+
+  /**
+   * Newer metadata for a non-idempotent retry whose backoff has ended: `recover` refreshed before
+   * the backoff (see `DrainLoop#awaitsMetadata`). One refresh serves every retry that comes due
+   * while it runs or within `RETRY_METADATA_AGE` of its end.
+   * @param {import('./generation')} [generation]
+   * @returns {Promise<void>} never rejects: the retry goes with what the client has
+   */
+  const renewMetadata = (generation) => {
+    if (refreshed.at < Date.now() - RETRY_METADATA_AGE) refreshMetadata(generation).catch(ignore)
+    return refreshed.done
+  }
+
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
    * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
@@ -2340,13 +2416,11 @@ const createSendMessages = ({
         )
       })
       generation?.check()
-      await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(
-        (refreshError) => {
-          logger.debug(
-            `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
-          )
-        }
-      )
+      await refreshMetadata(generation).catch((refreshError) => {
+        logger.debug(
+          `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
+        )
+      })
       generation?.check()
       throw e
     }
@@ -2359,13 +2433,11 @@ const createSendMessages = ({
       // must not replace the retriable send error (e.g. NOT_LEADER_FOR_PARTITION) with a
       // non-retriable one and short-circuit the retry a leader election would otherwise let
       // through.
-      await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(
-        (refreshError) => {
-          logger.debug(
-            `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
-          )
-        }
-      )
+      await refreshMetadata(generation).catch((refreshError) => {
+        logger.debug(
+          `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
+        )
+      })
       generation?.check()
       throw e
     }
@@ -3160,6 +3232,12 @@ const createSendMessages = ({
       try {
         const run = async (bail, retryCount, retryTime) => {
           generation?.check()
+          const needsMetadata = ({ lastError }) =>
+            lastError !== undefined && refreshesMetadata(lastError)
+          if (retryCount > 0 && [...unsettled].some((b) => needsMetadata(deliveries.get(b)))) {
+            await renewMetadata(generation)
+            generation?.check()
+          }
           while (unsettled.size > 0) {
             const topics = [...new Set([...unsettled].map(({ topic }) => topic))]
             generation?.check()
