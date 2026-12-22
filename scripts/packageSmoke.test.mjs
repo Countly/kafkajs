@@ -235,15 +235,26 @@ test('share capability errors keep the unsupported API class across entry points
   assert.equal(error.reason, 'api-version-range')
 })
 
-test('the share consumer is not offered in CommonJS, ESM or the types', async () => {
+test('the package has the share group admin calls and no share consumer', async () => {
   const cjs = require(PKG)
   const esm = await import(PKG)
-  assert.equal('shareConsumer' in new cjs.Kafka({ brokers: [] }), false)
+  const kafka = new cjs.Kafka({ brokers: [] })
+  assert.equal('shareConsumer' in kafka, false)
+  assert.equal('shareConsumer' in esm.Kafka.prototype, false)
   assert.equal('KafkaJSShareAcknowledgementError' in cjs, false)
   assert.equal('KafkaJSShareAcknowledgementError' in esm, false)
   assert.throws(() => require(`${PKG}/src/consumer/share`), {
     code: 'ERR_PACKAGE_PATH_NOT_EXPORTED',
   })
+  const admin = kafka.admin()
+  for (const name of [
+    'describeShareGroups',
+    'listShareGroupOffsets',
+    'alterShareGroupOffsets',
+    'deleteShareGroupOffsets',
+  ]) {
+    assert.equal(typeof admin[name], 'function', name)
+  }
 })
 
 test('telemetry errors and public stubs share root module identity', async () => {
