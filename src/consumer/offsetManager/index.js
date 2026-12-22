@@ -365,7 +365,7 @@ module.exports = class OffsetManager {
       return Long.fromValue(isInvalidOffset(committedOffset) ? '0' : committedOffset)
     }
 
-    if (!resolved[partition] && committedOffset != null) {
+    if (resolved[partition] == null && committedOffset != null) {
       resolved[partition] = committedOffset
       this.resolvedCount = null
     }
@@ -388,7 +388,7 @@ module.exports = class OffsetManager {
    * @returns {Long} the resolved offset, else the committed one, else 0 when neither is valid
    */
   peekNextOffset(topic, partition) {
-    let offset = this.resolvedOffsets[topic][partition] || this.heldOffsetAt(topic, partition)
+    let offset = this.resolvedOffsets[topic][partition] ?? this.heldOffsetAt(topic, partition)
     if (isInvalidOffset(offset)) {
       offset = '0'
     }
@@ -407,7 +407,7 @@ module.exports = class OffsetManager {
    *   and `null` when the partition holds neither
    */
   positionOf(topic, partition) {
-    const offset = this.resolvedOffsets[topic]?.[partition] || this.heldOffsetAt(topic, partition)
+    const offset = this.resolvedOffsets[topic]?.[partition] ?? this.heldOffsetAt(topic, partition)
     if (offset == null) return null
     return isInvalidOffset(offset) ? '0' : String(offset)
   }
@@ -2416,8 +2416,8 @@ module.exports = class OffsetManager {
       }
 
       const position = this.resolvedOffsets[topic] && this.resolvedOffsets[topic][partition]
-      const held = this.heldOffsetAt(topic, partition)
-      if (position != null ? position !== offset : held !== offset) {
+      const current = position ?? this.heldOffsetAt(topic, partition)
+      if (current == null || !Long.fromValue(current).equals(Long.fromValue(offset))) {
         continue
       }
 

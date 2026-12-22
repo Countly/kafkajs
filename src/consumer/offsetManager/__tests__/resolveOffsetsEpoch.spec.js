@@ -24,14 +24,16 @@ const reply = (offset, committedLeaderEpoch) => ({
 })
 
 /**
- * A manager over one partition whose coordinator answers nothing until a case resolves the pending
- * OffsetFetch itself, which is how several fetchers' requests come to be in flight at once.
+ * A manager whose coordinator accepts every commit and answers no OffsetFetch until a case resolves
+ * the pending one itself, which is how several fetchers' requests come to be in flight at once.
+ * @param {number[]} [partitions] the assigned partitions
  * @returns {{ pending: Function[], manager: OffsetManager }}
  */
-const setup = () => {
+const setup = (partitions = [0]) => {
   const pending = []
   const coordinator = {
     isConnected: () => true,
+    offsetCommit: async () => ({ responses: [] }),
     offsetFetch: () => new Promise((resolve) => pending.push(resolve)),
   }
 
@@ -40,7 +42,7 @@ const setup = () => {
       { committedOffsets: () => ({}), topicId: () => undefined },
       coordinator
     ),
-    memberAssignment: { [TOPIC]: [0] },
+    memberAssignment: { [TOPIC]: partitions },
     autoCommit: false,
     autoCommitInterval: null,
     autoCommitThreshold: null,
@@ -103,6 +105,49 @@ describe('Consumer > OffsetManager > resolveOffsets > committed-epoch seeding', 
     await round
 
     expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(4)
+  })
+
+  it.each([
+    ['string', '100'],
+    ['number', 100],
+    ['bigint', 100n],
+    ['zero-padded string', '00100'],
+  ])('seeds the epoch of an offset the caller committed as a %s', async (_type, offset) => {
+    // Partition 1 has no committed offset yet, which is what reads the whole assignment again.
+    const { pending, manager } = setup([0, 1])
+    await manager.commitOffsets({
+      topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset, leaderEpoch: 4 }] }],
+    })
+    const round = manager.resolveOffsets()
+    await flush()
+
+    pending[0](reply('100', 4))
+    await round
+
+    expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(4)
+  })
+
+  it.each([
+    ['string', '0'],
+    ['number', 0],
+    ['bigint', 0n],
+  ])('keeps a position seeded from a committed %s zero, and its epoch', async (_type, zero) => {
+    const { pending, manager } = setup([0, 1])
+    const commit = (offset) =>
+      manager.commitOffsets({ topics: [{ topic: TOPIC, partitions: [{ partition: 0, offset }] }] })
+    await commit(zero)
+    manager.nextOffset(TOPIC, 0)
+    await commit('100')
+
+    const round = manager.resolveOffsets()
+    await flush()
+    pending[0](reply('0', 4))
+    await round
+
+    expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(4)
+    expect(manager.positionOf(TOPIC, 0)).toEqual('0')
+    expect(manager.peekNextOffset(TOPIC, 0).toString()).toEqual('0')
+    expect(manager.nextOffset(TOPIC, 0).toString()).toEqual('0')
   })
 
   it('never degrades a known epoch to unknown, even at the resolved position', async () => {
