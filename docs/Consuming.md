@@ -46,8 +46,8 @@ The `eachMessage` handler provides a convenient and easy to use API, feeding you
 await consumer.run({
     eachMessage: async ({ topic, partition, message, heartbeat, pause }) => {
         console.log({
-            key: message.key.toString(),
-            value: message.value.toString(),
+            key: message.key?.toString(),
+            value: message.value?.toString(),
             headers: message.headers,
         })
     },
@@ -106,8 +106,8 @@ await consumer.run({
                 highWatermark: batch.highWatermark,
                 message: {
                     offset: message.offset,
-                    key: message.key.toString(),
-                    value: message.value.toString(),
+                    key: message.key?.toString(),
+                    value: message.value?.toString(),
                     headers: message.headers,
                 }
             })
@@ -170,7 +170,7 @@ A guideline for setting `partitionsConsumedConcurrently` would be that it should
 
 Resolved offsets are committed at processing/check opportunities. With neither autoCommitInterval nor autoCommitThreshold set, successful data batches retain per-batch automatic commits. With either knob set, a batch-end check commits when the interval has elapsed or the threshold has been reached; either condition is sufficient when both are set. There is no background commit timer. A below-interval batch followed by idle time does not commit solely because the interval later elapses; a later processing/check opportunity can commit it.
 
-autoCommitInterval is the elapsed interval in milliseconds checked at an opportunity. autoCommitThreshold is the resolved-offset threshold checked at an opportunity. Both default to null. autoCommit:false disables automatic commits, including the final automatic attempt; explicit commits remain available. Fewer actual broker commits can increase redelivery after a crash. Classic graceful stop, disconnect and unsubscribe attempt eligible final progress even when the interval or threshold is not due, subject to ownership, halt bounds and any close deadline.
+autoCommitInterval is the elapsed interval in milliseconds checked at an opportunity. autoCommitThreshold is the resolved-offset threshold checked at an opportunity. Both default to null. autoCommit:false disables automatic commits, including the final automatic attempt; explicit commits remain available. One write is not covered, as in kafkajs 2.2.4: when the position of a partition is out of range and its reset policy is `earliest` or `latest`, a consumer with a `groupId` stores the reset marker (`-2` for earliest, `-1` for latest) as the group's committed offset for that partition. Fewer actual broker commits can increase redelivery after a crash. Graceful stop, disconnect and unsubscribe of a group member attempt eligible final progress even when the interval or threshold is not due, subject to ownership, halt bounds and any close deadline.
 
 ```javascript
 consumer.run({
@@ -209,7 +209,15 @@ After a fatal heartbeat answer under `groupProtocol: 'consumer'` (the codes abov
 
 A handler that exceeds `maxPollInterval` (see [Options](#options)) can lose its membership. The deadline resets on each batch handed to a handler and each empty fetch round. Every fetcher must be stalled for the guard to fire. In practice this is usually a single-broker assignment with `partitionsConsumedConcurrently: 1`. The consumer logs a warning, emits `POLL_INTERVAL_EXCEEDED` and starts giving up its partitions. If the handler fails before the leave finishes and queues the loss, normal handler error processing can start before the rejoin.
 
-A stop or a rebalance waits for running handlers with no limit, as in kafkajs 2.2.4: the consumer never abandons a handler, because its offsets could then be committed twice or lost. When that wait has lasted longer than `maxPollInterval`, the consumer logs one warning and emits [`HANDLER_WAIT_EXCEEDED`](InstrumentationEvents.md#consumer) once per wait, then keeps waiting. A handler that never returns holds the stop or rebalance open (a close deadline still cuts a stop). Give long handlers their own timeout.
+A stop waits for running handlers with no limit, as in kafkajs 2.2.4. When that wait has lasted longer than `maxPollInterval`, the consumer logs one warning and emits [`HANDLER_WAIT_EXCEEDED`](InstrumentationEvents.md#consumer) once per wait, then keeps waiting. A handler that never returns holds the stop open, unless a close deadline cuts it.
+
+A rebalance never interrupts a handler, but the group does not wait for it without a limit, so another member can process the same records while the handler still runs:
+
+* **Eager (the default).** This member rejoins only after its handlers return. The coordinator waits for it for at most `maxPollInterval`, then gives its partitions to other members, as in kafkajs 2.2.4 after its `rebalanceTimeout`. The consumer reports `POLL_INTERVAL_EXCEEDED`, not `HANDLER_WAIT_EXCEEDED`, and rejoins when the handlers have returned.
+* **Cooperative, or `groupProtocol: 'consumer'`, without an `onPartitionsRevoked` callback.** A revoked partition is released at once, however short the handler is. Progress the handler has resolved so far is committed first when `autoCommit` is on; the record it is working on is delivered again to the new owner.
+* **Cooperative, or `groupProtocol: 'consumer'`, with an [`onPartitionsRevoked`](#rebalance-listeners) callback.** The release waits for the handlers of the revoked partitions, until the rebalance deadline (`maxPollInterval` by default). If a handler is still running then, other members take over this member's partitions. When its handlers have returned, the consumer stops with `KafkaJSRebalanceListenerError` (reason `timeout`) and emits `CRASH` with `restart: false`: it does not start again unless [`retry.restartOnFailure`](Configuration.md#restartonfailure) returns `true`.
+
+In all three cases, what the old handler resolves or commits after the partition was given up is not stored. Give long handlers their own timeout, below `maxPollInterval`.
 
 <a name="stop-in-handler"></a>**Do not await `stop()`, `disconnect()` or `unsubscribe()` inside `eachMessage` or `eachBatch`.** They wait for the running handler, and the handler then waits for them, so neither ever finishes. `stop()` and `disconnect()` behave the same in kafkajs 2.2.4. The member stops sending heartbeats, the group gives its partitions to another member when the session expires, the record is delivered again, and the process does not exit on its own. To stop from a handler, make one call without awaiting it, and return:
 
@@ -265,14 +273,14 @@ When disabling [`autoCommit`](#auto-commit) you can still manually commit messag
 The `consumer.commitOffsets` is the lowest-level option and will ignore all other auto commit settings, but in doing so allows the committed offset to be set to any offset and committing various offsets at once. This can be useful, for example, for building a processing reset tool. It can only be called after `consumer.run`, that is, after the promise `run()` returned has resolved. Committing offsets does not change what message we'll consume next once we've started consuming, but instead is only used to determine **from which place to start**. To immediately change from what offset you're consuming messages, you'll want to [seek](#seek), instead.
 
 ```javascript
-consumer.run({
+await consumer.run({
     autoCommit: false,
     eachMessage: async ({ topic, partition, message }) => {
         // Process the message somehow
     },
 })
 
-consumer.commitOffsets([
+await consumer.commitOffsets([
   { topic: 'topic-A', partition: 0, offset: '1' },
   { topic: 'topic-A', partition: 1, offset: '3' },
   { topic: 'topic-B', partition: 0, offset: '2' }
@@ -373,16 +381,22 @@ kafka.consumer({
   maxDecompressedBatchBytes: <Number>,
   retry: <Object>,
   maxInFlightRequests: <Number>,
+  readUncommitted: <Boolean>,
+  fetchSessions: <Boolean>,
   rackId: <String>,
+  rackAwareAssignment: <Boolean>,
   groupInstanceId: <String>,
   groupProtocol: <String>,
   groupRemoteAssignor: <String>,
-  maxPrefetchBatches: <Number>
+  maxPrefetchBatches: <Number>,
+  enableMetricsPush: <Boolean>,
+  telemetryMaxBytes: <Number>
 })
 ```
 
 | option                 | description                                                                                                                                                                                                                                                                                                                                        | default                           |
 | ---------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | --------------------------------- |
+| groupId | The consumer group to join. Required, except for a consumer that only uses a [manual assignment](#manual-assignment). | none |
 | partitionAssigners     | List of partition assigners                                                                                                                                                                                                                                                                                                                        | `[PartitionAssigners.roundRobin]` |
 | sessionTimeout | Classic failure-detection timeout in milliseconds. Integer from 1 to 2147483647; heartbeatInterval must be lower. The broker also enforces its configured group.min.session.timeout.ms and group.max.session.timeout.ms. Rejected bounds produce an actionable non-retriable error. Under groupProtocol: 'consumer', the broker controls the session and this option cannot be set. | `45000` |
 | maxPollInterval        | The maximum time, in milliseconds, between two batches handed to your `eachMessage`/`eachBatch` handlers, and the rebalance timeout sent to the coordinator. It is the Java client's `max.poll.interval.ms`. An integer from 1 to 2147483647; any other value throws when the consumer is created. The deadline is global progress across partitions, checked on heartbeat opportunities, not a separate deadline per handler: a batch handed off on another partition, or a fetch round that comes back empty, refreshes it. When it passes, the consumer gives up its partitions and rejoins the group; see [Membership errors during rebalance](#membership-errors) | `300000` (5 minutes)              |
@@ -406,6 +420,8 @@ kafka.consumer({
 | groupInstanceId        | Static membership id (KIP-345). See [Static membership](#static-membership)                                          | `null` _(dynamic membership)_ |
 | groupProtocol          | The group membership protocol: `'classic'` or `'consumer'` (KIP-848, Kafka 4.0+). See [Consumer group protocols](#group-protocols) | `'classic'` |
 | groupRemoteAssignor    | The server-side assignor to ask the coordinator for, under `groupProtocol: 'consumer'` only. `null` lets the coordinator pick its first configured assignor | `null` _(coordinator's choice)_ |
+| enableMetricsPush | Send this client's metrics to a broker that asks for them. Overrides the value given to `new Kafka()`. See [Client Telemetry](ClientTelemetry.md) | `false` |
+| telemetryMaxBytes | The most one metrics push may hold, in bytes. An integer from 1 to 1048576. Overrides the value given to `new Kafka()` | `1048576` (1 MiB) |
 
 `allowAutoTopicCreation` defaults to `true` for literal-only consumers. A consumer with a client-side `RegExp` refreshes all topics, suppresses automatic creation on every naming route, and does not auto-create a literal subscribed beside the pattern. This keeps a deleted matched topic absent. A consumer with a broker-side `regex` still asks for its assigned names by name, but never with the creation bit, so a deleted match stays absent there too. The existing `metadataMaxAge` controls refresh eligibility at processing opportunities; blocked handlers can delay discovery. A narrower pattern reduces matching and assignment work, not the size of the all-topics metadata response. Applied configuration, pause and seek state retire only after the matching revision applies. Initial discovery uses ordinary committed offsets; a later addition without known incarnation continuity starts from its reset policy, including a name first discovered later.
 
@@ -453,7 +469,7 @@ await consumer.disconnect({ leaveGroup: false }) // do not tell the group, even 
 
 - **`true` hands the partitions over at once.** The coordinator rebalances as soon as it learns the member is gone. A static member that leaves this way gives up its slot: a restart under the same `groupInstanceId` joins as a new member, so the group rebalances again.
 - **`false` is the consequence to know about.** A member that does not tell the group it is leaving is still a member: the group keeps assigning it its partitions, and nobody consumes them, until its session expires (`sessionTimeout` under the classic protocol, the broker's `group.consumer.session.timeout.ms` under the consumer protocol), and the group then rebalances. It suits a member that is about to come back as the same member, which is what a static member is; for a dynamic member it only moves the rebalance to the end of the session. For a static member `false` is what the default already does.
-- Graceful stopping waits for eligible running work and the required close callbacks, then attempts eligible final automatic progress before leaving. Classic consumers now have this final attempt; consumer-protocol leave retains its existing one. leaveGroup controls the membership leave, independently of an eligible offset commit. Ownership loss, disabled automatic commits, no group identity, halt bounds or an exhausted timeout can suppress the attempt. Under the consumer protocol the consumer still commits what it owns and emits `PARTITIONS_REVOKED`, whatever `leaveGroup` says.
+- Graceful stopping waits for eligible running work and the required close callbacks, then attempts eligible final automatic progress before leaving. Classic consumers now have this final attempt; consumer-protocol leave retains its existing one. leaveGroup controls the membership leave, independently of an eligible offset commit. Ownership loss, disabled automatic commits, no group identity, halt bounds or an exhausted timeout can suppress the attempt. A [manual assignment](#manual-assignment) makes no final attempt: when you set `autoCommitInterval` or `autoCommitThreshold`, commit with `commitOffsets` before you stop, or the records since the last commit are delivered again. Under the consumer protocol the consumer still commits what it owns and emits `PARTITIONS_REVOKED`, whatever `leaveGroup` says.
 - Stop ends the handlers' API authority at once, before it waits for them. A handler's explicit `commitOffsets()` that is still waiting at that point (for example for the group coordinator) may reject with `CONSUMER_STOPPING`, and there is no promise that it completes. Offsets committed earlier stay committed. A commit made by an authorized close hook may still complete. A commit from outside the handlers that started before the stop may still complete; if it fails after the stop began, it rejects with `CONSUMER_STOPPING`, or with `KafkaJSCommitFailedError` when the membership was lost. The `CONSUMER_STOPPING` carries the failure as its `cause` when one was raised; after a forced close (`disconnect({ timeout: 0 })`), an expired close deadline or an expired `retry.maxTotalTime` it has no `cause`. Either way the commit may already have reached the broker: read the committed offsets before you treat it as not sent. The same holds when the run crashed instead: the crashed run is stopping, and a restart does not retry that commit. A commit that starts after the stop began sends nothing and rejects with `CONSUMER_STOPPING`. A commit that starts while `run()` or a restart after a crash has not finished starting sends nothing and rejects with `KafkaJSNonRetriableError`. `commitOffsets()` never resolves for offsets it did not send; an empty offsets list commits nothing and resolves. If a commit must finish, drain your work and await the commit before you call stop or disconnect.
 - Under the consumer protocol, a stop whose member has lost its group coordinator looks it up once before it sends the leave heartbeat. This holds for the cleanup before a crash restart too, which can wait up to `requestTimeout` for the lookup before the consumer restarts. The lookup, with the retries of its FindCoordinator request, ends at the `disconnect({ timeout })` deadline and never later than `requestTimeout` after it starts; when no coordinator is found by then, one warning is logged, nothing is sent and the member is removed when its session expires. When one is found, the leave is written after every commit from outside the handlers that the stop had already accepted and that shared the lookup has settled, so the coordinator does not refuse such a commit as from an unknown member; if that same bound runs out first, the leave is written then. A stop whose coordinator is still known makes no lookup. A classic stop sends no LeaveGroup without a known coordinator.
 - After stop is requested, a handler's `heartbeat()` callback resolves without sending; if it needs heartbeats to keep its membership while draining, finish the handler before calling stop or disconnect.
@@ -604,9 +620,9 @@ Pass optional `onPartitionsRevoked`, `onPartitionsAssigned` and `onPartitionsLos
 
 On an ordinary eager round, revoked runs before joining, including the initial empty assignment. On cooperative and consumer-protocol rounds, admission stops only for revoked partitions; when a revoked callback is registered, their running handlers finish before the eligible final commit and revoked callback. Retained partitions continue. Assignment is visible inside assigned, while added partitions remain held from Fetch and handler admission until that callback completes. Assigned runs for every applied round, including an empty delta. Internal holds are separate from `paused()` and do not invalidate valid running handlers.
 
-Loss fences immediately, without waiting for handlers or committing; a nonempty lost set invokes lost once (under `groupProtocol: 'consumer'`, a second fence during the recovery repeats it, see [Limitations](#limitations)). If lost is absent, revoked receives that loss instead. Supply an explicit lost callback to avoid running normal offset-saving logic after loss. A stable close calls revoked before its eligible final commit and leave; a lost or in-progress round uses lost. Close logs callback failures and continues cleanup.
+Loss fences immediately, without waiting for handlers or committing: from then on the old handlers can no longer resolve or commit. The lost callback comes later. It runs once for a nonempty lost set, after the handlers that are still running have returned, so it cannot be used to abort them (under `groupProtocol: 'consumer'`, a second fence during the recovery repeats it, see [Limitations](#limitations), and a crash forced by a fatal heartbeat answer calls it without that wait). If lost is absent, revoked receives that loss instead. Supply an explicit lost callback to avoid running normal offset-saving logic after loss. A stable close calls revoked before its eligible final commit and leave; a lost or in-progress round uses lost. Close logs callback failures and continues cleanup.
 
-Callbacks share the remaining rebalance deadline; each callback does not receive a new timeout. An ordinary exception records the first `KafkaJSRebalanceListenerError`, completes only the still-live transitions, then reaches CRASH and `restartOnFailure` without retrying the callback. Error throws retain the original cause; other throws retain their exact `thrownValue` and an Error cause. Expiry terminates and fences the round rather than publishing an assignment. External user side effects cannot be cancelled.
+Callbacks share the remaining rebalance deadline; each callback does not receive a new timeout. An ordinary exception records the first `KafkaJSRebalanceListenerError`, completes only the still-live transitions, then reaches CRASH and `restartOnFailure` without retrying the callback. Error throws retain the original cause; other throws retain their exact `thrownValue` and an Error cause. Expiry terminates and fences the round rather than publishing an assignment, and then reaches CRASH and `restartOnFailure` too: without that callback the consumer stops for good. Waiting for the handlers of revoked partitions spends the same deadline. External user side effects cannot be cancelled.
 
 Within assigned, await `committed()` to read broker offsets and metadata, then use `seek()` and await `position()` to load an external starting offset before delivery. Within revoked, `position()` reads quiescent next progress. Position is not proof of a durable broker commit. Hook seeks and local resolution do not settle a recreation reset; only the confirmed current-incarnation durable commit does.
 
@@ -851,7 +867,8 @@ const { AssignerProtocol: { MemberAssignment } } = require('@countly/kafkajs')
 const MyPartitionAssigner = ({ cluster }) => ({
     version: 1,
     async assign({ members, topics }) {
-        // perform assignment
+        // A fragment: `name` and `protocol` are left out, and `assignment` and
+        // `myCustomAssignmentArray` (the member ids) stand for your own result.
         return myCustomAssignmentArray.map(memberId => ({
             memberId,
             memberAssignment: MemberAssignment.encode({

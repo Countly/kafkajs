@@ -461,7 +461,7 @@ producer.unregisterMetricFromSubscription({ name: 'com.example.produced.total' }
 await producer.disconnect({ timeout: 0 })
 ```
 
-The inherited close overloads and signal callback remain unchanged. A final telemetry push joins core draining concurrently, for at most min(1000 ms, original remaining budget); timeout0 sends none. It cannot change send/transaction outcomes or producer fatal state. Telemetry discloses an applicable transactional_id to the configured receiver. Disable it with explicit false. See [Client Telemetry](ClientTelemetry.md) for the readonly observational error reasons, complete disclosure, bounds/losses and corrective-reopen conditions.
+The inherited close overloads and signal callback remain unchanged. A final telemetry push joins core draining concurrently, for at most min(1000 ms, original remaining budget); `disconnect({ timeout: 0 })` sends none. It cannot change send/transaction outcomes or producer fatal state. Telemetry discloses an applicable transactional_id to the configured receiver. Disable it with explicit false. See [Client Telemetry](ClientTelemetry.md) for the readonly observational error reasons, complete disclosure, bounds/losses and corrective-reopen conditions.
 
 ## <a name="compression"></a> Compression
 

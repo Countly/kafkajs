@@ -404,7 +404,7 @@ Each broker connection keeps a queue of requests that wait to be written. The qu
 
 | Setting | What it bounds | What it does not bound |
 |---|---|---|
-| `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
+| `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. A request that times out closes its connection, and every other request on that connection is rejected. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
 | `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. The fixed limits of the queue (10,000 requests, 128 MiB) bound those. |
 
 With `enforceRequestTimeout: false`, a written request is not timed out either.
@@ -477,7 +477,7 @@ Consumer Fetch byte settings are response targets, not a guarantee that every re
 
 Incremental Fetch sessions are opt-in with `fetchSessions: true` on the consumer (default `false`); see [Fetch sessions](Consuming.md#fetch-sessions). They reduce repeated partition headers, while `maxResponseSize`, `maxBytes`, CRC checking and decompressed batch byte/record bounds still apply to every response.
 
-A consumer's `maxBytes` is a response target and does not cap process memory. See [memory with large assignments](Consuming.md#large-assignment-memory) for the measurement method and available sizing observations. Account for oversized first batches, decompression, concurrent brokers and records retained by the application.
+A consumer's `maxBytes` is a response target and does not cap process memory. See [memory with large assignments](Consuming.md#large-assignment-memory). Account for oversized first batches, decompression, concurrent brokers and records retained by the application.
 
 ## Metadata recovery
 
