@@ -2380,6 +2380,14 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   waits for the handler and the handler waits for the call. `stop()` and `disconnect()` behave the
   same in 2.2.4. A fix is planned for 3.1. *What to do:* call it in the handler without `await`,
   and return. See [the example](Consuming.md#stop-in-handler).
+- **A consumer does not follow a moved leader while another of its partitions has no leader.** This
+  happens when a broker is down and one of the subscribed topics has a partition whose only replica
+  is on it. A partition of another topic whose leader moved to a living broker is then not read
+  until the partition without a leader has one again. With the classic protocol, the healthy
+  partitions stop too after about two minutes, and the consumer crashes and restarts until then.
+  With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
+  lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
+  give topics with one replica a consumer of their own, in a group of its own.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
   member's session expires: the group then removes it, and records are delivered again. With the

@@ -5772,6 +5772,7 @@
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry a late reply for a forgotten topic recreates no entry anywhere",
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry a mixed send pins only the topics that contain records",
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry a refresh with no topic list merges nothing and keeps the routing it holds",
+        "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry a target partition without a leader does not hold back the new leader of another target",
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry admin clusters retain their targets and all-topics requests",
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry an owner pin protects the topic until its release, which never goes below zero",
         "src/cluster/__tests__/metadataIdle.spec.js \u203a producer metadata idle expiry consumer clusters retain their targets and all-topics requests",
