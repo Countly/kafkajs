@@ -511,8 +511,9 @@ new Kafka({
   rebootstrap per successful metadata answer, never one per retry, and trigger 1 covers a
   cluster that never answers.
 
-  With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as the
-  non-retriable `KafkaJSProtocolError` it already is, restoring the pre-3.0 behavior. While the
+  With `'none'`, none of the above happen: a `REBOOTSTRAP_REQUIRED` response surfaces as a
+  non-retriable `KafkaJSProtocolError`. The fallback to the seed broker of kafkajs 2.2.4 does not
+  come back: the client dials no bootstrap address while it still knows a broker. While the
   client looks for a broker to connect to (the discovery pass), it is one broker's failure, and
   the next known broker is tried. A call that picks among the known brokers itself, such as a
   coordinator lookup, fails at once with it, as with any error that is not a connection failure.
