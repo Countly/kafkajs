@@ -822,9 +822,13 @@ says so, `groupProtocol: 'consumer'`.
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
-  committed twice because of this, and none are skipped, except when an unclean leader election is
-  missed as described in [Known issues](#known-issues). A running `eachMessage` handler finishes
-  the message it is on; the rest of that batch is not delivered and is fetched again. A batch
+  skipped because of this, except when an unclean leader election is missed as described in
+  [Known issues](#known-issues). Rarely, when a leader moves while another subscribed partition has
+  no leader, the batch that a handler is working on is delivered a second time, and a commit can
+  then move the group's committed offset back. kafkajs 2.2.4 does this too, and more often. A fix is
+  planned for 3.0.1. *What to do:* nothing new: a handler must accept a repeated record anyway. A
+  running `eachMessage` handler finishes the message it is on; the rest of that batch is not
+  delivered and is fetched again. A batch
   already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
   2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
   as if nothing had changed.
