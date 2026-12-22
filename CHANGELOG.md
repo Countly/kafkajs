@@ -31,6 +31,8 @@ An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })
 
 A producer that keeps sending to a topic that does not exist asks the brokers for metadata far more often than in kafkajs 2.2.4, when automatic topic creation is off. At one send per second it reaches about 220 requests per second after two minutes, where 2.2.4 makes about 6. Create the topic first, or stop sending to it when a send fails with `UNKNOWN_TOPIC_OR_PARTITION` as its `cause`. A fix is planned for 3.0.1.
 
+When a send has failed with its delivery timeout because brokers were unreachable or slow, `producer.disconnect()` can leave one connection open. It resolves normally and no record is lost, but a process that waits for its connections to close then does not exit until the broker closes the connection. Call `process.exit()` after `disconnect()` to avoid this. A fix is planned for 3.0.1.
+
 While partitions have no leader, for example of a topic with one replica on a broker that is down, a producer that keeps sending to them asks the brokers for metadata often. At first it asks about once a second for each such partition. After the first [delivery deadline](docs/Producing.md#delivery-timeout), 120 seconds by default, the number grows with your sends. At 50 sends per second we then measured about 60 requests per second with one such partition and about 190 with 50 of them for a producer with `idempotent: false`. The default idempotent producer made about 1 with one such partition and 20 to 56 with 50. kafkajs 2.2.4 makes fewer than 1 after a burst in the first 20 seconds. No record is lost, and sends to other partitions go on. 3.0.1 will limit these requests.
 
 ### Bug fixes
