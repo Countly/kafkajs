@@ -460,12 +460,12 @@ An idempotent producer - the default - allows at most 5. A producer that did not
 
 ## Queued requests and memory
 
-Each broker connection keeps a queue of requests that wait to be written. The queue has no size limit. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, after a write the socket did not accept in full (`write()` returned `false`): nothing more is written on that connection until the socket drains. Node returns `false` once the socket's buffer reaches its high-water mark (Node's default for streams), so a request frame that large holds the next requests back for about one event-loop turn even on a healthy connection, and a broker that stops reading holds at most the high-water mark plus one request in the socket's buffer. A wait for the drain that lasts longer than `requestTimeout` closes the connection, as a request timeout does. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
+Each broker connection keeps a queue of requests that wait to be written. The queue holds at most 10,000 waiting requests and 128 MiB of waiting request bytes per connection. A request that would pass either limit is not sent: it fails at once with a non-retriable `KafkaJSNonRetriableError` ("Pending request queue limit exceeded"). Neither limit has an option. A request waits there while the connection has `maxInFlightRequests` requests in flight, while a broker throttle asks the client to hold back, and, whatever `maxInFlightRequests` says, after a write the socket did not accept in full (`write()` returned `false`): nothing more is written on that connection until the socket drains. Node returns `false` once the socket's buffer reaches its high-water mark (Node's default for streams), so a request frame that large holds the next requests back for about one event-loop turn even on a healthy connection, and a broker that stops reading holds at most the high-water mark plus one request in the socket's buffer. A wait for the drain that lasts longer than `requestTimeout` closes the connection, as a request timeout does. A waiting request keeps its encoded frame and its promise in memory until it is written, answered or removed.
 
 | Setting | What it bounds | What it does not bound |
 |---|---|---|
 | `requestTimeout` | How long a request that was written waits for its answer. Fetch, JoinGroup and SyncGroup use a longer timeout derived from their wait or rebalance time. | How long a request waits in the queue. The timer starts when the request is written, so a queued request is never timed out for waiting. |
-| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. |
+| `maxInFlightRequests` | How many written requests wait for an answer on one connection. A write the socket did not accept in full also holds requests back until it drains, whatever this limit. | How many requests wait to be written, or how many bytes they hold. The fixed limits of the queue (10,000 requests, 128 MiB) bound those. |
 
 With `enforceRequestTimeout: false`, a written request is not timed out either.
 
@@ -498,9 +498,9 @@ const topics = await admit(() => admin.listTopics({ apiTimeout: 10000 }))
 
 `Promise.race([call, timer])` does not cancel a call. It only stops your code from waiting for it. The call keeps running. Its request stays queued until it is written, or until an admin call's budget removes it. A written request stays in flight until it is answered or `requestTimeout` ends it. If you free your slot when the race timer fires, the calls still running can exceed your limit. No call takes an `AbortSignal`.
 
-`producer.send()` is bounded separately: the records of a send are charged against `bufferMemory`, and a send that does not fit waits at most `maxBlockMs` before it rejects (see [Memory](Producing.md#memory)). That bound counts the records of sends. It does not limit other requests on the same connections.
+`producer.send()` is bounded separately: the records of a send are charged against `bufferMemory`, and a send that does not fit waits at most `maxBlockMs` before it rejects (see [Memory](Producing.md#memory)). That bound counts the records of sends. It does not limit other requests on the same connections. A producer with `idempotent: false` and a `bufferMemory` above 128 MiB can reach the queue's byte limit; its sends then reject with the non-retriable queue error instead of `KafkaJSBufferExhaustedError`.
 
-The `REQUEST_QUEUE_SIZE` instrumentation event reports how many requests wait on a connection (see [Instrumentation events](InstrumentationEvents.md)). It shows the queue. It does not limit it.
+The `REQUEST_QUEUE_SIZE` instrumentation event reports how many requests wait on a connection (see [Instrumentation events](InstrumentationEvents.md)). Watch it to see the queue grow before it reaches its limit.
 
 ## Max Response Size
 

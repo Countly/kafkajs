@@ -75,7 +75,7 @@ To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional
 - Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread (no native module), in short slices that yield to the event loop: about 100 MiB/s to decode, 40 MiB/s to encode
 - **Delivery deadlines also settle requests that are already on the wire.** `send()` and `sendBatch()` reject at the deadline instead of waiting for a late broker answer. Later work is fenced, and a late answer cannot resolve that send. There is no configuration escape. If the error says `outcome: 'unknown'`, the broker may already have the records and an application resend may duplicate them; `outcome: 'unsent'` is the positive evidence that no attempt carrying those records could have been written. With `enforceRequestTimeout: false`, an outstanding request can still retain its records until its answer or connection failure after the send has rejected.
 - If you relied on a send failing soon after a broker problem (the five default attempts nominally accumulate about 9 seconds of backoff, request time on top), set `deliveryTimeout` (at least `linger + requestTimeout`) or `retry: { retries: n }`. Code that matched `KafkaJSNumberOfRetriesExceeded` on a send now also sees `KafkaJSDeliveryTimeout`: match `e.type` or `e.cause`. Admin and consumer retries, and the retries of a transaction's own requests (`commit`, `abort`, and InitProducerId at connect and at a transaction's start), are unchanged
-- A producer that sends faster than the cluster accepts used to grow without bound; it now rejects with a retriable error you can back off on. Raise `bufferMemory` (up to `Number.MAX_SAFE_INTEGER`) or `maxBlockMs` if your bursts are larger. A single `send()` holding more than `bufferMemory` is rejected: split it. Admitted sends are charged at most `bufferMemory`, waiting sends (which keep their records) at most the same again, and each live batch a further 1 024 bytes on top (about 13.6× in the worst case of one empty record per batch, about 3× for records of 1 KiB or more); the bound is a charge, not RSS. **In a transaction, a refused `send()` means the transaction can no longer commit: catch it, `abort()`, and start a new transaction**
+- A producer that sends faster than the cluster accepts used to grow without bound; it now rejects with a retriable error you can back off on. Raise `bufferMemory` (up to `Number.MAX_SAFE_INTEGER`) or `maxBlockMs` if your bursts are larger (with `idempotent: false`, keep `bufferMemory` at or below 128 MiB: see the [request queue limit](#limited-request-queue)). A single `send()` holding more than `bufferMemory` is rejected: split it. Admitted sends are charged at most `bufferMemory`, waiting sends (which keep their records) at most the same again, and each live batch a further 1 024 bytes on top (about 13.6× in the worst case of one empty record per batch, about 3× for records of 1 KiB or more); the bound is a charge, not RSS. **In a transaction, a refused `send()` means the transaction can no longer commit: catch it, `abort()`, and start a new transaction**
 - Do not rely on mutating a record you already passed to `send()`. Mutating the bytes of an uncopied `Buffer` still affects what is sent, as in 2.2.4. A view over a resizable `ArrayBuffer` or a growable `SharedArrayBuffer`, and a view over a backing store larger than 16 KiB and more than 16 times the view's length, are copied during the call, once every record of the send has been read; all such views of one send share one copy. Treat records and Buffer bytes as immutable after passing them; pass a separate Buffer containing the same bytes if you need to change your original Buffer.
 - A `send()` over about 1 MiB used to travel as one request and fail at the broker or close the connection; it is now split. A rejected split send may have written some of its records: resending it whole can duplicate those. Raise `maxRequestSize` to match the broker's `message.max.bytes` if you raised that. **Inside a transaction a size rejection now makes the transaction abort-only** (as Java's producer does for an `ApiException` from `send`): abort and begin a new one
 - `kafka.producer({ maxRequestSize: null })` now throws `KafkaJSInvalidConfigurationError`, like any other `maxRequestSize` that is not an integer in range. kafkajs 2.2.4 had no `maxRequestSize` option and ignored what was passed, `null` included: omit the option (or pass `undefined`) to take the default
@@ -108,6 +108,15 @@ notice and what, if anything, to do.
   default and has no option for it. No ordering guarantee is claimed by this change.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
   restores it (and turns idempotence off for a producer — see the producer items).
+
+- <a name="limited-request-queue"></a>**Each broker connection has a limited request queue.** In kafkajs 2.2.4 it was unbounded. A
+  connection now holds at most 10,000 waiting requests and 128 MiB of waiting request bytes. A
+  request that would pass either limit fails at once with a non-retriable
+  `KafkaJSNonRetriableError` ("Pending request queue limit exceeded"). There is no option for it.
+  A broker throttle now holds requests back for at most 60 seconds.
+  *What to do:* nothing, unless you start thousands of admin calls at once (limit how many run
+  together) or run a producer with `idempotent: false` and a `bufferMemory` above 128 MiB (keep it
+  at or below 128 MiB, or keep idempotence on).
 
 - **A write the socket did not accept in full holds back every later request.** After
   `socket.write()` returns `false`, the connection writes nothing more until the socket emits
@@ -650,12 +659,13 @@ says so, `groupProtocol: 'consumer'`.
   isolated decode-loop benchmark measured roughly +0.6µs on a 481B/10-record batch, +19µs on a
   ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs).
 
-  In the end-to-end benchmark on Node 24 and Kafka 4.4.0, the consumer used 4.02 µs of CPU
-  per 1 KB message with the defaults and 3.16 µs with settings matched to kafkajs 2.2.4.
-  The defaults delivered about 22% fewer messages per second. The CPU profile identified
+  In the end-to-end benchmark of 3.0.0-rc.1 on Node 24 and Kafka 4.4.0, the consumer used 4.41 µs
+  of CPU per 1 KB message with the defaults and 3.29 µs with settings matched to kafkajs 2.2.4.
+  The defaults delivered about 26% fewer messages per second than the matched settings, and about
+  10% fewer than kafkajs 2.2.4. The CPU profile identified
   CRC32C as the largest extra cost. The matched settings disabled CRC checks and also
   changed the session timeout and the in-flight request limit. With those settings, the
-  consumer delivered about 11% more messages per second than kafkajs 2.2.4.
+  consumer delivered about 20% more messages per second than kafkajs 2.2.4.
 
   A checksum mismatch halts the affected partition (see the item on halted partitions).
   Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
@@ -2400,7 +2410,7 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   *What to do:* after a recreation, stop every writer of the group's offsets, check the committed
   offsets of the new topic, and set them with `admin.setOffsets` before you restart.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
-  awaiting each single-message `send()` took about 65 µs longer at the median (14%) than
+  awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
   more client CPU time per send. Profiling slowed both clients.
 
@@ -2412,7 +2422,7 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
   uses it has settled.
 
-  In the separate batched benchmark, throughput was about 24% higher than in kafkajs 2.2.4.
+  In the separate batched benchmark, throughput was about 30% higher than in kafkajs 2.2.4.
   To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
   keep several sends in flight when your application can do so.
 
