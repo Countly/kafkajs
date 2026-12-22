@@ -830,7 +830,7 @@ const offsetStateReader = (kafka) => {
     const claimed = new Set(ledger.topics.keys())
     for (const table of ledger.attached) {
       for (const topic of table.subscribed) subscribed.add(topic)
-      for (const topic of [...table.subscribed, ...table.assigned, ...table.entries.keys()])
+      for (const topic of [...table.subscribed, ...table.assigned.keys(), ...table.entries.keys()])
         claimed.add(topic)
     }
     return {

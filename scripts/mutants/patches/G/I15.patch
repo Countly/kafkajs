@@ -1,15 +1,11 @@
 --- a/src/consumer/offsetManager/resetObligations.js
 +++ b/src/consumer/offsetManager/resetObligations.js
-@@ -94,11 +94,7 @@
-       return
-     }
- 
--    const partitions =
--      knownPartitions === undefined ? [...assignedPartitions] : [...knownPartitions]
--    if (knownPartitions !== undefined && partitions.length === 0) {
--      return
--    }
-+    const partitions = [...assignedPartitions]
- 
-     for (const partition of partitions) {
-       if (!entry.discharged.has(partition)) {
+@@ -69,7 +69,7 @@
+       for (const [topic, row] of table) {
+         const partitions = row.owed ?? row
+         for (const partition of partitions) {
+-          if (!this.assigned.get(topic)?.has(partition)) partitions.delete(partition)
++          if (!partial) partitions.delete(partition)
+         }
+         if (partitions.size === 0 && row.stamp !== null) table.delete(topic)
+       }

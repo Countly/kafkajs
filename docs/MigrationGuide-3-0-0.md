@@ -738,13 +738,20 @@ says so, `groupProtocol: 'consumer'`.
   say so. Now a metadata refresh that sees a subscribed topic come back with a different topic id
   emits `TOPIC_RECREATED`, drops the client's cached state for that topic, and resolves that
   topic's next offsets from the boundary the subscription configured (`fromBeginning`) instead of
-  from the coordinator's committed offset. The reset stays owed per partition until a confirmed commit of an offset for the *new*
-  incarnation settles it (a local resolution, or a seek with `autoCommit` off, does not), so a stop/run,
-  a crash restart or an assignment rebuild before that commit resolves the reset again instead of
-  resuming the old topic's offset; offsets committed against the *new* incarnation are never
-  discarded — and it is per that subscription's `fromBeginning`, not a global reset. A pause belongs to one topic incarnation: a recreated topic starts unpaused, so pause it again after `consumer.cluster.topic_recreated` if needed. Ordinary rebalances still preserve pause state. There is no opt-out. An application that relied on offsets surviving a
+  from the coordinator's committed offset. The reset applies to the partitions the member holds, and
+  has already read from, when it notices the recreation. It stays owed per partition until a confirmed
+  commit of an offset for the *new* incarnation settles it (a local resolution, or a seek with
+  `autoCommit` off, does not) or the member's next assignment leaves the partition out. A stop/run, a
+  crash restart or an assignment rebuild before that commit resolves the reset again instead of
+  resuming the old topic's offset. Any other partition starts from the group's committed offset, so
+  what another member committed on the *new* incarnation is kept; so does a topic matched by a
+  client-side `RegExp` that disappeared and came back. The reset follows that subscription's
+  `fromBeginning`; it is not a global reset.
+  [Topic recreation](Consuming.md#topic-recreation) describes when an offset of the old topic can
+  still be used, and when a member that stopped before its first commit resets a partition that
+  another member committed on. A pause belongs to one topic incarnation: a recreated topic starts unpaused, so pause it again after `consumer.cluster.topic_recreated` if needed. Ordinary rebalances still preserve pause state. There is no opt-out. An application that relied on offsets surviving a
   topic recreation must stop relying on it; it was never a guarantee the broker made.
-  A reset observed while crash cleanup or `restartOnFailure` is pending is kept for the next run. A public disconnect clears the pending resets and removes the listener. The group's shared cache and ledger remain while another participant, attached reset table or open operation still needs them; after the last lifetime ends, both entries are released.
+  A reset already owed is kept through crash cleanup and `restartOnFailure`. A recreation noticed in that gap adds none, because no partition is held then: the next run starts from the group's committed offset, which Kafka deletes with the topic. A public disconnect clears the pending resets and removes the listener. The group's shared cache and ledger remain while another participant, attached reset table or open operation still needs them; after the last lifetime ends, both entries are released.
 
 - **A fetch error on one partition no longer discards the whole response or rejoins the group.** A
   leader move, an unknown topic id, or an offset not yet available on a follower used to fail the
@@ -2595,6 +2602,12 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   topic.** This covers consumer commits, `sendOffsets` in a transaction and admin offset changes.
   *What to do:* after a recreation, stop every writer of the group's offsets, check the committed
   offsets of the new topic, and set them with `admin.setOffsets` before you restart.
+- **A broker that lags behind can make the consumer reset a recreated topic twice.** After a
+  subscribed topic was deleted and created again, a broker that has not caught up can still answer a
+  metadata request with the old topic id. The consumer then sees another recreation and resets the
+  partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet,
+  with `true` it can read records again. A fix is planned for 3.0.1. *What to do:* stop the group's
+  consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs

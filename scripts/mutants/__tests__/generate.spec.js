@@ -941,7 +941,7 @@ describe('scripts/mutants/generate.js', () => {
         'offset manager: one pending topic is resolved',
         'src/consumer/offsetManager/index.js',
         'async resolveOffsets(',
-        '    if (pendingPartitions.length === 0) {',
+        '    if (pendingPartitions.length === 0) return true',
         'constant',
         [
           `${OFFSETS}/localOffsets.spec.js`,

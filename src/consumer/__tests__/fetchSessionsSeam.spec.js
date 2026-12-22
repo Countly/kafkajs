@@ -761,6 +761,7 @@ describe('Fetch sessions through the consumer group', () => {
 
   test('preserves reset obligations until a confirmed concrete commit', async () => {
     harness = await open()
+    harness.group.obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
     harness.group.obligations.owe(TOPIC, TOPIC_ID)
 
     await nextRound(harness.group, reply(42, [0]))

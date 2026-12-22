@@ -264,7 +264,15 @@ describe('A recreated topic keeps owing its reset through manual assignment', ()
     expect(wire.broker.commits).toEqual([])
   })
 
-  test('a commit for another partition leaves the unassigned partition owing', async () => {
+  test('a recreation noticed while a manual consumer is stopped owes a reset on what it assigned', async () => {
+    const handle = await started()
+    await handle.consumer.stop()
+    await recreate()
+    await handle.run()
+    expect(await position(handle.consumer)).toBe('0')
+  })
+
+  test('a partition assigned after the recreation follows the group commit', async () => {
     const handle = await started()
     await recreate()
     await position(handle.consumer)
@@ -272,7 +280,7 @@ describe('A recreated topic keeps owing its reset through manual assignment', ()
     await handle.consumer.stop()
     await handle.consumer.assign([{ topic: TOPIC, partitions: [1] }], { offsetReset: 'earliest' })
     await handle.run()
-    expect(await handle.consumer.position({ topic: TOPIC, partition: 1 })).toBe('0')
+    expect(await handle.consumer.position({ topic: TOPIC, partition: 1 })).toBe('99')
   })
 
   describe('without a group', () => {

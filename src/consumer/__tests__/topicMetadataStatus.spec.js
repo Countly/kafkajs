@@ -104,6 +104,8 @@ class World {
     this.withheld = new Set()
     /** @type {Map<string, string>} the id the coordinator still assigns for a name */
     this.lagged = new Map()
+    /** @type {Map<string, string>} what the group committed on a recreated topic, by topic id */
+    this.recommitted = new Map()
     /** Whether the coordinator repeats an unchanged assignment instead of answering null. */
     this.repeat = false
   }
@@ -188,6 +190,24 @@ class World {
     }
   }
 
+  /**
+   * As a real coordinator, which deletes a topic's offsets with the topic: what the script holds
+   * was committed on the first incarnations, and a recreated topic has only what was committed since.
+   * @param {object} answer the script's OffsetFetch answer
+   * @param {{ topic?: string, topicId?: string }[]} asked the topics of the request, by name or by id
+   * @returns {object} the answer
+   */
+  committed(answer, asked) {
+    answer.topics.forEach((entry, at) => {
+      const { topic, topicId } = asked[at]
+      entry.topicId = topicId
+      const id = topicId ?? this.ids.get(topic)
+      if (id === HEALTHY_ID || id === DOOMED_ID) return
+      for (const cell of entry.partitions) cell.offset = this.recommitted.get(id) ?? '-1'
+    })
+    return answer
+  }
+
   /** @param {{ topicId: string, partitions: { partition: number, fetchOffset: string }[] }[]} topics */
   async fetch(topics) {
     await sleep(5)
@@ -269,6 +289,10 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
         : groupScript(cluster, { topic: HEALTHY, ...script })
     cluster.answer('Metadata', ({ topics }) => world.metadata(topics))
     cluster.answer('Fetch', ({ topics }) => world.fetch(topics))
+    const committed = cluster.answerers.get('OffsetFetch')
+    cluster.answer('OffsetFetch', (fields, record) =>
+      world.committed(committed(fields, record), fields.topics)
+    )
     if (protocol === 'consumer') {
       cluster.answer('ConsumerGroupHeartbeat', (request) => world.heartbeat(request))
     } else {
@@ -720,6 +744,41 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
     },
     30000
   )
+
+  test('classic: a partition read before the recreation starts at the new log start, not at a commit made on the new topic', async () => {
+    const wire = scenario('classic', {}, { committed: { 0: '73' } })
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => offsets(wire.observed, DOOMED).includes('0'), 'the new log start')
+
+    expect(offsets(wire.observed, DOOMED)).not.toContain('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('consumer: a partition gained after the recreation starts at the commit another member made on the new topic', async () => {
+    const wire = scenario('consumer', {}, { committed: { 0: '73' } })
+    const recreated = []
+    wire.consumer.on(wire.consumer.events.TOPIC_RECREATED, ({ payload }) => recreated.push(payload))
+    wire.world.withheld.add(DOOMED)
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run()
+    await until(() => offsets(wire.observed, HEALTHY).length >= 1, 'a healthy record')
+
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => recreated.length === 1, 'the recreation')
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.world.withheld.delete(DOOMED)
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the takeover')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
 
   describe('consumer: a topic the coordinator assigns that a lookup by name does not know yet', () => {
     const NEW = 'lifecycle-new'

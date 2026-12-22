@@ -321,6 +321,7 @@ test('a sentinel publication leaves the reset of another consumer of the group o
   const ctx = fixture({ topicId: NEW_ID })
   const other = new ResetObligations()
   other.attachTo(ctx.operations)
+  other.claimAssignment(new Map([[TOPIC, new Set([0])]]))
   ctx.obligations.owe(TOPIC, NEW_ID)
   other.owe(TOPIC, NEW_ID)
   await seek(ctx, '-1')
@@ -453,7 +454,7 @@ test('a full rebuild with a pending sentinel leaves the recreation reset owed', 
   expectReset(ctx, await runAgain(ctx))
 })
 
-test('a revocation with a pending sentinel leaves the recreation reset owed', async () => {
+test('a revocation with a pending sentinel ends the sentinel and the recreation reset', async () => {
   const ctx = fixture({ topicId: NEW_ID })
   ctx.recreate(NEW_ID)
   await seek(ctx, '-1')
@@ -464,7 +465,7 @@ test('a revocation with a pending sentinel leaves the recreation reset owed', as
     memberId: 'next',
   })
   expect(ctx.manager.pendingSeeks.size).toBe(0)
-  expect(ctx.owed()).toBe(true)
+  expect(ctx.owed()).toBe(false)
 })
 
 test('a concrete seek without auto-commit after a sentinel leaves the recreation reset owed', async () => {
