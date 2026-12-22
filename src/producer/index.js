@@ -141,6 +141,13 @@ const DELIVERY_RETRY = Object.freeze({
 })
 
 /**
+ * The backoff of a delivery whose `retries` were set: kafkajs 2.2.4's, under each key given. A
+ * count that ends a send needs longer waits: with `DELIVERY_RETRY`'s, 8 retries are over after
+ * 5.5 s, before a new leader is elected for a broker that died.
+ */
+const COUNTED_RETRY = Object.freeze({ initialRetryTime: 300, maxRetryTime: 30000 })
+
+/**
  * @param {object} options
  * @returns {object} a copy without the keys whose value is `undefined`, which a retrier would take
  *   for a setting and not for an absent one
@@ -301,7 +308,11 @@ const createProducer = ({
   // protocol retry with these and the retrier's defaults.
   const retryOptions = definedKeys(Object.assign({}, cluster.retry, retry))
   // The retry options of a send's delivery: the delivery defaults under each key given.
-  const deliveryRetry = { ...DELIVERY_RETRY, ...retryOptions }
+  const deliveryRetry = {
+    ...DELIVERY_RETRY,
+    ...(retryOptions.retries === undefined ? {} : COUNTED_RETRY),
+    ...retryOptions,
+  }
   const budget = deliveryTimeout ?? deliveryRetry.maxTotalTime
   const retrier = createRetry(
     budget === undefined

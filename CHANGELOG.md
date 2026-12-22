@@ -6,6 +6,10 @@
 
 - A producer send that is retried after a lost connection or a leader change now uses metadata requested after its wait. Before, it used metadata from before the wait, so with a limited number of retries the last attempt could still go to a broker that was down although a new leader was already elected.
 
+### Changes
+
+- If you set only `retry.retries` on `new Kafka()` or `producer()`, the waits between the retries of a send are now those of 2.2.4: they start at 300 ms and grow up to 30 seconds. In 3.0.0 they started at 100 ms and stopped growing at 1 second, so 8 retries were over after about 5.5 seconds, before Kafka may have chosen a new leader for a failed broker. They now last about 68 seconds, unless the [delivery deadline](docs/Producing.md#delivery-timeout) ends the send first. 5 retries last about 9 seconds, which is still too short for many broker failures: leave `retries` unset, and a send is retried until its delivery deadline. An `initialRetryTime` or `maxRetryTime` that you set still applies, and a producer without `retries` is unchanged.
+
 ## 3.0.0 — 2026-12-22
 
 This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the removal and the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
