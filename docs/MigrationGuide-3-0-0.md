@@ -2380,8 +2380,9 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   fences retries and handles the newer Produce response. For a batch of 500 records, the
   synchronous part of `send()` took about 0.46 ms at the median in the profiled run.
   Copying and sizing the records accounted for about 0.35 ms per call. The producer also
-  added them to the batch before returning. The bytes of a `Buffer` are shared, not copied, so do
-  not change a `Buffer` until its `send()` has settled.
+  added them to the batch before returning. As in kafkajs 2.2.4, the bytes of a `Buffer` may be
+  shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
+  uses it has settled.
 
   In the separate batched benchmark, throughput was about 24% higher than in kafkajs 2.2.4.
   To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
