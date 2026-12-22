@@ -26,6 +26,27 @@ const sendRecord = async (producer, index) => {
   return new WeakRef(value)
 }
 
+const settle = () => new Promise((resolve) => setImmediate(resolve))
+
+/**
+ * Counts the referenced objects a garbage collection leaves. One collection may leave objects that
+ * nothing holds any more, so it collects again, each time in a later turn of the event loop,
+ * because reading a `WeakRef` keeps its object for the rest of the turn.
+ * @param {() => void} gc
+ * @param {WeakRef<object>[]} refs
+ * @param {number} [expected] stops as soon as no more than this many are left
+ * @returns {Promise<number>} how many are left, at the latest after 20 collections
+ */
+const reachable = async (gc, refs, expected = 0) => {
+  let left = Infinity
+  for (let tries = 0; tries < 20 && left > expected; tries += 1) {
+    await settle()
+    gc()
+    left = refs.filter((ref) => ref.deref() !== undefined).length
+  }
+  return left
+}
+
 describe('Producer > the idempotent send path does not keep settled batches', () => {
   it('lets the records of acknowledged sends be collected while the producer lives on', async () => {
     const gc = exposedGc()
@@ -41,10 +62,8 @@ describe('Producer > the idempotent send path does not keep settled batches', ()
     }
     // the next send is what makes the send path forget the batches settled before it
     await producer.send({ topic: TOPIC, messages: [{ value: 'last' }] })
-    await new Promise((resolve) => setImmediate(resolve))
-    gc()
 
-    expect(refs.filter((ref) => ref.deref() !== undefined)).toHaveLength(0)
+    expect(await reachable(gc, refs)).toBe(0)
     await producer.disconnect()
   })
 })
@@ -52,7 +71,6 @@ describe('Producer > the idempotent send path does not keep settled batches', ()
 describe('Producer > finished sends while other sends are always in flight', () => {
   const SENDS = 20
   const { enqueue } = PartitionOrder.prototype
-  const settle = () => new Promise((resolve) => setImmediate(resolve))
   let gc
   let deliveries
 
@@ -69,12 +87,6 @@ describe('Producer > finished sends while other sends are always in flight', () 
   afterEach(() => {
     PartitionOrder.prototype.enqueue = enqueue
   })
-
-  const reachable = async () => {
-    await settle()
-    gc()
-    return deliveries.filter((ref) => ref.deref() !== undefined).length
-  }
 
   test.each([
     ['written and answered', false],
@@ -136,7 +148,7 @@ describe('Producer > finished sends while other sends are always in flight', () 
     // One batch of the last send is still in flight
     expect(waiting).toHaveLength(1)
     expect(deliveries).toHaveLength(3 + 2 * SENDS)
-    expect(await reachable()).toBeLessThanOrEqual(4)
+    expect(await reachable(gc, deliveries, 4)).toBeLessThanOrEqual(4)
   })
 
   test('are let go when another batch of their request failed while their compressor never settles', async () => {
@@ -181,7 +193,7 @@ describe('Producer > finished sends while other sends are always in flight', () 
       cluster.broker.produce.mockClear()
 
       expect(calls).toBe(3)
-      expect(await reachable()).toBe(0)
+      expect(await reachable(gc, deliveries)).toBe(0)
       expect(never).toBeInstanceOf(Promise)
     } finally {
       Codecs[Types.Snappy] = codec
