@@ -495,6 +495,16 @@ module.exports = (params) => {
   }
 
   /**
+   * Refuses a call made from a rebalance callback invocation that is settled, expired or retired.
+   * @throws {Error} the callback's own refusal
+   * @returns {void}
+   */
+  const refuseEndedCallback = () => {
+    const refusal = RebalanceHooks.refusal(ownHook())
+    if (refusal) throw refusal
+  }
+
+  /**
    * Refuses a call made from a handler of a run that has since been retired, or from a rebalance
    * callback invocation that is settled, expired or retired, before it can read or change a
    * replacement run's state. Detached callers, the current run's handlers, a current callback and
@@ -503,8 +513,7 @@ module.exports = (params) => {
    * @returns {void}
    */
   const refuseRetiredCaller = () => {
-    const refusal = RebalanceHooks.refusal(ownHook())
-    if (refusal) throw refusal
+    refuseEndedCallback()
     const identity = ownHandler()?.runIdentity
     if (identity && !identity.isCurrent()) throw consumerStoppingError()
   }
@@ -1869,13 +1878,29 @@ module.exports = (params) => {
   }
 
   /**
+   * The group `pause` and `resume` act on. They move no position and commit nothing, so work that a
+   * handler of an ended run left behind, such as a timer, may still call them: it acts on the
+   * current run, as in kafkajs 2.2.4, and has nothing to act on once the consumer has stopped.
+   * @returns {ConsumerGroup|null} `null` only for such a call without a current run
+   * @throws {KafkaJSNonRetriableError} for any other call without a current run
+   */
+  const flowControlGroup = () => {
+    if (!consumerGroup && !ownHandler()) {
+      throw new KafkaJSNonRetriableError(
+        'Consumer group was not initialized, consumer#run must be called first'
+      )
+    }
+    return consumerGroup
+  }
+
+  /**
    * @type {import("../../types").Consumer["pause"]}
-   * @throws {Error} `CONSUMER_STOPPING` from a handler of a retired run
+   * @throws {Error} the refusal of a rebalance callback that has ended
    * @param topicPartitions
    *   Example: [{ topic: 'topic-name', partitions: [1, 2] }]
    */
   const pause = (topicPartitions = []) => {
-    refuseRetiredCaller()
+    refuseEndedCallback()
     for (const topicPartition of topicPartitions) {
       if (!topicPartition || !topicPartition.topic) {
         throw new KafkaJSNonRetriableError(
@@ -1891,13 +1916,7 @@ module.exports = (params) => {
       }
     }
 
-    if (!consumerGroup) {
-      throw new KafkaJSNonRetriableError(
-        'Consumer group was not initialized, consumer#run must be called first'
-      )
-    }
-
-    consumerGroup.pause(topicPartitions)
+    flowControlGroup()?.pause(topicPartitions)
   }
 
   /**
@@ -1915,12 +1934,12 @@ module.exports = (params) => {
 
   /**
    * @type {import("../../types").Consumer["resume"]}
-   * @throws {Error} `CONSUMER_STOPPING` from a handler of a retired run
+   * @throws {Error} the refusal of a rebalance callback that has ended
    * @param topicPartitions
    *  Example: [{ topic: 'topic-name', partitions: [1, 2] }]
    */
   const resume = (topicPartitions = []) => {
-    refuseRetiredCaller()
+    refuseEndedCallback()
     for (const topicPartition of topicPartitions) {
       if (!topicPartition || !topicPartition.topic) {
         throw new KafkaJSNonRetriableError(
@@ -1936,13 +1955,7 @@ module.exports = (params) => {
       }
     }
 
-    if (!consumerGroup) {
-      throw new KafkaJSNonRetriableError(
-        'Consumer group was not initialized, consumer#run must be called first'
-      )
-    }
-
-    consumerGroup.resume(topicPartitions)
+    flowControlGroup()?.resume(topicPartitions)
   }
 
   /**

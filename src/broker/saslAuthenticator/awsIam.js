@@ -16,12 +16,10 @@ const awsIAMAuthenticatorProvider =
         if (!sasl.secretAccessKey) {
           throw new KafkaJSSASLAuthenticationError('SASL AWS-IAM: Missing secretAccessKey')
         }
-        if (!sasl.sessionToken) {
-          sasl.sessionToken = ''
-        }
-        const { authorizationIdentity, accessKeyId, secretAccessKey, sessionToken } = sasl
-        const fields = [authorizationIdentity, accessKeyId, secretAccessKey, sessionToken]
-        if (fields.some((field) => `${field}`.includes('\u0000'))) {
+        const { authorizationIdentity, accessKeyId, secretAccessKey } = sasl
+        const sessionToken = sasl.sessionToken || ''
+        const credentials = { authorizationIdentity, accessKeyId, secretAccessKey, sessionToken }
+        if (Object.values(credentials).some((field) => `${field}`.includes('\u0000'))) {
           throw new KafkaJSSASLAuthenticationError(
             'SASL AWS-IAM: authorizationIdentity, accessKeyId, secretAccessKey and sessionToken must not contain a NUL character'
           )
@@ -31,7 +29,7 @@ const awsIAMAuthenticatorProvider =
 
         try {
           logger.debug('Authenticate with SASL AWS-IAM', { broker })
-          await saslAuthenticate({ request: request(sasl), response })
+          await saslAuthenticate({ request: request(credentials), response })
           logger.debug('SASL AWS-IAM authentication successful', { broker })
         } catch (e) {
           if (passesThrough(e)) throw e

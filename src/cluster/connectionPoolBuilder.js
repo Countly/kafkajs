@@ -241,12 +241,12 @@ module.exports = ({
   }
 
   return {
-    /** @returns {object|undefined} independent shallow SASL config; provider identity is retained */
-    telemetrySasl: () => (sasl ? { ...sasl } : undefined),
+    /** @returns {object|undefined} the user's own SASL config; a copy would lose its getters */
+    telemetrySasl: () => sasl || undefined,
     /**
      * Builds an unused private pool for an explicit known endpoint, without brokers().
      * @param {object} candidate immutable host/port hint
-     * @param {{guard:Function,remaining:Function,sasl?:object,authenticationOwner?:object}} options local authority and copied SASL
+     * @param {{guard:Function,remaining:Function,sasl?:object,authenticationOwner?:object}} options local authority and SASL config
      * @returns {ConnectionPool} two objects, only index zero is ever connected
      * @throws {Error} invalid endpoint or expired local authority
      */

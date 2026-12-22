@@ -823,17 +823,17 @@ says so, `groupProtocol: 'consumer'`.
   converged.
 
 - **A fetch round can pause briefly after a leader election while positions are checked.** The
-  truncation check ("Log truncation is detected and acted on.") is a gate rather than a
-  background task: when a partition's leader epoch
-  changes, that partition is held out of the next fetch request until the new leader has answered
-  for it. The check has its own small budget — at most two retries, capped at five seconds of
-  backoff — and is not governed by your `retry` options; if it has not resolved by then, the round
-  fetches that partition unvalidated rather than stalling. After an unclean leader election, that
-  fetch can skip valid replacement records without a `LOG_TRUNCATION` event (see
-  [Known issues](#known-issues)). Partitions whose epoch did not change are
-  fetched throughout. In practice this is a latency change measured in milliseconds, visible only
-  around leader elections and at the first fetch of a new assignment. Each of its requests waits
-  for an answer up to `requestTimeout`, like any other request, and without a limit when
+  truncation check ("Log truncation is detected and acted on.") is a gate rather than a background
+  task: when a partition's leader epoch changes, that partition is held out of the next fetch
+  request until the new leader has answered for it. The check has its own small budget — at most two
+  retries, capped at five seconds of backoff — and is not governed by your `retry` options. If the
+  check fails, the round fetches that partition unvalidated. One failure to connect to the new
+  leader, or one unexpected answer, is enough. After an unclean leader election, that fetch can skip
+  valid replacement records without a `LOG_TRUNCATION` event (see [Known issues](#known-issues)).
+  Other partitions fetched from the same broker wait for the check too; partitions on other brokers
+  are fetched throughout. In practice this is a latency change measured in milliseconds, visible
+  only around leader elections and at the first fetch of a new assignment. Each of its requests
+  waits for an answer up to `requestTimeout`, like any other request, and without a limit when
   `enforceRequestTimeout` is false.
 
 - **`maxPollInterval` must be an integer from 1 to 2147483647; other values throw when the consumer
@@ -2357,20 +2357,55 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 These issues are known in 3.0.0. A fix for each is planned for a later release.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
-  replacement records without a `LOG_TRUNCATION` event. A fix for these two cases is planned for
-  3.0.1:
+  replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
   - In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like
     `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch,
     or the leader changes while the handler is running. *What to do:* call
     `resolveOffset(message.offset)`.
-  - The first position check of the new leader and both retries get no usable answer while a
-    running handler moves the position. The client has no workaround.
+  - The position check of the new leader fails. The partition is then fetched from its current
+    position without the check. One failure is enough if the client cannot connect to the new
+    leader, or if the answer leaves the partition out or has an unexpected error code. The check is
+    asked again, at most twice, if its connection closes, if it times out, or if the answer asks
+    for a retry, such as after another leader change. It can also happen when a running handler
+    moves the position during the check. The client has no workaround.
+  - A leader answered an earlier check with an unexpected error code, for any one partition. The
+    consumer then stops checking all its partitions until its next full assignment, and logs
+    `Positions cannot be validated, continuing without validation`. *What to do:* restart the
+    consumer when you see that warning.
 
-  Separately, and by design, a partition whose three checks all get no usable answer is fetched
-  without the check. This can skip the same records even when no handler moves the position. Keep
-  `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
+  Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
   setting does not stop a forced election.
+- **A handler that awaits `stop()`, `disconnect()` or `unsubscribe()` never finishes.** The call
+  waits for the handler and the handler waits for the call. `stop()` and `disconnect()` behave the
+  same in 2.2.4. A fix is planned for 3.1. *What to do:* call it in the handler without `await`,
+  and return. See [the example](Consuming.md#stop-in-handler).
+- **A change of the system clock affects running clients.** After the clock is set back, a consumer
+  sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
+  member's session expires: the group then removes it, and records are delivered again. With the
+  classic protocol this can repeat until the clock has caught up, as in 2.2.4. After the clock is
+  set forward, a send in progress can fail early with `KafkaJSDeliveryTimeout`, although its records
+  may have been written, and other requests can time out early. *What to do:* let your time service
+  correct the clock gradually, and restart the consumers after the clock was set back.
+- **`alterConfigs` can put configuration values into an error text.** If an entry has a name or a
+  value that is not a string, the error contains all entries of that resource, passwords included.
+  The same happens for a resource with an unknown type or an empty name, also in
+  `incrementalAlterConfigs`. An empty name is allowed for a `BROKER` resource, where it means the
+  default of all brokers. *What to do:* check your input before the call, and do not log the message
+  of this error.
+- **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not
+  recover when every broker address it knows is gone,** for example after all brokers were replaced
+  with new addresses. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1. *What to do:* call
+  `disconnect()` and then `connect()`, or any method that names a topic.
+- **`deleteTopics({ topics })` deletes whatever topic has that name when the broker handles it.** If
+  the topic is deleted and recreated just before, the new topic is deleted. The client never sends a
+  deletion by name a second time (after a quota refusal it continues by topic id), but it cannot
+  prevent the first one. *What to do:* to delete exactly the topic you looked up, use
+  `deleteTopics({ topicIds })` with the id from `fetchTopicMetadata`.
+- **An offset write that was already sent when a topic was recreated can be stored for the new
+  topic.** This covers consumer commits, `sendOffsets` in a transaction and admin offset changes.
+  *What to do:* after a recreation, stop every writer of the group's offsets, check the committed
+  offsets of the new topic, and set them with `admin.setOffsets` before you restart.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 65 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
@@ -2380,7 +2415,9 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   fences retries and handles the newer Produce response. For a batch of 500 records, the
   synchronous part of `send()` took about 0.46 ms at the median in the profiled run.
   Copying and sizing the records accounted for about 0.35 ms per call. The producer also
-  added them to the batch before returning. Callers can then reuse their buffers.
+  added them to the batch before returning. As in kafkajs 2.2.4, the bytes of a `Buffer` may be
+  shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
+  uses it has settled.
 
   In the separate batched benchmark, throughput was about 24% higher than in kafkajs 2.2.4.
   To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or

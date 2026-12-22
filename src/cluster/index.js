@@ -988,8 +988,9 @@ module.exports = class Cluster {
 
   /**
    * The cluster's metadata for `topics` (every topic when empty), as a broker answers it now. In
-   * three stages for named topics. An all-topics snapshot skips the cache refresh and uses
-   * the connected seed if no broker inventory exists, so listing sends one Metadata request.
+   * three stages for named topics. An all-topics snapshot skips the cache refresh, so listing sends
+   * one Metadata request. It starts with a connected broker, or with discovery when there is none,
+   * which rebootstraps once every known broker is gone; while no broker is known it asks the seed.
    * 1. The refresh pre-step, `refreshMetadataIfNecessary`, which writes the metadata cache and
    *    emits `TOPIC_RECREATED` as any other route does, but only when the cache is missing,
    *    expired or lacks a named topic. The refresh retries `LEADER_NOT_AVAILABLE` on its own
@@ -1016,7 +1017,7 @@ module.exports = class Cluster {
    * @param {{ topics?: string[], includeTopicAuthorizedOperations?: boolean }} [options]
    * @returns {Promise<import("../../types").BrokerMetadata>}
    * @throws {Error} the last broker error, once every broker is connected to and has failed; or a
-   *   refresh error other than `LEADER_NOT_AVAILABLE`, as it is
+   *   refresh or discovery error other than `LEADER_NOT_AVAILABLE`, as it is
    * @throws {import("../errors").KafkaJSNumberOfRetriesExceeded} when brokers cannot be found or
    *   connected to for the whole `retry` budget
    * @throws {import("../errors").KafkaJSDeliveryTimeout} when `retry.maxTotalTime` passes before
@@ -1027,13 +1028,16 @@ module.exports = class Cluster {
   async metadata({ topics = [], includeTopicAuthorizedOperations = false } = {}) {
     return this.retrier(async (bail, retryCount, retryTime) => {
       try {
-        if (topics.length === 0 && this.brokerPool.getNodeIds().length === 0) {
+        if (topics.length === 0) {
           const broker = checked(await waitOf(() => this.findConnectedBroker()))
-          return checked(
-            await waitOf(() => broker.metadata(topics, { includeTopicAuthorizedOperations }))
-          )
+          if (this.brokerPool.getNodeIds().length === 0) {
+            return checked(
+              await waitOf(() => broker.metadata(topics, { includeTopicAuthorizedOperations }))
+            )
+          }
+        } else {
+          await this.brokerPool.refreshMetadataIfNecessary(topics)
         }
-        if (topics.length > 0) await this.brokerPool.refreshMetadataIfNecessary(topics)
       } catch (e) {
         if (e.type === 'LEADER_NOT_AVAILABLE') {
           throw e

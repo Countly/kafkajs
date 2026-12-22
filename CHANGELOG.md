@@ -4,21 +4,27 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fix below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
 ### Known issues
 
-After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix for the first two is planned for 3.0.1.
+After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix is planned for 3.0.1.
 
 - **`eachBatch` with an offset not written exactly like `message.offset`.** This happens when `resolveOffset` gets a number, a bigint or a string such as `"006"`, and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Workaround: call `resolveOffset(message.offset)`.
-- **A handler that moves the position while the position checks go unanswered.** This happens when the first check of the new leader and both retries get no usable answer while a running handler resolves an offset. The client has no workaround.
-- **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
+- **A position check that fails.** When the partition's leader changes, the client asks the new leader whether its position is still valid. If the check fails, the client fetches from its current position without it. One failure is enough if the client cannot connect to the new leader, or if the answer leaves the partition out or has an unexpected error code. The check is asked again, at most twice, if its connection closes, if it times out, or if the answer asks for a retry, such as after another leader change. The client has no workaround.
+- **Other partitions after an unexpected error code.** After such a code for one partition, the consumer stops checking all its partitions until its next full assignment. It logs `Positions cannot be validated, continuing without validation`. Restart the consumer to turn the checks on again.
+- **A handler that moves the position while a check fails.** This happens when a running handler resolves an offset during the check. The client has no workaround.
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+
+An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
 
 ### Bug fixes
 
 - A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. The client now looks for a broker whose request connection is up. When there is none, it tries the known brokers in turn. One that does not answer costs one connection attempt per pass, and its fetch connection stays open. The fix covers consumers, producers and the admin client. Calls that try every broker in turn, such as `admin.fetchTopicMetadata`, are unchanged and can still wait for a silent broker.
+- The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object once, at the start of every login. A password that you change inside it is used at the next login, also by the telemetry connection, and a change while a login is running no longer mixes old and new values in that login. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
+- `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover when every broker address the client knows is gone, for example after all brokers were replaced with new addresses. The client then reads your configured `brokers` list again, as it already did for calls that name a topic, unless `metadataRecoveryStrategy` is `'none'`. In the release candidates these calls kept failing until a reconnect or a call that names a topic.
+- `consumer.pause()` and `consumer.resume()` no longer throw in a timer that a message handler started before the consumer restarted or stopped. After a restart, the call applies to the new run, as in kafkajs 2.2.4; the release candidates threw `CONSUMER_STOPPING`. After `stop()` or `disconnect()`, it does nothing; before, and in kafkajs 2.2.4, it threw.
 
 ### Installation
 
@@ -27,11 +33,18 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 ### Documentation
 
 - The README, Getting Started, Pre-releases and OpenTelemetry pages give npm install steps instead of the release candidate archive.
+- The [proxy example](docs/Configuration.md#proxy-support) verifies the broker's certificate and closes its tunnel with the connection. If your `socketFactory` is based on the earlier example, which is also in the kafkajs 2.x documentation, replace it with the new one. The earlier example did not verify the certificate, so also replace the passwords, tokens and keys that your clients logged in with through it: they may have been exposed.
+
+- No maximum scale was tested for this release. The [producing guide](docs/Producing.md#high-throughput) no longer refers to one.
 
 ### Tests and tooling
 
 - Two tests cover the decode budget charge of record headers and the new secure context built when a TLS option entry is replaced.
 - The final soak retries a cleanup deletion whose outcome is unknown and logs the cause of each failure. Mutation runs have a memory bound that counts child processes. The exit gate judges each check by its newest attempt after a rerun and fails when the decoder combine job fails.
+
+### Credits
+
+- This release builds on work by kafkajs contributors. Pull requests #1779, #1695, #1738, #1576 and #1558 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. From #1594, static membership uses the part that passes `groupInstanceId` from the consumer to the group requests. The request queue fix is informed by #1755, #1768, #1667 and #1572. Thank you to their authors.
 
 ## 3.0.0-rc.1 — 2026-12-20
 

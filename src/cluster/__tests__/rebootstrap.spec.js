@@ -1,4 +1,5 @@
 const Cluster = require('../index')
+const { Kafka } = require('../../../index')
 const Encoder = require('../../protocol/encoder')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const Generation = require('../../producer/generation')
@@ -22,6 +23,7 @@ const {
   respondWithFrame,
   readRequestHeader,
 } = require('testHelpers')
+const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 
 /** A v3/v4-shaped ApiVersions body advertising Metadata up to v13. */
 const apiVersionsBody = () =>
@@ -1338,6 +1340,61 @@ describe('BrokerPool > rebootstrap', () => {
       expect(seedBuilds).toHaveBeenCalledTimes(1)
       expect(brokersCreated).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe('Admin > metadata for every topic without a connected broker', () => {
+  const seed = { id: 9, host: '127.0.0.1', port: 9099 }
+  const known = [1, 2, 3].map((id) => ({ id, host: '127.0.0.1', port: 9090 + id }))
+  let scripted, admin, events, before
+
+  // The client has learned three brokers and lost every connection; `requests` counts from here.
+  beforeEach(async () => {
+    scripted = new ScriptedCluster({ nodes: [seed, ...known] })
+    scripted.answer('Metadata', () => ({
+      brokers: known.map(({ id, host, port }) => ({ nodeId: id, host, port, rack: null })),
+      topics: [],
+    }))
+    const retry = { retries: 0 }
+    const brokers = [`${seed.host}:${seed.port}`]
+    admin = new Kafka(scripted.kafkaOptions({ brokers, retry })).admin()
+    events = []
+    admin.on(admin.events.REBOOTSTRAP, ({ payload }) => events.push(payload))
+    await admin.connect()
+    await admin.fetchTopicMetadata({ topics: ['learns-the-brokers'] }).catch(() => {})
+    for (const socket of scripted.sockets()) socket.destroy()
+    before = scripted.requests().length
+  })
+
+  afterEach(async () => {
+    await admin.disconnect()
+    scripted.assertClean()
+  })
+
+  const metadataNodes = () =>
+    scripted
+      .requests()
+      .slice(before)
+      .filter(({ api }) => api === 'Metadata')
+      .map(({ node }) => node)
+
+  test('many calls at once share one rebootstrap when every known broker is gone', async () => {
+    for (const { id } of known) scripted.down(id)
+    const dials = scripted.socketsOpenedTo(seed)
+
+    await Promise.all(Array.from({ length: 50 }, () => admin.listTopics()))
+
+    expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+    expect(scripted.socketsOpenedTo(seed) - dials).toBe(1)
+  })
+
+  test('a known broker that can still be reached answers the one request, with no rebootstrap', async () => {
+    scripted.down(1).down(2)
+
+    await expect(admin.listTopics()).resolves.toEqual([])
+
+    expect(events).toEqual([])
+    expect(metadataNodes()).toEqual([3])
   })
 })
 
