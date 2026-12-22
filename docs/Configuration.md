@@ -41,21 +41,13 @@ const kafka = new Kafka({
   clientId: 'my-app',
   brokers: async () => {
     // Example getting brokers from Confluent REST Proxy
-    const clusterResponse = await fetch('https://kafka-rest:8082/v3/clusters', {
-      headers: 'application/vnd.api+json',
-    }).then(response => response.json())
-    const clusterUrl = clusterResponse.data[0].links.self
+    const headers = { Accept: 'application/json' }
+    const clusters = await fetch('https://kafka-rest:8082/v3/clusters', { headers })
+      .then(response => response.json())
+    const brokers = await fetch(clusters.data[0].brokers.related, { headers })
+      .then(response => response.json())
 
-    const brokersResponse = await fetch(`${clusterUrl}/brokers`, {
-      headers: 'application/vnd.api+json',
-    }).then(response => response.json())
-
-    const brokers = brokersResponse.data.map(broker => {
-      const { host, port } = broker.attributes
-      return `${host}:${port}`
-    })
-
-    return brokers
+    return brokers.data.map(({ host, port }) => `${host}:${port}`)
   }
 })
 ```
@@ -127,11 +119,11 @@ new Kafka({
 
 Keep certificate verification enabled in production. Setting `rejectUnauthorized: false` lets an untrusted server impersonate a broker. Use the CA that signed the broker certificate and a broker address covered by that certificate. The client `key` and `cert` are needed only for mutual TLS.
 
-Refer to [TLS create secure context](https://nodejs.org/dist/latest-v8.x/docs/api/tls.html#tls_tls_createsecurecontext_options) for more information. `NODE_EXTRA_CA_CERTS` can be used to add custom CAs. Use `ssl: true` if you don't have any extra configurations and want to enable SSL.
+Refer to [TLS create secure context](https://nodejs.org/api/tls.html#tlscreatesecurecontextoptions) for more information. `NODE_EXTRA_CA_CERTS` can be used to add custom CAs. Use `ssl: true` if you don't have any extra configurations and want to enable SSL.
 
 ## SASL
 
-Kafka has support for using SASL to authenticate clients. The `sasl` option can be used to configure the authentication mechanism. Currently, KafkaJS supports `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, and `AWS` mechanisms.
+Kafka has support for using SASL to authenticate clients. The `sasl` option can be used to configure the authentication mechanism. KafkaJS supports `PLAIN`, `SCRAM-SHA-256`, `SCRAM-SHA-512`, `OAUTHBEARER`, `GSSAPI` (Kerberos) and `AWS`, and [custom mechanisms](CustomAuthenticationMechanism.md).
 
 Note that the broker may be configured to reject your authentication attempt if you are not using TLS, even if the credentials themselves are valid. In particular, never authenticate without TLS when using `PLAIN` as your authentication mechanism, as that will transmit your credentials unencrypted in plain text. See [SSL](#ssl) for more information on how to enable TLS.
 
@@ -519,9 +511,9 @@ new Kafka({
 A value outside that range, or one that is not an integer, makes the constructor throw
 `KafkaJSInvalidConfigurationError`.
 
-A response frame that is negative, shorter than a correlation id or larger than the limit closes
-its connection with `KafkaJSInvalidFrameError` (retriable; its `reason` is `negative`, `too-short`
-or `too-large`) and fails every request on that connection; the next request opens a new one. Raise
+A response frame that is negative, shorter than a correlation id, larger than the limit or cannot
+be processed closes its connection with `KafkaJSInvalidFrameError` (retriable; its `reason` is
+`negative`, `too-short`, `too-large` or `unreadable`) and fails every request on that connection; the next request opens a new one. Raise
 `maxResponseSize` only for deliberately larger responses, such as a consumer `maxBytes` near the
 limit or a very large metadata response. A consumer whose `maxBytes` is above the limit logs one
 warning. Each connection can buffer up to this much, so the limit is not a memory ceiling for the
@@ -757,29 +749,15 @@ const kafka = new Kafka({
 })
 ```
 
-To override the log level after instantiation, call `setLogLevel` on the individual logger.
+To change the log level after instantiation, call `setLogLevel`:
 
 ```javascript
-const { Kafka, logLevel } = require('@countly/kafkajs')
-
-const kafka = new Kafka({
-  clientId: 'my-app',
-  brokers: ['kafka1:9092', 'kafka2:9092'],
-  logLevel: logLevel.ERROR
-})
 kafka.logger().setLogLevel(logLevel.WARN)
-
-const producer = kafka.producer(...)
-producer.logger().setLogLevel(logLevel.INFO)
-
-const consumer = kafka.consumer(...)
-consumer.logger().setLogLevel(logLevel.DEBUG)
-
-const admin = kafka.admin(...)
-admin.logger().setLogLevel(logLevel.NOTHING)
 ```
 
-The environment variable `KAFKAJS_LOG_LEVEL` can also be used and it has precedence over the configuration in code, example:
+A `Kafka` instance has one log level. Calling `setLogLevel` on the logger of a producer, consumer or admin changes it for the whole instance too. To give one of them a level of its own, create it from a separate `Kafka` instance.
+
+The environment variable `KAFKAJS_LOG_LEVEL` can also be used and it has precedence over the configuration in code. While it is set, `setLogLevel` does not change what producers, consumers and admins log. Example:
 
 ```sh
 KAFKAJS_LOG_LEVEL=info node code.js
@@ -804,7 +782,7 @@ const tls = require('tls')
 const myCustomSocketFactory = ({ host, port, ssl, onConnect }) => {
   const socket = ssl
     ? tls.connect(
-        Object.assign({ host, port }, ssl),
+        Object.assign({ host, port, servername: net.isIP(host) ? undefined : host }, ssl),
         onConnect
       )
     : net.connect(
@@ -813,6 +791,7 @@ const myCustomSocketFactory = ({ host, port, ssl, onConnect }) => {
       )
 
   socket.setKeepAlive(true, 30000)
+  socket.setNoDelay(true)
 
   return socket
 }

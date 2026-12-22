@@ -89,7 +89,7 @@ function createGrantProvider({ oauthBearer, tokenEndpointUrl, assertion, scope, 
 
 ## File tokens
 
-`fileToken` reads a token that another process writes, for example a sidecar or a mounted secret. Every authentication checks the file's identity (its modification time, size and inode); the file is read again when that changes, or when the cached token is due for refresh or has expired. A rotated token is therefore used at the next authentication. The file must hold one JWT on one line, with at most one final newline. An unreadable, empty or malformed file is an error and is never cached; the previous token is not used after its file has gone bad.
+`fileToken` reads a token that another process writes, for example a sidecar or a mounted secret. Every authentication checks the file's identity (its device, inode, size, modification time and change time); the file is read again when that changes, or when the cached token is due for refresh or has expired. A rotated token is therefore used at the next authentication. The file must hold one JWT on one line, with at most one final newline. An unreadable, empty or malformed file is an error and is never cached; the previous token is not used after its file has gone bad.
 
 ```js
 function createFileProvider({ oauthBearer, path }) {
@@ -99,7 +99,7 @@ function createFileProvider({ oauthBearer, path }) {
 
 ## Local assertions
 
-`signAssertion` signs JWT assertions with `node:crypto`, for `clientAssertion` or `assertion`. It supports RS256, RS384, RS512 (an RSA key of at least 2048 bits), and ES256, ES384 and ES512 (a P-256, P-384 or P-521 key respectively, with signatures in the JOSE `ieee-p1363` encoding). RS256 is the default. The key is a PEM string, a PEM `Buffer`, a private `KeyObject`, or `{ file }`; a key file is checked on every call and read again when its modification time changes, and a key that fails to load is never replaced by the old one. An encrypted PEM key needs its `passphrase`.
+`signAssertion` signs JWT assertions with `node:crypto`, for `clientAssertion` or `assertion`. It supports RS256, RS384, RS512 (an RSA key of at least 2048 bits), and ES256, ES384 and ES512 (a P-256, P-384 or P-521 key respectively, with signatures in the JOSE `ieee-p1363` encoding). RS256 is the default. The key is a PEM string, a PEM `Buffer`, a private `KeyObject`, or `{ file }`; a key file is checked on every call and read again when its identity changes (as for `fileToken`), and a key that fails to load is never replaced by the old one. An encrypted PEM key needs its `passphrase`.
 
 Every call signs a new assertion: `iat` is now, `nbf` is now minus `notBefore` (60 seconds by default), `exp` is now plus `expiresIn` (300 seconds by default), and `jti` is a fresh UUID when `jti: true`. Both are in seconds. The `claims` you give are copied when the signer is created; `iat`, `nbf`, `exp` and `jti` cannot be among them. Set `iss`, `sub` and `aud` to what your authorization server expects; the signer invents none of them. A bad algorithm or key is a configuration error at creation.
 
