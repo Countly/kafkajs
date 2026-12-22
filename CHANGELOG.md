@@ -18,7 +18,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 ### Bug fixes
 
-- The client no longer stores its login provider on your `sasl` object. A copy of that object with other values, such as `{ ...sasl, username, password }`, now logs in with its own mechanism and credentials. Before, and in kafkajs 2.2.4, a copy made after the first login used those of the first login. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before. One side effect: with `enableMetricsPush: true`, an open telemetry connection no longer follows a password that is changed inside the same object. The next telemetry connection uses the new one.
+- The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object at every login, so a password that you change inside it is used at the next login, also by the telemetry connection. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
 
 ### Installation
 
