@@ -110,6 +110,114 @@ describe('exit gate manifest', () => {
     }
   })
 
+  describe('a rerun keeps the artifacts of earlier attempts', () => {
+    const { spawnSync } = require('child_process')
+    const os = require('os')
+    const { jobs } = require('js-yaml').load(workflow)
+    const stepOf = (job, name) => jobs[job].steps.find((step) => step.name === name)
+    let dir
+
+    beforeEach(() => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gate-rerun-'))
+    })
+    afterEach(() => fs.rmSync(dir, { recursive: true, force: true }))
+
+    const run = (step, env) =>
+      spawnSync('bash', ['-e', '-c', step.run], {
+        cwd: dir,
+        encoding: 'utf8',
+        env: { ...process.env, RUNNER_TEMP: dir, ...env },
+      })
+
+    /** The verdict over results recorded as `[check id, attempt, result]` by the jobs' own steps. */
+    const verdict = (results) => {
+      fs.mkdirSync(path.join(dir, 'results'))
+      for (const [id, attempt, result] of results) {
+        const [job, name] =
+          id === 'decoder-count-performance'
+            ? ['decoder-combine', 'Record combined decoder result']
+            : ['check', 'Record result']
+        const env = { MATRIX_ID: id, GITHUB_RUN_ATTEMPT: String(attempt), RESULT: result }
+        expect(
+          run(stepOf(job, name), { ...env, RUNNER_TEMP: path.join(dir, 'results') }).status
+        ).toBe(0)
+      }
+      const { status } = run(stepOf('verdict', 'Summarize results'), {
+        MATRIX: JSON.stringify({ include: [{ id: 'a' }, { id: 'b' }] }),
+        DECODER: 'true',
+        PLAN_RESULT: 'success',
+        CHECK_RESULT: 'success',
+        TELEMETRY: 'false',
+        GITHUB_STEP_SUMMARY: path.join(dir, 'summary.md'),
+      })
+      return { status, summary: fs.readFileSync(path.join(dir, 'summary.md'), 'utf8') }
+    }
+    const DECODER = 'decoder-count-performance'
+
+    test('the verdict judges each check by its newest attempt', () => {
+      const { status, summary } = verdict([
+        ['a', 1, 'success'],
+        ['b', 2, 'failure'],
+        ['b', 10, 'success'],
+        [DECODER, 1, 'failure'],
+        [DECODER, 2, 'success'],
+      ])
+      expect(summary).toContain('| a | success |\n| b | success |')
+      expect(status).toBe(0)
+    })
+
+    test.each([
+      [
+        'a newest attempt that failed',
+        [
+          ['b', 1, 'success'],
+          ['b', 2, 'failure'],
+        ],
+        '| b | failure |',
+      ],
+      ['a check with no result', [], '| b | missing |'],
+    ])('the verdict fails for %s', (_, results, row) => {
+      const { status, summary } = verdict([
+        ['a', 1, 'success'],
+        [DECODER, 1, 'success'],
+        ...results,
+      ])
+      expect(summary).toContain(row)
+      expect(status).toBe(1)
+    })
+
+    test('the decoder rows combined are the newest of each partition', () => {
+      for (const name of [
+        'frame-1m-attempt-1',
+        'frame-other-attempt-1',
+        'batch-array-attempt-2',
+        'batch-array-attempt-10',
+      ])
+        fs.mkdirSync(path.join(dir, `.tmp/decoder-partitions/decoder-partition-${name}`), {
+          recursive: true,
+        })
+      const step = stepOf('decoder-combine', 'Combine decoder partitions')
+      const { stdout } = run({ run: `node() { printf '%s\\n' "$@"; }\n${step.run}` }, {})
+      expect(
+        stdout.split('\n').filter((line) => line.endsWith('/decoder-comparison.json'))
+      ).toEqual(
+        ['frame-1m-attempt-1', 'frame-other-attempt-1', 'batch-array-attempt-10'].map(
+          (name) => `.tmp/decoder-partitions/decoder-partition-${name}/decoder-comparison.json`
+        )
+      )
+    })
+
+    test('every artifact a later job reads names its attempt', () => {
+      const uploads = Object.values(jobs)
+        .flatMap(({ steps = [] }) => steps)
+        .filter(({ uses }) => uses?.startsWith('actions/upload-artifact'))
+        .map(({ with: { name } }) => name)
+        .filter((name) => /^(gate-result|decoder-partition)-/.test(name))
+      expect(uploads).toHaveLength(3)
+      for (const name of uploads) expect(name).toMatch(/-attempt-\$\{\{ github\.run_attempt \}\}$/)
+    })
+  })
+
   test('every check has a unique kebab-case id and a whole number of minutes', () => {
     const ids = gate.checks.map(({ id }) => id)
     expect(new Set(ids).size).toBe(ids.length)
@@ -448,7 +556,8 @@ printf '%s' "$STUB_PR"
             TELEMETRY_RESULT: 'skipped',
           },
         }
-        vm.runInNewContext(source, { process, require: () => ({ appendFileSync: () => {} }) })
+        const fakeFs = { existsSync: () => false, appendFileSync: () => {} }
+        vm.runInNewContext(source, { process, require: () => fakeFs })
         return process.exitCode
       }
       expect(verdict('false')).toBeUndefined()

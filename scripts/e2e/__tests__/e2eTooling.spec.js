@@ -1243,7 +1243,8 @@ describe('broker telemetry fixture', () => {
           TELEMETRY_RESULT: status,
         },
       }
-      vm.runInNewContext(verdictSource, { process, require: () => ({ appendFileSync: () => {} }) })
+      const fakeFs = { existsSync: () => false, appendFileSync: () => {} }
+      vm.runInNewContext(verdictSource, { process, require: () => fakeFs })
       expect(process.exitCode).toBe(expected)
     }
     const catalogue = (full) => {

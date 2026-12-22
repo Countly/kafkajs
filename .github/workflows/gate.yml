@@ -434,10 +434,13 @@ jobs:
             coverage/lcov.info
             coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
+      # A rerun keeps the artifacts of earlier attempts, and download-artifact picks the highest id
+      # among equal names, which is not always the newest. So the artifacts that a later job reads
+      # name their attempt, and that job takes the highest one.
       - uses: actions/upload-artifact@v7
         if: always() && matrix.partition != null
         with:
-          name: decoder-partition-${{ matrix.partition }}
+          name: decoder-partition-${{ matrix.partition }}-attempt-${{ github.run_attempt }}
           retention-days: 14
           include-hidden-files: true
           path: .tmp/decoder-comparison.json
@@ -446,13 +449,13 @@ jobs:
         env:
           RESULT: ${{ job.status }}
         run: |
-          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
+          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.${process.env.GITHUB_RUN_ATTEMPT}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-result-${{ matrix.id }}
+          name: gate-result-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           retention-days: 14
-          path: ${{ runner.temp }}/${{ matrix.id }}.json
+          path: ${{ runner.temp }}/${{ matrix.id }}.${{ github.run_attempt }}.json
 
   decoder-combine:
     needs: [plan, check]
@@ -471,10 +474,11 @@ jobs:
           path: .tmp/decoder-partitions
       - name: Combine decoder partitions
         run: |
+          newest() { printf '%s\n' ".tmp/decoder-partitions/decoder-partition-$1-attempt-"* | sort -V | tail -n 1; }
           node scripts/benchmarks/compareDecoderBounds.js --combine \
-            --input .tmp/decoder-partitions/decoder-partition-frame-1m/decoder-comparison.json \
-            --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
-            --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
+            --input "$(newest frame-1m)/decoder-comparison.json" \
+            --input "$(newest frame-other)/decoder-comparison.json" \
+            --input "$(newest batch-array)/decoder-comparison.json" \
             --out .tmp/decoder-combined.json || exit 1
       - uses: actions/upload-artifact@v7
         if: always()
@@ -488,13 +492,13 @@ jobs:
         env:
           RESULT: ${{ job.status }}
         run: |
-          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
+          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.${process.env.GITHUB_RUN_ATTEMPT}.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
       - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-result-decoder-count-performance
+          name: gate-result-decoder-count-performance-attempt-${{ github.run_attempt }}
           retention-days: 14
-          path: ${{ runner.temp }}/decoder-count-performance.json
+          path: ${{ runner.temp }}/decoder-count-performance.${{ github.run_attempt }}.json
 
   verdict:
     needs: [plan, check, telemetry, decoder-combine]
@@ -523,14 +527,16 @@ jobs:
           node <<'NODE'
           const fs = require('fs')
           const matrix = JSON.parse(process.env.MATRIX || '{"include":[]}')
-          const rows = matrix.include.map(({ id }) => {
-            const file = `results/${id}.json`
-            return { id, result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' }
-          })
-          if (process.env.DECODER === 'true') {
-            const file = 'results/decoder-count-performance.json'
-            rows.push({ id: 'decoder-count-performance', result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' })
+          // Files are <check id>.<attempt>.json. A rerun of the failed jobs leaves the others' results
+          // in earlier attempts, so each check is judged by its own newest one.
+          const newest = {}
+          for (const file of fs.existsSync('results') ? fs.readdirSync('results') : []) {
+            const [, id, attempt] = /^(.+)\.(\d+)\.json$/.exec(file) || []
+            if (id && Number(attempt) > (newest[id]?.attempt ?? 0)) newest[id] = { attempt: Number(attempt), file }
           }
+          const rowOf = id => ({ id, result: newest[id] ? JSON.parse(fs.readFileSync(`results/${newest[id].file}`, 'utf8')).result : 'missing' })
+          const rows = matrix.include.map(({ id }) => rowOf(id))
+          if (process.env.DECODER === 'true') rows.push(rowOf('decoder-count-performance'))
           if (process.env.TELEMETRY !== 'false') rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
           const summary = ['| Check id | Result |', '| --- | --- |', ...rows.map(({ id, result }) => `| ${id} | ${result} |`)]
           fs.appendFileSync(process.env.GITHUB_STEP_SUMMARY, summary.join('\n') + '\n')
