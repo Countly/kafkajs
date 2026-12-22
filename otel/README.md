@@ -13,34 +13,14 @@ below 3. Replace it with this one; spans and metrics keep their names.
 
 ## Installation
 
-The GitHub-only tag `3.0.0-rc.0` does not run the npm release workflow. Download the checked client
-archive from GitHub Releases and verify its integrity against the release notes. From your application
-directory, with the archive there and the repository checked out at the same commit in `../kafkajs`,
-pack the instrumentation locally and install both archives. Keep them for repeat installs.
-
 ```bash
-npm pack ../kafkajs/otel
-npm install ./countly-kafkajs-3.0.0-rc.0.tgz ./countly-opentelemetry-instrumentation-kafkajs-0.1.1.tgz '@opentelemetry/api@~1.10.0'
-```
-
-For a future candidate published by the `v*` npm workflow, install the exact client version from npm.
-Download the `otel-tarball` artifact from that same run and extract the archive into your application
-directory (see [RELEASING.md](../RELEASING.md)). For instrumentation version `0.1.1`, run
-
-```bash
-npm install ./countly-opentelemetry-instrumentation-kafkajs-0.1.1.tgz '@opentelemetry/api@~1.10.0'
-```
-
-After the final release:
-
-```bash
-npm install @countly/opentelemetry-instrumentation-kafkajs @opentelemetry/api
+npm install @countly/kafkajs @countly/opentelemetry-instrumentation-kafkajs '@opentelemetry/api@~1.10.0'
 ```
 
 Supported: `@countly/kafkajs` `>=3.0.0-0 <4` (the 3.0.0 prereleases included), on Node.js 22.15 or
 later. The client is matched under either name it can be installed as: `@countly/kafkajs`, or
 `kafkajs` when it is installed through an npm alias such as
-`"kafkajs": "npm:@countly/kafkajs@3.0.0-rc.1"`. The range `@3` does not match release candidates
+`"kafkajs": "npm:@countly/kafkajs@^3.0.0"`. The range `@3` does not match release candidates
 such as `3.0.0-rc.1`, so pin the exact version to install one. A `kafkajs` 2.x install is left to
 `@opentelemetry/instrumentation-kafkajs`.
 
