@@ -55,17 +55,17 @@ class ResetObligations {
   }
 
   /**
-   * Replaces the live assignment and ends the reset of every partition it no longer holds. The
-   * offset manager asks for retirement itself, once it has applied the assignment.
+   * Replaces the live assignment and ends the reset of every partition it no longer holds, unless
+   * it is partial: the resets then wait for the next complete one. The offset manager asks for
+   * retirement itself, once it has applied the assignment.
    * @param {Map<string, Set<number>>} assignment the partitions held by topic; copied, never retained
    * @param {boolean} [partial] an assignment that is not in force yet, or that leaves out a topic
-   *   whose name is not known yet: the topics it does not name stay as they were
+   *   whose name is not known yet: it ends no reset
    * @returns {void}
    */
   claimAssignment(assignment, partial = false) {
-    const claimed = Array.from(assignment, ([topic, held]) => [topic, new Set(held)])
-    this.assigned = new Map(partial ? [...this.assigned, ...claimed] : claimed)
-    for (const table of [this.entries, this.read]) {
+    this.assigned = new Map(Array.from(assignment, ([topic, held]) => [topic, new Set(held)]))
+    for (const table of partial ? [this.read] : [this.entries, this.read]) {
       for (const [topic, row] of table) {
         const partitions = row.owed ?? row
         for (const partition of partitions) {
@@ -95,6 +95,7 @@ class ResetObligations {
    */
   releaseAssignment() {
     this.assigned = new Map()
+    this.read = new Map()
     this.retireUnowned()
   }
 

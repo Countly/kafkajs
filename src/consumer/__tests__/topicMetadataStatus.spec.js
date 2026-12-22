@@ -105,6 +105,8 @@ class World {
     this.lagged = new Map()
     /** @type {Map<string, string>} what the group committed on a recreated topic, by topic id */
     this.recommitted = new Map()
+    /** Whether the coordinator answers a join before it has a target for the member. */
+    this.joinsWithoutTarget = false
     /** Whether the coordinator repeats an unchanged assignment instead of answering null. */
     this.repeat = false
   }
@@ -238,6 +240,10 @@ class World {
     }
     if (subscribedTopicNames) this.names = subscribedTopicNames
     if (subscribedTopicRegex) this.regex = new RegExp(subscribedTopicRegex)
+    if (memberEpoch === 0 && this.joinsWithoutTarget) {
+      this.assigned = null
+      return { memberId, memberEpoch: ++this.epoch, heartbeatIntervalMs: 50, assignment: null }
+    }
     const wanted = [...this.ids.keys()]
       .filter((name) => this.live(name) && !this.withheld.has(name))
       .filter((name) => this.names?.includes(name) || this.regex?.test(name))
@@ -332,8 +338,9 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
       observed.statuses.push(payload)
     )
     consumer.on(consumer.events.CRASH, ({ payload }) => observed.crashes.push(payload))
-    const run = () =>
+    const run = (runOptions) =>
       consumer.run({
+        ...runOptions,
         eachMessage: async ({ topic, message }) => {
           observed.records.push({ topic, offset: message.offset })
         },
@@ -774,6 +781,56 @@ describe('Consumer > a subscribed topic deleted and recreated', () => {
     wire.world.recommitted.set(RECREATED_ID, '50')
     wire.world.withheld.delete(DOOMED)
     await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the takeover')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('consumer: an owed reset survives a stop and a run whose first heartbeat has no target', async () => {
+    const wire = scenario('consumer', {}, { committed: { 0: '73' } })
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.world.joinsWithoutTarget = true
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    await until(() => offsets(wire.observed, DOOMED).includes('0'), 'the new log start')
+
+    await wire.consumer.stop()
+    wire.observed.records.length = 0
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the restart')
+
+    expect(offsets(wire.observed, DOOMED)[0]).toBe('0')
+    expect(wire.observed.crashes).toEqual([])
+  }, 30000)
+
+  test('classic: a partition regained by a run after a stop follows the commit a peer made on the new topic', async () => {
+    // Metadata stays fresh across the stop and the peer leads, so only the first Fetch finds out.
+    const wire = scenario('classic', { metadataMaxAge: 300000 }, { committed: { 0: '73' } })
+    const join = wire.cluster.answerers.get('JoinGroup')
+    const sync = wire.cluster.answerers.get('SyncGroup')
+    let share
+    wire.cluster.answer('SyncGroup', (fields) =>
+      fields.groupAssignment.length > 0 ? (share = sync(fields)) : share
+    )
+    await wire.consumer.connect()
+    await wire.consumer.subscribe({ topics: [HEALTHY, DOOMED], fromBeginning: true })
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record from the topic')
+
+    await wire.consumer.stop()
+    wire.observed.records.length = 0
+    wire.world.recreate(DOOMED, RECREATED_ID)
+    wire.world.recommitted.set(RECREATED_ID, '50')
+    wire.cluster.answer('JoinGroup', (...args) => ({
+      ...join(...args),
+      leaderId: 'peer',
+      members: [],
+    }))
+    await wire.run({ autoCommit: false })
+    await until(() => offsets(wire.observed, DOOMED).length >= 1, 'a record after the restart')
 
     expect(offsets(wire.observed, DOOMED)[0]).toBe('50')
     expect(wire.observed.crashes).toEqual([])
