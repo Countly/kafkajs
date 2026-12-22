@@ -936,7 +936,9 @@ module.exports = class Cluster {
       if (error) throw error
     }
     check()
-    const known = Object.values(this.brokerPool.brokers).find((broker) => broker.isConnected())
+    const known = Object.values(this.brokerPool.brokers).find((broker) =>
+      broker.isConnected({ apiKey: apiKeys.Metadata })
+    )
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
@@ -1084,8 +1086,9 @@ module.exports = class Cluster {
       try {
         // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
-          Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
-          (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
+          Object.values(this.brokerPool.brokers).find((candidate) =>
+            candidate.isConnected({ apiKey: apiKeys.Metadata })
+          ) || (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
         if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())

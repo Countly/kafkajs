@@ -1,9 +1,11 @@
 const RebalanceAssertions = require('./fixtures/rebalanceAssertions')
 const PRODUCTION_RETRY = require('../../retry/defaults')
 const Broker = require('../../broker')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { Kafka, logLevel, PartitionAssigners, ConfigResourceTypes } = require('../../../index')
 const ISOLATION_LEVEL = require('../../protocol/isolationLevel')
 const {
+  createCluster,
   createConnectionPool,
   newLogger,
   plainTextBrokers,
@@ -11,7 +13,14 @@ const {
   writeEvidence,
   evidenceLines,
 } = require('testHelpers')
-const { BrokerBouncer, NODES, waitForFullIsr } = require('../../../testHelpers/leaderElection')
+const {
+  BrokerBouncer,
+  NODES,
+  pauseBroker,
+  unpauseBroker,
+  waitForFullIsr,
+  waitForReachable,
+} = require('../../../testHelpers/leaderElection')
 const { readLog, endOffsets } = require('../../../testHelpers/rawLog')
 const { problemsOf } = require('../../../scripts/evidence/verify')
 const { createLedger, sleep, waitForCondition, withTimeout } = require('./fixtures/liveScenario')
@@ -1203,4 +1212,36 @@ describeBounce('Broker bounce: durable log, delivery and rebalances across outag
     expect(lines.filter(({ step }) => step === 'outage')).toHaveLength(10)
     for (const line of lines) expect(problemsOf(line, verified)).toEqual([])
   })
+})
+
+describeBounce('Frozen broker with an idle fetch connection (live)', () => {
+  test('a metadata refresh gets its answer from another broker', async () => {
+    const { nodeId } = NODES.kafka3
+    const seeds = [NODES.kafka1, NODES.kafka2].map(({ host, port }) => `${host}:${port}`)
+    const cluster = createCluster({ connectionTimeout: 2000, retry: { retries: 0 } }, seeds)
+    const connected = (options) =>
+      Object.values(cluster.brokerPool.brokers)
+        .filter((broker) => broker.isConnected(options))
+        .map((broker) => broker.nodeId)
+    try {
+      await cluster.connect()
+      await cluster.refreshMetadata()
+      await cluster.findBroker({ nodeId, apiKey: apiKeys.Fetch })
+      expect(connected()).toEqual([nodeId])
+
+      pauseBroker('kafka3')
+      expect(connected()).toEqual([nodeId])
+      await cluster.refreshMetadata()
+
+      const answered = connected({ apiKey: apiKeys.Metadata })
+      expect(answered).toHaveLength(1)
+      expect(answered).not.toContain(nodeId)
+    } finally {
+      await cluster.disconnect().catch(() => {})
+      try {
+        unpauseBroker('kafka3')
+      } catch {}
+      await waitForReachable('kafka3')
+    }
+  }, 180000)
 })

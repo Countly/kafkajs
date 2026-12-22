@@ -13,6 +13,7 @@ const Generation = require('../../producer/generation')
 const { runWithDeadline } = require('../../admin/deadline')
 const { ON_WRITE } = require('../../broker/privateOptions')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
+const apiKeys = require('../../protocol/requests/apiKeys')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { newLogger } = require('testHelpers')
@@ -284,6 +285,88 @@ describe('Cluster > ordinary topology', () => {
         .filter(({ api }) => api === 'Metadata')
         .map(({ generation }) => generation)
     ).toEqual([1, 2, 2])
+  })
+
+  describe('a silent broker that keeps only its fetch connection open', () => {
+    const TOPIC = 'topic-s'
+
+    /**
+     * Node 1 is the only connected broker, on its fetch connection alone, and every later setup of
+     * a connection to it ends without an answer. Discovery tries it first.
+     * @param {object[]} image
+     */
+    const silence = async (image) => {
+      const opened = open()
+      const { schedule, cluster, state } = opened
+      state.image = image
+      state.topics = { [TOPIC]: { topicId: NO_TOPIC_ID, leaderId: 1, leaderEpoch: 1 } }
+      await cluster.connect()
+      await cluster.refreshMetadata()
+      const silent = await cluster.findBroker({ nodeId: 1, apiKey: apiKeys.Fetch })
+      expect(silent.isConnected()).toBe(true)
+      expect(silent.isConnected({ apiKey: apiKeys.Metadata })).toBe(false)
+      jest
+        .spyOn(cluster.brokerPool, 'discoveryOrder')
+        .mockImplementation(() => Object.keys(cluster.brokerPool.brokers))
+      for (let i = 0; i < 20; i += 1) {
+        schedule.once({ api: 'ApiVersions', node: 1 }, async () => {
+          await new Promise((resolve) => setTimeout(resolve, 20))
+          throw new Error('no answer')
+        })
+      }
+      return opened
+    }
+
+    test.each([
+      ['refreshMetadata', (cluster) => cluster.refreshMetadata()],
+      ['stageMetadata', (cluster) => cluster.stageMetadata({ topics: [TOPIC] })],
+      [
+        'groupMetadata',
+        (cluster) =>
+          cluster.groupMetadata({
+            topics: [TOPIC],
+            allowAutoTopicCreation: false,
+            deadlineAt: performance.now() + 5000,
+            guard: () => null,
+          }),
+      ],
+    ])('%s asks a broker that answers', async (_, ask) => {
+      const { scripted, cluster } = await silence([row(1, 9092), row(2, 9093)])
+      const dials = scripted.socketsOpenedTo({ host: HOST, port: 9092 })
+      const asked = scripted.requests().length
+
+      await ask(cluster)
+      await ask(cluster)
+
+      const nodes = scripted
+        .requests()
+        .slice(asked)
+        .filter(({ api }) => api === 'Metadata')
+        .map(({ node }) => node)
+      expect(nodes.length).toBeGreaterThan(0)
+      expect(new Set(nodes)).toEqual(new Set([2]))
+      expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials).toBeLessThanOrEqual(1)
+    })
+
+    test('a Metadata request that picks its own broker skips it', async () => {
+      const { cluster } = await silence([row(1, 9092), row(2, 9093)])
+      const answering = await cluster.findBroker({ nodeId: 2 })
+      expect(cluster.brokerPool.metadataSender([], new Set())).toBe(answering)
+    })
+
+    test('it is still asked when it is the only broker, and serves once it answers again', async () => {
+      const { scripted, schedule, cluster } = await silence([row(1, 9092)])
+      const dials = scripted.socketsOpenedTo({ host: HOST, port: 9092 })
+
+      await expect(cluster.refreshMetadata()).rejects.toThrow()
+      const failed = scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials
+      expect(failed).toBeGreaterThan(0)
+      expect(failed).toBeLessThanOrEqual(2)
+
+      schedule.rules = []
+      await cluster.refreshMetadata()
+      expect(scripted.requests().at(-1)).toMatchObject({ api: 'Metadata', node: 1 })
+    })
   })
 
   test('a failure from the old handle of a moved broker removes nothing', async () => {
