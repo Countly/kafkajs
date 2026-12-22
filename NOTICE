@@ -24,8 +24,8 @@ The Apache Kafka source for the other assignors (RangeAssignor, RoundRobinAssign
 CooperativeStickyAssignor and StickyAssignor) was followed for behaviour, and
 the wire formats follow Kafka's message definitions (clients/src/main/resources/common/message).
 
-The ported files were modified: they are rewritten in JavaScript, and in some places
-their ordering and tie-breaking differ from the Java original (see the header of each file).
+The ported files were modified: they are rewritten in JavaScript, and in some places they
+differ from the Java original, for example in ordering and tie-breaking (see the comments in each file).
 Those parts are Copyright (c) 2026 Countly and licensed as stated in LICENSE.
-Kafka's own NOTICE lines about Hadoop, Hive, Jersey, jqwik and Lightbend concern
+Kafka's own NOTICE lines about Hive, Jersey, jqwik and Lightbend concern
 code that is not part of this product and are not carried.
