@@ -2022,7 +2022,7 @@ export type MemberDescription = {
   memberType?: 'classic' | 'consumer' | null
   /** Consumer-protocol members only; `[]` for a classic member. */
   subscribedTopics?: string[]
-  /** Consumer-protocol members only; `null` otherwise. */
+  /** `''` for a consumer-protocol member that subscribed by name; `null` for a classic member. */
   subscribedTopicRegex?: string | null
 }
 
