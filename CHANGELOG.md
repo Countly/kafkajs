@@ -6,6 +6,7 @@
 
 - A producer send that is retried after a lost connection or a leader change now uses metadata requested after its wait. Before, it used metadata from before the wait, so with a limited number of retries the last attempt could still go to a broker that was down although a new leader was already elected.
 - A producer that keeps sending to partitions without a leader, for example of a topic with one replica on a broker that is down, now asks the brokers for metadata at most about once a second, however many such partitions and sends there are. In 3.0.0 the number grew with your sends, up to one request for each send. A send whose leader is back is found by the next request, and waiting for it uses up none of its retries. A leader that moved and a lost connection are still looked up at once.
+- A producer with `idempotent: false` no longer opens a new connection while `disconnect()` closes the others. In 3.0.0 this could happen when a send had already failed at its delivery deadline and its last request failed during `disconnect()`; the new connection then stayed open.
 
 ### Changes
 

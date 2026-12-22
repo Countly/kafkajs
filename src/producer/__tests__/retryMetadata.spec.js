@@ -1,7 +1,9 @@
 const createProducer = require('../index')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
-const { KafkaJSConnectionError } = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSRequestTimeoutError } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { Kafka } = require('../../..')
+const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { newLogger } = require('testHelpers')
 
 const TOPIC = 'topic-a'
@@ -106,12 +108,15 @@ describe.each([
   let producer
   let cluster
   let results
+  /** what a request to broker 1 fails with */
+  let failure
 
   /** No partition has a leader, and the producer knows it. */
   const start = async (options) => {
     leaders = Array(COUNT).fill(-1)
     known = [...leaders]
     results = []
+    failure = new KafkaJSConnectionError('connect ECONNREFUSED')
     cluster = createFakeCluster({ partitions: COUNT })
     const { broker } = cluster
     cluster.findLeaderForPartitions = (_topic, ids) => {
@@ -125,7 +130,7 @@ describe.each([
     cluster.findBroker = async ({ nodeId }) => ({
       nodeId: Number(nodeId),
       produce: async (request) => {
-        if (Number(nodeId) === 1) throw new KafkaJSConnectionError('connect ECONNREFUSED')
+        if (Number(nodeId) === 1) throw failure
         return broker.produce(request)
       },
     })
@@ -222,4 +227,81 @@ describe.each([
 
     expect(moved).toMatchObject({ result: 'sent' })
   })
+
+  test('a leader that is back is used by a batch whose send also retries another failure', async () => {
+    const retry = { retries: 1, initialRetryTime: 5000, maxRetryTime: 5000, factor: 0 }
+    await start({ retry })
+    known[1] = leaders[1] = 1
+    failure = new KafkaJSRequestTimeoutError('Request Produce timed out')
+    const outcome = producer
+      .sendBatch({
+        topicMessages: [
+          {
+            topic: TOPIC,
+            messages: [
+              { partition: 0, value: 'a' },
+              { partition: 1, value: 'a' },
+            ],
+          },
+        ],
+      })
+      .then(
+        () => 'sent',
+        (error) => error.name
+      )
+    await jest.advanceTimersByTimeAsync(100)
+    send(2)
+    await jest.advanceTimersByTimeAsync(4000)
+    leaders[0] = 0
+    known[1] = leaders[1] = 0
+    await jest.advanceTimersByTimeAsync(3000)
+
+    await expect(outcome).resolves.toBe('sent')
+  })
+
+  test('nothing is connected again once the producer disconnects', async () => {
+    await start({ retry: BACKOFFS, deliveryTimeout: 200 })
+    await sendFor(5000, [0])
+    await jest.advanceTimersByTimeAsync(250)
+    let closed
+    cluster.isConnected = () => false
+    cluster.disconnect.mockImplementationOnce(() => new Promise((resolve) => (closed = resolve)))
+    cluster.connect.mockClear()
+    const before = asked()
+    const disconnected = producer.disconnect()
+    await jest.advanceTimersByTimeAsync(2000)
+    closed()
+    await disconnected
+
+    expect(cluster.connect).not.toHaveBeenCalled()
+    expect(asked()).toBe(before)
+  })
 })
+
+test.each([
+  ['idempotent', true],
+  ['not idempotent', false],
+])(
+  'Producer > a request that fails after its send expired opens no connection during disconnect, %s',
+  async (_name, idempotent) => {
+    const nodes = [{ id: 1, host: 'node1', port: 9092 }]
+    const wire = producerScript(createScriptedCluster({ nodes }), { topic: TOPIC })
+    const retry = { initialRetryTime: 20, maxRetryTime: 20 }
+    const kafka = new Kafka(wire.kafkaOptions({ requestTimeout: 300, retry }))
+    const producer = kafka.producer({ idempotent, deliveryTimeout: 500 })
+    await producer.connect()
+    for (let i = 0; i < 5; i++) wire.holdReply({ api: 'Produce' })
+    const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] })
+    await expect(sent).rejects.toMatchObject({ name: 'KafkaJSDeliveryTimeout' })
+    const opened = wire.sockets().length
+
+    const disconnected = producer.disconnect()
+    await new Promise(setImmediate)
+    wire.sockets().forEach((socket) => socket.destroy())
+    await disconnected
+
+    expect(wire.sockets()).toHaveLength(opened)
+    wire.cancelReplyHolds()
+    wire.assertClean()
+  }
+)

@@ -2361,8 +2361,7 @@ const createSendMessages = ({
         logger,
         generation,
         isOpen: () =>
-          !generation?.closed &&
-          (!isIdempotent() || connectionStatusError(getConnectionStatus?.()) === null),
+          !generation?.closed && connectionStatusError(getConnectionStatus?.()) === null,
       })
     }
     return metadata
@@ -3205,6 +3204,8 @@ const createSendMessages = ({
         const run = async (bail, retryCount, retryTime) => {
           generation?.check()
           const shared = sharedMetadata(generation)
+          // Every attempt waits for metadata of its own when a leader is missing.
+          for (const batch of unsettled) deliveries.get(batch).leaderAfter = undefined
           // `recover` asked before the backoff (see `DrainLoop#awaitsMetadata`).
           const needsMetadata = ({ lastError, leaderless }) =>
             lastError !== undefined && !leaderless && refreshesMetadata(lastError)
@@ -3466,8 +3467,6 @@ const createSendMessages = ({
                 continue
               }
               const [{ error }] = leaderless
-              for (const { batches } of leaderless)
-                for (const batch of batches) deliveries.get(batch).leaderAfter = undefined
               logger.error(`Failed to send messages: ${error.message}`, { retryCount, retryTime })
               throw error
             }
