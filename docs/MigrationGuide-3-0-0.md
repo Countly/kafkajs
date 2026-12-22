@@ -2368,7 +2368,9 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
 
   Separately, and by design, a partition whose three checks all get no usable answer is fetched
   without the check. This can skip the same records even when no handler moves the position. Keep
-  `unclean.leader.election.enable=false`, Kafka's default, to avoid all of these.
+  `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
+  election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
+  setting does not stop a forced election.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 65 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs

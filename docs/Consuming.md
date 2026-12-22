@@ -305,7 +305,7 @@ If the partition's leader changes and the new leader's log diverges from what th
 * The new leader gives no usable answer to the check or to its two retries. The consumer then fetches from its current position without the check, rather than stalling the partition. In 3.0.0 this can also happen when a running handler moves the position during those checks, which is a known issue. The client has no workaround.
 * The leader cannot answer the check at all: it does not support the request, or it refuses it with an error that is not retriable. The consumer then fetches without the check.
 
-Keep `unclean.leader.election.enable=false`, [Kafka's default](https://kafka.apache.org/43/configuration/topic-configs/), to avoid all of these.
+Keep `unclean.leader.election.enable=false`, [Kafka's default](https://kafka.apache.org/43/configuration/topic-configs/), and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election.
 
 ## <a name="topic-recreation"></a> Topic recreation
 

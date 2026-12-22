@@ -14,7 +14,7 @@ After an unclean leader election, the consumer normally detects that records it 
 - **A handler that moves the position while the position checks go unanswered.** This happens when the first check of the new leader and both retries get no usable answer while a running handler resolves an offset. The client has no workaround.
 - **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
 
-Keep `unclean.leader.election.enable=false`, Kafka's default, to avoid all three. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
 
 ### Installation
 
