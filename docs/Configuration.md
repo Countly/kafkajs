@@ -166,7 +166,8 @@ new Kafka({
     mechanism: 'oauthbearer',
     oauthBearerProvider: async () => {
       // Local tests only: an unsecured token, which anyone can forge. Use a helper in production
-      const token = jwt.sign({ sub: 'test' }, 'abc', { algorithm: 'none' })
+      // The broker refuses a token without an expiry
+      const token = jwt.sign({ sub: 'test' }, 'abc', { algorithm: 'none', expiresIn: '1h' })
 
       // ...or, more realistically, grab the token from some OAuth endpoint
 

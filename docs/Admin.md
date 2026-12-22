@@ -782,7 +782,7 @@ The `name` of a resource is a topic name, a group id, a client-metrics subscript
 
 `includeDocumentation: true` asks the broker for the documentation of each entry, which it leaves out otherwise (`documentation` is `null`). Every entry also carries `configType`, the type of its value: a number, see `ConfigTypes` (`BOOLEAN`, `STRING`, `INT`, `SHORT`, `LONG`, `DOUBLE`, `LIST`, `CLASS` or `PASSWORD`). Both keys need DescribeConfigs v3, which every Kafka 4.x broker offers. The documentation makes the response large, so ask for it only when you show it.
 
-A `configValue` is `null` for a sensitive config and for one that has no value, and a resource's `errorMessage` is `null` unless the broker sent one.
+A `configValue` is `null` for a sensitive config and for one that has no value, and a resource's `errorMessage` is what the broker sent: Kafka 4.x sends an empty string for a resource without an error, and the type also allows `null`. Check `errorCode`.
 
 Example response:
 
@@ -802,7 +802,7 @@ Example response:
                 configSynonyms: []
             }],
             errorCode: 0,
-            errorMessage: null,
+            errorMessage: '',
             resourceName: 'topic-name',
             resourceType: 2
         }
