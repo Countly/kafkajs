@@ -7,8 +7,8 @@ and a runtime that meets the floors. The package itself differs from 2.2.4's: it
 its documented entry points can be imported, and `import` resolves its own ESM entry. This guide
 lists every behavior change a caller might actually notice, grouped by the part of your application
 it touches; each item says what changed and what, if anything, to do. The goal is that a change not
-listed here did not change observable behavior. Start with **Install and runtime**, then read the
-areas you use. If you come from the Java or Go client instead, also read
+listed here did not change observable behavior. Start with **Install and runtime** and
+[Rolling out and rolling back](#rolling-out-and-rolling-back), then read the areas you use. If you come from the Java or Go client instead, also read
 [Coming from the Java or Go client](#coming-from-the-java-or-go-client).
 
 ### Install and runtime
@@ -70,16 +70,43 @@ To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional
 
 - **ApiVersions v5 checks the cluster and node ids (KIP-1242).** Against Kafka 4.4 brokers, ApiVersions v5 sends the intended cluster and node ids once both are known. A broker reporting `REBOOTSTRAP_REQUIRED` invokes the existing rebootstrap recovery. `metadataRecoveryStrategy: 'none'` disables identity checking and this recovery trigger. Older brokers retain the v4 path: on Kafka 4.0 to 4.3 they refuse the v5 request and the client completes ApiVersions v4, so each new connection, an idle reconnect included, costs one extra round trip. *What to do:* nothing for a cluster whose advertised addresses reach the brokers they name. A deployment that routes a node's advertised address to a different broker now sees `REBOOTSTRAP_REQUIRED` on Kafka 4.4: the client rebootstraps and the operation that opened the connection fails, and a routing that stays wrong rebootstraps again on each later attempt. Fix the routing, set `metadataClusterCheck: false` to stop naming the identity while keeping the other rebootstrap triggers, or set `metadataRecoveryStrategy: 'none'`.
 
+### Rolling out and rolling back
+
+You can replace 2.2.4 instances with 3.0.0 instances one at a time, and go back the same way. Both
+versions can work in one consumer group and use the same topics.
+
+1. **Upgrade the brokers first**, to Kafka 4.0 or newer, and test your 2.2.4 clients against them.
+2. **Check the producer's ACL.** See "`connect()` can now fail with an authorization error" under
+   [Producer](#producer).
+3. **Replace the consumers one at a time.** Both versions must use the same partition assigner; their
+   default is the same one. Committed offsets and their metadata work in both directions. Set
+   `rebalanceTimeout: 60000` on the 3.0.0 consumers while 2.2.4 members remain (see "The rebalance
+   timeout default changes from 60 s to 5 minutes.").
+4. **Turn on the features below last**, when no 2.2.4 instance is left and you do not plan to go back.
+
+| Feature | What happens with 2.2.4 | Before you go back |
+|---|---|---|
+| Snappy, LZ4 or ZSTD on a producer | A 2.2.4 consumer without a registered codec stops at the first such record with `KafkaJSNotImplemented`. Starting it again does not help. | Stop sending them, and let every group read past them on 3.0.0. Or register the codec in the 2.2.4 consumers. |
+| `partitionAssigners` without `roundRobin` | 2.2.4 has only `roundRobin` built in. The member that joins second is refused with `INCONSISTENT_GROUP_PROTOCOL` and stops. | Deploy `[roundRobin, <the current assigner>]` to every member first. |
+| `groupInstanceId` | 2.2.4 cannot take over a static member. After a normal `disconnect()`, nobody reads that member's partitions until `sessionTimeout` (45 s by default). | Stop the member with `disconnect({ leaveGroup: true })`, or remove it with `admin.removeMembersFromConsumerGroup`. |
+| `groupProtocol: 'consumer'` | Works in one group with 2.2.4 members if the broker allows the move, as it does by default. | Read [Migrating in either direction](Consuming.md#migrating-in-either-direction). |
+
+A `transactionalId` can also move in both directions. The instance that connects last fences the
+older one, and a transaction the older one left open is aborted. As in any rebalance, a record that
+was handled but not committed can be delivered again.
+
 ### Producer
 
 - Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread (no native module), in short slices that yield to the event loop: about 100 MiB/s to decode, 40 MiB/s to encode
 - **Delivery deadlines also settle requests that are already on the wire.** `send()` and `sendBatch()` reject at the deadline instead of waiting for a late broker answer. Later work is fenced, and a late answer cannot resolve that send. There is no configuration escape. If the error says `outcome: 'unknown'`, the broker may already have the records and an application resend may duplicate them; `outcome: 'unsent'` is the positive evidence that no attempt carrying those records could have been written. With `enforceRequestTimeout: false`, an outstanding request can still retain its records until its answer or connection failure after the send has rejected.
-- If you relied on a send failing soon after a broker problem (the five default attempts nominally accumulate about 9 seconds of backoff, request time on top), set `deliveryTimeout` (at least `linger + requestTimeout`) or `retry: { retries: n }`. Code that matched `KafkaJSNumberOfRetriesExceeded` on a send now also sees `KafkaJSDeliveryTimeout`: match `e.type` or `e.cause`. Admin and consumer retries, and the retries of a transaction's own requests (`commit`, `abort`, and InitProducerId at connect and at a transaction's start), are unchanged
+- If you relied on a send failing soon after a broker problem (the five default attempts nominally accumulate about 9 seconds of backoff, request time on top), set `deliveryTimeout` (at least `linger + requestTimeout`) or `retry: { retries: n }`. Code that matched `KafkaJSNumberOfRetriesExceeded` on a send now also sees `KafkaJSDeliveryTimeout`: match `e.type` or `e.cause`. The general retry defaults, which admin calls use, are unchanged. A consumer now follows the client's `retry.retries` (see [Consumer](#consumer)). A transaction's own requests (InitProducerId at connect and at a transaction's start, `sendOffsets`, `commit` and `abort`) now use the `retry` options you give `new Kafka()` and `producer()`. kafkajs 2.2.4 ignored them there: it retried InitProducerId with the built-in defaults (5 retries, starting at 300 ms), sent `EndTxn` once, and rejected at the first answer to most coordinator errors in `sendOffsets`. If you set a small `retry.retries` on a transactional producer, leave enough attempts for a coordinator that answers `CONCURRENT_TRANSACTIONS` while it finishes the previous transaction: with `retries: 1`, `connect()` gives up after two
+- **A send waits less between its retries.** The producer's backoff now starts at 100 ms and is capped at 1 second; in 2.2.4 it started at 300 ms and was capped at 30 seconds. With the default `retries` there is nothing to do: a send is retried until `deliveryTimeout`. If you set `retry.retries` on `new Kafka()` or `producer()`, the same number now covers a much shorter outage: 8 retries last about 6 seconds, where they lasted about a minute in 2.2.4. *What to do:* remove `retries` and let `deliveryTimeout` bound the send, or keep the old waits with `retry: { retries: 8, initialRetryTime: 300, maxRetryTime: 30000 }`
 - A producer that sends faster than the cluster accepts used to grow without bound; it now rejects with a retriable error you can back off on. Raise `bufferMemory` (up to `Number.MAX_SAFE_INTEGER`) or `maxBlockMs` if your bursts are larger (with `idempotent: false`, keep `bufferMemory` at or below 128 MiB: see the [request queue limit](#limited-request-queue)). A single `send()` holding more than `bufferMemory` is rejected: split it. Admitted sends are charged at most `bufferMemory`, waiting sends (which keep their records) at most the same again, and each live batch a further 1 024 bytes on top (about 13.6× in the worst case of one empty record per batch, about 3× for records of 1 KiB or more); the bound is a charge, not RSS. **In a transaction, a refused `send()` means the transaction can no longer commit: catch it, `abort()`, and start a new transaction**
 - Do not rely on mutating a record you already passed to `send()`. Mutating the bytes of an uncopied `Buffer` still affects what is sent, as in 2.2.4. A view over a resizable `ArrayBuffer` or a growable `SharedArrayBuffer`, and a view over a backing store larger than 16 KiB and more than 16 times the view's length, are copied during the call, once every record of the send has been read; all such views of one send share one copy. Treat records and Buffer bytes as immutable after passing them; pass a separate Buffer containing the same bytes if you need to change your original Buffer.
 - A `send()` over about 1 MiB used to travel as one request and fail at the broker or close the connection; it is now split. A rejected split send may have written some of its records: resending it whole can duplicate those. Raise `maxRequestSize` to match the broker's `message.max.bytes` if you raised that. **Inside a transaction a size rejection now makes the transaction abort-only** (as Java's producer does for an `ApiException` from `send`): abort and begin a new one
 - `kafka.producer({ maxRequestSize: null })` now throws `KafkaJSInvalidConfigurationError`, like any other `maxRequestSize` that is not an integer in range. kafkajs 2.2.4 had no `maxRequestSize` option and ignored what was passed, `null` included: omit the option (or pass `undefined`) to take the default
 - Keyless records now stay on one partition until about `batchSize` bytes have gone to it, then move on, so batches are larger and fewer. With `adaptive: false` (or equal queues) the per-partition spread is even over time, not per record; the default weighs queues (next item) and may favor faster partitions. To keep the previous placement use `createPartitioner: Partitioners.DefaultPartitioner`
+- **The default-partitioner warning is gone.** 2.2.4 logged a warning when you set no `createPartitioner`. 3.0.0 does not, and it no longer reads `KAFKAJS_NO_PARTITIONER_WARNING`. *What to do:* nothing; you can remove the variable
 - **The default partitioner weighs each partition's queue (adaptive partitioning, KIP-794).** When it picks the next partition for keyless records, a partition with more batches waiting is less likely, so a slow broker's partitions get fewer records, which reduces pressure on the buffer; a full buffer still refuses sends as described above. Keyed records and records with an explicit `partition` are placed as before. *What to do:* nothing; for the previous non-adaptive sticky behavior, pass `createPartitioner: Partitioners.UniformStickyPartitioner({ stickyBytes: 16384, adaptive: false })` with your `batchSize` as `stickyBytes` (16384 is the default `batchSize`)
 - **`DefaultPartitioner` and `LegacyPartitioner` restart a topic's round robin after it has had no record without a key for more than 300 000 ms.** They now drop an idle topic's counter, as 2.2.4 never did, so a producer writing to many short-lived topics no longer holds one counter per topic for its life; the topic's next record without a key starts at a new random partition, as a new topic does. A topic that gets such a record less often than every 300 000 ms is spread at random rather than in strict rotation; nothing is dropped while fewer than 64 topics hold a counter. Keyed records and records with an explicit `partition` are unaffected. *What to do:* nothing. See [Default Partitioners](Producing.md#default-partitioners)
 - **A producer forgets the metadata of topics it has not produced to, and has no work for, for `metadataMaxIdle` (300 000 ms).** Nothing to change; the first send to a forgotten topic loads its metadata again.
@@ -107,7 +134,10 @@ notice and what, if anything, to do.
   connection, the next ones queue client-side. The admin client (`kafka.admin()`) gets the same
   default and has no option for it. No ordering guarantee is claimed by this change.
   *What to do:* nothing, unless you relied on unbounded pipelining; `maxInFlightRequests: null`
-  restores it (and turns idempotence off for a producer — see the producer items).
+  restores it (and turns idempotence off for a producer — see the producer items). Any other value
+  must be an integer of at least 1. A numeric string, a fraction, `Infinity` and `NaN` worked in
+  2.2.4 and now throw `KafkaJSNonRetriableError` when the producer or consumer is created; so do 0
+  and negative numbers, with which 2.2.4 never sent a request.
 
 - <a name="limited-request-queue"></a>**Each broker connection has a limited request queue.** In kafkajs 2.2.4 it was unbounded. A
   connection now holds at most 10,000 waiting requests and 128 MiB of waiting request bytes. A
@@ -553,9 +583,9 @@ transaction in a way its error decides.
 - **A `commit()` whose outcome is unknown can be retried.** When `commit()`'s `EndTxn` runs out of
   retries, times out or loses its connection, the coordinator may have committed, so the
   transaction stays committing and `commit()` rejects with the last retriable error itself
-  (`error.retriable === true`, `category` `retriable` or `refreshRetriable`). 2.2.4 rejected with
-  `KafkaJSNumberOfRetriesExceeded`, which is not retriable, and then refused both `commit()` and
-  `abort()`; a catch keyed on that class no longer matches. Until the commit settles, `abort()`,
+  (`error.retriable === true`, `category` `retriable` or `refreshRetriable`). 2.2.4 sent `EndTxn`
+  once, rejected with its protocol or connection error, and then refused both `commit()` and
+  `abort()`. Until the commit settles, `abort()`,
   `send()`, `sendBatch()`, `sendOffsets()` and `producer.transaction()` throw, and
   the first `producer.disconnect()` before a reconnect makes one more attempt if its timeout
   permits. A completed close does nothing on later calls until `connect()`. A `commit()` called
@@ -618,6 +648,8 @@ The following limits belong to the share consumer. There is no callable synchron
 - **A handler's explicit commit that is still waiting when you call `stop()` or `disconnect()` can reject with `CONSUMER_STOPPING`.** In 2.2.4, `stop()` waited for the batch, and a `commitOffsets()` the handler had already started could still finish. Here, stop ends the handler's API authority at once. A handler's explicit `commitOffsets()` that is still waiting for the group coordinator at that point (for example while a heartbeat's coordinator lookup is pending) may reject with `CONSUMER_STOPPING`, with no promise that it completes. If the handler does not catch the rejection it becomes the handler's error, and the batch can be redelivered. Offsets committed before the stop began stay committed. The commit that a close hook makes may still complete. A `commitOffsets()` called from outside the handlers while the consumer was running may still complete too; if it fails after the stop began, or after the run crashed, it now rejects with `CONSUMER_STOPPING`, with the failure as `cause` when one was raised and no `cause` after a forced close, an expired close deadline or an expired `retry.maxTotalTime`; with or without a `cause` the commit may already have reached the broker (a lost membership still rejects with its own `KafkaJSCommitFailedError`). In 2.2.4 such a call resolved although nothing was committed. A `commitOffsets()` that starts after the stop began sends nothing and rejects (next item). *What to do:* if a commit must finish, drain your handlers and await the commit before you call `stop()` or `disconnect()`; or catch `CONSUMER_STOPPING` and treat those offsets as unconfirmed, because they are replayed after the next start.
 
 - **`commitOffsets()` no longer resolves when it sent nothing.** In 2.2.4, a `commitOffsets()` called while `stop()` or `disconnect()` was in progress, while a crashed run was being cleaned up, or before `run()` had finished starting resolved although nothing was committed. It now rejects: with `CONSUMER_STOPPING` during a stop or a crash cleanup, and with `KafkaJSNonRetriableError` while the consumer is still starting. After an awaited `stop()` it rejects with "Consumer group was not initialized", as before. An empty offsets list commits nothing and still resolves. This also reaches handler code: a `commitOffsets()` that a handler (for example an `eachMessage` with `autoCommit: false` that commits per message) starts after `stop()` or `disconnect()` began now rejects with `CONSUMER_STOPPING`, where 2.2.4 resolved without sending. If the handler does not catch it, it becomes the handler's error; the consumer treats it as part of the stop, not as a crash. The batch is replayed after the next start either way, because its offsets were not committed. *What to do:* await the commit before you call `stop()`, await `run()` before the first commit, and add a `.catch` to any `commitOffsets()` you do not await. In a handler that must not throw, catch `CONSUMER_STOPPING` from `commitOffsets()` (the offsets stay uncommitted), or stop committing once your own code has begun the stop.
+
+- **A handler of an ended run can no longer control the consumer.** Once a run has begun to stop or has crashed, the calls its handlers make to the consumer are refused with `CONSUMER_STOPPING`, also when the consumer is running again. This includes calls from timers, intervals and promises that a handler started, for as long as they live. `pause()`, `resume()` and `seek()` throw it at once; the other methods reject with it. In 2.2.4 these calls reached the consumer and its new run. If a handler does not catch the error, it becomes the handler's error and the record is delivered again after the next start. *What to do:* restart a consumer from code outside its handlers: let the handler set a flag or resolve a promise that your own code waits for. Create an interval, a queue or a buffer that commits, seeks, pauses or resumes outside the handlers, before `run()`; one created in a handler stops working after the first restart. To resume from a timer, use the function that the handler's own `pause()` returns, which never throws, or catch the error of `consumer.resume()`.
 
 - **A `connect()`, `run()` or `assign()` that waits for a `disconnect()` in progress rejects with `CONSUMER_STOPPING` if another `disconnect()` is called before it starts.** Such a call waits until the close in progress finishes. If another valid `disconnect()` is called while it waits, whether it joins that close or starts a new one, the waiting call is cancelled: it rejects with `CONSUMER_STOPPING` and joins no group and opens no connection. An invalid `disconnect()` (a bad `timeout` or `leaveGroup`) rejects on its own and does not cancel the waiting call. In 2.2.4 these calls did not wait for a close and a later `disconnect()` never made them reject. *What to do:* catch `CONSUMER_STOPPING` from a `connect()`, `run()` or `assign()` made during shutdown and treat it as cancelled by that shutdown. To reconnect on purpose, await every `disconnect()` first, then call `connect()` or `run()` again.
 
@@ -886,6 +918,16 @@ says so, `groupProtocol: 'consumer'`.
   minutes instead of about one, holding an in-flight request slot for that long. A lower client-wide
   `requestTimeout` does not shorten it; a lower `maxPollInterval` does.
 
+  **While 2.2.4 members remain in the group, set `rebalanceTimeout: 60000` on the 3.0.0 consumers.**
+  If you set `rebalanceTimeout` yourself in 2.2.4, keep that value instead. The coordinator waits for
+  the largest rebalance timeout in the group, but a 2.2.4 member waits only 65 s for its own join. A
+  3.0.0 member keeps sending heartbeats while its handler runs, so one long handler can hold up a
+  rebalance for up to 5 minutes. The group stops reading, and the 2.2.4 members time out, can crash
+  and restart, and can receive records again. With `rebalanceTimeout: 60000` the coordinator removes
+  the slow member after 60 s and the others go on; the records it had not committed are delivered
+  again. The option logs one deprecation warning per consumer. Remove it when the last 2.2.4 member
+  is gone.
+
 - **A handler that runs longer than the poll deadline now loses its partitions.** There is now a
   poll-interval guard, as in the Java client. If your `eachMessage`/`eachBatch` handler takes longer
   than `maxPollInterval` (5 minutes by default) to return, the consumer logs a warning, emits
@@ -920,9 +962,9 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Commits cannot outlive membership or their calling handler's assignment.** Code that committed
   after a rebalance error to save progress now gets `KafkaJSCommitFailedError`: let the consumer
-  rejoin and reprocess from the last committed offset. `isLostMember(e)` is unchanged: it matches
-  only broker codes 22, 25, 82 and 110, so it is false for code 69, the consumer protocol's other
-  fatal codes and every synthetic reason; test `instanceof KafkaJSCommitFailedError` and `reason`. A
+  rejoin and reprocess from the last committed offset. Test `instanceof
+  KafkaJSCommitFailedError` and read `reason`; do not match broker codes alone, because some reasons
+  have none. A
   commit already on the wire when the loss is learned cannot be recalled: the coordinator may have
   applied it or rejected it, and the client cannot tell which; the new owner resumes from what the
   coordinator holds. Transactional `sendOffsets` and the admin offset APIs are separate contracts
@@ -948,6 +990,12 @@ says so, `groupProtocol: 'consumer'`.
   finish before stop is requested (see the [stop-time policy](Consuming.md#leaving-the-group)).
   Because the timer is a second source of heartbeats, a test that counts `consumer.heartbeat`
   events over a run will see more of them than it did in 2.2.4.
+
+  **A health check on `consumer.heartbeat` no longer shows that a handler is stuck.** In 2.2.4 a
+  handler that never returned stopped the heartbeats, and the group removed the member after 30 s.
+  Now the heartbeats go on until `maxPollInterval` (5 minutes by default), and longer while
+  partitions on another broker still make progress. Watch the lag instead: see
+  [What to alert on](InstrumentationEvents.md#what-to-alert-on).
 
 - **Cooperative rebalancing is available, opt-in, and needs two deploys.**
   `PartitionAssigners.cooperativeSticky` implements KIP-429, where a member keeps the partitions it
@@ -1278,7 +1326,9 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
   changes. *What to do:* nothing. The warning still appears when another client leads the group.
 - **`groupProtocol` is opt-in and defaults to `'classic'`.** Setting `groupProtocol: 'consumer'`
   moves a consumer to the KIP-848 protocol, where the coordinator computes the assignment and the
-  member reconciles it over its heartbeats. It requires Kafka 4.0 or newer.
+  member reconciles it over its heartbeats. It requires Kafka 4.0 or newer with the cluster feature
+  `group.version` at 1. Before you change a running group, read
+  [Migrating in either direction](Consuming.md#migrating-in-either-direction).
 
   ```javascript
   const consumer = kafka.consumer({ groupId: 'my-group', groupProtocol: 'consumer' })
@@ -1326,7 +1376,7 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
 
 - A consumer that stops heartbeating is now detected up to 15 seconds later (45 s instead of 30 s), and a static member may restart within 45 s without a rebalance. Set `sessionTimeout: 30000` to keep the old value. The KIP-848 session is the broker's `group.consumer.session.timeout.ms` and is unchanged
 
-- **`resume()` and `seek()` wake an idle fetcher at once** (see [Consuming](Consuming.md)). Nothing to do; code that slept after `resume()` to ride out the wait can stop.
+- **`resume()` and `seek()` wake an idle fetcher at once** (see [Consuming](Consuming.md)). In 2.2.4 a consumer whose partitions were all paused slept for up to `maxWaitTimeInMs` before it noticed a `resume()`. Nothing to do; code that slept after `resume()` to ride out the wait can stop.
 
 - **A broker joining or leaving no longer pauses the other fetchers.** 2.2.4 stopped every fetcher, waited for all in-flight long polls and recreated them. 3.0.0 keeps the fetchers of surviving brokers running, starts a new broker's fetcher at once, and stops only a departed broker's fetcher. Nothing to do; there is at most one fetcher, and one Fetch in flight, per broker. This applies to subscribe/group consumers; a manual (`assign`) consumer behaves as described in [Consuming](Consuming.md#manual-assignment).
 
@@ -1356,7 +1406,7 @@ Connection or coordinator failures in the consumer protocol no longer spend the 
 
 - **Rack-aware range assignment is opt-in.** Set `rackAwareAssignment: true` with `partitionAssigners: [PartitionAssigners.range]`, member rack IDs and broker rack labels to use it. The default is false; sticky, cooperative-sticky and round-robin ignore it. A Java leader can still rack-match with the option off on JavaScript members, so mixed-leader assignments can differ.
 
-- **Offset reset policies and the halt reasons.** Switches on `consumer.partition_halted` must handle `'no-offset'` and `'offset-out-of-range'`. The no-offset branch has `offset: null`; out-of-range has a decimal offset or null. Existing corrupt/decode branches keep decimal offsets and the inherited codec, limit and nextOffset fields. The `ConsumerOffsetReset` duration form requires TypeScript 4.1 or later. `fromBeginning` and its default stay unchanged. Explicit `fromBeginning` may accompany only its matching earliest/latest policy; either explicit boolean conflicts with none or by_duration. With by_duration and autoCommit disabled, no reset or subsequent seek automatically commits a timestamp, sentinel or real offset. Commit an actual offset explicitly when required.
+- **Offset reset policies and the halt reasons.** Switches on `consumer.partition_halted` must handle `'no-offset'` and `'offset-out-of-range'`. The no-offset branch has `offset: null`; out-of-range has a decimal offset or null. Existing corrupt/decode branches keep decimal offsets and the inherited codec, limit and nextOffset fields. The `ConsumerOffsetReset` duration form requires TypeScript 4.1 or later. The default of `fromBeginning` stays unchanged, but the value must now be a boolean: a string, a number or `null` makes `subscribe()` reject with `KafkaJSNonRetriableError` (the message names `auto.offset.reset`). 2.2.4 used any truthy value as `true`, so the string `'false'` also read from the beginning. Pass `true` or `false`, or leave it out. Explicit `fromBeginning` may accompany only its matching earliest/latest policy; either explicit boolean conflicts with none or by_duration. With by_duration and autoCommit disabled, no reset or subsequent seek automatically commits a timestamp, sentinel or real offset. Commit an actual offset explicitly when required.
 
 - If you subscribed a RegExp and relied on a fixed set of topics, pass the names instead: a consumer of literal names behaves as before. Internal topics are excluded from regex matches only; subscribe to one by name to read it. A pattern consumer caches the metadata of every topic in the cluster; on a very large cluster prefer a narrower pattern or the broker-side `subscribe({ regex })` under `groupProtocol: 'consumer'`. Subscription matching ignores g and y flags (other flags/partial matching preserved). A post-initial-discovery addition without incarnation-continuity proof starts from its reset policy, including conservatively a newly discovered name; initial subscription and continuously observed incarnation preserve ordinary committed-offset behavior. A post-initial addition without a usable topic ID is withheld from Fetch and OffsetFetch until metadata establishes its incarnation. Narrower patterns reduce matching/assignment work, not all-topics metadata bytes. metadataMaxAge (default 5 minutes) permits refresh at opportunities; blocked application handlers can delay discovery beyond it
 
@@ -1785,6 +1835,19 @@ now logged.
   configuration that was already legal: a `heartbeatInterval` above a third of `sessionTimeout`. The
   existing hard failure when `heartbeatInterval` is not lower than `sessionTimeout` is unchanged.
   None of these change behavior; they are new output at the default log level.
+
+- **`sessionTimeout` and `heartbeatInterval` must be integers.** A numeric string such as `'30000'`, a
+  fraction such as `10000 / 3` and a `heartbeatInterval` of 0 worked in kafkajs 2.2.4, which only
+  checked that `heartbeatInterval` was lower than `sessionTimeout`. They now throw
+  `KafkaJSNonRetriableError` when the consumer is created. The range is 1 to 2147483647.
+  *What to do:* convert values from the environment with `Number()`, and round a computed one with
+  `Math.floor()`.
+
+- **A log function that throws no longer fails the client.** In 2.2.4 an exception from the function
+  your `logCreator` returned reached the client code that logged, and a rejected promise from it was
+  an unhandled rejection. Now that line is dropped and the client continues. An error thrown by
+  `logCreator` itself still fails `new Kafka()`. *What to do:* nothing, unless a logger throws on
+  purpose to stop the client, for example in tests.
 
 - **Every error this client raises through a KafkaJS error class carries a `category`, and the
   five classes below are added for it.** `error.category` is one of `retriable`, `refreshRetriable`,

@@ -474,7 +474,7 @@ In order to pause and resume consuming from one or more topics, the `Consumer` p
 
 Pausing partitions of a topic that is paused as a whole keeps the whole topic paused; only `resume` of the topic clears it. A pause for a topic outside the subscription is retained until the next subscription lifecycle point. paused() lists only assigned partitions. Pause state survives ordinary eager, cooperative and consumer-protocol rebalances, and is retired when the topic leaves the subscription, the run ends or the topic is recreated. Calling `resume` with a topic that is not paused is also a no-op.
 
-> Note: Calling `resume` or `pause` while the consumer is not running will throw an error.
+> Note: Calling `resume` or `pause` while the consumer is not running will throw an error. It also throws, with `type` `CONSUMER_STOPPING`, in a timer or promise that a handler started, once that handler's run has stopped or crashed, even if the consumer is running again. An error thrown in a timer ends the process: catch it there. A new run starts with nothing paused. The function that the handler's own `pause()` returns never throws. Create an interval that pauses or resumes for the life of the process outside the handlers.
 
 resume(), seek(), an applied assignment or routing change, a topic reset and stop wake idle fetchers immediately. maxWaitTimeInMs still defaults to 5000 and continues to bound broker long polling; waking an idle fetcher does not cancel an in-flight Fetch. Admin offset operations release idle local group state after their last overlapping operation, while other holders and pending ledger work continue to protect shared state. A routing change that arrives while a fetcher is preparing its positions is picked up by one retry in the same round; during continuous routing churn a round prepares at most twice, and an idle round whose routing changed returns to the fetch loop instead of sleeping.
 
@@ -490,7 +490,13 @@ await consumer.run({ eachMessage: async ({ topic, message }) => {
     } catch (e) {
         if (e instanceof TooManyRequestsError) {
             consumer.pause([{ topic }])
-            setTimeout(() => consumer.resume([{ topic }]), e.retryAfter * 1000)
+            setTimeout(() => {
+                try {
+                    consumer.resume([{ topic }])
+                } catch (error) {
+                    // The consumer stopped or restarted; a new run starts with nothing paused
+                }
+            }, e.retryAfter * 1000)
         }
 
         throw e
@@ -515,8 +521,12 @@ consumer.run({
                 // Other partitions will keep fetching and processing, until if / when
                 // they also get throttled
                 setTimeout(() => {
-                    consumer.resume([{ topic, partitions: [partition] }])
-                    // Other partitions that are paused will continue to be paused
+                    try {
+                        consumer.resume([{ topic, partitions: [partition] }])
+                        // Other partitions that are paused will continue to be paused
+                    } catch (error) {
+                        // The consumer stopped or restarted; a new run starts with nothing paused
+                    }
                 }, e.retryAfter * 1000)
             }
 
@@ -773,7 +783,22 @@ A poll-interval overrun is detected on a heartbeat tick and never while a reconc
 
 ### Migrating in either direction
 
-`groupProtocol` is a per-consumer option, so a group can be moved one deployment at a time. See the [migration guide](MigrationGuide-3-0-0.md) for what changes for callers in each direction, including the behaviour changes that also apply to classic consumers.
+`groupProtocol` is a per-consumer option, so you can move a running group one member at a time, in both directions. The broker converts the group when the first `'consumer'` member joins, and converts it back when the last one leaves and classic members remain. kafkajs 2.2.4 members can stay in the group as classic members. Committed offsets are kept. Check three things first:
+
+- **The cluster feature `group.version` is 1.** New clusters have it. A cluster upgraded from Kafka 3.x gets it when you finalize the upgrade with `kafka-features.sh`. Without it the consumer stops with `CONSUMER_PROTOCOL_UNSUPPORTED`.
+- **The broker setting `group.consumer.migration.policy` allows the move.** The default, `bidirectional`, allows both directions.
+- **No custom assigner puts `userData` into its assignments.** The broker cannot convert such a group. The built-in assigners do not do this.
+
+| `group.consumer.migration.policy` | A `'consumer'` member joins a running classic group | A classic member joins a running consumer group | The last `'consumer'` member leaves |
+| --- | --- | --- | --- |
+| `bidirectional` | the group is converted | works | converted back to classic |
+| `upgrade` | the group is converted | works | not converted: the partitions of the member that left can stay unread until another member joins |
+| `downgrade` | refused | works | converted back to classic |
+| `disabled` | refused | refused | not converted |
+
+A refused `'consumer'` member stops with `GROUP_ID_NOT_FOUND`, although the group exists; the error message gives the real reason. A refused classic member stops with `INCONSISTENT_GROUP_PROTOCOL`. Neither restarts on its own. An empty group can always change, so if the move is refused, stop every member and then start them all with the new value.
+
+See also Kafka's [Consumer Rebalance Protocol](https://kafka.apache.org/44/operations/consumer-rebalance-protocol/) page and the [migration guide](MigrationGuide-3-0-0.md).
 
 ### Limitations
 

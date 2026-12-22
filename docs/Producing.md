@@ -444,7 +444,7 @@ The option `retry` can be used to customize the configuration for the producer.
 
 Take a look at [Retry](Configuration.md#default-retry) for more information.
 
-The retries of a send run until its [delivery deadline](#delivery-timeout) unless you set `retry.retries`: the producer retries a retriable answer, backing off from 100 ms up to 1000 ms with the retrier's jitter, for as long as the deadline lasts, and then rejects with `KafkaJSDeliveryTimeout` whose `cause` is the last error. An explicit `retry.retries`, `retry.maxTotalTime`, `retry.initialRetryTime` or `retry.maxRetryTime` is honoured, each key on its own, and `retry.retries` ends a send with `KafkaJSNumberOfRetriesExceeded` as before. The requests of a transaction (InitProducerId at connect and at a transaction's start, `commit`, `abort`, `sendOffsets`) and the producer id and partition registrations keep the retrier's own defaults.
+The retries of a send run until its [delivery deadline](#delivery-timeout) unless you set `retry.retries`: the producer retries a retriable answer, backing off from 100 ms up to 1000 ms with the retrier's jitter, for as long as the deadline lasts, and then rejects with `KafkaJSDeliveryTimeout` whose `cause` is the last error. An explicit `retry.retries`, `retry.maxTotalTime`, `retry.initialRetryTime` or `retry.maxRetryTime` is honoured, each key on its own, and `retry.retries` ends a send with `KafkaJSNumberOfRetriesExceeded` as before. The requests of a transaction (InitProducerId at connect and at a transaction's start, `commit`, `abort`, `sendOffsets`) and the producer id and partition registrations use the `retry` options you gave; a key you did not set keeps the general default (5 retries, 300 ms up to 30 seconds), not the send defaults above.
 
 ## Broker client telemetry
 
@@ -466,6 +466,8 @@ The inherited close overloads and signal callback remain unchanged. A final tele
 GZIP, Snappy, LZ4 and ZSTD are built in — no configuration is needed to consume their compressed messages. LZ4 needs the optional `lz4-napi` dependency, and ZSTD needs support in `node:zlib`. A codec you register under `CompressionCodecs` always takes priority over a built-in one.
 
 Set optional producer levels with `kafka.producer({ compressionLevels: { gzip: 9, zstd: 7 } })`. Gzip accepts -1 (the zlib default) or 1–9; zstd accepts -131072–22. Values must be integers. Omitting a key retains the codec default. An `lz4` level is rejected because `lz4-napi` exposes no compression level; Snappy has no level. Direct broker callers may set `broker.produce({ ...request, compressionLevel: 9 })` for the selected codec.
+
+A kafkajs 2.2.4 consumer can read only uncompressed and GZIP records, unless you registered a codec in it. At the first Snappy, LZ4 or ZSTD record it stops with `KafkaJSNotImplemented` and does not restart. Before you set one of these codecs on a producer, upgrade every consumer of the topic, or register the codec in the 2.2.4 consumers and test it. The producer does not compress unless you set `compression`.
 
 ### <a name="compression-gzip"></a> GZIP
 

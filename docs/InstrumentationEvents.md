@@ -288,6 +288,22 @@ What to know before relying on the numbers:
 - **One process, one set of counters.** A channel is process-wide, so two `Kafka` instances (or a producer and a consumer) feed the same metrics. `kind` and `client_id` keep their request metrics apart as long as the instances use different `clientId`s; the consumer's own metrics (`consumer.end_batch_process`, `consumer.group_join`) carry no `clientId`, so two consumers in one process add up.
 - **A subscriber must not throw.** The recipe's handlers only read documented payload fields; if you add one that can throw, catch inside it.
 
+### What to alert on
+
+The recipe above measures traffic. These signals show that records are not being processed:
+
+| Problem | Signal |
+|---|---|
+| Any of the problems below, or a cause you did not expect | Growing committed lag. Measure it from outside the consumer with the [committed lag recipe](Admin.md#committed-lag). |
+| The consumer stopped for good | `consumer.crash` with `restart: false` |
+| One partition stopped, for example at a corrupt batch | `consumer.partition_halted`, once per halt. The group stays `Stable` and the other partitions go on. |
+| A handler is stuck or too slow | `consumer.poll_interval_exceeded`. Outside a rebalance it does not fire while partitions on another broker still make progress, so watch the lag too. |
+| A stop waits for a handler that does not return | `consumer.handler_wait_exceeded`, once per wait |
+| A subscribed topic was deleted | `consumer.topic_metadata_status` with `status: 'unavailable'` |
+| The log lost records after a leader change | `consumer.log_truncation`, except in [these cases](Consuming.md#log-truncation-exceptions) |
+
+Two signals can look healthy while a handler is stuck. `consumer.heartbeat` comes from a timer. `offsetLag` in the batch events changes only when a batch is processed, so it keeps its last value when a partition stops.
+
 ### Private numeric observation
 
 Broker telemetry uses a private numeric sink beside successful normal socket connect
