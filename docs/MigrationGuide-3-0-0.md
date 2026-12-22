@@ -91,9 +91,11 @@ versions can work in one consumer group and use the same topics.
 | `groupInstanceId` | 2.2.4 cannot take over a static member. After a normal `disconnect()`, nobody reads that member's partitions until `sessionTimeout` (45 s by default). | Stop the member with `disconnect({ leaveGroup: true })`, or remove it with `admin.removeMembersFromConsumerGroup`. |
 | `groupProtocol: 'consumer'` | Works in one group with 2.2.4 members if the broker allows the move, as it does by default. | Read [Migrating in either direction](Consuming.md#migrating-in-either-direction). |
 
-A `transactionalId` can also move in both directions. The instance that connects last fences the
-older one, and a transaction the older one left open is aborted. As in any rebalance, a record that
-was handled but not committed can be delivered again.
+A `transactionalId` can also move in both directions. Stop the instance that uses it before you
+start its replacement. `connect()` does not fence the old instance: the broker fences it only when
+the new one calls `producer.transaction()` for the first time, and until then the old one can still
+commit. That call also aborts a transaction the old instance left open. As in any rebalance, a
+record that was handled but not committed can be delivered again.
 
 ### Producer
 
