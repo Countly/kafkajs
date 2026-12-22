@@ -966,7 +966,7 @@ Current rack/group/static-member/member attributes may be disclosed to the confi
 
 ## <a name="compression"></a> Compression
 
-KafkaJS only support GZIP natively, but [other codecs can be supported](Producing.md#compression-other).
+GZIP, Snappy, LZ4 and ZSTD are built in. LZ4 needs the optional `lz4-napi` dependency, and ZSTD needs Node.js 22.15 or later (23.8 or later on 23.x). A consumer that receives a batch whose codec is missing crashes with `KafkaJSNotImplemented` and does not restart. You can [register your own codec](Producing.md#compression-other).
 
 ## <a name="follower-fetching"></a> Follower Fetching
 

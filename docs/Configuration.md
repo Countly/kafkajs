@@ -275,7 +275,7 @@ A plaintext client that reaches a TLS listener receives a TLS alert. The client 
 
 ### GSSAPI (Kerberos)
 
-Install the optional peer with `npm install kerberos@7.0.0`. Ordinary imports and other mechanisms do not load it. If it is absent or the installed version differs from 7.0.0, the first GSSAPI authentication throws `KafkaJSNotImplemented` with this installation command. Version validation occurs before native initialization.
+Install the optional peer with `npm install kerberos@7.0.0`. Ordinary imports and other mechanisms do not load it. If it is absent or the installed version differs from 7.0.0, the first GSSAPI authentication throws `KafkaJSNotImplemented` with this installation command. Version validation occurs before native initialization. The peer is pinned to exactly 7.0.0, so npm refuses to install this package next to any other `kerberos` version (`ERESOLVE`), even when you do not use GSSAPI. The MongoDB driver commonly brings one: 2.x with driver 6, 7.1 with driver 7, 8.x with driver 8. Install with `npm install --legacy-peer-deps` in that case; built-in GSSAPI then stays unavailable, and every other mechanism works.
 
 ```javascript
 const kafka = new Kafka({
