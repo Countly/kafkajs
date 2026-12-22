@@ -8,7 +8,7 @@ reproduce one dump by hand if ever needed, and how to run and read the checker.
 
 ## 0. One checkout for driver and checker
 
-`finalSoakNode.sh` runs the checker itself (stage `core`, section 4a) from the run's own checkout, so the matrices always
+`finalSoakNode.sh` runs the checker itself (stage `core`, section 1a) from the run's own checkout, so the matrices always
 match there. A replay by hand must do the same:
 
 The checker compares the archived matrix (`<artifact>/archive/scripts/soak/finalSoakMatrix.json`) byte for byte with the
