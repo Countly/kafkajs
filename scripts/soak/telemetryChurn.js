@@ -381,12 +381,17 @@ const readMemory = (phase, now = () => performance.now()) => {
 /**
  * Two collections 100 ms apart with the collection callbacks left to settle, then a reading.
  * @param {string} phase the reading's place in the fixed catalogue
- * @param {object} io `{gc, pause, now, collections, engine}`; the pause must let timers and immediates
- *   run, `collections` counts the collections the engine reported so far, and an `engine` journal
- *   (shadow only) takes the engine's code sizes beside the reading
+ * @param {object} io `{gc, pause, now, collections, engine, recollect}`; the pause must let timers and
+ *   immediates run, `collections` counts the collections the engine reported so far, an `engine`
+ *   journal (shadow only) takes the engine's code sizes beside the reading, and `recollect` collects
+ *   once more in the same tick as the reading, so what a connected client dropped in those turns
+ *   does not count as retained
  * @returns {Promise<object>} the settled reading with `gc: {admittedAt, completedAt, observed}`
  */
-const settledReading = async (phase, { gc, pause, now, collections = () => 0, engine = null }) => {
+const settledReading = async (
+  phase,
+  { gc, pause, now, collections = () => 0, engine = null, recollect = false }
+) => {
   const admittedAt = now()
   const before = collections()
   gc()
@@ -394,6 +399,7 @@ const settledReading = async (phase, { gc, pause, now, collections = () => 0, en
   gc()
   await new Promise((resolve) => setImmediate(resolve))
   await new Promise((resolve) => setImmediate(resolve))
+  if (recollect) gc()
   const reading = readMemory(phase, now)
   engine?.record(reading)
   return {
@@ -3909,6 +3915,7 @@ class ReferenceControl {
       now: () => clock.now(),
       collections: this.collections,
       engine: this.engine,
+      recollect: true,
     }
     const counter = new FrameCounter(this.socketFactory)
     return this.resources.as('fixture:control', async () => {
