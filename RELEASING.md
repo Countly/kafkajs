@@ -131,7 +131,7 @@ npm accepts a trusted publisher only for a package that already exists, so the f
 |---|---|---|---|---|
 | U1 | Release owner | Read back the `npm-release` Environment and the repository settings as above. | The read-back matches. | Correct the settings; read back again. |
 | U1b | Release owner | Negative control: push the throwaway tag `v0.0.0-release-check` with an account on the `release tags` bypass list, then delete it: `git push origin --delete v0.0.0-release-check`. | The `release.yml` run shows `verify` failing and no deployment. | Stop. Fix the workflow or Environment before any real tag. |
-| U2 | Release owner | Run `npm ci --ignore-scripts --include=dev` in the checkout and both installs of [OT1](#ot1-checked-bootstrap-of-b) in its separate checkout, then log in and confirm npm access to `@countly` as in "npm account". | Access confirmed. | Fix the npm account first. |
+| U2 | Release owner | Run `npm ci --ignore-scripts --include=dev` in a checkout of the tag `3.0.0-rc.1` for [U3](#u3-checked-bootstrap-from-300-rc1) and both installs of [OT1](#ot1-checked-bootstrap-of-b) in its separate checkout, then log in and confirm npm access to `@countly` as in "npm account". | Access confirmed. | Fix the npm account first. |
 | U3 | Release owner | Publish the released `3.0.0-rc.1` archive with the checked bootstrap below. | The registry integrity matches. | Stop at the first failure. |
 | U4 | Release owner | Immediately before U5: npmjs.com → `@countly/kafkajs` settings → Trusted Publisher → GitHub Actions. Owner `Countly`, repository `kafkajs`, workflow `release.yml`, environment `npm-release`. **Allowed actions: tick `npm publish`. Leave `npm dist-tag` off.** | Saved. | npm does not check it on save; a wrong value shows as a refused publish in U5. |
 | U5 | Release owner | Push `v3.0.0` on the verified commit and approve the `npm-release` deployment. | `publish` is green. | See "When the release run fails". |
@@ -141,7 +141,7 @@ npm accepts a trusted publisher only for a package that already exists, so the f
 
 This publishes the exact archive of the GitHub pre-release, never a new pack: a rebuilt archive is not the one that was checked. `SRI` is the integrity recorded in that release's notes and `integrity.txt`. npm may assign `latest` on the initial publish even with `--tag next`; `3.0.0` takes `latest` over when it is published.
 
-Before you log in to npm, run `npm ci --ignore-scripts --include=dev` in a checkout of this repository: the smoke test uses its TypeScript compiler. Save the script outside the checkout, for example as `../u3.sh`, and run `bash ../u3.sh` from the root of the checkout, in a terminal and with `gh` signed in. It stops at the first failure.
+Before you log in to npm, run `npm ci --ignore-scripts --include=dev` in a checkout of the tag `3.0.0-rc.1`: the smoke test uses its TypeScript compiler, and the package check of a later commit refuses this archive because it still contains the share consumer guide. Save the script outside the checkout, for example as `../u3.sh`, and run `bash ../u3.sh` from the root of the checkout, in a terminal and with `gh` signed in. It stops at the first failure.
 
 ```bash
 #!/bin/bash
@@ -295,7 +295,7 @@ Work top to bottom. Each box has its own evidence; keep the run URLs. **C** is t
 After both packages are published and read back:
 
 1. Create the GitHub release for `v3.0.0` from the CHANGELOG section and mark it as the latest release.
-2. Edit the notes of the `3.0.0-rc.1` pre-release: its archive is now also on npm.
+2. Edit the notes of the `3.0.0-rc.1` pre-release: its archive is now also on npm. Remove the sentence that says there is no npm registry release.
 3. Decide what `next` points at. It stays on `3.0.0-rc.1` (and `0.1.1-rc.0` for the OTel package), older than `latest`, until someone moves it by hand with `npm dist-tag`.
 
 ### Waivers for 3.0.0
