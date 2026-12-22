@@ -4,7 +4,7 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
 ### Known issues
 
@@ -15,6 +15,10 @@ After an unclean leader election, the consumer normally detects that records it 
 - **Position checks that go unanswered in general.** When all three checks get no usable answer, the client fetches from its current position without the check, by design. This can skip the same records even when no handler moves the position.
 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+
+### Bug fixes
+
+- The client no longer stores its login provider on your `sasl` object. A copy of that object with other values, such as `{ ...sasl, username, password }`, now logs in with its own mechanism and credentials. Before, and in kafkajs 2.2.4, a copy made after the first login used those of the first login. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before. One side effect: with `enableMetricsPush: true`, an open telemetry connection no longer follows a password that is changed inside the same object. The next telemetry connection uses the new one.
 
 ### Installation
 

@@ -153,16 +153,16 @@ module.exports = class SASLAuthenticator {
       return parsed
     }
 
-    if (
-      !this.connection.sasl.authenticationProvider &&
+    // A built-in provider is not stored on `sasl`: the object is the user's, and a copy of it with
+    // other credentials would carry the provider along and log in with these.
+    const { sasl } = this.connection
+    const createProvider =
+      !sasl.authenticationProvider &&
       Object.keys(BUILT_IN_AUTHENTICATION_PROVIDERS).includes(mechanism)
-    ) {
-      this.connection.sasl.authenticationProvider = BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism](
-        this.connection.sasl
-      )
-    }
+        ? BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism](sasl)
+        : (args) => sasl.authenticationProvider(args)
     this.check()
-    const provider = this.connection.sasl.authenticationProvider({
+    const provider = createProvider({
       host: this.connection.host,
       port: this.connection.port,
       logger: this.logger.namespace(`SaslAuthenticator-${mechanism}`),
