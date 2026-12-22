@@ -45,9 +45,6 @@ const PRODUCE_TOPIC_NAMES_MAX_VERSION = 11
 
 const NO_PARTITION_METADATA = 'Producing to a partition without metadata'
 
-/** The longest wait (ms) between two metadata requests for a partition without a leader. */
-const MAX_LEADER_WAIT = 1000
-
 /**
  * The error a send rejects with while the producer is not connected: the one `send()` raises up
  * front for that status.
@@ -149,14 +146,6 @@ const publishAnswerHints = (cluster, results, request, fence, logger) => {
     logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
   }
 }
-
-/**
- * Whether a lookup failed because the partition has no leader in the metadata.
- * @param {Error} error
- * @returns {boolean}
- */
-const lacksLeader = ({ name, type }) =>
-  type === 'LEADER_NOT_AVAILABLE' || name === 'KafkaJSMetadataNotLoaded'
 
 /**
  * The leaders of a topic's partitions: one cluster lookup answers for them all. That lookup
@@ -2314,28 +2303,6 @@ const createSendMessages = ({
     return surfaced
   }
 
-  /** The last metadata request for a missing leader, and the wait after it. */
-  let leaderAsk = { at: -Infinity, wait: 0, generation: undefined }
-  /**
-   * Whether the producer may ask for metadata because partitions have no leader: at once the first
-   * time, then at the pace of the retry backoff, at most `MAX_LEADER_WAIT` apart. The pace is the
-   * producer's: one answer covers all its topics, while each batch starts a backoff of its own. So
-   * the wait also grows by itself, by less than a batch's own backoff, which keeps its turn. It
-   * starts again after a quiet period and with a new lifecycle.
-   * @param {number} retryTime the wait before the asking batch's next attempt
-   * @param {import('./generation')} [generation] the producer lifecycle that asks
-   * @returns {boolean}
-   */
-  const mayAskForLeader = (retryTime, generation) => {
-    const now = performance.now()
-    const again = leaderAsk.generation === generation && now < leaderAsk.at + 2 * MAX_LEADER_WAIT
-    const wait = again ? leaderAsk.wait : 0
-    if (now < leaderAsk.at + wait) return false
-    const next = Math.min(MAX_LEADER_WAIT, Math.max(1.5 * wait, retryTime))
-    leaderAsk = { at: now, wait: next, generation }
-    return true
-  }
-
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
    * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
@@ -3374,9 +3341,6 @@ const createSendMessages = ({
               generation?.check()
               return
             }
-            const genuine = errors.find(
-              (error) => error !== null && !(error instanceof ProduceAttemptRefused)
-            )
             const nextLookupFailure = () =>
               liveLeft().find(
                 ({ error }) => error !== null && !(error instanceof ProduceAttemptRefused)
@@ -3385,14 +3349,6 @@ const createSendMessages = ({
             while (lookupFailure !== undefined) {
               generation?.check()
               try {
-                // With only leaders missing, the refresh waits for the producer's pace.
-                if (
-                  genuine === undefined &&
-                  cluster.isConnected() &&
-                  liveLeft().every(({ error }) => lacksLeader(error)) &&
-                  !mayAskForLeader(retryTime, generation)
-                )
-                  throw lookupFailure.error
                 await recover(lookupFailure.error, bail, retryCount, retryTime, generation)
               } catch (recovered) {
                 generation?.check()
@@ -3404,6 +3360,9 @@ const createSendMessages = ({
               generation?.check()
               return
             }
+            const genuine = errors.find(
+              (error) => error !== null && !(error instanceof ProduceAttemptRefused)
+            )
             if (genuine !== undefined) {
               if (unsettled.size === 0) {
                 await sideChannels(genuine)
