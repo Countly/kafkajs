@@ -508,13 +508,7 @@ await consumer.run({ eachMessage: async ({ topic, message }) => {
     } catch (e) {
         if (e instanceof TooManyRequestsError) {
             consumer.pause([{ topic }])
-            setTimeout(() => {
-                try {
-                    consumer.resume([{ topic }])
-                } catch (error) {
-                    // The consumer stopped or restarted; a new run starts with nothing paused
-                }
-            }, e.retryAfter * 1000)
+            setTimeout(() => consumer.resume([{ topic }]), e.retryAfter * 1000)
         }
 
         throw e
@@ -539,12 +533,8 @@ consumer.run({
                 // Other partitions will keep fetching and processing, until if / when
                 // they also get throttled
                 setTimeout(() => {
-                    try {
-                        consumer.resume([{ topic, partitions: [partition] }])
-                        // Other partitions that are paused will continue to be paused
-                    } catch (error) {
-                        // The consumer stopped or restarted; a new run starts with nothing paused
-                    }
+                    consumer.resume([{ topic, partitions: [partition] }])
+                    // Other partitions that are paused will continue to be paused
                 }, e.retryAfter * 1000)
             }
 

@@ -3,7 +3,7 @@ id: instrumentation-events
 title: Instrumentation Events
 ---
 
-Some operations are instrumented using `EventEmitter`. To receive the events use the method `consumer.on()`, `producer.on()`, `admin.on()` and `shareConsumer.on()`, example:
+Some operations are instrumented using `EventEmitter`. To receive the events use the method `consumer.on()`, `producer.on()` and `admin.on()`, example:
 
 ```javascript
 const { HEARTBEAT } = consumer.events

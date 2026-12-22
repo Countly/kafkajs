@@ -94,7 +94,7 @@ documents it.
 | --- | --- |
 | `messaging.process.duration` | each consumed message (in `eachBatch`, the whole batch's duration) |
 | `messaging.client.consumed.messages` | consumed messages |
-| `messaging.client.operation.duration` | every request a producer or consumer completes, from its `REQUEST` event; a request that times out or fails, an admin client and a share consumer record nothing |
+| `messaging.client.operation.duration` | every request a producer or consumer completes, from its `REQUEST` event; a request that times out or fails and an admin client record nothing |
 | `messaging.client.sent.messages` | messages a producer attempted to send |
 
 Attributes: `messaging.system`, `messaging.destination.name`, `messaging.destination.partition.id`,

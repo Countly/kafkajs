@@ -643,7 +643,7 @@ Share groups (Kafka 4.2+) have admin calls only: see [Admin](Admin.md#describe-s
 
 - **`commitOffsets()` no longer resolves when it sent nothing.** In 2.2.4, a `commitOffsets()` called while `stop()` or `disconnect()` was in progress, while a crashed run was being cleaned up, or before `run()` had finished starting resolved although nothing was committed. It now rejects: with `CONSUMER_STOPPING` during a stop or a crash cleanup, and with `KafkaJSNonRetriableError` while the consumer is still starting. After an awaited `stop()` it rejects with "Consumer group was not initialized", as before. An empty offsets list commits nothing and still resolves. This also reaches handler code: a `commitOffsets()` that a handler (for example an `eachMessage` with `autoCommit: false` that commits per message) starts after `stop()` or `disconnect()` began now rejects with `CONSUMER_STOPPING`, where 2.2.4 resolved without sending. If the handler does not catch it, it becomes the handler's error; the consumer treats it as part of the stop, not as a crash. The batch is replayed after the next start either way, because its offsets were not committed. *What to do:* await the commit before you call `stop()`, await `run()` before the first commit, and add a `.catch` to any `commitOffsets()` you do not await. In a handler that must not throw, catch `CONSUMER_STOPPING` from `commitOffsets()` (the offsets stay uncommitted), or stop committing once your own code has begun the stop.
 
-- **A handler of an ended run can no longer control the consumer.** Once a run has begun to stop or has crashed, the calls its handlers make to the consumer are refused with `CONSUMER_STOPPING`, also when the consumer is running again. This includes calls from timers, intervals and promises that a handler started, for as long as they live. `pause()`, `resume()` and `seek()` throw it at once; the other methods reject with it. In 2.2.4 these calls reached the consumer and its new run. If a handler does not catch the error, it becomes the handler's error and the record is delivered again after the next start. *What to do:* restart a consumer from code outside its handlers: let the handler set a flag or resolve a promise that your own code waits for. Create an interval, a queue or a buffer that commits, seeks, pauses or resumes outside the handlers, before `run()`; one created in a handler stops working after the first restart. To resume from a timer, use the function that the handler's own `pause()` returns, which never throws, or catch the error of `consumer.resume()`.
+- **A handler of an ended run can no longer control the consumer.** Once a run has begun to stop or has crashed, the calls its handlers make to the consumer are refused with `CONSUMER_STOPPING`, also when the consumer is running again. This includes calls from timers, intervals and promises that a handler started, for as long as they live. `seek()` throws it at once and the other methods reject with it. `pause()` and `resume()` are not refused: after a restart they apply to the new run, and after a stop they do nothing. In 2.2.4 all these calls reached the consumer and its new run. If a handler does not catch the error, it becomes the handler's error and the record is delivered again after the next start. *What to do:* restart a consumer from code outside its handlers: let the handler set a flag or resolve a promise that your own code waits for. Create an interval, a queue or a buffer that commits or seeks outside the handlers, before `run()`; one created in a handler stops working after the first restart.
 
 - **A `connect()`, `run()` or `assign()` that waits for a `disconnect()` in progress rejects with `CONSUMER_STOPPING` if another `disconnect()` is called before it starts.** Such a call waits until the close in progress finishes. If another valid `disconnect()` is called while it waits, whether it joins that close or starts a new one, the waiting call is cancelled: it rejects with `CONSUMER_STOPPING` and joins no group and opens no connection. An invalid `disconnect()` (a bad `timeout` or `leaveGroup`) rejects on its own and does not cancel the waiting call. In 2.2.4 these calls did not wait for a close and a later `disconnect()` never made them reject. *What to do:* catch `CONSUMER_STOPPING` from a `connect()`, `run()` or `assign()` made during shutdown and treat it as cancelled by that shutdown. To reconnect on purpose, await every `disconnect()` first, then call `connect()` or `run()` again.
 
@@ -2090,10 +2090,10 @@ Wire and connection behavior: negotiated versions, version floors, authenticatio
   connection's requests use the versions negotiated on it.
 
 - **A broker opens only the connections it uses.** Apart from coordinator and telemetry
-  connections, each broker has at most two: one for Fetch, and one for everything else. Each is opened when the
-  first request that needs it is sent, so a broker that only leads partitions a consumer reads from
-  holds one connection, not two. *What to do:* nothing, except to
-  adjust anything that counts connections or `network.request` events.
+  connections, each broker has at most two: one for Fetch, and one for everything else. Each is
+  opened when the first request that needs it is sent, so a broker that only leads partitions a
+  consumer reads from holds one connection, not two. *What to do:* nothing, except to adjust
+  anything that counts connections or `network.request` events.
 
 - **`cluster.metadata()` no longer returns `clusterAuthorizedOperations`**. That top-level field
   only exists up to Metadata v10 and was never requested (it was always `-2147483648`); at v11+
@@ -2314,8 +2314,7 @@ The runtime is unchanged by these; they can fail `tsc` on an existing codebase.
   `{ regex, topic }` and `{ topic, topics }` are compile errors, matching the runtime, which has
   always thrown for them.
 - **`Kafka`, `Admin`, `Producer`, `Consumer`, `Broker`, `Cluster`, `typeof Partitioners`,
-  `typeof PartitionAssigners` and `KafkaJSError` gained required members**: `kafka.shareConsumer()`;
-  `producer.flush()`; the consumer's `groupMetadata`, `assign`, `unsubscribe`, `assignment`,
+  `typeof PartitionAssigners` and `KafkaJSError` gained required members**: `producer.flush()`; the consumer's `groupMetadata`, `assign`, `unsubscribe`, `assignment`,
   `subscription`, `position`, `committed` and `enforceRebalance`; the client telemetry methods
   `clientInstanceId`, `registerMetricForSubscription` and `unregisterMetricFromSubscription` on the
   producer, the consumer and the admin client; every new admin method; the new names in each
