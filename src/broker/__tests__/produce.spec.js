@@ -10,6 +10,7 @@ const {
   newLogger,
   createTopic,
   retryProtocol,
+  retryNotLeader,
   waitFor,
 } = require('testHelpers')
 
@@ -96,9 +97,8 @@ describe('Broker > Produce', () => {
     })
     await broker2.connect()
 
-    const response1 = await retryProtocol(
-      'LEADER_NOT_AVAILABLE',
-      async () => await broker2.produce({ topicData: createTopicData() })
+    const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+      retryNotLeader(() => broker2.produce({ topicData: createTopicData() }))
     )
     expect(response1).toEqual({
       topics: [
@@ -165,13 +165,13 @@ describe('Broker > Produce', () => {
     })
     await broker2.connect()
 
-    const response1 = await retryProtocol(
-      'LEADER_NOT_AVAILABLE',
-      async () =>
-        await broker2.produce({
+    const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+      retryNotLeader(() =>
+        broker2.produce({
           compression: Compression.GZIP,
           topicData: createTopicData(),
         })
+      )
     )
 
     expect(response1).toEqual({
@@ -253,13 +253,13 @@ describe('Broker > Produce', () => {
         broker2.versions[apiKeys.Produce].maxVersion = 6
 
         await expect(
-          retryProtocol(
-            'LEADER_NOT_AVAILABLE',
-            async () =>
-              await broker2.produce({
+          retryProtocol('LEADER_NOT_AVAILABLE', () =>
+            retryNotLeader(() =>
+              broker2.produce({
                 compression: Compression.ZSTD,
                 topicData: createTopicData(),
               })
+            )
           )
         ).rejects.toEqual(
           new KafkaJSProtocolError(
@@ -408,14 +408,14 @@ describe('Broker > Produce', () => {
       })
       await broker2.connect()
 
-      const response1 = await retryProtocol(
-        'LEADER_NOT_AVAILABLE',
-        async () =>
-          await broker2.produce({
+      const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+        retryNotLeader(() =>
+          broker2.produce({
             producerId,
             producerEpoch,
             topicData: createTopicData({ headers: false }),
           })
+        )
       )
 
       expect(response1).toEqual({
@@ -486,9 +486,8 @@ describe('Broker > Produce', () => {
       })
       await broker2.connect()
 
-      const response1 = await retryProtocol(
-        'LEADER_NOT_AVAILABLE',
-        async () => await broker2.produce({ topicData: createTopicData({ headers: true }) })
+      const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+        retryNotLeader(() => broker2.produce({ topicData: createTopicData({ headers: true }) }))
       )
 
       expect(response1).toEqual({
@@ -556,13 +555,13 @@ describe('Broker > Produce', () => {
       })
       await broker2.connect()
 
-      const response1 = await retryProtocol(
-        'LEADER_NOT_AVAILABLE',
-        async () =>
-          await broker2.produce({
+      const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+        retryNotLeader(() =>
+          broker2.produce({
             compression: Compression.GZIP,
             topicData: createTopicData(),
           })
+        )
       )
 
       expect(response1).toEqual({
@@ -658,9 +657,8 @@ describe('Broker > Produce', () => {
         ],
       }
 
-      const response1 = await retryProtocol(
-        'LEADER_NOT_AVAILABLE',
-        async () => await broker2.produce({ topicData: [partitionData] })
+      const response1 = await retryProtocol('LEADER_NOT_AVAILABLE', () =>
+        retryNotLeader(() => broker2.produce({ topicData: [partitionData] }))
       )
 
       expect(response1).toEqual({

@@ -9,6 +9,7 @@ const {
   newLogger,
   createTopic,
   retryProtocol,
+  retryNotLeader,
   generateMessages,
 } = require('testHelpers')
 const { Types: Compression } = require('../../protocol/message/compression')
@@ -130,7 +131,7 @@ describe('Broker > Fetch', () => {
       const targetPartition = 0
       const messages = createMessages()
       let topicData = createTopicData(targetPartition, messages)
-      await broker.produce({ topicData })
+      await retryNotLeader(() => broker.produce({ topicData }))
 
       const topics = [
         {
@@ -219,7 +220,7 @@ describe('Broker > Fetch', () => {
       const targetPartition = 0
       const messages = createMessages(0, true)
       let topicData = createTopicData(targetPartition, messages)
-      await broker.produce({ topicData })
+      await retryNotLeader(() => broker.produce({ topicData }))
 
       const topics = [
         {
@@ -308,7 +309,7 @@ describe('Broker > Fetch', () => {
       const targetPartition = 0
       const messages = createMessages()
       let topicData = createTopicData(targetPartition, messages)
-      await broker.produce({ topicData, compression: Compression.GZIP })
+      await retryNotLeader(() => broker.produce({ topicData, compression: Compression.GZIP }))
 
       const topics = [
         {
