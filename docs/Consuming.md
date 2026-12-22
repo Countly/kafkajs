@@ -211,6 +211,19 @@ A handler that exceeds `maxPollInterval` (see [Options](#options)) can lose its 
 
 A stop or a rebalance waits for running handlers with no limit, as in kafkajs 2.2.4: the consumer never abandons a handler, because its offsets could then be committed twice or lost. When that wait has lasted longer than `maxPollInterval`, the consumer logs one warning and emits [`HANDLER_WAIT_EXCEEDED`](InstrumentationEvents.md#consumer) once per wait, then keeps waiting. A handler that never returns holds the stop or rebalance open (a close deadline still cuts a stop). Give long handlers their own timeout.
 
+<a name="stop-in-handler"></a>**Do not await `stop()`, `disconnect()` or `unsubscribe()` inside `eachMessage` or `eachBatch`.** They wait for the running handler, and the handler then waits for them, so neither ever finishes. `stop()` and `disconnect()` behave the same in kafkajs 2.2.4. The member stops sending heartbeats, the group gives its partitions to another member when the session expires, the record is delivered again, and the process does not exit on its own. To stop from a handler, make one call without awaiting it, and return:
+
+```javascript
+eachMessage: async ({ message }) => {
+  await handle(message)
+  if (isLast(message)) {
+    consumer.disconnect().catch((error) => console.error('Disconnect failed', error))
+  }
+}
+```
+
+The consumer commits the finished record when `autoCommit` is on, leaves the group and delivers no more records. Commit your own offsets before the call. Do not call `stop()` and then `disconnect()` in the same handler: the second call rejects with `CONSUMER_STOPPING` and the consumer stays connected. `await consumer.disconnect({ timeout })` in a handler does end, but only at the timeout, and the record being handled is not committed.
+
 When `eachMessage` or `eachBatch` fails with a recoverable loss or eager `REBALANCE_IN_PROGRESS` already queued, the consumer finishes recovering its assignment before processing independent handler errors. It holds them while retrying the join. A terminal membership failure takes precedence, and stopping ends the run.
 
 A failure with `retriable: false`, `TypeError`, `RangeError`, `ReferenceError` or `SyntaxError` produces `KafkaJSNonRetriableError`. If several handlers fail concurrently, a non-retriable failure takes precedence over retriable failures. Each partition spends its own `retry.retries` budget. Fetching waits for a shared backoff that cannot shrink across consecutive failed rounds, even when the same round also ends on a counted Fetch or commit error, and that resets only after a round without a handler failure. Exhaustion produces `KafkaJSNumberOfRetriesExceeded`. Both errors go through the usual crash cleanup and `restartOnFailure` policy. A `NOT_COORDINATOR` (16) answer that the handler rethrows from its own commit or `heartbeat()` call, or a `COORDINATOR_LOAD_IN_PROGRESS` (14) answer from its own commit, is not a handler failure: as before, the consumer rides it out as a coordinator outage, under the classic protocol for up to the session timeout and under the consumer protocol until its membership is fenced, lost or stopped, then counts it against the consumer's own `retry.retries`. The request stamp and outage code must sit on the same error object: transparent and status-preserving wrappers around an own outage keep the treatment (and keep the thrown wrapper if the outage ends in a crash), while an outer or intervening error with a conflicting status code, an `AggregateError` without a direct `cause`, or the same code from another Kafka client (even chained with an unrelated own commit error as `cause`) is an ordinary handler failure that spends the partition's budget, also when a rebalance is queued.

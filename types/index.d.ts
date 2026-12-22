@@ -2518,6 +2518,8 @@ export type Consumer = ClientTelemetry & {
    * Concurrent closes retain the first close's timeout and leave choice.
    * A transmitted commit can still apply after the local deadline.
    * @throws KafkaJSInvalidConfigurationError for an invalid timeout
+   * Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so without a
+   * `timeout` neither ever finishes. Call it there without `await`, and return.
    * @throws KafkaJSNonRetriableError for an invalid leaveGroup value
    */
   disconnect(options?: { leaveGroup?: boolean; timeout?: number }): Promise<void>
@@ -2525,6 +2527,11 @@ export type Consumer = ClientTelemetry & {
   subscribe(
     subscription: ConsumerSubscribeTopics | ConsumerSubscribeTopic | ConsumerSubscribeRegex
   ): Promise<void>
+  /**
+   * Stops fetching, waits for running handlers, commits what auto-commit still owes and leaves the
+   * group. Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so
+   * neither ever finishes. Call it there without `await`, and return.
+   */
   stop(): Promise<void>
   run(config?: ConsumerRunConfig): Promise<void>
   /**
@@ -2568,6 +2575,8 @@ export type Consumer = ClientTelemetry & {
   assign(topicPartitions: TopicPartitions[], options?: ConsumerAssignOptions): Promise<void>
   /**
    * Stops first, then clears subscription/manual intent while keeping the connection.
+   * Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so neither ever
+   * finishes.
    * @returns completion after stop and retirement; a failed stop propagates
    */
   unsubscribe(): Promise<void>
@@ -2899,6 +2908,7 @@ export type ShareConsumer = ClientTelemetry & {
    * `timeout` bounds the whole shutdown, in ms (an integer from 0 to 2147483647); an argument
    * that is not an options object is ignored, so `process.on('SIGTERM', consumer.disconnect)`
    * compiles. The signature without parameters comes last so `Parameters<ShareConsumer['disconnect']>` is `[]`.
+   * Do not await it inside a handler: it waits for that handler.
    */
   disconnect(options?: { timeout?: number }): Promise<void>
   disconnect(): Promise<void>
@@ -2908,6 +2918,7 @@ export type ShareConsumer = ClientTelemetry & {
   /** What the broker has assigned this member now; `[]` before the first join and after `stop()`. */
   assignment(): TopicPartitions[]
   run(config: ShareConsumerRunConfig): Promise<void>
+  /** Waits for running handlers. Do not await it inside a handler: it waits for that handler. */
   stop(): Promise<void>
   /** Latest broker lock duration from a fetch or a successful renew, in ms; `null` until one arrives. */
   acquisitionLockTimeoutMs(): number | null
