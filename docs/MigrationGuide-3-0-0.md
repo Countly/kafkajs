@@ -2295,6 +2295,18 @@ The runtime is unchanged by these; they can fail `tsc` on an existing codebase.
 - **`ConsumerRebalancingEvent.payload.memberId` is now `string | null`.** A member that has no id,
   because it has not joined yet or the coordinator rejected its id, reports `null`. Guard it under
   `strictNullChecks`.
+- **The `partition` in a `COMMIT_OFFSETS` event is `number | string`.** An automatic commit has always
+  given it as a string; the declaration said `number`. `const id: number = partition`, a lookup in a
+  `Map<number, …>` and handing the event's `topics` to a function that takes `TopicOffsets[]` no
+  longer compile. Convert it with `Number(partition)`.
+- **`firstOffset` of the `START_BATCH_PROCESS` and `END_BATCH_PROCESS` events is `string | null`.** It
+  has always been `null` for a batch with no record at or after the fetch offset, as after
+  compaction; the declaration said `string`. Under `strictNullChecks`
+  `BigInt(event.payload.firstOffset)` no longer compiles. Check for `null` first.
+- **Three admin options are optional:** `earliest` of `resetOffsets()`, `includeSynonyms` of
+  `describeConfigs()` and `validateOnly` of `alterConfigs()`; each is `false` when you leave it out.
+  Calls are unaffected. Code that *reads* them from the declared type, such as a wrapper that takes
+  `Parameters<Admin['resetOffsets']>[0]`, gets `boolean | undefined`: use `options.earliest ?? false`.
 - **`ConsumerGroupState` gained `'Assigning' | 'Reconciling' | 'NotReady'`**, the states
   `GroupState.java` adds for consumer groups. An exhaustive `switch` over the union without a
   `default` no longer compiles; add the three cases or a `default`.
@@ -2412,6 +2424,9 @@ The runtime is unchanged by these; they can fail `tsc` on an existing codebase.
 - **If you used an earlier 3.0.0 prerelease: the `memberId` of `consumer.partition_halted` can be
   `null`.** A member that has no id yet, or lost it, halts a partition with `null`; guard it under
   `strictNullChecks`.
+- **If you used an earlier 3.0.0 prerelease: the `groupId` of a `HANDLER_WAIT_EXCEEDED` event is
+  `string | undefined`.** The key is always there; a consumer created without a `groupId` has no
+  group id. Guard it under `strictNullChecks` (`event.payload.groupId ?? ''`).
 - **If you used an earlier 3.0.0 prerelease: `ShareConsumerRunConfig` is exactly one handler.**
   `run({})` and `run({ eachMessage, eachBatch })` are compile errors, as `run()` rejects them at run
   time, and an `interface` can no longer `extends` the type (use an intersection type).

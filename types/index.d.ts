@@ -2233,8 +2233,16 @@ export type ConsumerCommitOffsetsEvent = InstrumentationEvent<{
   groupInstanceId: string | null
   topics: Array<{
     topic: string
-    /** An automatic commit gives `partition` as a string at run time, as in kafkajs 2.2.4. */
-    partitions: Array<PartitionOffset & { leaderEpoch?: number; metadata?: string | null }>
+    partitions: Array<{
+      /**
+       * A string for an automatic commit and for `commitOffsetsIfNecessary()` without offsets, as in
+       * kafkajs 2.2.4; as given for `commitOffsets(offsets)`. Convert it with `Number(partition)`.
+       */
+      partition: number | string
+      offset: string
+      leaderEpoch?: number
+      metadata?: string | null
+    }>
   }>
 }>
 export interface IMemberAssignment {
@@ -2268,8 +2276,8 @@ interface IBatchProcessEvent {
   offsetLag: string
   offsetLagLow: string
   batchSize: number
-  /** `null` at run time for a batch with no record at or after the fetch offset, as after compaction. */
-  firstOffset: string
+  /** `null` for a batch with no record at or after the fetch offset, as after compaction. */
+  firstOffset: string | null
   lastOffset: string
 }
 export type ConsumerStartBatchProcessEvent = InstrumentationEvent<IBatchProcessEvent>
@@ -2362,8 +2370,8 @@ export type ConsumerPollIntervalExceededEvent = InstrumentationEvent<{
   isStatic: boolean
 }>
 export type ConsumerHandlerWaitExceededEvent = InstrumentationEvent<{
-  /** Absent in a consumer without a group. */
-  groupId?: string | null
+  /** `undefined` in a consumer without a group. */
+  groupId: string | undefined
   /** `null` while this member has no id. */
   memberId: string | null
   /** Handlers still inside `eachMessage`/`eachBatch` when the wait passed `maxPollInterval`. */
@@ -2399,6 +2407,7 @@ export type ConsumerTopicMetadataStatusEvent = InstrumentationEvent<
 export interface OffsetsByTopicPartition {
   topics: Array<{
     topic: string
+    /** `uncommittedOffsets()` gives `partition` as a string at run time, as in kafkajs 2.2.4. */
     partitions: Array<PartitionOffset & { leaderEpoch?: number }>
   }>
 }
