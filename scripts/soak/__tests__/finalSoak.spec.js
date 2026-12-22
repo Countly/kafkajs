@@ -2017,7 +2017,7 @@ describe('final soak driver', () => {
         group.ownership.retain(0)
         group.ownership.renew()
         ticket = group.operations.begin([{ topic: 'main', partition: 0 }], { mutation: true })
-        group.obligations.owe('txn', IDS.B)
+        group.obligations.owe('txn', IDS.B, [0, 1])
         group.obligations.discharge('txn', 0, IDS.B)
       })
       const { sections, missingSources } = observer.ordinarySections('c03.1')
@@ -2079,7 +2079,7 @@ describe('final soak driver', () => {
         tickets: [begun.ticket],
       })
       expect(sections['reset-debt']).toEqual([
-        { client: 'c03.1', topic: 'txn', topicId: IDS.B, discharged: [0] },
+        { client: 'c03.1', topic: 'txn', topicId: IDS.B, owed: [1] },
       ])
       expect(sections.assignment).toEqual([
         {
