@@ -455,16 +455,28 @@ class SetupAttempt {
    */
   expire() {
     if (this.status !== 'active') return
+    const error = this.timeoutError('node timeout', this.timeout)
+    this.fail(error)
+    this.onExpire?.(error)
+  }
+
+  /**
+   * What a setup fails with when its broker stayed silent: the same connection error whether the
+   * setup budget or the timeout of one of its requests ran out first.
+   * @param {string} bound names what ran out
+   * @param {number} timeout its milliseconds
+   * @returns {KafkaJSConnectionError}
+   */
+  timeoutError(bound, timeout) {
     const error = new KafkaJSConnectionError(
       this.phase === 'TCP/TLS'
         ? 'Connection timeout'
-        : `Connection setup ${this.phase} timed out for ${this.address} (node timeout ${this.timeout}ms)`,
+        : `Connection setup ${this.phase} timed out for ${this.address} (${bound} ${timeout}ms)`,
       { broker: this.address }
     )
     error.phase = this.phase
-    error.timeout = this.timeout
-    this.fail(error)
-    this.onExpire?.(error)
+    error.timeout = timeout
+    return error
   }
 
   /** @returns {void} @throws {Error} when its captured private authority or original setup ended */

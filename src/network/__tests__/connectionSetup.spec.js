@@ -5,11 +5,7 @@ const ConnectionPool = require('../connectionPool')
 const { createScriptedCluster, NEGOTIATION_MS } = require('../../../testHelpers/scriptedCluster')
 const { Schedule } = require('../../../testHelpers/schedule')
 const { createLogger } = require('../../loggers')
-const {
-  KafkaJSConnectionError,
-  KafkaJSConnectionClosedError,
-  KafkaJSSASLAuthenticationError,
-} = require('../../errors')
+const { KafkaJSConnectionError, KafkaJSSASLAuthenticationError } = require('../../errors')
 const { ConnectionSetupPolicy, SetupAttempt } = require('../connectionSetup')
 
 const logger = createLogger({ level: 0, logCreator: () => () => {} })
@@ -126,7 +122,11 @@ it('counts a setup request timeout once and delays the next physical dial', asyn
   expect(gate.call.api).toBe('ApiVersions')
   const [socket] = cluster.sockets()
   await jest.advanceTimersByTimeAsync(99)
-  expect(await outcome).toBeInstanceOf(KafkaJSConnectionClosedError)
+  expect(await outcome).toMatchObject({
+    name: 'KafkaJSConnectionError',
+    message: expect.stringMatching(/ApiVersions.*request timeout 50ms/),
+    retriable: true,
+  })
   expect(socket.destroyed).toBe(true)
   expect(jest.getTimerCount()).toBe(0)
   expect(pool.setupStates.state(pool.brokerAddress, performance.now())).toMatchObject({

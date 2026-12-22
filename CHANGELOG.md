@@ -18,7 +18,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 ### Bug fixes
 
-- A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. Metadata requests now need a broker's request connection to be up. The fix covers consumers, share consumers, producers and the admin client.
+- A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. Metadata requests now need a broker's request connection to be up. A connection setup that ends on `requestTimeout` now fails with the same `KafkaJSConnectionError` as one that ends on `connectionTimeout`, so the client moves on to the next broker instead of retrying the same one. The fix covers consumers, share consumers, producers and the admin client.
 
 ### Installation
 

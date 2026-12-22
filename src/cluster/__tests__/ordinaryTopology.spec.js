@@ -12,6 +12,7 @@ const {
 const Generation = require('../../producer/generation')
 const { runWithDeadline } = require('../../admin/deadline')
 const { ON_WRITE } = require('../../broker/privateOptions')
+const DEFAULT_RETRY = require('../../retry/defaults')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
@@ -294,9 +295,10 @@ describe('Cluster > ordinary topology', () => {
      * Node 1 is the only connected broker, on its fetch connection alone, and every later setup of
      * a connection to it ends without an answer. Discovery tries it first.
      * @param {object[]} image
+     * @param {object} [options] the cluster's
      */
-    const silence = async (image) => {
-      const opened = open()
+    const silence = async (image, options) => {
+      const opened = open({ options })
       const { schedule, cluster, state } = opened
       state.image = image
       state.topics = { [TOPIC]: { topicId: NO_TOPIC_ID, leaderId: 1, leaderEpoch: 1 } }
@@ -348,10 +350,29 @@ describe('Cluster > ordinary topology', () => {
       expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials).toBeLessThanOrEqual(1)
     })
 
-    test('a Metadata request that picks its own broker skips it', async () => {
+    test('is tried once under the default retries when requestTimeout is shorter than connectionTimeout', async () => {
+      const { scripted, schedule, cluster } = await silence([row(1, 9092), row(2, 9093)], {
+        retry: DEFAULT_RETRY,
+        requestTimeout: 100,
+        enforceRequestTimeout: true,
+      })
+      schedule.rules = []
+      for (let i = 0; i < 20; i += 1) schedule.hold({ api: 'ApiVersions', node: 1 })
+      const dials = scripted.socketsOpenedTo({ host: HOST, port: 9092 })
+
+      await cluster.refreshMetadata()
+
+      expect(scripted.requests().at(-1)).toMatchObject({ api: 'Metadata', node: 2 })
+      expect(scripted.socketsOpenedTo({ host: HOST, port: 9092 }) - dials).toBe(1)
+    }, 20000)
+
+    test('a Metadata request goes to it only when no answering broker is connected', async () => {
       const { cluster } = await silence([row(1, 9092), row(2, 9093)])
       const answering = await cluster.findBroker({ nodeId: 2 })
+      const silent = cluster.brokerPool.brokers[1]
       expect(cluster.brokerPool.metadataSender([], new Set())).toBe(answering)
+      expect(cluster.brokerPool.metadataSender([silent], new Set())).toBe(answering)
+      expect(cluster.brokerPool.metadataSender([silent], new Set([answering]))).toBe(silent)
     })
 
     test('it is still asked when it is the only broker, and serves once it answers again', async () => {

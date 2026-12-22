@@ -1927,13 +1927,13 @@ module.exports = class BrokerPool {
 
   /**
    * The broker a Metadata request goes out on when it starts. A broker is eligible while it is not
-   * retired and no send of these demands failed on it; the one rule serves both choices, so a
-   * broker `findConnectedBroker` hands a demand is never refused here unless it was retired or
-   * failed since. The first eligible broker one of the demands selected comes first: it connected
-   * and negotiated when selected, and reconnects on send if it must. Otherwise any eligible
-   * connected ordinary broker, as the Java client's least loaded node, or the connected bootstrap
-   * broker while the ordinary table is empty. A broker that never connected is not chosen on the
-   * line's own, since its request versions are unknown.
+   * retired and no send of these demands failed on it. The first eligible broker one of the demands
+   * selected comes first while its request connection is up. Otherwise any eligible connected
+   * ordinary broker, as the Java client's least loaded node, or the connected bootstrap broker while
+   * the ordinary table is empty. With none connected, the first eligible selected broker goes out
+   * again and reconnects on send: it negotiated when selected, so a broker `findConnectedBroker`
+   * hands a demand is never refused here unless it was retired or failed since. A broker that never
+   * connected is not chosen on the line's own, since its request versions are unknown.
    * @private
    * @param {Broker[]} preferred the brokers the request's demands selected, in arrival order
    * @param {Set<Broker>} avoided brokers a send of these demands already failed on
@@ -1944,12 +1944,9 @@ module.exports = class BrokerPool {
     const seed = this.seedBroker
     const eligible = (broker) =>
       !broker.retired && !this.retiredBrokers.has(broker) && !avoided.has(broker)
+    const ready = (broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)
     const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
-    return (
-      preferred.find(eligible) ??
-      candidates.find((broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)) ??
-      null
-    )
+    return preferred.find(ready) ?? candidates.find(ready) ?? preferred.find(eligible) ?? null
   }
 
   /**
