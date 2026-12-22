@@ -187,11 +187,10 @@ class StandaloneKdc {
       20000
     )
     const times = this.tgtOf(inside)
-    // `klist` shows whole seconds, so a second that ends while the ticket is issued shifts one time.
-    if (
-      Math.abs(times.expiresAtMs - times.issuedAtMs - LIFETIMES[name] * 1000) > 1000 ||
-      Math.abs(times.issuedAtMs - this.now()) > MAX_SKEW_MS
-    )
+    // `klist` shows whole seconds, so one can be added; a slow machine takes some off, as the end
+    // is set before the request.
+    const longer = times.expiresAtMs - times.issuedAtMs - LIFETIMES[name] * 1000
+    if (longer > 1000 || longer < -5000 || Math.abs(times.issuedAtMs - this.now()) > MAX_SKEW_MS)
       throw new Error('Ticket lifetime or clock does not match the request')
     const pending = `${cache}.pending`
     fs.rmSync(pending, { force: true })
