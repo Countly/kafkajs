@@ -2516,7 +2516,8 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 ### Known issues
 
-These issues are known in 3.0.0. A fix for each is planned for a later release.
+These issues are known in 3.0.0. A fix for each is planned for a later release, unless it says that
+it is fixed.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
   replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
@@ -2567,8 +2568,9 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   and one for each send when the records were larger than `batchSize` and the `deliveryTimeout` was
   5 seconds. kafkajs 2.2.4 makes fewer than 1 per second after a burst in the first 20 seconds. No
   record is lost, sends to other partitions go on, and the requests end when the partitions have a
-  leader again. 3.0.1 will limit them. *What to do:* give these topics more than one replica, or
-  stop sending to a partition whose sends reject with `KafkaJSDeliveryTimeout`.
+  leader again. Fixed in 3.0.1. *What to do:* upgrade to 3.0.1. On 3.0.0, give these topics more
+  than one replica, or stop sending to a partition whose sends reject with
+  `KafkaJSDeliveryTimeout`.
 - **`producer.disconnect()` can leave one connection open.** This can happen when a send has failed
   with its delivery timeout because brokers were unreachable or slow. `disconnect()` resolves
   normally and no record is lost, but a process that waits for its connections to close then does
