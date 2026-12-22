@@ -2544,6 +2544,13 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
   lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
   give topics with one replica a consumer of their own, in a group of its own.
+- **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
+  often.** This happens when automatic topic creation is off. At one send per second it reaches about
+  220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
+  per second, sends of the same producer to other topics can also time out, as in 2.2.4. A fix is
+  planned for 3.0.1. *What to do:* create the topic before you send to it, and stop sending to it
+  when a send rejects with a `KafkaJSDeliveryTimeout` whose `cause` has the type
+  `UNKNOWN_TOPIC_OR_PARTITION`.
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with

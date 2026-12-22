@@ -27,6 +27,8 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
 
+A producer that keeps sending to a topic that does not exist asks the brokers for metadata far more often than in kafkajs 2.2.4, when automatic topic creation is off. At one send per second it reaches about 220 requests per second after two minutes, where 2.2.4 makes about 6. Create the topic first, or stop sending to it when a send fails with `UNKNOWN_TOPIC_OR_PARTITION` as its `cause`. A fix is planned for 3.0.1.
+
 ### Bug fixes
 
 - A producer keeps sending while one of its topics has a partition without a leader, such as a topic with one replica on a broker that is down. Before, that one partition made every metadata refresh of the producer fail. The producer then did not follow a leader that moved in its other topics, and after about 5 minutes it could send to none of its topics until the partition had a leader again. A new producer could not send to the healthy partitions of such a topic either. kafkajs 2.2.4 has the same problem. Now only the sends to the partition without a leader wait. **Visible change:** a producer's first send to a partition without a leader waits for the [delivery deadline](docs/Producing.md#delivery-timeout) (120 seconds by default) and then rejects with `KafkaJSDeliveryTimeout`. Before, it failed after about 16 to 24 seconds.
