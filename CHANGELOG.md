@@ -4,7 +4,7 @@
 
 ## 3.0.0 — 2026-12-22
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fix below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
 ### Known issues
 
@@ -19,6 +19,7 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 ### Bug fixes
 
 - A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. Metadata requests now need a broker's request connection to be up. When a broker does not answer on a new request connection, the client tries the next one and leaves the broker's fetch connection open. The fix covers consumers, share consumers, producers and the admin client.
+- A producer that always has several sends in flight no longer keeps its finished sends and their records in memory. Memory grew until the producer was idle for a moment.
 
 ### Installation
 
