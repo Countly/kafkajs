@@ -1175,14 +1175,15 @@ const createProducer = ({
 
     try {
       await Promise.race([forced ? forcedSettled : closeGracefully(lifecycle), forcedSettled])
-      await disconnectCluster(timeout === undefined ? undefined : remaining())
-    } finally {
-      clearTimeout(timer)
-      if (finalTelemetry) await finalTelemetry
+      // Work left of an expired send must not open a connection while the others close.
       endLifecycle(
         lifecycle,
         new KafkaJSProducerClosedError('The producer was disconnected', { outcome: 'unknown' })
       )
+      await disconnectCluster(timeout === undefined ? undefined : remaining())
+    } finally {
+      clearTimeout(timer)
+      if (finalTelemetry) await finalTelemetry
       connectionStatus = CONNECTION_STATUS.DISCONNECTED
       closing = null
       closed = true
