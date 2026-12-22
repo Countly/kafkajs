@@ -304,8 +304,20 @@ The release owner waived two boxes for 3.0.0 on 2026-12-22. Both waivers are for
 
 | Box | Waived | Reason |
 |---|---|---|
-| 10 | No new 12-hour soak on the release commit. The soak evidence of `3.0.0-rc.0` and `3.0.0-rc.1` is reused. | Between `3.0.0-rc.1` and the merge of [#348](https://github.com/Countly/kafkajs/pull/348), only two test files under `src/` changed and no file in the npm package changed. The release commit then changes only the version, the lockfile and documentation. |
-| 13 | The release commit may differ from `3.0.0-rc.1` in more than the version, the lockfile and the CHANGELOG heading, without a new candidate. | The extra changes are the tests, scripts and workflow of #348 and the release documentation. None of them is code that an application runs. |
+| 10 | No new 12-hour soak on the release commit. | The release owner ruled out another long soak for 3.0.0. The 12-hour runs were made on `3.0.0-rc.0` and `3.0.0-rc.1`. The client code changed after them (see the list below), so no 12-hour run covers the changed code. |
+| 13 | The release commit may differ from `3.0.0-rc.1` in more than the version, the lockfile and the CHANGELOG heading, without a new candidate. | The client changes since `3.0.0-rc.1` are the ones listed below. The other changes are tests, scripts, workflows and documentation. |
+
+Client changes since `3.0.0-rc.1`:
+
+- The search for a broker to ask for metadata passes over a broker that does not answer ([#350](https://github.com/Countly/kafkajs/pull/350)).
+- A producer keeps sending while one of its partitions has no leader.
+- A producer lets go of finished sends and their records.
+- The client no longer writes to the `sasl` object, and reads its values once per login.
+- `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover after all brokers were replaced.
+- `consumer.pause()` and `consumer.resume()` no longer throw in work that a handler of an ended run left behind.
+- `kafka.shareConsumer()`, its types and its error class are no longer part of the package.
+
+The evidence for these changes is their review, the tests that came with them, runs against multi-broker Kafka clusters, CI, and the six runs that box 13 lists.
 
 The other requirements of box 13 stay: every run it lists must be green on the exact release commit.
 
