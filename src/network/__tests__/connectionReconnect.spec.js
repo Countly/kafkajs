@@ -39,7 +39,9 @@ const connectionOptsWith = (socketFactory) => ({
   logger: newLogger(),
   socketFactory,
   clientId: 'test-client',
-  connectionTimeout: 200,
+  // Real time, and no test here is about this limit: a busy machine must not use it up while a fake
+  // socket waits for its turn to connect.
+  connectionTimeout: 30000,
   requestTimeout: 200,
   enforceRequestTimeout: false,
 })
