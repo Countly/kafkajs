@@ -85,10 +85,16 @@ const memberEpochRefusal = (membershipProtocol, { groupGenerationId }) =>
 
 /**
  * @param {{topic: string, partitions: object[]}[]} topics the cells of an OffsetCommit
- * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell
+ * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell and its `Long`
  */
 const copyCells = (topics) =>
-  topics.map((entry) => ({ ...entry, partitions: entry.partitions.map((cell) => ({ ...cell })) }))
+  topics.map((entry) => ({
+    ...entry,
+    partitions: entry.partitions.map((cell) => ({
+      ...cell,
+      offset: typeof cell.offset === 'object' ? Long.fromValue(cell.offset) : cell.offset,
+    })),
+  }))
 
 /**
  * The cells of an OffsetCommit that its decoded reply accepted (`acceptedIndex`), in one pass over
@@ -1755,7 +1761,7 @@ module.exports = class OffsetManager {
    * (`GroupOwnership#publishes`: the run ended for good, or the token's assignment was withheld,
    * also when a loss followed); a loss alone still reports the commit. It records after the emit,
    * so a listener that replaces or edits the reported cells changes nothing recorded. The copy is
-   * made only when something listens: one object per topic and per cell.
+   * made only when something listens: one object per topic, per cell and per `Long` offset.
    *
    * A default selection (`since`) is sent once, under this one ticket, with only its cells that
    * are still authorized at the write: a cell sought or acquired again since the selection is
@@ -1812,11 +1818,14 @@ module.exports = class OffsetManager {
         })
       }
     } finally {
-      const refusal = accepted !== null && options?.guard?.()
-      if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
-        this.recordCommitted(ticket, accepted, requestedIds)
+      try {
+        const refusal = accepted !== null && options?.guard?.()
+        if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
+          this.recordCommitted(ticket, accepted, requestedIds)
+        }
+      } finally {
+        this.operations.end(ticket)
       }
-      this.operations.end(ticket)
     }
     const refusal = options?.guard?.()
     if (refusal) throw refusal
