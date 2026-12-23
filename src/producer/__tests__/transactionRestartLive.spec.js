@@ -132,7 +132,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
   const initializations = []
   /**
    * @type {{ transactionalId: string, transactionResult: boolean, producerEpoch: number,
-   *   answeredEpoch?: number }[]} every EndTxn sent, and the epoch its answer carried
+   *   accepted?: boolean, answeredEpoch?: number }[]} every EndTxn sent, whether the coordinator
+   *   accepted it, and the epoch its answer carried
    */
   const ends = []
   /** When set, an EndTxn commit that the coordinator accepted is reported as timed out instead. */
@@ -180,6 +181,7 @@ describeRestart('Producer > transaction recovery (live)', () => {
             throw new KafkaJSProtocolError(createErrorFromCode(REQUEST_TIMED_OUT))
           }
           const response = await endTxn.call(this, request)
+          record.accepted = true
           record.answeredEpoch = response.producerEpoch
           if (loseCommitAnswers && transactionResult) {
             throw new KafkaJSProtocolError(createErrorFromCode(REQUEST_TIMED_OUT))
@@ -572,7 +574,7 @@ describeRestart('Producer > transaction recovery (live)', () => {
       expect(brokerBack).toBe(true)
       expect(retried.error).toBeNull()
       // A coordinator that is still loading refuses the commit, which is then sent again.
-      expect(endsOf().filter(({ answeredEpoch }) => answeredEpoch !== undefined)).toHaveLength(1)
+      expect(endsOf().filter(({ accepted }) => accepted)).toHaveLength(1)
       expect(endsOf().every(({ transactionResult }) => transactionResult)).toBe(true)
       expect(next.error).toBeNull()
       expect(markers).toEqual([COMMIT])
