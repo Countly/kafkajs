@@ -85,7 +85,11 @@ describe('Broker > Fetch', () => {
       logger: newLogger(),
     })
     await seedBroker.connect()
-    await createTopic({ topic: topicName })
+    // The records carry a timestamp from 2017, which the brokers' retention check would delete.
+    await createTopic({
+      topic: topicName,
+      config: [{ name: 'retention.ms', value: '-1' }],
+    })
 
     // KRaft propagates new-topic metadata asynchronously, so the first read can transiently see
     // UNKNOWN_TOPIC_OR_PARTITION as well as LEADER_NOT_AVAILABLE.
