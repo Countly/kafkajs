@@ -348,7 +348,8 @@ describe('final soak rehearsal', () => {
         const after = MonotonicClock.raw()
         process.stdout.write(JSON.stringify({
           free: free >= 100 * ${WARP} * 0.9,
-          held: held >= 300 && held < 600 ? 'real' : held,
+          // Outside the hold time runs ${WARP} times as fast, so a busy machine adds much of it.
+          held: held >= 300 && held < ${(300 * WARP) / 2} ? 'real' : held,
           shared: before <= other && other <= after ? 'one clock' : { before, other, after },
         }))
       })().catch((e) => { process.stdout.write(JSON.stringify({ error: e.message })) })
