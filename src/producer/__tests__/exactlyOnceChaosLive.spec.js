@@ -28,6 +28,7 @@ const {
   CleanupStack,
   ProducerProbe,
   describeError,
+  readUntilCovered,
   retryCoordinator,
 } = require('./fixtures/liveProbe')
 const { CaseTimeline, JOIN_RESERVE_MS } = require('./fixtures/replicaOutage')
@@ -1418,19 +1419,21 @@ class CopierScenario {
       )
     )
     const after = await committed(signal)
+    // The commit's marker reaches the output topic independently of the one the offset waited for.
+    const readOutput = async () => {
+      const log = await readLog({
+        brokers: this.brokers,
+        topic: output,
+        isolationLevel: ISOLATION_LEVEL.READ_COMMITTED,
+      })
+      return [...log.values()].flatMap((part) =>
+        committedRecords(part).map(({ value }) => value.toString())
+      )
+    }
     const visible = await bounded(
       signal,
       STEP_MS,
-      async () => {
-        const log = await readLog({
-          brokers: this.brokers,
-          topic: output,
-          isolationLevel: ISOLATION_LEVEL.READ_COMMITTED,
-        })
-        return [...log.values()].flatMap((part) =>
-          committedRecords(part).map(({ value }) => value.toString())
-        )
-      },
+      (scope) => readUntilCovered(scope, readOutput, (values) => values.length > 0),
       { label: 'The stale output read' }
     )
     const permanence = await bounded(signal, STEP_MS, () => armedPermanence(old.producer), {
