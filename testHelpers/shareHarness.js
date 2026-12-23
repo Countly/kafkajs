@@ -306,7 +306,9 @@ const harness = async ({
       clientId: 'test-client',
       socketFactory: cluster.socketFactory,
       logger: newLogger(),
-      connectionTimeout: 1000,
+      // The setup deadline runs on the real clock and is not what these tests are about. A poll that
+      // misses it writes nothing, and its test then waits for a request that never comes.
+      connectionTimeout: 120000,
       requestTimeout: 1000,
       enforceRequestTimeout: false,
       connectionsMaxIdle: 0,
@@ -504,13 +506,13 @@ const harness = async ({
           }
         }),
       }))
-      const { clientId, brokers, socketFactory } = cluster.kafkaOptions()
+      const { clientId, brokers, socketFactory, connectionTimeout } = cluster.kafkaOptions()
       const real = new Cluster({
         logger: newLogger(),
         clientId,
         brokers,
         socketFactory,
-        connectionTimeout: 1000,
+        connectionTimeout,
         requestTimeout: 30000,
         enforceRequestTimeout: false,
         allowAutoTopicCreation: false,
