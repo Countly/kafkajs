@@ -240,8 +240,13 @@ describeLeaderMove('Consumer > leader move during consumption (live)', () => {
       expect(gotHint).toBe(true)
       const hintCall = publishLeaderHintsSpy.mock.calls.find(matchesTheMove)
 
-      const after = await readLeader()
-      expect(after.leader).toEqual(newLeaderId)
+      // The hint came from the old leader; the broker asked here may apply the election later.
+      expect(
+        await waitForCondition(
+          async () => (await readLeader()).leader === newLeaderId,
+          METADATA_BUDGET
+        )
+      ).toBe(true)
 
       // Consumption continues on the new leader: every one of these is produced after the move.
       const deliveredAtHint = received.length

@@ -1,6 +1,9 @@
 const { createBrokerRun } = require('../../../testHelpers/liveControl')
 const { Kafka, logLevel } = require('../../../index')
+const Broker = require('../../broker')
 const {
+  createConnectionPool,
+  newLogger,
   plainTextBrokers,
   secureRandom,
   waitForTopicPropagation,
@@ -160,6 +163,14 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
         cleanup.add('admin', () => admin.disconnect())
         cleanup.add('producer', () => producer.disconnect({ timeout: DISCONNECT_BUDGET_MS }))
 
+        /** The topics as one broker shows them, in the shape of `fetchTopicMetadata`. */
+        const shownBy = async (broker, signal) => {
+          const { topicMetadata } = await bounded(signal, Infinity, () => broker.metadata(topics))
+          return topicMetadata.map(({ topic, partitionMetadata }) => ({
+            name: topic,
+            partitions: partitionMetadata,
+          }))
+        }
         /** One topology read inside a phase. */
         const readTopology = async (pinned, signal) =>
           pinned.snapshot(
@@ -234,23 +245,42 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
         owned = outage
         const during = await outage.run(service, async () => {
           const { established, shrunkAt } = await timeline.run('shrink', async (signal) => {
+            // Each live broker applies the change on its own schedule, and any of them can answer
+            // the reads that follow.
+            const live = upBrokers.map((address) => {
+              const [host, port] = address.split(':')
+              return new Broker({
+                connectionPool: createConnectionPool({ host, port: Number(port) }),
+                logger: newLogger(),
+                allowAutoTopicCreation: false,
+              })
+            })
             let snapshot = null
-            await pollUntil(
-              signal,
-              Infinity,
-              async (scope) => {
-                let read
-                try {
-                  read = await readTopology(pin, scope)
-                } catch {
-                  return false
-                }
-                if (!pin.establishing(read)) return false
-                snapshot = read
-                return true
-              },
-              { label: `The wait for ${service} to leave the ISR` }
-            )
+            try {
+              await pollUntil(
+                signal,
+                Infinity,
+                async (scope) => {
+                  let reads
+                  try {
+                    reads = await Promise.all(
+                      live.map(async (broker) => {
+                        await bounded(scope, Infinity, () => broker.connect())
+                        return pin.snapshot(await shownBy(broker, scope))
+                      })
+                    )
+                  } catch {
+                    return false
+                  }
+                  if (!reads.map((read) => pin.establishing(read)).every(Boolean)) return false
+                  snapshot = reads[0]
+                  return true
+                },
+                { label: `The wait for ${service} to leave the ISR` }
+              )
+            } finally {
+              await Promise.all(live.map((broker) => broker.disconnect()))
+            }
             return { established: snapshot, shrunkAt: performance.now() }
           })
 
