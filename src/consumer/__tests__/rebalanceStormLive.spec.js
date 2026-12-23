@@ -188,13 +188,15 @@ const keptPartitionsOf = (before, after, topic) => {
  * @param {{rebalancing: object, groupJoin: object}[]} rounds
  * @param {{[topic: string]: number[]}} beforeStorm
  * @param {string} topic
+ * @param {number[]} sent when each send to every partition was acknowledged, in order
  * @returns {{deliveries: number, roundsWithKeptPartitions: number, spansMs: number[],
  *   perRound: {member: string, isLeader: boolean, durationMs: number, keptPartitions: number[],
  *   deliveriesInRound: number, longestSilenceMs: number}[]}} `spansMs` holds one gap per round that
  *   had a delivery on both sides of it; `perRound` has one entry per round that kept partitions,
- *   where `longestSilenceMs` is the longest stretch inside the round with no delivery on them
+ *   where `longestSilenceMs` is the longest stretch inside the round with no delivery on them,
+ *   counted from the first send acknowledged in it: before that there was nothing to deliver
  */
-const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
+const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic, sent) => {
   let before = beforeStorm
   let deliveries = 0
   let roundsWithKeptPartitions = 0
@@ -230,7 +232,12 @@ const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
       durationMs: groupJoin.timestamp - rebalancing.timestamp,
       keptPartitions: [...kept],
       deliveriesInRound: insideRound.length,
-      longestSilenceMs: Math.max(...marks.slice(1).map((mark, i) => mark - marks[i])),
+      longestSilenceMs: Math.max(
+        ...marks.slice(1).map((mark, i) => {
+          const available = sent.find((at) => at >= marks[i]) ?? mark
+          return Math.max(0, mark - available)
+        })
+      ),
     })
 
     const lastBefore = onKeptPartitions
@@ -355,6 +362,7 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
         await producer.connect()
 
         let ticks = 0
+        const sent = []
         producing.on = true
         const produceLoop = (async () => {
           while (producing.on) {
@@ -366,6 +374,7 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
                 value: `v-${ticks}`,
               })),
             })
+            sent.push(Date.now())
             ticks++
             await sleep(PRODUCE_INTERVAL_MS)
           }
@@ -403,7 +412,13 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
 
         // What the storm did to A, and what kept being delivered while it did it.
         const rounds = roundsAfter(memberA, stormStartedAt)
-        const kept = deliveriesOnKeptPartitions(memberA, rounds, beforeStormOf.get(memberA), topic)
+        const kept = deliveriesOnKeptPartitions(
+          memberA,
+          rounds,
+          beforeStormOf.get(memberA),
+          topic,
+          sent
+        )
         let roundDurationMs = null
         let keptPartitions = new Set()
 
@@ -435,7 +450,8 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
               member,
               roundsAfter(member, stormStartedAt),
               beforeStormOf.get(member),
-              topic
+              topic,
+              sent
             )
           )
           const keptRounds = roundsByMember.flatMap(({ perRound }) => perRound)
