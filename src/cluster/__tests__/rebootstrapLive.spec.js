@@ -53,8 +53,7 @@ describeLive('Cluster > rebootstrap (live, cluster replaced on new ports)', () =
     compose('start', 'kafka1', 'kafka2', 'kafka3')
     // The wrapper's compose-down covers this too, but a direct run must not leave it behind.
     compose('stop', 'kafkaFresh')
-    // Three brokers start and one stops here, which takes longer than Jest's 5 s on a busy machine.
-  }, 120000)
+  })
 
   test('a client whose entire cluster is replaced rebootstraps and resumes producing and consuming', async () => {
     topic = `test-topic-${secureRandom()}`
