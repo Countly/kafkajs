@@ -1,8 +1,12 @@
 /**
  * Decoder performance gate: one fixed collection of 30 paired A/C/B blocks per registered row.
  * A is baseline, C is another baseline invocation and B is candidate. All six orders occur five
- * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay both
+ * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay all
  * trees; every invocation and its internal rounds remain in the output and raw files.
+ *
+ * Each side runs in its own extracted tree. The three trees lie side by side and their names have
+ * one length, because the folder alone can move a row: with the same commit in both places,
+ * `array-decode:readArray` was 5 % slower in the checkout than in a tree below it.
  *
  * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --role pr|release-drift
  *          --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array [--seed <uint32>]
@@ -61,6 +65,12 @@ const EXCEPTIONS_FILE = path.join(__dirname, 'decoderBoundsExceptions.json')
 const WORK_DIR = path.join('.tmp', 'decoder-comparison')
 const DEFAULT_OUT = path.join('.tmp', 'decoder-comparison.json')
 const DEFAULT_RAW = path.join(WORK_DIR, 'raw')
+/** Where each side runs: equal folders, so that only the code differs. */
+const SIDE_DIRS = Object.freeze({
+  A: path.join(REPO_ROOT, WORK_DIR, 'tree-a'),
+  C: path.join(REPO_ROOT, WORK_DIR, 'tree-c'),
+  B: path.join(REPO_ROOT, WORK_DIR, 'tree-b'),
+})
 const SHA = /^[0-9a-f]{40}$/
 const ROLES = ['pr', 'release-drift']
 const BLOCKS = 30
@@ -691,7 +701,7 @@ const formatReport = ({
 class MeasurementCollector {
   /**
    * @param {object} options dependencies
-   * @param {{ old: string, new: string }} options.trees tree directories
+   * @param {{ A: string, C: string, B: string }} options.trees the tree directory of each side
    * @param {string} options.rawDir invocation evidence directory
    * @param {Function} options.run asynchronous subprocess runner with a remaining timeout
    * @param {Function} options.save synchronous evidence writer
@@ -784,14 +794,14 @@ class MeasurementCollector {
 
   /**
    * @param {Arm} arm registered row
-   * @param {'A'|'C'|'B'} side C and A run in the baseline tree
+   * @param {'A'|'C'|'B'} side A and C hold the baseline, B the candidate
    * @param {number} block zero-based block identity
    * @param {number} timeoutMs remaining collection time
    * @returns {Promise<object>} unmodified parsed benchmark JSON, including every internal round
    * @throws {Error} failed process, invalid metric or timeout, always after preserving raw evidence
    */
   async measure(arm, side, block, timeoutMs) {
-    const result = await this.run(this.trees[side === 'B' ? 'new' : 'old'], arm.argv, { timeoutMs })
+    const result = await this.run(this.trees[side], arm.argv, { timeoutMs })
     const { status, stdout, stderr } = result
     const file = path.join(this.rawDir, arm.name.replace(':', '-'), `${block}-${side}.txt`)
     this.save(
@@ -855,17 +865,17 @@ const overlayFiles = ({ repoRoot, dir, files }) => {
  * overlay files of this tree over it.
  * @param {object} options
  * @param {string} options.repoRoot the candidate tree
- * @param {string} options.sha the 40-hex baseline commit
+ * @param {string} options.sha the 40-hex commit of the side
  * @param {string} options.dir the directory to fill; anything already there is removed
  * @param {string[]} [options.overlay] files of the candidate tree to copy into the extracted tree
  * @returns {void}
  * @throws {Error} when the commit is not in this checkout, such as a shallow one
  */
-const prepareBaselineTree = ({ repoRoot, sha, dir, overlay = [] }) => {
+const prepareTree = ({ repoRoot, sha, dir, overlay = [] }) => {
   try {
     execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: repoRoot, stdio: 'pipe' })
   } catch {
-    throw new Error(`baseline ${sha} is not in this checkout; a full-history checkout is required`)
+    throw new Error(`commit ${sha} is not in this checkout; a full-history checkout is required`)
   }
 
   fs.rmSync(dir, { recursive: true, force: true })
@@ -1043,7 +1053,6 @@ const saveFile = (file, text) => {
  * @returns {Promise<number>} zero for complete accepted evidence with no proven regression
  */
 const main = async (argv, log = console.log, env = process.env) => {
-  const baselineDir = path.join(REPO_ROOT, WORK_DIR, 'baseline')
   let extracted = false
   try {
     const options = parseArgs(argv)
@@ -1053,19 +1062,21 @@ const main = async (argv, log = console.log, env = process.env) => {
       input = options.inputs.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')))
     else if (options.mode === 'input') input = JSON.parse(fs.readFileSync(options.input, 'utf8'))
     else {
+      const git = (...args) => execFileSync('git', args, { cwd: REPO_ROOT }).toString().trim()
+      if (git('status', '--porcelain', '--untracked-files=no'))
+        throw new Error('the candidate is measured from HEAD: commit the changes first')
+      const candidateSha = git('rev-parse', 'HEAD')
       extracted = true
-      prepareBaselineTree({
-        repoRoot: REPO_ROOT,
-        sha: options.baseline,
-        dir: baselineDir,
-        overlay: OVERLAY_FILES,
-      })
-      const candidateSha = execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT })
-        .toString()
-        .trim()
+      for (const [side, dir] of Object.entries(SIDE_DIRS))
+        prepareTree({
+          repoRoot: REPO_ROOT,
+          sha: side === 'B' ? candidateSha : options.baseline,
+          dir,
+          overlay: OVERLAY_FILES,
+        })
       input = await measureRounds(async (round) => {
         const collector = new MeasurementCollector({
-          trees: { old: baselineDir, new: REPO_ROOT },
+          trees: SIDE_DIRS,
           rawDir: round ? path.join(options.raw, `round-${round + 1}`) : options.raw,
           partition: options.partition,
           seed: (options.seed + round) >>> 0,
@@ -1100,7 +1111,8 @@ const main = async (argv, log = console.log, env = process.env) => {
     log(error.message)
     return 1
   } finally {
-    if (extracted) fs.rmSync(baselineDir, { recursive: true, force: true })
+    if (extracted)
+      for (const dir of Object.values(SIDE_DIRS)) fs.rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -1113,6 +1125,7 @@ module.exports = {
   ARMS,
   INFORMATION_ONLY_ROWS,
   PARTITIONS,
+  SIDE_DIRS,
   WORK_MULTIPLIERS,
   MeasurementCollector,
   combine,
@@ -1125,7 +1138,7 @@ module.exports = {
   overlayFiles,
   parseArgs,
   parseExceptions,
-  prepareBaselineTree,
+  prepareTree,
   runCommand,
   validateInput,
 }

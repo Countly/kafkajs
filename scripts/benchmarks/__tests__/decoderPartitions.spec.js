@@ -95,7 +95,7 @@ const collectorFor = (partition, now = () => 0, advance = () => {}) => {
   const saved = new Map()
   const collector = new MeasurementCollector({
     partition,
-    trees: { old: 'OLD', new: 'NEW' },
+    trees: { A: 'OLD', C: 'CONTROL', B: 'NEW' },
     rawDir: 'raw',
     seed: 42,
     now,
