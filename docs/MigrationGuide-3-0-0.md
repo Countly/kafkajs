@@ -2695,6 +2695,14 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   for about 43 seconds, the others for about 30. No record is lost. kafkajs 2.2.4 stopped for longer
   in every run. A fix is planned for 3.0.1. *What to do:* a lower `requestTimeout` shortens each
   wait. Keep it above the slowest normal answer of your brokers.
+- **A consumer of a very new topic can rejoin its group many times.** When the broker has not
+  created a partition yet, the consumer asks again at once, without a pause, until the partition is
+  there. When a partition came 2.8 seconds late, we counted about 500 joins, and about 1,300 with the
+  new consumer protocol. With the new protocol these joins stay inside the client: the broker gets
+  more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
+  consumer reads as soon as the partition exists. kafkajs 2.2.4 does the same, with 1,305 to 1,873
+  joins in the same test. A pause between the attempts is planned for 3.0.1. *What to do:* nothing;
+  or start the consumer a few seconds after the topic is created.
 - **`consumer.pause()` and `consumer.resume()` ignore a partition given as text.** They accept
   `partitions: ['0']` without an error, but compare it with the number `0`, so nothing is paused or
   resumed. kafkajs 2.2.4 does the same. The types allow only numbers, but plain JavaScript code can
