@@ -2547,15 +2547,17 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
   lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
   give topics with one replica a consumer of their own, in a group of its own.
-- **A batch can be delivered twice when a leader moves.** This is rare and needs three things at
-  once: a subscribed partition has no leader, for example because its only replica is on a broker
-  that is down; the leader of another partition moves while a handler works on a batch from it; and
-  the handler ends before the client has the new metadata. The consumer then gets that batch again,
-  and a commit can move the group's committed offset back. No record is skipped. When we forced the
-  first two, up to 11 of about 16 leader moves repeated a batch. Ordinary restarts of the brokers
-  repeated none. kafkajs 2.2.4 repeats batches more often. A fix is planned for 3.0.1. *What to
-  do:* let your handler accept a repeated record, as at-least-once delivery needs anyway. Give
-  topics with one replica more replicas, or a consumer of their own, in a group of its own.
+- **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
+  of a partition moves while a handler works on a batch from it. The client learns the new leader
+  and fetches the same records from it while the handler still runs. If the client then waits for a
+  metadata refresh before it delivers them, and the handler ends during that wait, the consumer
+  gets the batch again. A commit can then move the group's committed offset back. No record is
+  skipped. The wait comes most often when another subscribed partition has no leader, for example
+  because its only replica is on a broker that is down. When we forced both, up to 11 of about 16
+  leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs 2.2.4
+  repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler accept a
+  repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics with one
+  replica get more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
