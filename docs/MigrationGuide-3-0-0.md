@@ -708,6 +708,10 @@ says so, `groupProtocol: 'consumer'`.
   changed the session timeout and the in-flight request limit. With those settings, the
   consumer delivered about 20% more messages per second than kafkajs 2.2.4.
 
+  The benchmark of 3.0.0 measured reading by message size. Uncompressed batches were read 24% more
+  slowly than in kafkajs 2.2.4 at 1 KB and 48% more slowly at 10 KB. `checkCrcs: false` removes this
+  cost, at the price described below. The [known issues](#known-issues) have the numbers.
+
   A checksum mismatch halts the affected partition (see the item on halted partitions).
   Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
   `Broker#fetch` restores the 2.2.4 behavior and can let corrupt records reach the application.
@@ -2646,6 +2650,62 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet,
   with `true` it can read records again. A fix is planned for 3.0.1. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
+- **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
+  checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0, with `eachBatch` and a
+  handler that did little else, the consumer read this many messages per second:
+
+  | Message size, uncompressed | kafkajs 2.2.4 | 3.0.0 | Difference |
+  |---|---|---|---|
+  | 1 KB | 535,930 | 407,497 | 24% fewer |
+  | 10 KB | 100,321 | 52,385 | 48% fewer |
+
+  At 10 KB the client used 84% more CPU time per message (26.5 µs instead of 14.4 µs). With
+  `eachMessage`, 1 KB messages were read 8% faster than in 2.2.4, and 10 KB messages 41% to 44% more
+  slowly. The check reads every byte of the batch as it was sent, so it costs most for large
+  messages without compression, and when your handler has little work of its own. Batches compressed
+  with gzip were read 24% faster than in 2.2.4. *What to do:* nothing, if your consumers keep up.
+  Otherwise compress in the producer, or set `checkCrcs: false` on the consumer. Without the check
+  3.0.0 read 1 KB messages 33% faster than 2.2.4 and 10 KB messages about as fast. The price: a
+  record that was damaged on a disk or on the way can reach your handler without an error or an
+  event, as in 2.2.4.
+- **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by
+  itself.** When no known broker can be reached, the client empties its broker list and starts again
+  from your `brokers` list. A consumer that begins to fetch at that moment finds no broker, reports
+  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts. When we
+  cut 36 consumers off from the brokers for 150 seconds, 2 to 8 of them crashed, and 11 to 17 with
+  kafkajs 2.2.4. No record is lost. The new run starts from the last committed offsets, so records
+  after them can be delivered again. The old member cannot leave the group while no broker answers,
+  so the group can also wait until its `sessionTimeout` has passed. *What to do:* nothing, unless
+  your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
+  again.
+- **A consumer sends very many fetch requests while a handler is still busy with a partition whose
+  leader has moved.** The client learns the new leader and fetches the partition from it. It drops
+  the answer, because the handler still works on that partition, and asks again at once. We measured
+  about 430 to 730 fetch requests per second, in 3.0.0 and in kafkajs 2.2.4, and about 10 per second
+  once the handler had returned. No record is lost, but it costs CPU time and work on the broker.
+  Each dropped answer logs `Filtering out batch due to partition already being processed by another
+  fetcher` at level `INFO`. *What to do:* keep handlers short. Around long work, call the handler's
+  `pause()` and then the function it returns: a paused partition is not fetched. See [Pause &
+  Resume](Consuming.md#pause-resume).
+- **A consumer can wait twice for a broker that stopped answering without closing its connections.**
+  If that broker was the group's coordinator, a request to it first has to time out. The client then
+  asks a broker for the new coordinator, in random order, and can pick the same silent broker, whose
+  other connection still looks healthy. That costs a second `requestTimeout` (30 seconds by
+  default). With a `requestTimeout` of 20 seconds, 27 of 72 groups had this second wait and stopped
+  for about 43 seconds, the others for about 30. No record is lost. kafkajs 2.2.4 stopped for longer
+  in every run. A fix is planned for 3.0.1. *What to do:* a lower `requestTimeout` shortens each
+  wait. Keep it above the slowest normal answer of your brokers.
+- **`consumer.pause()` and `consumer.resume()` ignore a partition given as text.** They accept
+  `partitions: ['0']` without an error, but compare it with the number `0`, so nothing is paused or
+  resumed. kafkajs 2.2.4 does the same. The types allow only numbers, but plain JavaScript code can
+  pass text by accident, for example with a `partition` from `uncommittedOffsets()`, which is text. A
+  fix is planned for 3.0.1. *What to do:* pass numbers, for example `Number(partition)`.
+- **A custom login that throws an error can leave its connection open.** This concerns only your own
+  `sasl.authenticationProvider`. When its `authenticate()` throws an error, the call fails, but the
+  connection can stay open without a login. The next login attempt uses it again, so such
+  connections do not add up. It closes when you disconnect the client or when the broker closes it.
+  *What to do:* call `disconnect()` on the client when its login has failed and you do not try
+  again.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs

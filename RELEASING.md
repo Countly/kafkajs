@@ -105,6 +105,7 @@ gh api --paginate repos/Countly/kafkajs/environments/npm-release/deployment-bran
 | Actions default workflow permissions | `read`; Actions cannot create or approve pull requests | `gh api repos/Countly/kafkajs/actions/permissions/workflow` (`default_workflow_permissions: "read"`, `can_approve_pull_request_reviews: false`) |
 | Tag ruleset `release tags` | active on `refs/tags/v*`; creating, moving and deleting a tag is restricted to its bypass list (organisation administrators and the release owner) | `gh api repos/Countly/kafkajs/rulesets --jq '.[] \| {id, name, enforcement}'`, then `gh api repos/Countly/kafkajs/rulesets/<id>` |
 | Required checks on `master` (ruleset `main`) | `lint`, `unit (22)`, `unit (24)`, `unit (26)`, `pack`, `otel` and `verdict` | the same two commands |
+| Private vulnerability reporting | enabled, because `SECURITY.md` links the form | `gh api repos/Countly/kafkajs/private-vulnerability-reporting` (`"enabled": true`) |
 
 A mismatch blocks the release candidate tag until it is corrected in Settings.
 
@@ -278,7 +279,7 @@ Optional after U5 (and after OT3 for the OTel package): in npm, turn on "require
 Work top to bottom. Each box has its own evidence; keep the run URLs. **C** is the candidate commit (box 5). Any source, doc or tooling change after C makes a new candidate, and every box from 5 on is done again for it.
 
 - [ ] **1. Alpha work merged and tagged.** Expected: tags `3.0.0-alpha.9e`, `3.0.0-alpha.9f`, `3.0.0-alpha.9g` and `3.0.0-alpha.10` exist on `origin` (`git ls-remote --tags origin '3.0.0-alpha.*'`). Missing: tag the merged commit first.
-- [ ] **2. Settings and policy.** The `npm-release` Environment and repository settings read back as in "One-time setup". The release owner confirms the private reporting contact in `SECURITY.md` (`security@count.ly`). Mismatch: correct it before box 5.
+- [ ] **2. Settings and policy.** The `npm-release` Environment and repository settings read back as in "One-time setup". The release owner confirms both private reporting ways in `SECURITY.md`: `security@count.ly` is read, and the GitHub report form is switched on and its reports are read. Mismatch: correct it before box 5.
 - [ ] **3. `QUARANTINE.md` lists no quarantined test**, or the release owner has accepted each listed test in writing.
 - [ ] **4. Dependency advisories.** Run the four `npm audit` commands in "Dependency advisories". Expected: no production advisory, and every development advisory is listed in that section. A production advisory blocks the release; a new development one is fixed or documented in that section with its reachability (that change is a new candidate).
 - [ ] **5. Candidate commit C on `master`.** Version `3.0.0-rc.N` in `package.json` and both version fields of `package-lock.json`, a `## 3.0.0-rc.N` CHANGELOG heading and the README status text, set before any evidence below. `otel/package.json` keeps F. Check: `node -e "const p=require('./package.json'),l=require('./package-lock.json');process.exit(p.version===l.version&&l.packages[''].version===p.version?0:1)"` exits 0.
@@ -294,7 +295,7 @@ Work top to bottom. Each box has its own evidence; keep the run URLs. **C** is t
 
 After both packages are published and read back:
 
-1. Create the GitHub release for `v3.0.0` from the CHANGELOG section and mark it as the latest release.
+1. Create the GitHub release for `v3.0.0` from the prepared release text and mark it as the latest release. That text is the CHANGELOG section with full links to the files at the tag and issue numbers that name their repository. Do not paste the section itself: its links and issue numbers work only inside the repository.
 2. Edit the notes of the `3.0.0-rc.1` pre-release: its archive is now also on npm. Remove the sentence that says there is no npm registry release.
 3. Decide what `next` points at. It stays on `3.0.0-rc.1` (and `0.1.1-rc.0` for the OTel package), older than `latest`, until someone moves it by hand with `npm dist-tag`.
 
@@ -366,8 +367,19 @@ A test that needs a missing broker feature on 4.0.2 is skipped only with capture
 | `publish` succeeded, `publish-otel` failed before F reached npm | Correct the cause, then "Re-run failed jobs" on the same run, which reuses the same `otel-tarball` artifact. |
 | OTel version already on npm (rule 8 or `publish-otel` stops) | Stop rerunning publication. Run "After every CI publish" for both packages and record the run and attempt that published F. An existing version or a failed job proves neither success nor a need to publish again. A missing or mismatched check keeps the release blocked. Do not repack, publish F by hand, fall back to a token or re-push the tag. |
 | Provenance or integrity check fails | See "After every CI publish". The release is blocked. |
+| A check fails after the release tag was pushed, the fix needs a new commit, and nothing of this release is on npm | Set the tag again on the new commit, as described in "Set the tag again before a publish". |
 
-A tag is never moved or deleted after a publish. If a published version is wrong, publish a new version.
+### Set the tag again before a publish
+
+This is allowed only while neither package of the release is on npm. For `v3.0.0`:
+
+1. Check that neither version is on npm: `npm view @countly/kafkajs@3.0.0 version` and `npm view @countly/opentelemetry-instrumentation-kafkajs@<F> version` both answer with a 404. If one of them is there, stop: the tag stays where it is.
+2. Cancel the `release.yml` run of the old tag, so that nobody can approve it later: `gh run cancel <run id>`. Then repeat step 1.
+3. Delete the tag: `git push origin --delete v3.0.0`, then `git tag -d v3.0.0`. Only someone on the bypass list of the `release tags` ruleset can do this (organisation administrators and the release owner).
+4. Fix the cause in a new commit on `master`. As for any other change, the release gate decides whether it needs a new release candidate. Every run that box 13 lists must be green on that exact commit. The rules above for red runs stay: a red full gate run or a red drift run is not rerun until green.
+5. Set the tag on that commit and push it. This starts a new `release.yml` run.
+
+A tag is never moved or deleted after a publish, also when only one of the two packages was published. If a published version is wrong, publish a new version.
 
 ## Dependency advisories
 

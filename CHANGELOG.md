@@ -54,7 +54,7 @@ No maximum scale was tested for this release.
 - A consumer now uses the client's `retry.retries`, which also decides how often a failing handler is called before the consumer crashes. *What to do:* set `retry` on the consumer if it needs another value.
 - After `stop()`, `disconnect()` or a crash, the handlers of the old run can no longer commit or seek: these calls fail with `CONSUMER_STOPPING`. *What to do:* restart the consumer, and create timers that commit or seek, outside the handlers.
 - `commitOffsets()` rejects when it could not commit. After a lost membership the error is `KafkaJSCommitFailedError`. *What to do:* await commits before `stop()`, and do not repeat a commit after this error: the records are delivered again.
-- A corrupt batch stops its partition and emits `PARTITION_HALTED`; the other partitions go on. The checksum test behind it uses more CPU. *What to do:* listen for the event and [seek past the batch](docs/Consuming.md#halted-partitions). `checkCrcs: false` turns the test off.
+- A corrupt batch stops its partition and emits `PARTITION_HALTED`; the other partitions go on. The checksum test behind it makes [reading uncompressed batches slower](#known-issues). *What to do:* listen for the event and [seek past the batch](docs/Consuming.md#halted-partitions). `checkCrcs: false` turns the test off.
 - When a topic is deleted and created again, the consumer starts it from `fromBeginning` and not from the old offsets. *What to do:* do not rely on offsets that survive a recreation. See [Topic recreation](docs/Consuming.md#topic-recreation).
 - A deleted topic no longer crashes the consumer. *What to do:* listen for `TOPIC_METADATA_STATUS` if you used the crash to notice it.
 - `subscribe()` to a missing topic, with automatic topic creation off, rejects after about 7 seconds with `KafkaJSNumberOfRetriesExceeded`. *What to do:* check `error.type`, which is still `UNKNOWN_TOPIC_OR_PARTITION`.
@@ -185,6 +185,8 @@ The [migration guide](docs/MigrationGuide-3-0-0.md#known-issues) has the details
 - **A consumer that joins a group can crash once and restart** when the handler of another member runs longer than the rebalance timeout. This happens with the default assignment. *Workaround:* none is needed, unless your `restartOnFailure` returns `false`: then start the consumer again.
 - **After many errors at once, the client keeps some memory until the process ends:** 512 KiB after 11,000 errors in memory at the same time, 4 MiB after 100,000. *Workaround:* wait for earlier sends before you start more, so that fewer can fail at once.
 - **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover after all brokers were replaced with new addresses.** KafkaJS 2.2.4 does the same. *Workaround:* call `disconnect()` and `connect()`.
+- **After a broker stops answering, a consumer can wait for it twice.** The search for the new group coordinator can ask the same silent broker again, which costs one more `requestTimeout` (30 seconds by default). No record is lost, and KafkaJS 2.2.4 stops for longer. *Workaround:* a lower `requestTimeout` shortens each wait.
+- **`consumer.pause()` and `consumer.resume()` ignore a partition given as text,** such as `partitions: ['0']`. There is no error, and nothing is paused or resumed. KafkaJS 2.2.4 does the same. *Workaround:* pass numbers, for example `Number(partition)`.
 
 #### Other known issues
 
@@ -198,6 +200,10 @@ The [migration guide](docs/MigrationGuide-3-0-0.md#known-issues) has the details
 - **`fetchTopicOffsets()` calls that run in parallel can fail with a `TypeError`** when one reads a topic for the first time, as in KafkaJS 2.2.4. *Workaround:* read each topic once, awaited, before you read in parallel.
 - **After the client started again from your `brokers` list, a late answer can still send a request to the old cluster** if that cluster is reachable. *Workaround:* shut the old cluster down first, or restart the clients after you replaced it.
 - **Admin calls that ask every broker in turn, such as `fetchTopicMetadata()`, can wait for a broker that stopped answering.** *Workaround:* set a lower [`apiTimeout`](docs/Admin.md#call-deadlines) for them, and repeat the call.
+- **Uncompressed batches are read more slowly than in KafkaJS 2.2.4:** in our benchmark 24% fewer messages per second at 1 KB and 48% fewer at 10 KB, because the consumer now checks every batch for damage. *Workaround:* `checkCrcs: false` turns the check off, but a damaged record can then reach your handler without an error, as in KafkaJS 2.2.4.
+- **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by itself.** It happens while the client starts again from your `brokers` list. No record is lost, but records after the last commit can be delivered again. KafkaJS 2.2.4 crashes more often. *Workaround:* none is needed, unless your `restartOnFailure` returns `false`: then start the consumer again.
+- **A consumer sends hundreds of fetch requests per second while a handler is still busy with a partition whose leader has moved.** It ends when the handler returns. No record is lost, and KafkaJS 2.2.4 does the same. *Workaround:* keep handlers short, or [pause the partition](docs/Consuming.md#pause-resume) during long work.
+- **A custom login (`authenticationProvider`) that throws an error can leave its connection open.** The next login attempt uses it again, so such connections do not add up. *Workaround:* call `disconnect()` on the client when its login has failed.
 - **One awaited message per `send()` uses more CPU than in KafkaJS 2.2.4.** *Workaround:* pass several messages to one `send()`, or keep several sends in flight.
 
 ### Credits
