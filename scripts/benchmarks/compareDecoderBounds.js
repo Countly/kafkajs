@@ -129,7 +129,7 @@ const WORK_MULTIPLIERS = {
  * @property {boolean} required unavailable required rows fail
  * @property {string[]} argv command and arguments, run with the tree as working directory
  * @property {string} metric nanoseconds per operation in the benchmark JSON
- * @property {string} overlay copied unchanged into the baseline tree
+ * @property {string} overlay copied unchanged into every tree
  */
 /** @type {Arm[]} */
 const ARMS = [
