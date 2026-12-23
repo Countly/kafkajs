@@ -12505,7 +12505,6 @@
         "src/consumer/offsetManager/__tests__/getCoordinator.spec.js \u203a Consumer > OffsetManager > coordinator publication > consumer publishes no coordinator when the originating commit guard refuses the recovery lookup",
         "src/consumer/offsetManager/__tests__/groupInstanceId.spec.js \u203a Consumer > OffsetManager > groupInstanceId carries null when static membership is not configured",
         "src/consumer/offsetManager/__tests__/groupInstanceId.spec.js \u203a Consumer > OffsetManager > groupInstanceId carries the configured groupInstanceId on commitOffsets, seek and setDefaultOffset",
-        "src/consumer/offsetManager/__tests__/initializeConsumerOffsets.spec.js \u203a Consumer > OffsetMananger > initializeConsumerOffsets initialize consumer offsets assigned to -1 with topic offsets",
         "src/consumer/offsetManager/__tests__/isInvalidOffset.spec.js \u203a Consumer > OffsetMananger > isInvalidOffset returns false for positive offsets",
         "src/consumer/offsetManager/__tests__/isInvalidOffset.spec.js \u203a Consumer > OffsetMananger > isInvalidOffset returns true for blank values",
         "src/consumer/offsetManager/__tests__/isInvalidOffset.spec.js \u203a Consumer > OffsetMananger > isInvalidOffset returns true for negative offsets",
