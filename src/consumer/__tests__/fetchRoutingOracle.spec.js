@@ -3,11 +3,15 @@ const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
 const {
   MOVE_WAIT_MS,
+  PAIR_RETURN_MS,
   ROUND_ALLOWANCE_MS,
   UNHINTED_OUTAGE,
+  brokerReturns,
+  brokersLost,
   moveProblems,
   partitionLeader,
   pollAtRoute,
+  returnProblems,
   siblingProblems,
 } = require('./fixtures/fetchRoutingOracle')
 
@@ -494,5 +498,79 @@ describe('Consumer > Fetch routing wire measurement', () => {
       )
     expect(known.at).toBe(100)
     expect(known.decoded.brokers[0].nodeId).toBe(2)
+  })
+})
+
+describe('Consumer > Fetch routing oracle > a returned broker', () => {
+  const limit = MOVE_WAIT_MS + ROUND_ALLOWANCE_MS
+  const answers = [
+    { at: 0, leading: [1, 2, 3] },
+    { at: 100, leading: [1, 2] },
+    { at: 200, leading: [1] },
+    { at: 300, leading: [1, 2] },
+    { at: 900, leading: [1, 2, 3] },
+  ]
+  const nodes = [1, 2, 3]
+
+  it('finds every broker that left and came back, with the first Fetch after its return', () => {
+    const fetches = [
+      { at: 50, node: 3 },
+      { at: 310, node: 2 },
+      { at: 950, node: 3 },
+      { at: 960, node: 2 },
+    ]
+    const returns = brokerReturns({ nodes, answers, fetches })
+    expect(returns).toEqual([
+      { node: 2, knownAt: 300, nextAt: 310 },
+      { node: 3, knownAt: 900, nextAt: 950 },
+    ])
+    expect(brokersLost({ nodes, answers })).toEqual([2, 3])
+    expect(returnProblems(returns, 3, [2, 3])).toEqual([])
+  })
+
+  it('counts a broker that the member read before any Metadata named it again', () => {
+    const early = [
+      { at: 210, node: 2, read: false },
+      { at: 250, node: 2, read: true },
+      { at: 310, node: 2, read: true },
+      { at: 700, node: 3, read: true },
+    ]
+    const expected = [
+      { node: 2, knownAt: 250, nextAt: 250 },
+      { node: 3, knownAt: 700, nextAt: 700 },
+    ]
+    expect(brokerReturns({ nodes, answers, fetches: early })).toEqual(expected)
+    expect(brokerReturns({ nodes, answers: answers.slice(0, 4), fetches: early })).toEqual(expected)
+    expect(brokerReturns({ nodes, answers: answers.slice(0, 4), fetches: [] })).toEqual([
+      { node: 2, knownAt: 300, nextAt: null },
+    ])
+  })
+
+  it('leaves out a return that ended again before the member could ask', () => {
+    const flapping = [...answers, { at: 1000, leading: [1, 2] }, { at: 1100, leading: nodes }]
+    const fetches = [
+      { at: 310, node: 2 },
+      { at: 1200, node: 3 },
+    ]
+    expect(brokerReturns({ nodes, answers: flapping, fetches }).slice(1)).toEqual([
+      { node: 3, knownAt: 1100, nextAt: 1200 },
+    ])
+  })
+
+  it('fails a broker that is read late or never, and a killed broker that never came back', () => {
+    const late = [`broker 2 was not read within ${limit} ms of its return`]
+    const back = { node: 3, knownAt: 900, nextAt: 950 }
+    const returned = { node: 2, knownAt: 300, nextAt: 300 + limit }
+    expect(returnProblems([returned, back], 3, [3])).toEqual([])
+    expect(returnProblems([{ ...returned, nextAt: 301 + limit }, back], 3, [3])).toEqual(late)
+    expect(returnProblems([{ ...returned, nextAt: null }, back], 3, [3])).toEqual(late)
+    expect(returnProblems([returned], 3, [3])).toEqual(['the killed broker never returned'])
+  })
+
+  it('allows a longer wait only when a second broker was gone with the killed one', () => {
+    const back = { node: 3, knownAt: 900, nextAt: 900 + PAIR_RETURN_MS }
+    expect(returnProblems([back], 3, [2, 3])).toEqual([])
+    expect(returnProblems([back], 3, [3])).toHaveLength(1)
+    expect(returnProblems([{ ...back, nextAt: 901 + PAIR_RETURN_MS }], 3, [2, 3])).toHaveLength(1)
   })
 })

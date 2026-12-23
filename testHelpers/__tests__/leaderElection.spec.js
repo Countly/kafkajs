@@ -119,6 +119,27 @@ describe('broker bounce helpers', () => {
       expect(execFileSync.mock.calls[0][1].slice(3)).toEqual([verb, 'kafka2'])
     })
 
+    test('moveLeaderAsync moves the leader in one command that never blocks the event loop', async () => {
+      const execFileSync = jest.fn()
+      const execFile = jest.fn((file, args, options, callback) =>
+        callback(null, { stdout: '', stderr: '' })
+      )
+      let helpers
+      jest.isolateModules(() => {
+        jest.doMock('child_process', () => ({ execFile, execFileSync }))
+        helpers = require('../leaderElection')
+      })
+
+      await helpers.moveLeaderAsync('orders', [3, 1], 1)
+
+      expect(execFileSync).not.toHaveBeenCalled()
+      expect(execFile).toHaveBeenCalledTimes(1)
+      const [shell, flags, script] = execFile.mock.calls[0][1].slice(-3)
+      expect([shell, flags]).toEqual(['sh', '-ec'])
+      expect(script).toContain('[{"topic":"orders","partition":0,"replicas":[1,3]}]')
+      expect(script).toMatch(/--execute\n.*--verify.*\n.*PREFERRED --topic orders --partition 0$/)
+    })
+
     test('execInKafka1Async runs the command in kafka1 through the asynchronous docker CLI, bounded, and through the cluster guard when one is set', async () => {
       const execFileSync = jest.fn()
       const execFile = jest.fn((file, args, options, callback) =>

@@ -1,14 +1,12 @@
 const { Kafka, logLevel } = require('../../../index')
+const { createCluster, plainTextBrokers, secureRandom, writeEvidence } = require('testHelpers')
 const {
-  createCluster,
-  plainTextBrokers,
-  reassignPreferredReplica,
-  secureRandom,
-  triggerPreferredElection,
-  waitForReassignmentToComplete,
-  writeEvidence,
-} = require('testHelpers')
-const { BrokerBouncer, NODES, waitForFullIsr } = require('../../../testHelpers/leaderElection')
+  BrokerBouncer,
+  NODES,
+  activeController,
+  moveLeaderAsync,
+  waitForFullIsr,
+} = require('../../../testHelpers/leaderElection')
 const { readLog } = require('../../../testHelpers/rawLog')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const {
@@ -32,11 +30,15 @@ const { RoutingChanges } = require('./fixtures/routingChanges')
 const { FetcherPhases, brokerSetChanges } = require('./fixtures/fetcherPhases')
 const {
   MOVE_WAIT_MS,
+  PAIR_RETURN_MS,
   ROUND_ALLOWANCE_MS,
   UNHINTED_OUTAGE,
+  brokerReturns,
+  brokersLost,
   moveProblems,
   partitionLeader,
   pollAtRoute,
+  returnProblems,
   siblingProblems,
 } = require('./fixtures/fetchRoutingOracle')
 
@@ -124,18 +126,46 @@ const coordinatorNode = async (scope, groupId) => {
   return Object.values(NODES).find(({ port }) => port === coordinator.port).nodeId
 }
 
+const NODE_IDS = Object.values(NODES).map(({ nodeId }) => nodeId)
+
 /**
- * @param {number} coordinatorId the node that coordinates the case's group
- * @returns {{ old: number, first: number, second: number }} a node that is not the coordinator and
- *   the two others; the first is the idle node of a move, the second the busy one
+ * @param {number} nodeId
+ * @returns {string} its compose service
  */
-const rolesFor = (coordinatorId) => {
-  const ids = Object.values(NODES)
-    .map(({ nodeId }) => nodeId)
-    .sort((a, b) => a - b)
-  const [old] = ids.filter((nodeId) => nodeId !== coordinatorId).reverse()
-  const [first, second] = ids.filter((nodeId) => nodeId !== old)
-  return { old, first, second }
+const serviceOf = (nodeId) => Object.keys(NODES).find((key) => NODES[key].nodeId === nodeId)
+
+/**
+ * Finds a group that keeps its coordinator while a node is down.
+ * @param {AbortSignal} scope the case scope
+ * @param {string} name the start of the group's id
+ * @param {number} down the node the case takes down
+ * @returns {Promise<{ groupId: string, coordinator: number }>}
+ */
+const groupAwayFrom = async (scope, name, down) => {
+  for (let n = 0; ; n += 1) {
+    const groupId = `${name}-${n}`
+    const coordinator = await coordinatorNode(scope, groupId)
+    if (coordinator !== down) return { groupId, coordinator }
+  }
+}
+
+/**
+ * Casts the nodes and the group of a case that takes one broker down and must lose only that one:
+ * neither the active controller, whose loss can cost a second broker, nor the group's coordinator,
+ * nor kafka1, which runs the tools.
+ * @param {AbortSignal} scope the case scope
+ * @param {string} name the start of the group's id
+ * @returns {Promise<{ groupId: string, coordinator: number, controller: number, old: number,
+ *   first: number, second: number }>} the node to take down and the two others; the first is the
+ *   idle node of a move, the second the busy one
+ */
+const castRoles = async (scope, name) => {
+  const controller = await step(scope, 'The active controller', activeController)
+  const old = NODE_IDS.filter((nodeId) => ![controller, NODES.kafka1.nodeId].includes(nodeId)).at(
+    -1
+  )
+  const [first, second] = NODE_IDS.filter((nodeId) => nodeId !== old)
+  return { ...(await groupAwayFrom(scope, name, old)), controller, old, first, second }
 }
 
 /**
@@ -339,21 +369,17 @@ class Episode {
   /**
    * Waits until every record has been given to a handler.
    * @param {Array<{ topic: string, partition: number, value: string }>} records
+   * @param {number} [budgetMs]
    * @returns {Promise<void>}
    * @throws {Error} when a record is not handled within the wait
    */
-  async delivered(records) {
+  async delivered(records, budgetMs = DELIVERY_BUDGET_MS) {
     this.stage = 'waiting for the deliveries'
     const have = () => new Set(this.handled.map(identity))
-    await pollUntil(
-      this.scope,
-      DELIVERY_BUDGET_MS,
-      () => records.every((r) => have().has(identity(r))),
-      {
-        delayMs: POLL_MS,
-        label: 'The deliveries',
-      }
-    )
+    await pollUntil(this.scope, budgetMs, () => records.every((r) => have().has(identity(r))), {
+      delayMs: POLL_MS,
+      label: 'The deliveries',
+    })
   }
 
   /**
@@ -466,6 +492,43 @@ class Episode {
       phases: this.phases.since(from),
       fetches: await this.wire.fetchTrace({ from, to, targets }),
     }
+  }
+
+  /**
+   * Reads from the wire which brokers left the member's metadata and came back since the outage was
+   * issued, and when the member asked each for its own topic again.
+   * @param {Map<number, string>} own the topic that only this node holds, by node
+   * @returns {Promise<{ lost: number[], returns: Array<{ node: number, knownAt: number,
+   *   nextAt: number|null }> }>} the brokers it lost, and their returns
+   */
+  async returns(own) {
+    const { wire, ids, since } = this
+    const metadata = (await wire.answers(METADATA)).sort((a, b) => a.at - b.at)
+    const answers = metadata
+      .filter(({ at }) => at >= since)
+      .map(({ at, decoded: { brokers, topicMetadata } }) => ({
+        at,
+        leading: NODE_IDS.filter(
+          (nodeId) =>
+            brokers.some((broker) => broker.nodeId === nodeId) &&
+            topicMetadata.some(
+              ({ topic, partitionMetadata: [partition] }) =>
+                topic === own.get(nodeId) && partition?.leader === nodeId
+            )
+        ),
+      }))
+    const fetches = []
+    for (const exchange of wire.exchanges.filter(({ apiKey }) => apiKey === FETCH)) {
+      if (exchange.fetchError) throw exchange.fetchError
+      const node = wire.nodeOf(exchange)
+      const isOwn = ({ topic, topicName, topicId }) =>
+        [topic, topicName].includes(own.get(node)) || topicId === ids.get(own.get(node))
+      if (!exchange.fetch.topics.some(isOwn)) continue
+      const answer = (await wire.decodedAnswer(exchange))?.responses.find(isOwn)
+      fetches.push({ at: exchange.at, node, read: answer?.partitions[0].errorCode === 0 })
+    }
+    const seen = { nodes: NODE_IDS, answers, fetches }
+    return { lost: brokersLost(seen), returns: brokerReturns(seen) }
   }
 
   /**
@@ -628,6 +691,26 @@ const commitProblems = (handled, committed) =>
   })
 
 /**
+ * @param {Array<{ topic: string, partition: number, value: string }>} expected
+ * @param {Array<{ topic: string, partition: number, value: string }>} handled
+ * @param {Map<string, number>} committed the offset the broker holds for each topic
+ * @returns {string[]} the records not handled exactly once, and the topics whose committed offset is
+ *   not the end of their records
+ */
+const onceProblems = (expected, handled, committed) => {
+  const times = (record) => handled.filter((h) => identity(h) === identity(record)).length
+  return [
+    ...expected
+      .filter((record) => times(record) !== 1)
+      .map((record) => `${identity(record)} was handled ${times(record)} times`),
+    ...[...committed].flatMap(([topic, offset]) => {
+      const end = expected.filter((record) => record.topic === topic).length
+      return offset === end ? [] : [`${topic} committed ${offset} of ${end}`]
+    }),
+  ]
+}
+
+/**
  * Takes the episode's old leader's broker down and, under the bouncer's one-down rule, brings it
  * back. The restore is also a cleanup, so a case that ends early still waits for it.
  * @param {BrokerBouncer} bouncer
@@ -730,13 +813,12 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
       withCase(scope, async ({ id, cleanup }) => {
         const episode = new Episode(scope, cleanup, id, 'sibling')
         await withRows('sibling', [episode], async () => {
-          const groupId = `${PREFIX}-sibling-group-${id}`
-          const coordinator = await coordinatorNode(scope, groupId)
-          const { old: stopped, first: healthy } = rolesFor(coordinator)
+          const roles = await castRoles(scope, `${PREFIX}-sibling-group-${id}`)
+          const { groupId, coordinator, controller, old: stopped, first: healthy } = roles
           const healthyTopic = `${PREFIX}-sibling-healthy-${id}`
           const stoppedTopic = `${PREFIX}-sibling-stopped-${id}`
-          const service = Object.keys(NODES).find((key) => NODES[key].nodeId === stopped)
-          Object.assign(episode.facts, { coordinator, stopped, healthy, service })
+          const service = serviceOf(stopped)
+          Object.assign(episode.facts, { coordinator, controller, stopped, healthy, service })
 
           await episode.open([
             { topic: healthyTopic, replicas: [healthy], label: 'healthy' },
@@ -821,14 +903,13 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
             const name = hinted ? 'hinted' : 'unhinted'
             const episode = new Episode(scope, cleanup, id, name)
             episodes.push(episode)
-            const groupId = `${PREFIX}-${name}-group-${id}`
-            const roles = rolesFor(await coordinatorNode(scope, groupId))
+            const { groupId, ...roles } = await castRoles(scope, `${PREFIX}-${name}-group-${id}`)
             const topics = {
               idle: `${PREFIX}-${name}-idle-${id}`,
               busy: `${PREFIX}-${name}-busy-${id}`,
               poll: `${PREFIX}-${name}-poll-${id}`,
             }
-            const service = Object.keys(NODES).find((key) => NODES[key].nodeId === roles.old)
+            const service = serviceOf(roles.old)
             Object.assign(episode.facts, { hinted, roles, topics, service })
 
             await episode.open([
@@ -850,9 +931,8 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
             let outage = null
             if (hinted) {
               for (const { topic, newNode } of moves) {
-                reassignPreferredReplica(topic, [roles.old, newNode], newNode)
-                await step(scope, 'The reassignment', () => waitForReassignmentToComplete())
-                triggerPreferredElection(topic)
+                const move = () => moveLeaderAsync(topic, [roles.old, newNode], newNode)
+                await bounded(scope, Infinity, move, { label: 'The leader move' })
               }
             } else {
               outage = startOutage(bouncer, episode, service, UNHINTED_OUTAGE)
@@ -894,6 +974,72 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
             if (move.hinted) expect(moveProblems({ ...move, hint: null })).not.toEqual([])
             else expect(moveProblems({ ...move, anyHint: true })).not.toEqual([])
           }
+        })
+      })
+    ),
+    caseTimeout(CASE_BUDGET_MS)
+  )
+
+  test(
+    'a killed active controller costs no record, and every returned broker is read again in time',
+    liveCase(CASE_BUDGET_MS, (scope) =>
+      withCase(scope, async ({ id, cleanup }) => {
+        const episode = new Episode(scope, cleanup, id, 'controller')
+        await withRows('controller', [episode], async () => {
+          const controller = await step(scope, 'The active controller', activeController)
+          const name = `${PREFIX}-controller-group-${id}`
+          const { groupId, coordinator } = await groupAwayFrom(scope, name, controller)
+          const service = serviceOf(controller)
+          Object.assign(episode.facts, { controller, coordinator, service })
+
+          const own = new Map(NODE_IDS.map((nodeId) => [nodeId, `${PREFIX}-own-${nodeId}-${id}`]))
+          const moved = `${PREFIX}-moved-${id}`
+          const survivors = NODE_IDS.filter((nodeId) => nodeId !== controller)
+          await episode.open([
+            ...[...own].map(([nodeId, topic]) => ({
+              topic,
+              replicas: [nodeId],
+              label: `own-${nodeId}`,
+            })),
+            { topic: moved, replicas: [controller, ...survivors], label: 'moved' },
+          ])
+          await episode.startConsumer({ groupId, maxWaitTimeInMs: MOVE_WAIT_MS })
+          const pre = await episode.produce('pre', episode.topics)
+          await episode.delivered(pre)
+          episode.windowStart()
+
+          episode.since = performance.now()
+          const outage = startOutage(bouncer, episode, service, 'kill')
+          await pollUntil(
+            scope,
+            STEP_MS,
+            async () => survivors.includes(await episode.leaderOf(moved)),
+            { delayMs: POLL_MS, label: 'The moved leader' }
+          )
+          const during = await episode.produce('during', [moved])
+          await episode.delivered(during, PAIR_RETURN_MS)
+          episode.facts.outage = await bounded(scope, Infinity, () => outage, {
+            label: 'The outage',
+          })
+          await pollUntil(
+            scope,
+            STEP_MS,
+            async () => (await episode.leaderOf(own.get(controller))) === controller,
+            { delayMs: POLL_MS, label: 'The returned leader' }
+          )
+          const post = await episode.produce('post', episode.topics)
+          await episode.delivered(post, PAIR_RETURN_MS)
+          episode.facts.events = episode.windowEvents()
+          const everything = [...pre, ...during, ...post]
+          await episode.verifyRaw(everything)
+          const committed = await episode.close()
+          Object.assign(episode.facts, await episode.returns(own))
+
+          episode.facts.problems = {
+            records: onceProblems(everything, episode.handled, committed),
+            returns: returnProblems(episode.facts.returns, controller, episode.facts.lost),
+          }
+          expect(episode.facts.problems).toEqual({ records: [], returns: [] })
         })
       })
     ),
