@@ -526,7 +526,7 @@ describe('two-scope original share driver', () => {
       }
     },
     // Processor time of the machine, up to 13 minutes with coverage.
-    1800000
+    1200000
   )
 
   test('detects retained orchestration roots for the prime driver and its corpus', async () => {
