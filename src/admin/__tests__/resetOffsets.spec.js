@@ -95,15 +95,17 @@ describe('Admin', () => {
     })
 
     test('throws an error if the consumer group is running', async () => {
+      admin = createAdmin({ cluster: createCluster(), logger: newLogger() })
+      await admin.connect()
+      // Answers once the leader has created the partition; until then a consumer keeps rejoining.
+      await admin.fetchTopicOffsets(topicName)
+
       consumer = createConsumer({ groupId, cluster: createCluster(), logger: newLogger() })
       await consumer.connect()
       await consumer.subscribe({ topic: topicName })
       consumer.run({ eachMessage: () => true })
       await waitForConsumerToJoinGroup(consumer)
 
-      admin = createAdmin({ cluster: createCluster(), logger: newLogger() })
-
-      await admin.connect()
       await expect(
         admin.resetOffsets({
           groupId,

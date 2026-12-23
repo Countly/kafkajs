@@ -81,6 +81,8 @@ live('Idle reaping live', () => {
       try {
         await createTopic({ topic, partitions: 1 })
         await admin.connect()
+        // Answers once the leader has created the partition; until then a consumer keeps rejoining.
+        await admin.fetchTopicOffsets(topic)
         await producer.connect()
         await consumer.connect()
         await consumer.subscribe({ topic, fromBeginning: true })
