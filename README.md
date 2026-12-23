@@ -1,24 +1,35 @@
 # @countly/kafkajs
 
-A pure-JavaScript [Apache Kafka](https://kafka.apache.org/) client for Node.js, maintained by [Countly](https://github.com/Countly) as a standalone continuation of [KafkaJS](https://github.com/tulios/kafkajs) 2.2.4.
+An [Apache Kafka](https://kafka.apache.org/) client for Node.js, written in JavaScript: [KafkaJS](https://github.com/tulios/kafkajs) 2.2.4, continued by [Countly](https://countly.com) for Kafka 4 and current Node.js.
 
-- **Drop-in for KafkaJS users**: preserved API plus documented semantic differences. `eachMessage`/`eachBatch`, pause/resume, instrumentation events and error classes remain available; see the [migration guide](./docs/MigrationGuide-3-0-0.md).
-- **Targets current infrastructure**: Apache Kafka **4.0–4.4** (KRaft) and Node.js **22+**. Older brokers and runtimes are not supported.
-- **Zero required runtime dependencies** (one optional native dependency, `lz4-napi`, enables LZ4 compression), CommonJS entry point plus an ES module entry.
+[![CI](https://github.com/Countly/kafkajs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Countly/kafkajs/actions/workflows/ci.yml?query=branch%3Amaster)
+[![npm version](https://img.shields.io/npm/v/%40countly%2Fkafkajs)](https://www.npmjs.com/package/@countly/kafkajs)
+[![Node.js versions](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.engines.node&label=node&color=5fa04e)](#requirements)
+[![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.license&label=license&color=blue)](#license-and-credits)
 
-> **3.0.0** is the current release. See the [changelog](./CHANGELOG.md) for changes and [Pre-releases](./docs/PreReleases.md) for the earlier release candidates.
+## Why this package
 
-## Features
+The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package keeps its API, so most applications change only the package name. The main differences:
 
-- Producer, with idempotent and transactional modes
-- Consumer groups with pause, resume and seek
-- Message headers
-- GZIP, Snappy, LZ4 and ZSTD compression built in (LZ4 needs the optional `lz4-napi` dependency, ZSTD needs Node.js 22.15 or later, or 23.8 or later on 23.x); registered codecs take precedence
-- PLAINTEXT, SSL and SASL_SSL connections
-- SASL PLAIN, SCRAM-SHA-256, SCRAM-SHA-512, OAUTHBEARER, AWS IAM and GSSAPI (optional `kerberos` peer)
-- OAuth bearer token helpers and recipes ([OAuth.md](docs/OAuth.md))
-- Admin client, including describeShareGroups, listShareGroupOffsets, alterShareGroupOffsets and deleteShareGroupOffsets for Kafka 4.2+; share-group deletion uses deleteGroups
-- Opt-in [broker client telemetry](docs/ClientTelemetry.md) with independent per-client IDs and bounded numeric snapshots.
+| | `kafkajs` 2.2.4 | `@countly/kafkajs` 3 |
+|---|---|---|
+| Producer default | Not idempotent, a retry can write a record twice | Idempotent |
+| Time limit for a send | None, only a number of retries | 120 seconds by default |
+| Compression | GZIP; the others need a codec package | GZIP, Snappy, LZ4 and ZSTD |
+| Partition assigners | Round robin | Round robin, range, sticky, cooperative sticky |
+| Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
+| Checksum of fetched records | Not checked | Checked |
+
+**Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
+
+## Requirements
+
+| | Supported |
+|---|---|
+| Apache Kafka | 4.0 to 4.4 |
+| Node.js | 22 or later, tested on 22, 24 and 26 |
+
+The package has no required dependencies. LZ4 uses the optional native package `lz4-napi`, which npm installs by default. ZSTD needs Node.js 22.15 or later (23.8 or later on 23.x). Kerberos needs the package [`kerberos`](./docs/Configuration.md#gssapi-kerberos).
 
 ## Getting started
 
@@ -26,59 +37,119 @@ A pure-JavaScript [Apache Kafka](https://kafka.apache.org/) client for Node.js, 
 npm install @countly/kafkajs
 ```
 
+If you have no Kafka at hand, start a broker with Docker:
+
+```sh
+docker run -d --name kafka -p 9092:9092 apache/kafka:4.4.0
+```
+
+Save this as `hello.js` and run `node hello.js`. It sends one message, reads it back and waits for more until you press Ctrl+C. A new broker needs a few seconds to start; until then the client logs errors and tries again.
+
 ```javascript
-const { Kafka } = require('@countly/kafkajs')
-// or: import { Kafka } from '@countly/kafkajs'
+const { Kafka } = require('@countly/kafkajs') // or: import { Kafka } from '@countly/kafkajs'
 
-const kafka = new Kafka({
-  clientId: 'my-app',
-  brokers: ['kafka1:9092', 'kafka2:9092'],
-})
-
+const kafka = new Kafka({ clientId: 'my-app', brokers: ['localhost:9092'] })
 const producer = kafka.producer()
-const consumer = kafka.consumer({ groupId: 'test-group' })
+const consumer = kafka.consumer({ groupId: 'my-group' })
 
 const run = async () => {
   await producer.connect()
   await producer.send({
-    topic: 'test-topic',
-    messages: [{ value: 'Hello Kafka user!' }],
+    topic: 'greetings',
+    messages: [{ key: 'user-1', value: 'Hello Kafka!' }],
   })
+  await producer.disconnect()
 
   await consumer.connect()
-  await consumer.subscribe({ topic: 'test-topic', fromBeginning: true })
-
+  await consumer.subscribe({ topics: ['greetings'], fromBeginning: true })
   await consumer.run({
     eachMessage: async ({ topic, partition, message }) => {
-      console.log({ partition, offset: message.offset, value: message.value?.toString() })
+      console.log(`${topic}[${partition}] ${message.offset}: ${message.value}`)
+      // greetings[0] 0: Hello Kafka!
     },
   })
 }
 
-run().catch(console.error)
+process.once('SIGINT', () => consumer.disconnect())
+
+run().catch((error) => {
+  console.error(error)
+  process.exit(1)
+})
 ```
 
-Documentation lives in the [`docs/`](./docs) folder of this repository:
-[Getting Started](./docs/GettingStarted.md) · [Configuration](./docs/Configuration.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Admin](./docs/Admin.md) · [Instrumentation events](./docs/InstrumentationEvents.md) · [Transactions](./docs/Transactions.md).
+TypeScript types are included. The [examples](./examples) folder has longer programs with TLS and a login.
 
-Compression is selected per `send()` or `sendBatch()` call; there is no producer-level default. An omitted codec sends uncompressed, and setting a codec on one send does not change later sends. See [compression](./docs/Producing.md#compression).
+## Features
 
-On Kafka 4.4 or newer, [`admin.unregisterController({ controllerId })`](./docs/Admin.md#unregister-a-controller) removes a controller registration, and [`metadataClusterCheck`](./docs/Configuration.md#metadata-recovery) controls whether reconnects name the expected cluster and node.
+- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline and a memory limit. Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
+- **[Consumer](./docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
+- **[Admin client](./docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.
+- **[Security](./docs/Configuration.md#sasl):** TLS, and SASL with PLAIN, SCRAM, OAUTHBEARER ([helpers](./docs/OAuth.md)), AWS IAM and Kerberos.
+- **Observability:** [events](./docs/InstrumentationEvents.md), [metrics sent to the broker](./docs/ClientTelemetry.md) and [OpenTelemetry instrumentation](./otel) in a package of its own.
 
-[`bootstrapResolveTimeout`](./docs/Configuration.md#bootstrapresolvetimeout) optionally waits for bootstrap DNS readiness before the first connection.
+## Moving from kafkajs
 
-## Migrating from `kafkajs`
+This package is the preserved API plus documented semantic differences. To move:
 
-Replace the package name for the preserved API plus documented semantic differences. Read the [migration guide](./docs/MigrationGuide-3-0-0.md) for the changed defaults and behavior, and the [CHANGELOG](./CHANGELOG.md) for release details.
+1. Upgrade the brokers to Kafka 4.0 or later and Node.js to 22 or later.
+2. Install `@countly/kafkajs`, remove `kafkajs`, and change the package name in every `require` and `import`.
+3. If you set `retry.retries`, check it: a send now waits at most 1 second between retries, so the same number ends much sooner.
+4. Replace your consumers one at a time. Both versions can work in the same group.
+
+Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. It lists every changed default, and how to [roll out and roll back](./docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
+
+## Performance
+
+Compared with `kafkajs` 2.2.4, both with their default settings. Batches and small messages are faster. Sending one message at a time and reading 1 KiB messages are slower.
+
+| Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3 | Difference |
+|---|--:|--:|--:|
+| Send 200-byte messages, 500 per send | 206,942/s | 268,710/s | **+30%** |
+| Send 1 KiB messages, 500 per send | 90,714/s | 116,715/s | **+29%** |
+| Send one message, wait, send the next | 2,233/s | 1,999/s | **−10%** |
+| Read 200-byte messages | 475,444/s | 739,003/s | **+55%** |
+| Read 200-byte messages, LZ4 | 466,809/s | 714,775/s | **+53%** |
+| Read 1 KiB messages | 392,747/s | 360,110/s | **−8%** |
+
+- A single awaited send also uses about 66% more CPU time. Pass several messages to one `send()`, or do not wait for each send before you start the next.
+- Reading 1 KiB messages is slower mainly because the consumer now checks the checksum of every batch, to find damaged records. With settings matched to 2.2.4, that check off among them, it was 23% faster than 2.2.4.
+- The producer used 18% more memory at its peak in the 200-byte test (280 MB instead of 238 MB, one run).
+
+Source: [benchmark run of 22 December 2026](https://github.com/Countly/kafkajs/actions/runs/51145934174), on one GitHub-hosted machine with three Kafka 4.4.0 brokers, median of five runs per client. [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
+
+## Known limits
+
+- There is no share consumer (Kafka's queues). It is planned for 3.1. The admin calls for share groups are included.
+- A consumer has at most one fetch request in flight per broker, and does not prefetch.
+- 3.0.0 has [known issues](./docs/MigrationGuide-3-0-0.md#known-issues), each with a workaround where there is one. The most important: after an unclean leader election, or when a topic is deleted and created again under a running consumer, the consumer can skip records in rare cases.
+
+## Documentation
+
+| Topic | Pages |
+|---|---|
+| Start | [Getting started](./docs/GettingStarted.md) · [Introduction to Kafka](./docs/KafkaIntro.md) · [FAQ](./docs/FAQ.md) |
+| Use | [Configuration](./docs/Configuration.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
+| Operate | [Retries](./docs/RetryDetailed.md) · [Events](./docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](./docs/CustomLogger.md) |
+| Log in | [OAuth](./docs/OAuth.md) · [Custom authentication](./docs/CustomAuthenticationMechanism.md) |
+| Upgrade | [Migration guide](./docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](./docs/PreReleases.md) |
+| Protocol | [Supported Kafka requests and versions](./docs/KafkaCompatibility.md) |
+
+## Versions and support
+
+Security fixes are made on the current 3.x release line only. The [changelog](./CHANGELOG.md) lists what changed in each release.
+
+- **Bugs and ideas:** open an [issue](https://github.com/Countly/kafkajs/issues/new/choose).
+- **Security problems:** do not open an issue. Follow the [security policy](./SECURITY.md).
 
 ## Contributing
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) and [docs/DevelopmentEnvironment.md](./docs/DevelopmentEnvironment.md). Bugs and feature requests go to the [issue tracker](https://github.com/Countly/kafkajs/issues). Security reports: see [SECURITY.md](./SECURITY.md).
+Pull requests are welcome. Start with the [contributing guide](./CONTRIBUTING.md) and the [development setup](./docs/DevelopmentEnvironment.md). Everyone who takes part follows the [code of conduct](./.github/CODE_OF_CONDUCT.md).
 
-## License
+## License and credits
 
 MIT, with a part under Apache-2.0 (SPDX: `(MIT AND Apache-2.0)`). See [LICENSE](./LICENSE) for the MIT terms, and [NOTICE](./NOTICE) and [LICENSE-APACHE-2.0](./LICENSE-APACHE-2.0) for the code ported from Apache Kafka.
 
-This project is a fork of KafkaJS, copyright (c) 2018 Túlio Ornelas and the KafkaJS contributors, used under the MIT license. Countly's changes are copyright (c) 2026 Countly and released under the same license. KafkaJS's name, logo and website belong to the original project; this fork does not use the KafkaJS logo and is not affiliated with or endorsed by the KafkaJS maintainers.
+This project is a fork of [KafkaJS](https://github.com/tulios/kafkajs), copyright (c) 2018 Túlio Ornelas and the KafkaJS contributors, used under the MIT license. Thank you to everyone who built it. Countly's changes are copyright (c) 2026 Countly and released under the same license. KafkaJS's name, logo and website belong to the original project; this fork does not use the KafkaJS logo and is not affiliated with or endorsed by the KafkaJS maintainers.
 
 Apache Kafka and Kafka are trademarks of The Apache Software Foundation. This project is not affiliated with or endorsed by the Apache Software Foundation.
