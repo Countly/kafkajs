@@ -255,19 +255,20 @@ class LiveCorpus {
   }
 
   /**
-   * Finds a group id, derived from this case's, that the given node coordinates, so two groups of
+   * Finds a group id, derived from this case's, that a wanted node coordinates, so two groups of
    * different protocols share one broker and one outage touches both.
-   * @param {number} nodeId the coordinator wanted
+   * @param {(nodeId: number) => boolean} wanted whether this node may be the coordinator
    * @param {string} stem the group id's stem
-   * @returns {Promise<string>} the group id
-   * @throws {Error} when no candidate lands on that node
+   * @returns {Promise<{groupId: string, nodeId: number}>} the group id and its coordinator
+   * @throws {Error} when no candidate lands on such a node
    */
-  async groupOn(nodeId, stem) {
+  async groupOn(wanted, stem) {
     for (let candidate = 0; candidate < 200; candidate++) {
       const groupId = `${stem}-${candidate}`
-      if ((await this.coordinatorOf(groupId)) === nodeId) return groupId
+      const nodeId = await this.coordinatorOf(groupId)
+      if (wanted(nodeId)) return { groupId, nodeId }
     }
-    throw new Error(`No group id of ${stem} lands on node ${nodeId}`)
+    throw new Error(`No group id of ${stem} lands on a wanted node`)
   }
 }
 

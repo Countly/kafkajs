@@ -151,9 +151,13 @@ const outageEpisode = async ({
     activeController,
     OUTAGE_ALLOWANCE_MS
   )
-  const { nodeId } = Object.values(NODES).findLast((node) => node.nodeId !== controller)
-  corpus.groupId = await corpus.groupOn(nodeId, corpus.groupId)
-  const consumerGroup = await corpus.groupOn(nodeId, `${corpus.groupId}-consumer`)
+  // A broker that an earlier outage took down can still lead nothing, so the group decides.
+  const { groupId, nodeId } = await corpus.groupOn((id) => id !== controller, corpus.groupId)
+  corpus.groupId = groupId
+  const { groupId: consumerGroup } = await corpus.groupOn(
+    (id) => id === nodeId,
+    `${groupId}-consumer`
+  )
   observed.coordinator = { nodeId, service: serviceOf(nodeId), consumerGroup, controller }
   writeEvidence(EVIDENCE, {
     scenario: 'group-faults',
