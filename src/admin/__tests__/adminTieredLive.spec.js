@@ -99,30 +99,57 @@ suite('admin configured remote storage', () => {
               const space = line.indexOf(' ')
               return { path: line.slice(space + 1), size: Number(line.slice(0, space)) }
             })
+        const listing = async () => {
+          const found = async (directory) =>
+            (await files(directory))
+              .sort((a, b) => a.path.localeCompare(b.path))
+              .filter(({ size }) => size > 0)
+          return {
+            remote: (await found(root)).filter(({ path }) =>
+              path.split('/').some((component) => partitionDirectories.includes(component))
+            ),
+            local: await found(localRoot),
+          }
+        }
+        // The bytes of a listed file; null once the broker has deleted or changed it.
+        const read = async ({ path, size }) => {
+          const encoded = await probe.host('kafka1', [
+            'sh',
+            '-c',
+            'base64 -w 0 "$1" || [ ! -e "$1" ]',
+            'sh',
+            path,
+          ])
+          const bytes = Buffer.from(encoded, 'base64')
+          return bytes.length === size ? bytes : null
+        }
+        const named = async (target, name) =>
+          (await probe.invoke(() => admin.fetchTopicOffsetsByTimestamp(target, name)))[0].offset
         let snapshot
         await probe.poll(async () => {
-          const remote = (await files(root))
-            .sort((a, b) => a.path.localeCompare(b.path))
-            .filter(
-              ({ path, size }) =>
-                size > 0 &&
-                path.split('/').some((component) => partitionDirectories.includes(component))
-            )
-          const local = (await files(localRoot))
-            .sort((a, b) => a.path.localeCompare(b.path))
-            .filter(({ size }) => size > 0)
+          const before = await listing()
+          const { remote, local } = before
           if (!remote.length || !local.length) return false
           const localFirst = String(
             BigInt(local.map(({ path }) => path.split('/').pop().split('.')[0]).sort()[0])
           )
           if (BigInt(localFirst) <= BigInt(bounds.low)) return false
-          const decoded = []
-          for (const file of remote) {
-            const encoded = await probe.host('kafka1', ['base64', '-w', '0', file.path])
-            const bytes = Buffer.from(encoded, 'base64')
-            if (bytes.length !== file.size) throw new Error('Remote snapshot changed during read')
-            decoded.push(...(await decodeSegment(bytes)))
+          const contents = new Map()
+          for (const file of [...remote, ...local]) {
+            const bytes = await read(file)
+            if (!bytes) return false
+            contents.set(file.path, bytes)
           }
+          const offsets = {
+            earliestLocal: await named(topic, 'earliestLocal'),
+            latestTiered: await named(topic, 'latestTiered'),
+            earliestPendingUpload: await named(topic, 'earliestPendingUpload'),
+          }
+          // The broker uploads and deletes in rounds. Files and offsets describe the same moment
+          // only when no round changed a file meanwhile.
+          if (JSON.stringify(await listing()) !== JSON.stringify(before)) return false
+          const decoded = []
+          for (const { path } of remote) decoded.push(...(await decodeSegment(contents.get(path))))
           decoded.sort((a, b) => Number(BigInt(a.offset) - BigInt(b.offset)))
           const unique = [...new Map(decoded.map((record) => [record.offset, record])).values()]
           for (let index = 1; index < unique.length; index++) {
@@ -132,26 +159,14 @@ suite('admin configured remote storage', () => {
           expect(unique[0].offset).toBe(bounds.low)
           const remoteLast = unique[unique.length - 1].offset
           const pending = []
-          for (const file of local) {
-            const base = BigInt(file.path.split('/').pop().split('.')[0])
+          for (const { path } of local) {
+            const base = BigInt(path.split('/').pop().split('.')[0])
             if (base <= BigInt(remoteLast)) continue
-            const encoded = await probe.host('kafka1', ['base64', '-w', '0', file.path])
-            const data = await decodeSegment(Buffer.from(encoded, 'base64'))
+            const data = await decodeSegment(contents.get(path))
             if (data.length) pending.push(data[0].offset)
           }
-          const again = (await files(root))
-            .sort((a, b) => a.path.localeCompare(b.path))
-            .filter(
-              ({ path, size }) =>
-                size > 0 &&
-                path.split('/').some((component) => partitionDirectories.includes(component))
-            )
-          if (JSON.stringify(remote) !== JSON.stringify(again)) return false
-          const localAgain = (await files(localRoot))
-            .sort((a, b) => a.path.localeCompare(b.path))
-            .filter(({ size }) => size > 0)
-          if (JSON.stringify(local) !== JSON.stringify(localAgain)) return false
           snapshot = {
+            ...offsets,
             localFirst,
             remoteNames: remote.map(({ path }) => path),
             remoteSizes: remote.map(({ size }) => size),
@@ -164,11 +179,7 @@ suite('admin configured remote storage', () => {
           }
           return true
         })
-        const named = async (target, name) =>
-          (await probe.invoke(() => admin.fetchTopicOffsetsByTimestamp(target, name)))[0].offset
-        const earliestLocal = await named(topic, 'earliestLocal')
-        const latestTiered = await named(topic, 'latestTiered')
-        const earliestPendingUpload = await named(topic, 'earliestPendingUpload')
+        const { earliestLocal, latestTiered, earliestPendingUpload } = snapshot
         const listOffsetsVersion = probe.requests
           .filter(({ apiName }) => apiName === 'ListOffsets')
           .at(-1).apiVersion
@@ -218,9 +229,6 @@ suite('admin configured remote storage', () => {
           ...snapshot,
           logStart: bounds.low,
           high: bounds.high,
-          earliestLocal,
-          latestTiered,
-          earliestPendingUpload,
           hasPendingUploadSpec: true,
           producedBytes: expectedIds.length * 1024,
           expectedIds,
