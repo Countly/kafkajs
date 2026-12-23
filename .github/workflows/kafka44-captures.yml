@@ -6,15 +6,6 @@
 # The 4.4.0 job also uploads `completing-rebalance-capture-4.4.0`, a candidate capture that must be validated before use.
 name: Kafka broker captures
 on:
-  push:
-    branches: ['p9g/**']
-    paths:
-      - '.github/workflows/kafka44-captures.yml'
-      - 'scripts/protocol/**'
-      - 'scripts/e2e/apiVersionsProbe.js'
-      - 'scripts/dockerComposeUp.sh'
-      - 'scripts/waitForKafka.js'
-      - 'docker-compose.yml'
   workflow_dispatch:
     inputs:
       sha:
@@ -23,7 +14,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: kafka-broker-captures-${{ inputs.sha || github.sha }}
+  group: kafka-broker-captures-${{ inputs.sha }}
   cancel-in-progress: false
 jobs:
   capture:
@@ -44,7 +35,7 @@ jobs:
     env:
       KAFKA_VERSION: ${{ matrix.kafka }}
       FEATURE_STATE: ${{ matrix.state }}
-      CANDIDATE_SHA: ${{ inputs.sha || github.sha }}
+      CANDIDATE_SHA: ${{ inputs.sha }}
       NO_LOGS: '1'
       OUT: capture-out/${{ matrix.kafka }}
     steps:

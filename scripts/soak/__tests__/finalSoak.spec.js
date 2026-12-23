@@ -3181,12 +3181,11 @@ describe('final soak driver', () => {
     expect(parseValue(null, RUN)).toBeNull()
   })
 
-  test('the smoke workflow runs the runbook diagnostic on dispatch or a smoke branch push, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours', () => {
+  test('the smoke workflow runs the runbook diagnostic on dispatch, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours', () => {
     const workflow = yaml.load(fs.readFileSync(WORKFLOW, 'utf8'))
     /** @param {string} body @returns {string} the GitHub expression around `body` */
     const expression = (body) => `$${'{{'} ${body} }}`
-    expect(workflow.on.push).toEqual({ branches: ['p11/soak-smoke*'] })
-    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch', 'push'])
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch'])
     for (const input of Object.values(workflow.on.workflow_dispatch.inputs ?? {}))
       expect(input.default).toBeDefined()
     expect(workflow.on.workflow_dispatch.inputs.mode).toMatchObject({

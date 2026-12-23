@@ -18,7 +18,7 @@ on:
       base_ref:
         description: Branch the fork@base arms of the paired rows are packed from
         required: false
-        default: 'p11/int'
+        default: 'master'
         type: string
 permissions:
   contents: read
@@ -77,7 +77,7 @@ jobs:
       - name: Install the fork packed from the base branch into its own prefix
         continue-on-error: true
         env:
-          BASE_REF: ${{ inputs.base_ref || 'p11/int' }}
+          BASE_REF: ${{ inputs.base_ref || 'master' }}
         run: |
           set -euo pipefail
           [[ "$BASE_REF" =~ ^[A-Za-z0-9._/-]+$ ]] || { echo "bad base_ref: $BASE_REF"; exit 1; }

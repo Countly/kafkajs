@@ -89,7 +89,7 @@ describe('Connection > events from an attempt that is no longer current', () => 
       sockets[1].onConnect()
       await reconnecting
       jest.spyOn(connection, 'processData')
-      jest.spyOn(connection, 'rejectRequests')
+      jest.spyOn(connection.requestQueue, 'settleAll')
     })
 
     afterEach(async () => {
@@ -109,7 +109,7 @@ describe('Connection > events from an attempt that is no longer current', () => 
     ])('ignores its %s, and the new socket stays connected', (event, args) => {
       stale.emit(event, ...args)
 
-      expect(connection.rejectRequests).not.toHaveBeenCalled()
+      expect(connection.requestQueue.settleAll).not.toHaveBeenCalled()
       expect(connection.isConnected()).toBe(true)
     })
   })
@@ -119,14 +119,11 @@ describe('Connection > events from an attempt that is no longer current', () => 
     const connection = build(factory)
     const connecting = connection.connect()
     const outcome = connecting.catch((e) => e)
-    jest.spyOn(connection, 'rejectRequests')
 
     sockets[0].emit('end')
 
     expect(await outcome).toBeInstanceOf(KafkaJSConnectionError)
     expect(connection.isConnected()).toBe(false)
-    // there is no request to reject before the connection was ever up
-    expect(connection.rejectRequests).not.toHaveBeenCalled()
   })
 })
 

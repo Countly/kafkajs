@@ -430,11 +430,7 @@ describe('scripts/mutants/generate.js', () => {
         'applyResolution(',
         '  applyResolution(ticket, offsets, epochSeeds, requestedIds, derived = new Set()) {',
         'early-return',
-        [
-          `${OFFSETS}/initializeConsumerOffsets.spec.js`,
-          `${OFFSETS}/resetSchedules.spec.js`,
-          `${OFFSETS}/commitOffsets.spec.js`,
-        ],
+        [`${OFFSETS}/resetSchedules.spec.js`, `${OFFSETS}/commitOffsets.spec.js`],
       ],
       [
         'offset manager: seeding consumed epochs from an epoch of zero',

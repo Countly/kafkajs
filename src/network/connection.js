@@ -1786,8 +1786,8 @@ module.exports = class Connection {
    * reporting empty and `disconnect()`'s continuation destroying it and detaching the socket's
    * listeners, leaving that request with no response path, no close path and no timeout timer:
    * it would never settle. A request already in flight when `disconnect()` starts is unaffected —
-   * it settles via `processData`, `rejectRequests`, or the timeout interval, none of which route
-   * through this check.
+   * it settles via `processData`, `settleAll` on a close, or the timeout interval, none of which
+   * route through this check.
    *
    * @private
    * @param {number} [attempt] the `connectAttempt` a request was sent under; it is refused once
@@ -1853,12 +1853,5 @@ module.exports = class Connection {
     return responseHeaderVersion(apiKey, apiVersion) === RESPONSE_HEADER_V1
       ? Decoder.int32Size() + 1
       : Decoder.int32Size()
-  }
-
-  /**
-   * @private
-   */
-  rejectRequests(error) {
-    this.requestQueue.rejectAll(error)
   }
 }
