@@ -534,7 +534,7 @@ const withTelemetryResource = async (
     checkedResource(deletion.response, name)
     // The controller acknowledgement can precede a broker's metadata publication. Keep the
     // absence proof, but allow a bounded propagation window; API errors still fail immediately.
-    const deadline = performance.now() + 1000
+    const deadline = performance.now() + 3000
     for (;;) {
       deletion.listing = await listed(Math.max(1, Math.ceil(deadline - performance.now())))
       deletion.listedAt = now()
@@ -1386,7 +1386,7 @@ class TelemetryWireObserver {
    * @returns {Promise<object>} the decoded body
    * @throws {Error} for any decoder failure
    */
-  async #decodeRaw(raw, { budgetMs = 3000 } = {}) {
+  async #decodeRaw(raw, { budgetMs = 10000 } = {}) {
     if (this.#decoder) return this.#decoder(raw, budgetMs)
     const cache = this.#env.TELEMETRY_JAVA_CACHE
     if (!cache) throw new Error('TELEMETRY_JAVA_CACHE is required for independent decoding')

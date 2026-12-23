@@ -570,16 +570,23 @@ class OutcomeCase {
   }
 
   /**
-   * Faults the classified telemetry transport of one member, then returns what to verify later.
+   * Faults the classified telemetry transport of one member, then returns what to verify later. A
+   * Push in flight would lose its answer to the fault and leave no Push after it on this socket,
+   * so the fault waits until the socket has no unanswered request.
    * @param {object} member `{ client, observer, faults }`
    * @param {string} owner observer owner key
    * @param {'drop'|'blackhole'|'late'} mode the fault
    * @param {string} uuid the member's client instance UUID
-   * @returns {object} the fault record with its socket, ordinal and pre-fault evidence
+   * @returns {Promise<object>} the fault record with its socket, ordinal and pre-fault evidence
    */
-  inject(member, owner, mode, uuid) {
+  async inject(member, owner, mode, uuid) {
     const [telemetry] = member.faults.telemetry()
     expect(member.faults.telemetry()).toHaveLength(1)
+    await this.find('the answers on the telemetry socket', 8000, () =>
+      member.observer
+        .readTranscript()
+        .every((r) => r.socketId !== telemetry.ordinal || r.response || r.type !== 'request')
+    )
     const fault = {
       owner,
       mode,
@@ -741,7 +748,7 @@ class OutcomeCase {
       const faults = []
       if (fault)
         for (const kind of ['producer', 'consumer'])
-          faults.push(this.inject(members[kind], `${name}-${kind}`, fault, uuids[kind]))
+          faults.push(await this.inject(members[kind], `${name}-${kind}`, fault, uuids[kind]))
       // Records 1..N are produced and consumed only once each fault has met its Push.
       await Promise.all(faults.map((f) => this.attempted(f)))
       await bounded(scope, 15000, () => corpus.produce(producer.client, 1))
@@ -889,7 +896,7 @@ class OutcomeCase {
     this.shareOwned.push(() => holder.observer.closeClient(holder.client, { timeout: 1500 }))
     await this.within(10000, 'The holder connect', () => holder.client.connect())
     const uuid = await this.establish(holder)
-    const fault = this.inject(holder, 'share', 'drop', uuid)
+    const fault = await this.inject(holder, 'share', 'drop', uuid)
     const recovery = await this.recover(holder, fault)
     const handled = []
     let acquiredAt
