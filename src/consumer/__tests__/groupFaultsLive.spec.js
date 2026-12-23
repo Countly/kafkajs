@@ -402,7 +402,7 @@ describeGroupFaults('Consumer > classic group faults (live)', () => {
       scope,
       TITLES.short,
       {
-        sessionTimeout: SESSION_MS,
+        sessionTimeout: SHORT_ARM_SESSION_MS,
         consumerSessionMs: CONSUMER_SESSION_MS,
         holdMs: SHORT_HOLD_MS,
         kinds: ['stop', 'kill'],

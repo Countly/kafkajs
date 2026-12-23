@@ -18,7 +18,7 @@ const RECORDS = 5
  * yet, or the coordinator still completes the last transaction. The producer sends the same batch
  * again, which is no answer about its id.
  */
-const NOT_YET = [6, 19, 51]
+const NOT_YET = [6, 51]
 // A cold cluster creates the transaction state topic on the first transactional InitProducerId and
 // answers with a retriable error until it is ready: 10 retries, 100 ms doubling to a 1 s cap, about
 // 7.5 s in all.

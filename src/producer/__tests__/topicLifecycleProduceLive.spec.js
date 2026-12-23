@@ -396,7 +396,7 @@ describeLifecycle('Producer > a topic deleted, grown and recreated under sends (
         await scenario.admin.deleteTopics({ topics: [topic], timeout: 10000 })
         const inFlightOutcomes = await Promise.all(inFlight)
         // A broker that still shows the old topic would answer below with the old id.
-        await waitForTopicRemoval(topic)
+        await waitForTopicRemoval(topic, { signal: scope })
         const absent = !(await scenario.admin.listTopics()).includes(topic)
         await createTopic({ topic, partitions: 1, replicas: 3 })
         const newTopicId = await scenario.topicIdOf(topic)

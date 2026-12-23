@@ -250,7 +250,11 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
             const live = upBrokers.map((address) => {
               const [host, port] = address.split(':')
               return new Broker({
-                connectionPool: createConnectionPool({ host, port: Number(port) }),
+                connectionPool: createConnectionPool({
+                  host,
+                  port: Number(port),
+                  connectionsMaxIdle: 0,
+                }),
                 logger: newLogger(),
                 allowAutoTopicCreation: false,
               })
@@ -279,7 +283,7 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
                 { label: `The wait for ${service} to leave the ISR` }
               )
             } finally {
-              await Promise.all(live.map((broker) => broker.disconnect()))
+              await Promise.allSettled(live.map((broker) => broker.disconnect()))
             }
             return { established: snapshot, shrunkAt: performance.now() }
           })
