@@ -7,11 +7,11 @@ const {
   createTopic,
   generateMessages,
   waitForConsumerToJoinGroup,
+  waitForTopicPropagation,
   writeEvidence,
   reassignPreferredReplica,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 } = require('testHelpers')
 const { createBrokerResume, createBrokerRun } = require('../../../testHelpers/liveControl')
 const { answers, NODES } = require('../../../testHelpers/leaderElection')
@@ -323,11 +323,9 @@ const resumeBroker = createBrokerResume(brokerRun)
  * thaw, start and readiness of the two restarted brokers.
  */
 const TRUNCATION_CLEANUP_BUDGET_MS =
-  4 * DISCONNECT_BUDGET_MS + 2 * (TRUNCATION_FREEZE_MS + TRUNCATION_STEP_MS + BROKER_READY_MS)
+  5 * DISCONNECT_BUDGET_MS + 2 * (TRUNCATION_FREEZE_MS + TRUNCATION_STEP_MS + BROKER_READY_MS)
 /** What each broker read of a truncation arm's evidence may take. */
 const TRUTH_MS = 10000
-/** How many times the unclean election command runs before the case fails. */
-const ELECTION_ATTEMPTS = 3
 /** How long a halted partition must deliver nothing with records waiting, ms: several fetch rounds. */
 const HALT_HOLD_MS = 5000
 /** A request to a paused broker fails after this, so a read moves on to a live one. */
@@ -400,6 +398,18 @@ class TruncationArm {
     })
     this.admin = this.kafka.admin()
     this.cluster = createCluster()
+    // What reads the cluster while kafka2 is paused. Its requests to the paused broker fail soon, so
+    // the next read reaches a live one; each of the clients above waits 30 s for it.
+    const timeouts = { requestTimeout: TRUTH_REQUEST_MS, connectionTimeout: TRUTH_REQUEST_MS }
+    this.view = {
+      admin: new Kafka({
+        clientId: 'consumer-unclean-election-view',
+        brokers: plainTextBrokers(),
+        logLevel: logLevel.NOTHING,
+        ...timeouts,
+      }).admin(),
+      cluster: createCluster(timeouts),
+    }
     this.producer = null
     this.consumer = null
     this.groupId = null
@@ -497,6 +507,9 @@ class TruncationArm {
     const { cleanup } = this
     cleanup.add('cluster', () => this.cluster.disconnect())
     cleanup.add('admin', () => this.admin.disconnect())
+    cleanup.add('view', () =>
+      Promise.all([this.view.admin.disconnect(), this.view.cluster.disconnect()])
+    )
     cleanup.add('producer', () => this.producer?.disconnect())
     cleanup.add('consumer', () => this.consumer?.disconnect())
     for (const service of ['kafka3', 'kafka2']) {
@@ -506,6 +519,9 @@ class TruncationArm {
     this.at('connect')
     await this.step('The admin connect', () => this.admin.connect())
     await this.step('The cluster connect', () => this.cluster.connect())
+    await this.step('The view connect', () =>
+      Promise.all([this.view.admin.connect(), this.view.cluster.connect()])
+    )
     this.at('create the topic')
     await this.step('The topic creation', () =>
       this.admin.createTopics({
@@ -519,6 +535,8 @@ class TruncationArm {
         ],
       })
     )
+    await this.step('The topic on every broker', () => waitForTopicPropagation(this.topic, 1))
+    await this.step('The view topic', () => this.view.cluster.addTargetTopic(this.topic))
     this.groupId = await this.pinnedGroup()
     this.producer = this.kafka.producer()
     await this.step('The producer connect', () => this.producer.connect())
@@ -585,9 +603,12 @@ class TruncationArm {
     throw new Error('No group id has a coordinator on node 1 with replicas excluding node 2')
   }
 
-  /** @returns {number} the node that leads partition 0 of the topic, from `cluster`'s cache */
-  leaderOf() {
-    return Number(Object.keys(this.cluster.findLeaderForPartitions(this.topic, [0]))[0])
+  /**
+   * @param {object} [cluster] the client whose cache answers
+   * @returns {number} the node that leads partition 0 of the topic
+   */
+  leaderOf(cluster = this.cluster) {
+    return Number(Object.keys(cluster.findLeaderForPartitions(this.topic, [0]))[0])
   }
 
   /**
@@ -766,10 +787,10 @@ class TruncationArm {
  * what the consumer already read - is detected through OffsetForLeaderEpoch validation rather than
  * silently skipping or redelivering records.
  *
- * The election is **scripted, not waited for**: `unclean.leader.election.enable` set on a running
- * topic only takes effect when the broker's periodic unclean-election thread next runs (five
- * minutes by default), so the topic is created with the config and the election is triggered
- * explicitly.
+ * The controller performs the election. `unclean.leader.election.enable` set on a running topic only
+ * takes effect when its periodic unclean-election task next runs (five minutes by default), so the
+ * topic is created with the config: the controller then elects as soon as the leader is fenced and
+ * another replica is active.
  * @see clients/src/main/java/org/apache/kafka/common/config/TopicConfig.java (Apache Kafka 4.3.1)
  *
  * Three facts about the compose cluster this procedure depends on, stated so a failure here is
@@ -793,10 +814,9 @@ class TruncationArm {
  * batch exists only on its frozen log, but its container keeps its name in Docker's DNS. A stopped
  * container loses the name, and a restarted kafka3 that cannot resolve a quorum peer's name has
  * failed to register with the quorum and shut itself down. The controller fences the paused broker
- * after `broker.session.timeout.ms` (default 9 s), and the case waits for that fence before it
- * elects; with `unclean.leader.election.enable` set on the topic the controller then elects kafka3
- * as soon as kafka3 is active, which is why the explicit election below may find the work already
- * done.
+ * after `broker.session.timeout.ms` (default 9 s), and then elects kafka3 as soon as kafka3 is
+ * active. No command-line tool asks for the election: sent through a broker whose controller is the
+ * paused node, its request would wait 30 s.
  * @see https://kafka.apache.org/43/configuration/broker-configs/#brokerconfigs_broker.session.timeout.ms
  */
 describeLogTruncation('Consumer > unclean leader election (live)', () => {
@@ -886,66 +906,37 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
         await arm.broker('start', 'kafka3')
         arm.at('wait for kafka3')
         await arm.waitTolerating('Broker 3', BROKER_RESTART_BUDGET, async () => {
-          await arm.cluster.findBroker({ nodeId: 3 })
+          await arm.view.cluster.findBroker({ nodeId: 3 })
           return true
         })
         phase('kafka2 paused, kafka3 back and reachable')
 
-        // Until the controller fences it, the paused node is still an alive broker, and the
-        // election tool can send its request there and time out.
+        // Until the controller fences it, the paused node keeps the leadership.
         arm.at('wait for the controller to fence kafka2')
         await arm.waitTolerating('The fence of broker 2', METADATA_BUDGET, async () => {
           const { brokers } = await arm.step('The cluster description', () =>
-            arm.admin.describeCluster({ includeFencedBrokers: true })
+            arm.view.admin.describeCluster({ includeFencedBrokers: true })
           )
           return brokers.some(({ nodeId, fenced }) => nodeId === 2 && fenced)
         })
         phase('kafka2 fenced')
 
-        // `kafka-leader-election.sh` exits 0 in more than one situation, so the exit status alone
-        // proves nothing - the printed outcome is what says which one happened. Two of them are
-        // expected here: the command performed the election ("Successfully completed leader
-        // election"), or the controller had already performed it ("Valid replica already
-        // elected"), which is the common case because the topic carries
-        // `unclean.leader.election.enable=true` and the controller may unclean-elect the returning
-        // replica the moment it registers, before this line runs. A failed election prints "Error
-        // completing leader election" and throws. Which of the two ran is not the point; the
-        // leader and end offset below are what prove the replica that won is the one with the
-        // shorter log.
-        // @see tools/src/main/java/org/apache/kafka/tools/LeaderElectionCommand.java (Apache Kafka 4.3)
-        arm.at('trigger the election')
-        // A returning voter may not reach the controller yet ("channel manager timed out" in its
-        // log), and an election routed through it then times out, so the command is retried. The
-        // leader and end offset checked below are what prove the outcome.
-        let electionOutput
-        for (let attempt = 1; electionOutput === undefined; attempt++) {
-          arm.scope.throwIfAborted()
-          try {
-            electionOutput = triggerUncleanElection(topic).toString()
-          } catch (error) {
-            if (attempt === ELECTION_ATTEMPTS) throw error
-            await delay(arm.scope, 2000)
-          }
-        }
-        arm.facts.electionOutput = electionOutput.trim()
-        expect(electionOutput).toMatch(
-          /(Successfully completed leader election|Valid replica already elected)/i
-        )
-
-        // Read through `cluster`, refreshed by hand on every attempt: any client that still has
-        // node 2 cached as the leader would route this to a paused container until its own
+        // The controller elects the returned replica on its own. The leader and end offset below are
+        // what prove that the replica with the shorter log won.
+        // The view is refreshed by hand on every attempt: any client that still has node 2 cached as
+        // the leader would route the offsets read to a paused container until its own
         // `metadataMaxAge` expires.
         arm.at('wait for the election to settle')
         let endOffsetAfterElection = null
         let leaderAfterElection = null
         await arm.waitTolerating('The election', METADATA_BUDGET, async () => {
-          await arm.step('The metadata refresh', () => arm.cluster.refreshMetadata())
-          leaderAfterElection = arm.leaderOf()
+          await arm.step('The metadata refresh', () => arm.view.cluster.refreshMetadata())
+          leaderAfterElection = arm.leaderOf(arm.view.cluster)
           if (leaderAfterElection !== 3) {
             return false
           }
           const [{ partitions }] = await arm.step('The offsets read', () =>
-            arm.cluster.fetchTopicsOffset([
+            arm.view.cluster.fetchTopicsOffset([
               { topic, fromBeginning: false, partitions: [{ partition: 0 }] },
             ])
           )
@@ -1042,7 +1033,6 @@ describeLogTruncation('Consumer > unclean leader election (live)', () => {
           topic,
           groupId: arm.groupId,
           initialLeader: arm.facts.initialLeader,
-          electionOutput: arm.facts.electionOutput,
           positionBeforeTruncation: consumedBeforeTruncation,
           newLeaderEndOffset: endOffsetAfterElection,
           truncation,

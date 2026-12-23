@@ -50,7 +50,6 @@ const {
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 } = require('./leaderElection')
 
 const newLogger = (opts = {}) =>
@@ -633,7 +632,6 @@ module.exports = {
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 }
 
 // Loaded on first use, so a spec that never schedules or probes does not pay for requiring them.

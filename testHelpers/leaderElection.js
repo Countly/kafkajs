@@ -740,34 +740,6 @@ const triggerPreferredElection = (topic, partition = 0) =>
     String(partition),
   ])
 
-/**
- * Triggers an unclean leader election for one partition.
- *
- * Setting `unclean.leader.election.enable` dynamically is not enough on its own: the broker waits
- * for its periodic unclean-election thread (five minutes by default), which no test can wait out.
- * The topic is created with the config, and this triggers the election immediately.
- *
- * @see clients/src/main/java/org/apache/kafka/common/config/TopicConfig.java (Apache Kafka 4.3.1)
- * @param {string} topic
- * @param {number} [partition=0]
- * @returns {Buffer} the command's stdout
- * @throws {Error} if the CLI invocation exits non-zero
- */
-const triggerUncleanElection = (topic, partition = 0) =>
-  execInKafka1([
-    `${KAFKA_BIN}/kafka-leader-election.sh`,
-    '--bootstrap-server',
-    BOOTSTRAP_SERVER,
-    '--election-type',
-    // Upper case, matching `triggerPreferredElection`'s 'PREFERRED'. `kafka-leader-election.sh`
-    // accepts either, and consistency is what keeps the two wrappers reviewable side by side.
-    'UNCLEAN',
-    '--topic',
-    topic,
-    '--partition',
-    String(partition),
-  ])
-
 module.exports = {
   activeController,
   composeArgs,
@@ -790,5 +762,4 @@ module.exports = {
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 }
