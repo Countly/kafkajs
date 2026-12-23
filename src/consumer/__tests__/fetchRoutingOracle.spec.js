@@ -536,14 +536,36 @@ describe('Consumer > Fetch routing oracle > a returned broker', () => {
       { at: 700, node: 3, read: true },
     ]
     const expected = [
-      { node: 2, knownAt: 250, nextAt: 250 },
+      { node: 2, knownAt: 300, nextAt: 310 },
       { node: 3, knownAt: 700, nextAt: 700 },
     ]
-    expect(brokerReturns({ nodes, answers, fetches: early })).toEqual(expected)
-    expect(brokerReturns({ nodes, answers: answers.slice(0, 4), fetches: early })).toEqual(expected)
-    expect(brokerReturns({ nodes, answers: answers.slice(0, 4), fetches: [] })).toEqual([
+    const unnamed = answers.slice(0, 4)
+    expect(brokerReturns({ nodes, answers, fetches: early, until: 950 })).toEqual(expected)
+    expect(brokerReturns({ nodes, answers: unnamed, fetches: early, until: 950 })).toEqual(expected)
+    expect(
+      brokerReturns({ nodes, answers: unnamed, fetches: early, until: 701 + limit }).at(-1)
+    ).toEqual({ node: 3, knownAt: 700, nextAt: null })
+    expect(brokerReturns({ nodes, answers: unnamed, fetches: [] })).toEqual([
       { node: 2, knownAt: 300, nextAt: null },
     ])
+  })
+
+  it('does not take a read right after a broker left for its return', () => {
+    const late = 301 + limit
+    const stale = [
+      { at: 210, node: 2, read: true },
+      { at: late, node: 2, read: true },
+    ]
+    const again = [...answers.slice(0, 3), { at: 250, leading: [1] }, ...answers.slice(3)]
+    for (const seen of [answers, again]) {
+      const returns = brokerReturns({ nodes: [2], answers: seen, fetches: stale })
+      expect(returns).toEqual([{ node: 2, knownAt: 300, nextAt: late }])
+      expect(returnProblems(returns, 2, [2])).toEqual([
+        `broker 2 was not read within ${limit} ms of its return`,
+      ])
+    }
+    const never = brokerReturns({ nodes: [2], answers, fetches: stale.slice(0, 1) })
+    expect(returnProblems(never, 2, [2])).toHaveLength(1)
   })
 
   it('leaves out a return that ended again before the member could ask', () => {

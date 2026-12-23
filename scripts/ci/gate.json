@@ -8430,6 +8430,7 @@
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing wire measurement traces the Fetches of each node in a window with what they asked for and what came back",
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker allows a longer wait only when a second broker was gone with the killed one",
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker counts a broker that the member read before any Metadata named it again",
+        "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker does not take a read right after a broker left for its return",
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker finds every broker that left and came back, with the first Fetch after its return",
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker leaves out a return that ended again before the member could ask",
         "src/consumer/__tests__/fetchRoutingOracle.spec.js \u203a Consumer > Fetch routing oracle > a returned broker fails a broker that is read late or never, and a killed broker that never came back",

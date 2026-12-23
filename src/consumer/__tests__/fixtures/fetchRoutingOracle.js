@@ -66,39 +66,50 @@ const moveProblems = (measured) => {
  */
 const pollAtRoute = (fetches, routeAt) => fetches.filter(({ at }) => at <= routeAt).at(-1)
 
+/** The bound of a return: a fetcher starts with the next round of any fetcher, so after one long poll. */
+const RETURN_MS = MOVE_WAIT_MS + ROUND_ALLOWANCE_MS
+
 /**
  * Finds the brokers that left the member's metadata and came back, each as the leader of a topic
- * that only it holds, and when the member asked each for that topic again. The member can learn of a
- * return from the broker itself, before any Metadata answer names it: it then read the broker at once.
+ * that only it holds, and when the member asked each for that topic again. A return counts from the
+ * Metadata answer that names the broker again. A read before that answer does not shorten the wait: a
+ * broker that was fenced and not stopped can still answer for a moment after it left. Such a read
+ * shows the return only when no later Fetch could: no Metadata answer named the broker again, or the
+ * return or the case ended before the bound had passed.
  * @param {object} seen
  * @param {number[]} seen.nodes the nodes that lead a topic of their own
  * @param {Array<{ at: number, leading: number[] }>} seen.answers the Metadata answers, oldest first,
  *   each with the nodes it named as the leader of their own topic
  * @param {Array<{ at: number, node: number, read?: boolean }>} seen.fetches the Fetches that asked a
- *   node for its own topic, oldest first; `read` when the node answered without an error
+ *   node for its own topic, oldest first; `read` says whether the node answered without an error, and
+ *   is left out when it did not answer
+ * @param {number} [seen.until] when the member was stopped
  * @returns {Array<{ node: number, knownAt: number, nextAt: number|null }>} in order of return. A
  *   return that ended again before the bound had passed proves nothing and is left out
  */
-const brokerReturns = ({ nodes, answers, fetches }) =>
+const brokerReturns = ({ nodes, answers, fetches, until = Infinity }) =>
   nodes.flatMap((node) => {
     const own = fetches.filter((fetch) => fetch.node === node)
     const returns = []
     let goneAt = null
     for (const [i, { at, leading }] of [...answers, { at: Infinity, leading: nodes }].entries()) {
       if (!leading.includes(node)) {
-        goneAt ??= at
+        goneAt = at
         continue
       }
       if (goneAt === null) continue
-      const since = goneAt
+      const away = own.filter((fetch) => fetch.at >= goneAt && fetch.at < at)
+      const early = away.slice(away.findLastIndex(({ read }) => read === false) + 1)
+      const readAt = early.find(({ read }) => read)?.at
       goneAt = null
-      const knownAt = own.find((f) => f.read && f.at >= since && f.at < at)?.at ?? at
-      if (knownAt === Infinity) continue
-      const left = answers.slice(i).find((answer) => !answer.leading.includes(node))?.at ?? Infinity
-      const nextAt = own.find((f) => f.at >= knownAt)?.at ?? null
-      const asked = nextAt !== null && nextAt <= left
-      if (asked || left - knownAt > MOVE_WAIT_MS + ROUND_ALLOWANCE_MS) {
+      const knownAt = at === Infinity ? readAt : at
+      if (knownAt === undefined) continue
+      const nextAt = own.find((f) => (at === Infinity ? f.at > knownAt : f.at >= at))?.at ?? null
+      const left = answers.slice(i).find((answer) => !answer.leading.includes(node))?.at ?? until
+      if ((nextAt !== null && nextAt <= left) || left - knownAt > RETURN_MS) {
         returns.push({ node, knownAt, nextAt })
+      } else if (readAt !== undefined) {
+        returns.push({ node, knownAt: readAt, nextAt: readAt })
       }
     }
     return returns
@@ -121,9 +132,7 @@ const brokersLost = ({ nodes, answers }) =>
  *   missing leaders first, so only `PAIR_RETURN_MS` bounds the return.
  */
 const returnProblems = (returns, killed, lost) => {
-  const limit = lost.some((node) => node !== killed)
-    ? PAIR_RETURN_MS
-    : MOVE_WAIT_MS + ROUND_ALLOWANCE_MS
+  const limit = lost.some((node) => node !== killed) ? PAIR_RETURN_MS : RETURN_MS
   const problems = returns
     .filter(({ knownAt, nextAt }) => nextAt === null || nextAt - knownAt > limit)
     .map(({ node }) => `broker ${node} was not read within ${limit} ms of its return`)

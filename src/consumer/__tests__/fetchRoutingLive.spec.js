@@ -49,6 +49,8 @@ const describeRouting = process.env.FETCH_ROUTING_E2E === '1' ? describe : descr
 const EVIDENCE = 'fetch-routing'
 const PREFIX = 'e2e-p9c-fetch-routing'
 const CASE_BUDGET_MS = 120000
+/** The controller case holds two waits of up to `PAIR_RETURN_MS` and the outage. */
+const CONTROLLER_BUDGET_MS = 240000
 const STEP_MS = 30000
 const CLEANUP_BUDGET_MS = 25000
 const DELIVERY_BUDGET_MS = 30000
@@ -196,6 +198,8 @@ class Episode {
     this.targets = []
     /** @type {number|null} `performance.now()` when the move was issued, the diagnostics' start */
     this.since = null
+    /** @type {number|null} when the member was stopped */
+    this.until = null
     /** @type {Array<{ topic: string, partition: number, offset: string, value: string, at: number }>} */
     this.handled = []
     /** @type {Array<{ topic: string, partition: number, offset: number, at: number }>} */
@@ -443,6 +447,7 @@ class Episode {
    */
   async close() {
     this.stage = 'closing'
+    this.until = performance.now()
     await step(this.scope, 'The consumer stop', () => this.consumer.disconnect())
     this.routingChanges.detach()
     this.phases.detach()
@@ -502,7 +507,7 @@ class Episode {
    *   nextAt: number|null }> }>} the brokers it lost, and their returns
    */
   async returns(own) {
-    const { wire, ids, since } = this
+    const { wire, ids, since, until } = this
     const metadata = (await wire.answers(METADATA)).sort((a, b) => a.at - b.at)
     const answers = metadata
       .filter(({ at }) => at >= since)
@@ -521,13 +526,15 @@ class Episode {
     for (const exchange of wire.exchanges.filter(({ apiKey }) => apiKey === FETCH)) {
       if (exchange.fetchError) throw exchange.fetchError
       const node = wire.nodeOf(exchange)
+      if (!own.has(node)) continue
       const isOwn = ({ topic, topicName, topicId }) =>
         [topic, topicName].includes(own.get(node)) || topicId === ids.get(own.get(node))
       if (!exchange.fetch.topics.some(isOwn)) continue
       const answer = (await wire.decodedAnswer(exchange))?.responses.find(isOwn)
-      fetches.push({ at: exchange.at, node, read: answer?.partitions[0].errorCode === 0 })
+      const partition = answer?.partitions[0]
+      fetches.push({ at: exchange.at, node, read: partition && partition.errorCode === 0 })
     }
-    const seen = { nodes: NODE_IDS, answers, fetches }
+    const seen = { nodes: NODE_IDS, answers, fetches, until }
     return { lost: brokersLost(seen), returns: brokerReturns(seen) }
   }
 
@@ -982,7 +989,7 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
 
   test(
     'a killed active controller costs no record, and every returned broker is read again in time',
-    liveCase(CASE_BUDGET_MS, (scope) =>
+    liveCase(CONTROLLER_BUDGET_MS, (scope) =>
       withCase(scope, async ({ id, cleanup }) => {
         const episode = new Episode(scope, cleanup, id, 'controller')
         await withRows('controller', [episode], async () => {
@@ -1043,6 +1050,6 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
         })
       })
     ),
-    caseTimeout(CASE_BUDGET_MS)
+    caseTimeout(CONTROLLER_BUDGET_MS)
   )
 })
