@@ -20,7 +20,7 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
-**Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
+**Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0, your Node.js is older than 22, or you need a share consumer (Kafka's queues), which 3.0.0 does not have.
 
 ## Requirements
 
@@ -29,7 +29,11 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Apache Kafka | 4.0 to 4.4 |
 | Node.js | 22 or later, tested on 22, 24 and 26 |
 
-The package has no required dependencies. LZ4 uses the optional native package `lz4-napi`, which npm installs by default. ZSTD needs Node.js 22.15 or later (23.8 or later on 23.x). Kerberos needs the package [`kerberos`](./docs/Configuration.md#gssapi-kerberos).
+The package has no required dependencies. Three features need something extra:
+
+- **LZ4** uses the optional native package `lz4-napi`, which npm installs by default.
+- **ZSTD** needs Node.js 22.15 or later (23.8 or later on 23.x).
+- **Kerberos** needs exactly `kerberos@7.0.0`. If your project has another version of `kerberos`, as many projects with the MongoDB driver do, `npm install` stops with `ERESOLVE`, even if you do not use Kerberos. [What to do then](./docs/Configuration.md#gssapi-kerberos).
 
 ## Getting started
 
@@ -95,13 +99,13 @@ This package is the preserved API plus documented semantic differences. To move:
 1. Upgrade the brokers to Kafka 4.0 or later and Node.js to 22 or later.
 2. Install `@countly/kafkajs`, remove `kafkajs`, and change the package name in every `require` and `import`.
 3. If you set `retry.retries`, check it: a send now waits at most 1 second between retries, so the same number ends much sooner.
-4. Replace your consumers one at a time. Both versions can work in the same group.
+4. Replace your consumers one at a time. Both versions can work in the same group if they use the same partition assigner, as they do by default. Until the last 2.2.4 consumer is gone, set `rebalanceTimeout: 60000` on the new ones, or the value you already set in 2.2.4. Without it, one slow handler can stop the whole group for up to 5 minutes.
 
 Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. It lists every changed default, and how to [roll out and roll back](./docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
 
 ## Performance
 
-Compared with `kafkajs` 2.2.4, both with their default settings. Batches and small messages are faster. Sending one message at a time and reading 1 KiB messages are slower.
+Compared with `kafkajs` 2.2.4, both with their default settings. Batches and small messages are faster. Sending one message at a time and reading larger uncompressed messages are slower, and the producer needs more memory.
 
 | Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3 | Difference |
 |---|--:|--:|--:|
@@ -112,11 +116,19 @@ Compared with `kafkajs` 2.2.4, both with their default settings. Batches and sma
 | Read 200-byte messages, LZ4 | 466,809/s | 714,775/s | **+53%** |
 | Read 1 KiB messages | 392,747/s | 360,110/s | **−8%** |
 
-- A single awaited send also uses about 66% more CPU time. Pass several messages to one `send()`, or do not wait for each send before you start the next.
-- Reading 1 KiB messages is slower mainly because the consumer now checks the checksum of every batch, to find damaged records. With settings matched to 2.2.4, that check off among them, it was 23% faster than 2.2.4.
-- The producer used 18% more memory at its peak in the 200-byte test (280 MB instead of 238 MB, one run).
+What costs more:
 
-Source: [benchmark run of 22 December 2026](https://github.com/Countly/kafkajs/actions/runs/51145934174), on one GitHub-hosted machine with three Kafka 4.4.0 brokers, median of five runs per client. [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
+| Cost | `kafkajs` 2.2.4 | `@countly/kafkajs` 3 | Difference |
+|---|--:|--:|--:|
+| CPU time per send, one message at a time | 119 µs | 197 µs | **+66%** |
+| Time until `send()` returns its promise, 500 messages | about 0.01 ms | 0.31 to 0.40 ms | 25 to 37 times |
+| Highest memory of a producer sending batches | 232 to 245 MB | 280 to 312 MB | **+18% to +34%** |
+
+- **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next. In batches, a message costs about 30% less CPU time than in 2.2.4.
+- **Reading:** the consumer now checks the checksum of every batch, to find damaged records. The larger the uncompressed messages, the more this costs: in a second benchmark, reading was 24% slower at 1 KB and 48% slower at 10 KB. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) have the numbers and what you can do.
+- **Memory:** in one of our own services, which gives V8 a large young generation, a light steady load needed 522 MB instead of 314 MB and then stayed level. With a small heap, both versions needed about the same.
+
+Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted machine with three Kafka 4.4.0 brokers. Speed and CPU time per send are the median of five runs per client; the last two costs come from one run per workload. The full report is attached to the [3.0.0 release](https://github.com/Countly/kafkajs/releases/tag/v3.0.0). [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
 
 ## Known limits
 
