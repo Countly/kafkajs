@@ -571,9 +571,8 @@ describeRestart('Producer > transaction recovery (live)', () => {
       expect(endsWhileDown).toBe(0)
       expect(brokerBack).toBe(true)
       expect(retried.error).toBeNull()
-      // A coordinator that is still loading refuses the commit, which is then sent again; the one
-      // marker below shows that it counted once.
-      expect(endsOf().length).toBeGreaterThan(0)
+      // A coordinator that is still loading refuses the commit, which is then sent again.
+      expect(endsOf().filter(({ answeredEpoch }) => answeredEpoch !== undefined)).toHaveLength(1)
       expect(endsOf().every(({ transactionResult }) => transactionResult)).toBe(true)
       expect(next.error).toBeNull()
       expect(markers).toEqual([COMMIT])
