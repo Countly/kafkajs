@@ -66,6 +66,10 @@ What to change to install the package and run it on a Kafka 4.x cluster.
 
 To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional peer at the first GSSAPI authentication. Provide credentials through `KRB5CCNAME` and `KRB5_CONFIG`; a client keytab through `KRB5_CLIENT_KTNAME` depends on the platform's Kerberos implementation. Ticket acquisition and renewal are the deployment's job. The client runs no `kinit` or subprocess and has no Linux or macOS password option. Existing custom authentication providers retain precedence.
 
+- **Replace a `socketFactory` that is based on the old proxy example.** The proxy example in the kafkajs 2.x documentation, and in the documentation of the release candidates, creates the TLS connection with `new tls.TLSSocket()`, which does not verify the broker's certificate. *What to do:* use the [new example](Configuration.md#proxy-support), and replace the passwords, tokens and keys that your clients logged in with through the old one: they may have been exposed.
+- **The client no longer writes to your `sasl` object.** kafkajs 2.2.4 stored its login provider on it, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own values, and a frozen object works. The built-in mechanisms read your object once at the start of every login, so a password you change in it is used at the next login. *What to do:* nothing.
+- **Some credentials are refused before anything is sent.** PLAIN and AWS-IAM refuse a value that contains a NUL character, and OAUTHBEARER refuses an `authorizationIdentity` that contains the character 0x01, with `KafkaJSSASLAuthenticationError`: these characters separate the fields of the login message. *What to do:* nothing, unless a credential contains one of them; no broker can read such a login correctly.
+
 - **SCRAM server checks.** SCRAM authentication now refuses, before deriving any key, a server-first message whose nonce does not extend the client's (an equal nonce included), whose iteration count is not an integer or is above 1 048 576, or that has a mandatory-extension, unknown or repeated attribute; it compares the server signature in constant time, and a server error attribute fails the exchange without its text. *What to do:* nothing for a Kafka broker, whose credentials allow at most 16 384 iterations. A server that asks for more needs the credential's iteration count lowered; there is no option to relax the checks.
 
 - **ApiVersions v5 checks the cluster and node ids (KIP-1242).** Against Kafka 4.4 brokers, ApiVersions v5 sends the intended cluster and node ids once both are known. A broker reporting `REBOOTSTRAP_REQUIRED` invokes the existing rebootstrap recovery. `metadataRecoveryStrategy: 'none'` disables identity checking and this recovery trigger. Older brokers retain the v4 path: on Kafka 4.0 to 4.3 they refuse the v5 request and the client completes ApiVersions v4, so each new connection, an idle reconnect included, costs one extra round trip. *What to do:* nothing for a cluster whose advertised addresses reach the brokers they name. A deployment that routes a node's advertised address to a different broker now sees `REBOOTSTRAP_REQUIRED` on Kafka 4.4: the client rebootstraps and the operation that opened the connection fails, and a routing that stays wrong rebootstraps again on each later attempt. Fix the routing, set `metadataClusterCheck: false` to stop naming the identity while keeping the other rebootstrap triggers, or set `metadataRecoveryStrategy: 'none'`.
@@ -704,6 +708,10 @@ says so, `groupProtocol: 'consumer'`.
   changed the session timeout and the in-flight request limit. With those settings, the
   consumer delivered about 20% more messages per second than kafkajs 2.2.4.
 
+  The benchmark of 3.0.0 measured reading by message size. Uncompressed batches were read 24% more
+  slowly than in kafkajs 2.2.4 at 1 KB and 48% more slowly at 10 KB. `checkCrcs: false` removes this
+  cost, at the price described below. The [known issues](#known-issues) have the numbers.
+
   A checksum mismatch halts the affected partition (see the item on halted partitions).
   Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
   `Broker#fetch` restores the 2.2.4 behavior and can let corrupt records reach the application.
@@ -835,16 +843,18 @@ says so, `groupProtocol: 'consumer'`.
   as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
   delivered as if nothing had changed.
 
-- **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
-  the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field
-  OffsetCommit gained at v6, which this client previously always sent as `-1`), and read it back on
-  assignment. That epoch is what makes the truncation check ("Log truncation is detected and acted
-  on.") possible. Offsets committed by an older client have no epoch, so the first assignment after
-  upgrading validates nothing; from the first commit onwards it does. An offset you commit yourself
-  through `consumer.commitOffsets(offsets)` still carries no epoch — the API takes a topic, a
-  partition and an offset, and the client will not guess which epoch you meant — and neither does an
-  offset resolved to a position with no record behind it, such as one reached by a seek or by a
-  log-compacted advance.
+- **Committed offsets now carry the leader epoch.** Automatic commits and
+  `commitOffsetsIfNecessary()` in `eachBatch` send the epoch of the record whose offset is being
+  committed (the `CommittedLeaderEpoch` field OffsetCommit gained at v6, which this client
+  previously always sent as `-1`), and the consumer reads it back on assignment. That epoch is what
+  makes the truncation check ("Log truncation is detected and acted on.") possible after a restart.
+  Offsets committed by an older client have no epoch, so the first assignment after upgrading
+  validates nothing; from the first commit onwards it does. An offset you commit yourself through
+  `consumer.commitOffsets(offsets)` still carries no epoch, because the API takes a topic, a
+  partition and an offset, and the client does not guess which epoch you meant. The same holds for
+  an offset resolved to a position with no record behind it, such as one reached by a seek or by a
+  log-compacted advance. *What to do:* nothing with automatic commits; if you commit with
+  `consumer.commitOffsets()`, see [Known issues](#known-issues).
 
 - **A leader change sends a rack-aware consumer back to the leader for one round.** When a
   partition's leader epoch changes, the consumer now drops that partition's preferred read replica
@@ -1897,10 +1907,12 @@ now logged.
 - **`@opentelemetry/instrumentation-kafkajs` does not instrument this package.** It hooks the
   package `kafkajs` below version 3 only. `@countly/opentelemetry-instrumentation-kafkajs` does,
   whether the library is installed as `@countly/kafkajs` or as `kafkajs` through an npm alias,
-  with the same span names, metric names and attributes, except `messaging.kafka.cluster.id`,
-  which it never sets. *What to do:* replace the instrumentation package and construct
+  with the same span names, metric names and attributes, with two exceptions: it never sets
+  `messaging.kafka.cluster.id`, and it sets `messaging.kafka.message.key` only with
+  `captureMessageKey: true`, because keys may hold personal data. It needs Node.js 22.15 or later
+  and `@opentelemetry/api` 1.10.x. *What to do:* replace the instrumentation package and construct
   `KafkaJsInstrumentation` from it as before; dashboards keyed on span or metric names keep
-  working, and one attribute is gone. ESM applications start Node.js with
+  working. Set `captureMessageKey: true` if you use the message key. ESM applications start Node.js with
   `--experimental-loader=@opentelemetry/instrumentation/hook.mjs`, as with the upstream package.
   A `transaction` span ends at the first `commit()` or `abort()` that settles: if it ends in an
   error that is retriable, the outcome of the commit is unknown, not aborted, and a later
@@ -2513,7 +2525,7 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 ### Known issues
 
-These issues are known in 3.0.0. A fix for each is planned for a later release.
+These issues are known in 3.0.0. Where a fix has a planned version, the entry names it.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
   replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
@@ -2532,6 +2544,11 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
     `Positions cannot be validated, continuing without validation`. *What to do:* restart the
     consumer when you see that warning.
 
+  One more case is not part of the fix for 3.0.1. An offset that you committed with
+  `consumer.commitOffsets()` carries no leader epoch, so after a restart or a rebalance the consumer
+  has nothing to check it with. *What to do:* use automatic commits, or `commitOffsetsIfNecessary()`
+  in `eachBatch`; both store the epoch.
+
   Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
   setting does not stop a forced election.
@@ -2545,8 +2562,13 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   until the partition without a leader has one again. With the classic protocol, the healthy
   partitions stop too after about two minutes, and the consumer crashes and restarts until then.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
-  lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
-  give topics with one replica a consumer of their own, in a group of its own.
+  lost: every record is delivered once the broker is back. A broker that was away only briefly can
+  take longer to be read again: up to about 13 seconds in our tests. With the default retry settings
+  the healthy partitions stopped after about 100 to 130 seconds. With
+  `retry: { initialRetryTime: 100, retries: 8 }` we measured no crash in two outages of three
+  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. A fix is planned
+  for 3.0.1. *What to do:* give topics with one replica more than one replica where you can, or
+  give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
   of a partition moves while a handler works on a batch from it. The client learns the new leader
   and fetches the same records from it while the handler still runs. If the client then waits for a
@@ -2628,6 +2650,70 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet,
   with `true` it can read records again. A fix is planned for 3.0.1. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
+- **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
+  checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0, with `eachBatch` and a
+  handler that did little else, the consumer read this many messages per second:
+
+  | Message size, uncompressed | kafkajs 2.2.4 | 3.0.0 | Difference |
+  |---|---|---|---|
+  | 1 KB | 535,930 | 407,497 | 24% fewer |
+  | 10 KB | 100,321 | 52,385 | 48% fewer |
+
+  At 10 KB the client used 84% more CPU time per message (26.5 µs instead of 14.4 µs). With
+  `eachMessage`, 1 KB messages were read 8% faster than in 2.2.4, and 10 KB messages 41% to 44% more
+  slowly. The check reads every byte of the batch as it was sent, so it costs most for large
+  messages without compression, and when your handler has little work of its own. Batches compressed
+  with gzip were read 24% faster than in 2.2.4. *What to do:* nothing, if your consumers keep up.
+  Otherwise compress in the producer, or set `checkCrcs: false` on the consumer. Without the check
+  3.0.0 read 1 KB messages 33% faster than 2.2.4 and 10 KB messages about as fast. The price: a
+  record that was damaged on a disk or on the way can reach your handler without an error or an
+  event, as in 2.2.4.
+- **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by
+  itself.** When no known broker can be reached, the client empties its broker list and starts again
+  from your `brokers` list. A consumer that begins to fetch at that moment finds no broker, reports
+  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts. When we
+  cut 36 consumers off from the brokers for 150 seconds, 2 to 8 of them crashed, and 11 to 17 with
+  kafkajs 2.2.4. No record is lost. The new run starts from the last committed offsets, so records
+  after them can be delivered again. The old member cannot leave the group while no broker answers,
+  so the group can also wait until its `sessionTimeout` has passed. *What to do:* nothing, unless
+  your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
+  again.
+- **A consumer sends very many fetch requests while a handler is still busy with a partition whose
+  leader has moved.** The client learns the new leader and fetches the partition from it. It drops
+  the answer, because the handler still works on that partition, and asks again at once. We measured
+  about 430 to 730 fetch requests per second, in 3.0.0 and in kafkajs 2.2.4, and about 10 per second
+  once the handler had returned. No record is lost, but it costs CPU time and work on the broker.
+  Each dropped answer logs `Filtering out batch due to partition already being processed by another
+  fetcher` at level `INFO`. *What to do:* keep handlers short. Around long work, call the handler's
+  `pause()` and then the function it returns: a paused partition is not fetched. See [Pause &
+  Resume](Consuming.md#pause-resume).
+- **A consumer can wait twice for a broker that stopped answering without closing its connections.**
+  If that broker was the group's coordinator, a request to it first has to time out. The client then
+  asks a broker for the new coordinator, in random order, and can pick the same silent broker, whose
+  other connection still looks healthy. That costs a second `requestTimeout` (30 seconds by
+  default). With a `requestTimeout` of 20 seconds, 27 of 72 groups had this second wait and stopped
+  for about 43 seconds, the others for about 30. No record is lost. kafkajs 2.2.4 stopped for longer
+  in every run. A fix is planned for 3.0.1. *What to do:* a lower `requestTimeout` shortens each
+  wait. Keep it above the slowest normal answer of your brokers.
+- **A consumer of a very new topic can rejoin its group many times.** When the broker has not
+  created a partition yet, the consumer asks again at once, without a pause, until the partition is
+  there. When a partition came 2.8 seconds late, we counted about 500 joins, and about 1,300 with the
+  new consumer protocol. With the new protocol these joins stay inside the client: the broker gets
+  more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
+  consumer reads as soon as the partition exists. kafkajs 2.2.4 does the same, with 1,305 to 1,873
+  joins in the same test. A pause between the attempts is planned for 3.0.1. *What to do:* nothing;
+  or start the consumer a few seconds after the topic is created.
+- **`consumer.pause()` and `consumer.resume()` ignore a partition given as text.** They accept
+  `partitions: ['0']` without an error, but compare it with the number `0`, so nothing is paused or
+  resumed. kafkajs 2.2.4 does the same. The types allow only numbers, but plain JavaScript code can
+  pass text by accident, for example with a `partition` from `uncommittedOffsets()`, which is text. A
+  fix is planned for 3.0.1. *What to do:* pass numbers, for example `Number(partition)`.
+- **A custom login that throws an error can leave its connection open.** This concerns only your own
+  `sasl.authenticationProvider`. When its `authenticate()` throws an error, the call fails, but the
+  connection can stay open without a login. The next login attempt uses it again, so such
+  connections do not add up. It closes when you disconnect the client or when the broker closes it.
+  *What to do:* call `disconnect()` on the client when its login has failed and you do not try
+  again.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
@@ -2678,7 +2764,12 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   rebootstrap cannot fill the emptied broker list: it changes nothing until a Metadata answer
   names brokers. A broker chosen just
   before a rebootstrap can be handed to a caller; its request may fail with a retriable connection
-  error or may still succeed on the old cluster.
+  error or may still succeed on the old cluster. *What to do:* when you replace a cluster, shut the
+  old one down before the clients move to the new one, or restart the clients afterwards.
+- **A few admin calls can wait for a broker that stopped answering.** `fetchTopicMetadata()` and other
+  calls that ask every broker in turn can still wait for a broker whose connections are open but that
+  does not answer. *What to do:* set a lower [`apiTimeout`](Admin.md#call-deadlines) for these calls,
+  and repeat them.
 
 ### Coming from the Java or Go client
 
