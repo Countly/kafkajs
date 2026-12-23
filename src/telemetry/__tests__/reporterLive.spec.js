@@ -102,7 +102,8 @@ const setup = async (mode, cleanup) => {
   expect(cluster.brokers.map((b) => [b.nodeId, b.host, b.port]).sort()).toEqual(
     PORTS[mode].map((port, index) => [index + 1, 'localhost', port])
   )
-  return { stem, line, directory, clock: { now: () => performance.now() }, aux }
+  const { brokers } = cluster
+  return { stem, line, directory, clock: { now: () => performance.now() }, aux, brokers }
 }
 
 /**
@@ -393,222 +394,233 @@ live(
         'interval.ms': '1000',
         match: `client_id=^${stem}-(producer|consumer|admin|share)$`,
       }
-      const results = {}
+      const results = { subscriptionReadiness: [] }
       attempt.record.results = results
+      const readiness = {
+        brokers: state.brokers,
+        clientId: `${stem}-producer`,
+        observations: results.subscriptionReadiness,
+      }
 
-      await withTelemetryResource(aux, { name: stem, entries }, async () => {
-        attempt.stage = 'capture'
-        const start = clock.now()
-        const deadline = start + WINDOW_MS
-        results.window = { start, deadline }
-        await settle(KINDS.map((kind) => () => clients[kind].connect()))
-        const ids = {}
-        attempt.record.uuids = ids
-        await settle(
-          KINDS.map((kind) => async () => {
-            ids[kind] = await clients[kind].clientInstanceId({ timeout: 3000 })
-          })
-        )
-        expect(new Set(Object.values(ids)).size).toBe(4)
-        for (const kind of KINDS) observers[kind].confirmForegroundBootstrap()
-        const inWindow = (kind) =>
-          observers[kind]
-            .accepted({ uuid: ids[kind] })
-            .filter((p) => p.writeAt >= start && p.responseAt <= deadline && p.metricsBytes > 0)
-        for (const kind of KINDS) {
-          const gets = observers[kind].subscriptions({ uuid: ids[kind] }).length
-          expect(await clients[kind].clientInstanceId({ timeout: 3000 })).toBe(ids[kind])
-          expect(observers[kind].subscriptions({ uuid: ids[kind] })).toHaveLength(gets)
-        }
-        const discoveryCheckpoint = observers.admin.checkpoint()
-        const config = await clients.admin.describeConfigs({
-          timeout: 3000,
-          resources: ['1', '2', '3'].map((name) => ({ type: 4, name, configNames: ['node.id'] })),
-        })
-        expect(config.resources).toHaveLength(3)
-        for (const name of ['1', '2', '3'])
-          expect(config.resources).toContainEqual(
-            expect.objectContaining({
-              resourceType: 4,
-              resourceName: name,
-              errorCode: 0,
+      await withTelemetryResource(
+        aux,
+        { name: stem, entries },
+        async () => {
+          attempt.stage = 'capture'
+          const start = clock.now()
+          const deadline = start + WINDOW_MS
+          results.window = { start, deadline }
+          await settle(KINDS.map((kind) => () => clients[kind].connect()))
+          const ids = {}
+          attempt.record.uuids = ids
+          await settle(
+            KINDS.map((kind) => async () => {
+              ids[kind] = await clients[kind].clientInstanceId({ timeout: 3000 })
             })
           )
-        const discovery = observers.admin.normalRequests({ after: discoveryCheckpoint })
-        const metadata = discovery.filter((r) => r.apiKey === 3)
-        expect(metadata).toHaveLength(1)
-        const knownAfter = metadata[0].response.responseAt
-        expect(discovery.some((r) => r.apiKey === 32 && r.writeAt > knownAfter)).toBe(true)
-        const discovered = clock.now()
-        const adminAfter = (since) =>
-          observers.admin.accepted({ uuid: ids.admin }).filter((p) => p.writeAt > since)
-        await pollUntil(
-          () => adminAfter(discovered).length >= 2,
-          clock,
-          deadline,
-          'quiescent samples'
-        )
-
-        const checkpoint = observers.admin.checkpoint()
-        const from = events.admin.length
-        const controlled = clock.now()
-        const controlledCluster = await clients.admin.describeCluster({ timeout: 3000 })
-        expect(
-          controlledCluster.brokers
-            .map((broker) => [broker.nodeId, broker.host, broker.port])
-            .sort()
-        ).toEqual(PORTS.configured.map((port, i) => [i + 1, 'localhost', port]))
-        const requestEvents = events.admin.slice(from)
-        await pollUntil(
-          () =>
-            adminAfter(controlled).length >= 3 && KINDS.every((kind) => inWindow(kind).length >= 2),
-          clock,
-          deadline,
-          'two accepted pushes per kind and the controlled samples'
-        )
-        expect(clock.now()).toBeLessThanOrEqual(deadline)
-        const controlledPushes = adminAfter(controlled).slice(0, 3)
-        attempt.stage = 'verification'
-        const decodedByRequest = Object.fromEntries(KINDS.map((kind) => [kind, new Map()]))
-        const wire = observers.admin.normalRequests({ after: checkpoint })
-        await closeAll()
-
-        for (const kind of KINDS) {
-          const observer = observers[kind]
-          expect(observer.undecided()).toEqual([])
-          observer.assertHealthy()
-          const id = ids[kind]
-          expect(id).toMatch(UUID_FORMAT)
-          expect(id).not.toBe(ZERO_UUID)
-          const subscription = observer.subscriptions({ uuid: id }).find((r) => r.response)
-          expect(subscription.response).toMatchObject({
-            errorCode: 0,
-            pushIntervalMs: 1000,
-            telemetryMaxBytes: 4096,
-            requestedMetrics: [PREFIX],
+          expect(new Set(Object.values(ids)).size).toBe(4)
+          for (const kind of KINDS) observers[kind].confirmForegroundBootstrap()
+          const inWindow = (kind) =>
+            observers[kind]
+              .accepted({ uuid: ids[kind] })
+              .filter((p) => p.writeAt >= start && p.responseAt <= deadline && p.metricsBytes > 0)
+          for (const kind of KINDS) {
+            const gets = observers[kind].subscriptions({ uuid: ids[kind] }).length
+            expect(await clients[kind].clientInstanceId({ timeout: 3000 })).toBe(ids[kind])
+            expect(observers[kind].subscriptions({ uuid: ids[kind] })).toHaveLength(gets)
+          }
+          const discoveryCheckpoint = observers.admin.checkpoint()
+          const config = await clients.admin.describeConfigs({
+            timeout: 3000,
+            resources: ['1', '2', '3'].map((name) => ({ type: 4, name, configNames: ['node.id'] })),
           })
-          const delta = subscription.response.deltaTemporality
-          const accepted = inWindow(kind)
-          expect(accepted.length).toBeGreaterThanOrEqual(2)
-          const subscriptionIds = new Set(
-            observer
-              .subscriptions({ uuid: id })
-              .filter((r) => r.response?.errorCode === 0)
-              .map((r) => r.response.subscriptionId)
+          expect(config.resources).toHaveLength(3)
+          for (const name of ['1', '2', '3'])
+            expect(config.resources).toContainEqual(
+              expect.objectContaining({
+                resourceType: 4,
+                resourceName: name,
+                errorCode: 0,
+              })
+            )
+          const discovery = observers.admin.normalRequests({ after: discoveryCheckpoint })
+          const metadata = discovery.filter((r) => r.apiKey === 3)
+          expect(metadata).toHaveLength(1)
+          const knownAfter = metadata[0].response.responseAt
+          expect(discovery.some((r) => r.apiKey === 32 && r.writeAt > knownAfter)).toBe(true)
+          const discovered = clock.now()
+          const adminAfter = (since) =>
+            observers.admin.accepted({ uuid: ids.admin }).filter((p) => p.writeAt > since)
+          await pollUntil(
+            () => adminAfter(discovered).length >= 2,
+            clock,
+            deadline,
+            'quiescent samples'
           )
+
+          const checkpoint = observers.admin.checkpoint()
+          const from = events.admin.length
+          const controlled = clock.now()
+          const controlledCluster = await clients.admin.describeCluster({ timeout: 3000 })
           expect(
-            accepted.every(
-              (p) =>
-                p.version === 0 &&
-                p.errorCode === 0 &&
-                !p.terminating &&
-                p.writeAt >= start &&
-                p.responseAt <= deadline &&
-                subscriptionIds.has(p.subscriptionId)
-            )
-          ).toBe(true)
-          const decoded = []
-          const allNormalPushes = observer
-            .readTranscript()
-            .filter(
-              (r) => r.apiKey === 72 && !r.terminating && r.writeAt <= accepted.at(-1).writeAt
-            )
-          expect(allNormalPushes.map((r) => r.requestKey)).toEqual(
-            accepted.map((p) => p.requestKey)
+            controlledCluster.brokers
+              .map((broker) => [broker.nodeId, broker.host, broker.port])
+              .sort()
+          ).toEqual(PORTS.configured.map((port, i) => [i + 1, 'localhost', port]))
+          const requestEvents = events.admin.slice(from)
+          await pollUntil(
+            () =>
+              adminAfter(controlled).length >= 3 &&
+              KINDS.every((kind) => inWindow(kind).length >= 2),
+            clock,
+            deadline,
+            'two accepted pushes per kind and the controlled samples'
           )
-          for (const push of accepted) {
-            const item = await observer.decodeAccepted(push)
-            decodedByRequest[kind].set(push.requestKey, item)
-            decoded.push({ ...item, writeAt: push.writeAt })
-          }
-          const exportsOfKind = reader.readExports({ uuid: id })
-          for (const item of decoded) {
-            const row = exportsOfKind.find(
-              (e) => e.node === item.exportIdentity.node && e.seq === item.exportIdentity.seq
-            )
-            expect(row).toMatchObject({
-              clientInstanceId: id,
-              pushIntervalMs: 1000,
-              parse: 'ok',
-              terminating: false,
-            })
-            expect(item.rawBytes).toBeLessThanOrEqual(4096)
-            expect(item.transmittedBytes).toBeLessThanOrEqual(4096)
-            checkDecoded(kind, stem, item.decoded, delta)
-          }
-          expect(new Set(decoded.map((p) => JSON.stringify(p.exportIdentity))).size).toBe(
-            decoded.length
-          )
-          const normal = joinNormal(
-            observer,
-            events[kind],
-            kind === 'admin' ? knownAfter : Infinity
-          )
-          if (kind !== 'admin')
-            expect(normal.every((r) => [17, 18, 36].includes(r.apiKey))).toBe(true)
-          else expectDiscoveryOnlyBootstrap(observer, line)
-          const arithmetic = verifyMetricWindows({
-            kind,
-            samples: decoded,
-            requests: normal,
-            connects: observer.normalConnects(),
-            delta,
-          })
-          results[kind] = {
-            clientId: `${stem}-${kind}`,
-            uuid: id,
-            requestKeys: accepted.map((p) => p.requestKey),
-            exports: decoded.map((p) => p.exportIdentity),
-            rawSha256: decoded.map((p) => p.rawSha256),
-            arithmetic,
-          }
-        }
+          expect(clock.now()).toBeLessThanOrEqual(deadline)
+          const controlledPushes = adminAfter(controlled).slice(0, 3)
+          attempt.stage = 'verification'
+          const decodedByRequest = Object.fromEntries(KINDS.map((kind) => [kind, new Map()]))
+          const wire = observers.admin.normalRequests({ after: checkpoint })
+          await closeAll()
 
-        const decodedControlled = []
-        for (const push of controlledPushes)
-          decodedControlled.push(decodedByRequest.admin.get(push.requestKey).decoded)
-        const samples = decodedControlled.map((d) => nodeGauges(d, 'admin'))
-        const joined = requestEvents.map((event) => {
-          const node = NODE_OF_PORT[Number(event.broker.split(':').pop())]
-          const found = wire.filter(
-            (w) =>
-              w.node === node &&
-              w.correlation === event.correlationId &&
-              w.apiKey === event.apiKey &&
-              w.apiVersion === event.apiVersion
+          for (const kind of KINDS) {
+            const observer = observers[kind]
+            expect(observer.undecided()).toEqual([])
+            observer.assertHealthy()
+            const id = ids[kind]
+            expect(id).toMatch(UUID_FORMAT)
+            expect(id).not.toBe(ZERO_UUID)
+            const subscription = observer.subscriptions({ uuid: id }).find((r) => r.response)
+            expect(subscription.response).toMatchObject({
+              errorCode: 0,
+              pushIntervalMs: 1000,
+              telemetryMaxBytes: 4096,
+              requestedMetrics: [PREFIX],
+            })
+            const delta = subscription.response.deltaTemporality
+            const accepted = inWindow(kind)
+            expect(accepted.length).toBeGreaterThanOrEqual(2)
+            const subscriptionIds = new Set(
+              observer
+                .subscriptions({ uuid: id })
+                .filter((r) => r.response?.errorCode === 0)
+                .map((r) => r.response.subscriptionId)
+            )
+            expect(
+              accepted.every(
+                (p) =>
+                  p.version === 0 &&
+                  p.errorCode === 0 &&
+                  !p.terminating &&
+                  p.writeAt >= start &&
+                  p.responseAt <= deadline &&
+                  subscriptionIds.has(p.subscriptionId)
+              )
+            ).toBe(true)
+            const decoded = []
+            const allNormalPushes = observer
+              .readTranscript()
+              .filter(
+                (r) => r.apiKey === 72 && !r.terminating && r.writeAt <= accepted.at(-1).writeAt
+              )
+            expect(allNormalPushes.map((r) => r.requestKey)).toEqual(
+              accepted.map((p) => p.requestKey)
+            )
+            for (const push of accepted) {
+              const item = await observer.decodeAccepted(push)
+              decodedByRequest[kind].set(push.requestKey, item)
+              decoded.push({ ...item, writeAt: push.writeAt })
+            }
+            const exportsOfKind = reader.readExports({ uuid: id })
+            for (const item of decoded) {
+              const row = exportsOfKind.find(
+                (e) => e.node === item.exportIdentity.node && e.seq === item.exportIdentity.seq
+              )
+              expect(row).toMatchObject({
+                clientInstanceId: id,
+                pushIntervalMs: 1000,
+                parse: 'ok',
+                terminating: false,
+              })
+              expect(item.rawBytes).toBeLessThanOrEqual(4096)
+              expect(item.transmittedBytes).toBeLessThanOrEqual(4096)
+              checkDecoded(kind, stem, item.decoded, delta)
+            }
+            expect(new Set(decoded.map((p) => JSON.stringify(p.exportIdentity))).size).toBe(
+              decoded.length
+            )
+            const normal = joinNormal(
+              observer,
+              events[kind],
+              kind === 'admin' ? knownAfter : Infinity
+            )
+            if (kind !== 'admin')
+              expect(normal.every((r) => [17, 18, 36].includes(r.apiKey))).toBe(true)
+            else expectDiscoveryOnlyBootstrap(observer, line)
+            const arithmetic = verifyMetricWindows({
+              kind,
+              samples: decoded,
+              requests: normal,
+              connects: observer.normalConnects(),
+              delta,
+            })
+            results[kind] = {
+              clientId: `${stem}-${kind}`,
+              uuid: id,
+              requestKeys: accepted.map((p) => p.requestKey),
+              exports: decoded.map((p) => p.exportIdentity),
+              rawSha256: decoded.map((p) => p.rawSha256),
+              arithmetic,
+            }
+          }
+
+          const decodedControlled = []
+          for (const push of controlledPushes)
+            decodedControlled.push(decodedByRequest.admin.get(push.requestKey).decoded)
+          const samples = decodedControlled.map((d) => nodeGauges(d, 'admin'))
+          const joined = requestEvents.map((event) => {
+            const node = NODE_OF_PORT[Number(event.broker.split(':').pop())]
+            const found = wire.filter(
+              (w) =>
+                w.node === node &&
+                w.correlation === event.correlationId &&
+                w.apiKey === event.apiKey &&
+                w.apiVersion === event.apiVersion
+            )
+            expect(found).toHaveLength(1)
+            expect(found[0].writeAt).toBeGreaterThan(knownAfter)
+            return { ...event, requestKey: found[0].requestKey, node }
+          })
+          expect(joined).toHaveLength(wire.length)
+          const emitted = new Set([...Object.keys(samples[0]), ...Object.keys(samples[1])])
+          expect(emitted.size).toBeGreaterThan(0)
+          expect([...emitted].sort()).toEqual([...new Set(joined.map((r) => r.node))].sort())
+          const controlSamples = controlledPushes.map((push, i) => ({
+            requestKey: push.requestKey,
+            writeAt: push.writeAt,
+            decoded: decodedControlled[i],
+          }))
+          const controlRequests = joinNormal(observers.admin, events.admin, knownAfter).filter(
+            (r) => joined.some((j) => j.requestKey === r.requestKey)
           )
-          expect(found).toHaveLength(1)
-          expect(found[0].writeAt).toBeGreaterThan(knownAfter)
-          return { ...event, requestKey: found[0].requestKey, node }
-        })
-        expect(joined).toHaveLength(wire.length)
-        const emitted = new Set([...Object.keys(samples[0]), ...Object.keys(samples[1])])
-        expect(emitted.size).toBeGreaterThan(0)
-        expect([...emitted].sort()).toEqual([...new Set(joined.map((r) => r.node))].sort())
-        const controlSamples = controlledPushes.map((push, i) => ({
-          requestKey: push.requestKey,
-          writeAt: push.writeAt,
-          decoded: decodedControlled[i],
-        }))
-        const controlRequests = joinNormal(observers.admin, events.admin, knownAfter).filter((r) =>
-          joined.some((j) => j.requestKey === r.requestKey)
-        )
-        // The full audit above accounts for every window; this ledger isolates the mandatory control.
-        results.control = {
-          discovery,
-          cluster: controlledCluster,
-          knownAfter,
-          checkpoint,
-          controlledAt: controlled,
-          requestEvents,
-          wire,
-          requests: controlRequests,
-          samples: controlSamples.map((p) => p.requestKey),
-        }
-        expect(samples[2]).toEqual({})
-        results.window = { start, deadline }
-        results.resource = { name: stem, entries, deleted: true }
-      })
+          // The full audit above accounts for every window; this ledger isolates the mandatory control.
+          results.control = {
+            discovery,
+            cluster: controlledCluster,
+            knownAfter,
+            checkpoint,
+            controlledAt: controlled,
+            requestEvents,
+            wire,
+            requests: controlRequests,
+            samples: controlSamples.map((p) => p.requestKey),
+          }
+          expect(samples[2]).toEqual({})
+          results.window = { start, deadline }
+          results.resource = { name: stem, entries, deleted: true }
+        },
+        { readiness }
+      )
 
       publish({
         name: 'telemetry-reporter',

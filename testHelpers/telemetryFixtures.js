@@ -2,6 +2,7 @@ const crypto = require('crypto')
 const fs = require('fs')
 const net = require('net')
 const path = require('path')
+const { isDeepStrictEqual } = require('util')
 const zlib = require('zlib')
 const { spawn } = require('child_process')
 const { performance } = require('perf_hooks')
@@ -344,7 +345,7 @@ const probeSubscription = async (node, scope, remaining, dial = net.connect) => 
 }
 
 /**
- * Checks each configured broker until it serves the exact single-prefix selection.
+ * Checks each configured broker until it serves the exact selection, in any order.
  * @param {object} readiness matching client ID, asserted topology and scenario evidence
  * @param {object} entries expected resource values
  * @param {function():number} remaining shared readback budget
@@ -363,6 +364,7 @@ const subscriptionCheck = ({ brokers, clientId, observations, dial }, entries, r
     return { nodeId, host: broker.host, port: broker.port, clientId, attempts: 0, ready: false }
   })
   observations.push(...nodes)
+  const selection = entries.metrics.split(',').sort()
   return async (scope) => {
     for (const node of nodes) {
       if (node.ready) continue
@@ -371,8 +373,7 @@ const subscriptionCheck = ({ brokers, clientId, observations, dial }, entries, r
       remaining()
       node.ready =
         answer.pushIntervalMs === Number(entries['interval.ms']) &&
-        answer.requestedMetrics.length === 1 &&
-        answer.requestedMetrics[0] === entries.metrics
+        isDeepStrictEqual([...answer.requestedMetrics].sort(), selection)
     }
     return nodes.every((node) => node.ready)
   }

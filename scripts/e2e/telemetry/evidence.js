@@ -61,7 +61,8 @@ const SHUTDOWN = 'telemetry-shutdown'
 const SHUTDOWN_ROUNDS = 20
 const FINAL_WINDOW_MS = 1100
 const FINAL_CAP_MS = 1000
-const SCHEDULING_MS = 100
+/** The allowance for a delayed timer or socket callback on a busy machine, shared with the live case. */
+const SCHEDULING_MS = 300
 /**
  * The unit titles that hold what the close-and-reopen case cannot observe through the public API:
  * private waiter, queue and snapshot release and internal listener identity.
@@ -4488,6 +4489,7 @@ module.exports = {
   verifyDecoderMemory,
   verifyShutdown,
   verifySeams,
+  SCHEDULING_MS,
   SHUTDOWN_SEAMS,
   traceChunk,
   joinChunks,

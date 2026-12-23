@@ -9,6 +9,7 @@ const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
 require('../../../testHelpers/shareConsumerAccess')
 const {
+  SCHEDULING_MS,
   SHUTDOWN_SEAMS: STRICT_SEAMS,
   episodeLogs,
   joinChunks,
@@ -49,8 +50,6 @@ const SCENARIO = 'telemetry-shutdown'
 const ROUNDS = 20
 const DECODERS = 4
 const FINAL_CAP_MS = 1000
-// Allow for delayed socket close callbacks on busy live runners.
-const SCHEDULING_MS = 300
 /** The admin blackhole arm's close budget, below the final cap so the remaining budget binds. */
 const BLACKHOLE_TIMEOUT_MS = 800
 const QUIET_MS = 1000
