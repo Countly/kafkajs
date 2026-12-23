@@ -373,8 +373,19 @@ A test that needs a missing broker feature on 4.0.2 is skipped only with capture
 
 This is allowed only while neither package of the release is on npm. For `v3.0.0`:
 
-1. Check that neither version is on npm: `npm view @countly/kafkajs@3.0.0 version` and `npm view @countly/opentelemetry-instrumentation-kafkajs@<F> version` both answer with a 404. If one of them is there, stop: the tag stays where it is.
-2. Cancel the `release.yml` run of the old tag, so that nobody can approve it later: `gh run cancel <run id>`. Then repeat step 1.
+1. Check that neither version is on npm. Both commands must print `404`. If one prints `200`, stop: the tag stays where it is. Any other answer also stops you until the registry answers again.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' 'https://registry.npmjs.org/@countly%2fkafkajs/3.0.0'
+   curl -sS -o /dev/null -w '%{http_code}\n' 'https://registry.npmjs.org/@countly%2fopentelemetry-instrumentation-kafkajs/<F>'
+   ```
+
+2. End the `release.yml` run of the old tag, so that it can publish nothing later. If it is not completed yet, cancel it with `gh run cancel <run id>`, which returns before the run has ended. Repeat the command below until it prints `completed`. If `publish` or `publish-otel` shows `success`, stop: the tag stays where it is. Otherwise repeat step 1. If one of these two jobs had started, wait a few minutes first, because the registry can lag. Never approve or rerun this run again.
+
+   ```sh
+   gh run view <run id> --json status,jobs --jq '.status, (.jobs[] | "\(.name): \(.conclusion)")'
+   ```
+
 3. Delete the tag: `git push origin --delete v3.0.0`, then `git tag -d v3.0.0`. Only someone on the bypass list of the `release tags` ruleset can do this (organisation administrators and the release owner).
 4. Fix the cause in a new commit on `master`. As for any other change, the release gate decides whether it needs a new release candidate. Every run that box 13 lists must be green on that exact commit. The rules above for red runs stay: a red full gate run or a red drift run is not rerun until green.
 5. Set the tag on that commit and push it. This starts a new `release.yml` run.

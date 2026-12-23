@@ -844,13 +844,13 @@ says so, `groupProtocol: 'consumer'`.
   delivered as if nothing had changed.
 
 - **Committed offsets now carry the leader epoch.** Automatic commits and
-  `commitOffsetsIfNecessary()` in `eachBatch` send the epoch of the record whose offset is being
-  committed (the `CommittedLeaderEpoch` field OffsetCommit gained at v6, which this client
-  previously always sent as `-1`), and the consumer reads it back on assignment. That epoch is what
-  makes the truncation check ("Log truncation is detected and acted on.") possible after a restart.
-  Offsets committed by an older client have no epoch, so the first assignment after upgrading
-  validates nothing; from the first commit onwards it does. An offset you commit yourself through
-  `consumer.commitOffsets(offsets)` still carries no epoch, because the API takes a topic, a
+  `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` send the epoch of the record whose
+  offset is being committed (the `CommittedLeaderEpoch` field OffsetCommit gained at v6, which this
+  client previously always sent as `-1`), and the consumer reads it back on assignment. That epoch
+  is what makes the truncation check ("Log truncation is detected and acted on.") possible after a
+  restart. Offsets committed by an older client have no epoch, so the first assignment after
+  upgrading validates nothing; from the first commit onwards it does. An offset you commit yourself
+  through `consumer.commitOffsets(offsets)` still carries no epoch, because the API takes a topic, a
   partition and an offset, and the client does not guess which epoch you meant. The same holds for
   an offset resolved to a position with no record behind it, such as one reached by a seek or by a
   log-compacted advance. *What to do:* nothing with automatic commits; if you commit with
@@ -2546,8 +2546,10 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
 
   One more case is not part of the fix for 3.0.1. An offset that you committed with
   `consumer.commitOffsets()` carries no leader epoch, so after a restart or a rebalance the consumer
-  has nothing to check it with. *What to do:* use automatic commits, or `commitOffsetsIfNecessary()`
-  in `eachBatch`; both store the epoch.
+  has nothing to check it with. *What to do:* use automatic commits, or
+  `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch`; both store the epoch. Without an
+  argument, `commitOffsetsIfNecessary()` commits only when `autoCommitInterval` or
+  `autoCommitThreshold` is set and reached.
 
   Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
@@ -2571,15 +2573,16 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
   of a partition moves while a handler works on a batch from it. The client learns the new leader
-  and fetches the same records from it while the handler still runs. If the client then waits for a
-  metadata refresh before it delivers them, and the handler ends during that wait, the consumer
-  gets the batch again. A commit can then move the group's committed offset back. No record is
-  skipped. The wait comes most often when another subscribed partition has no leader, for example
-  because its only replica is on a broker that is down. When we forced both, up to 11 of about 16
-  leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs 2.2.4
-  repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler accept a
-  repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics with one
-  replica get more replicas, or a consumer of their own, in a group of its own.
+  and gets the same records from it while the handler still runs. If the client then has to wait
+  before it delivers them, in most cases for a metadata refresh, and the handler ends during that
+  wait, the consumer gets the batch again. A commit can then move the group's committed offset
+  back. No record is skipped. An answer that arrives after the handler has ended is dropped and
+  repeats nothing. The wait comes most often when another subscribed partition has no leader, for
+  example because its only replica is on a broker that is down. When we forced both, up to 11 of
+  about 16 leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs
+  2.2.4 repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler
+  accept a repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics
+  with one replica get more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
