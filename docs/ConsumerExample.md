@@ -6,18 +6,9 @@ title: Consumer
 The following example assumes that you are using the local Kafka configuration described in [Running Kafka in Development](DockerLocal.md).
 
 ```javascript
-const os = require('os')
-
 const { Kafka, logLevel } = require('@countly/kafkajs')
 
-const findIPv4 = () => {
-  const iface = Object.values(os.networkInterfaces())
-    .flat()
-    .find(i => i && i.family === 'IPv4' && !i.internal)
-  return iface?.address
-}
-
-const host = process.env.HOST_IP || findIPv4()
+const host = process.env.HOST_IP || '127.0.0.1'
 
 const kafka = new Kafka({
   logLevel: logLevel.INFO,
@@ -156,18 +147,9 @@ export default class ExampleConsumer {
 The following example assumes a valid SSL certificate and SASL authentication using the `scram-sha-256` mechanism. Other mechanisms are also available (see [Client Configuration](Configuration.md#sasl)).
 
 ```javascript
-const os = require('os')
-
 const { Kafka, logLevel } = require('@countly/kafkajs')
 
-const findIPv4 = () => {
-  const iface = Object.values(os.networkInterfaces())
-    .flat()
-    .find(i => i && i.family === 'IPv4' && !i.internal)
-  return iface?.address
-}
-
-const host = process.env.HOST_IP || findIPv4()
+const host = process.env.HOST_IP || '127.0.0.1'
 
 const kafka = new Kafka({
   logLevel: logLevel.INFO,
