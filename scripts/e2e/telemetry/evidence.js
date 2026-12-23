@@ -61,7 +61,8 @@ const SHUTDOWN = 'telemetry-shutdown'
 const SHUTDOWN_ROUNDS = 20
 const FINAL_WINDOW_MS = 1100
 const FINAL_CAP_MS = 1000
-const SCHEDULING_MS = 100
+/** The allowance for a delayed timer or socket callback on a busy machine, shared with the live case. */
+const SCHEDULING_MS = 300
 /**
  * The unit titles that hold what the close-and-reopen case cannot observe through the public API:
  * private waiter, queue and snapshot release and internal listener identity.
@@ -2192,7 +2193,7 @@ const verifyBoundary = ({
 /**
  * Re-derives the complete close-and-reopen proof from the sealed segments: the fixed catalogue,
  * per-segment wire, payload, decode and sink joins, each lifecycle boundary, the four timeout-zero
- * arms, the blackhole arm's cap of `min(1000, T) + 100` ms for its finite remaining budget T,
+ * arms, the blackhole arm's cap of `min(1000, T) + 300` ms for its finite remaining budget T,
  * budgets and the strict-seam links. Resource acceptance is replayed only in memory-gates.
  * Advertised summaries are never trusted.
  * @param {object} record stamped evidence
@@ -4488,6 +4489,7 @@ module.exports = {
   verifyDecoderMemory,
   verifyShutdown,
   verifySeams,
+  SCHEDULING_MS,
   SHUTDOWN_SEAMS,
   traceChunk,
   joinChunks,

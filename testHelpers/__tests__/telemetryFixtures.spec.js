@@ -4555,10 +4555,10 @@ describe('telemetry profile', () => {
         },
       ],
       [
-        'a blackholed transport released after min(1000, T) + 100 ms',
+        'a blackholed transport released after min(1000, T) + 300 ms',
         'The blackholed transport outlived its cap',
         (t) => {
-          t.record.results.blackhole.remainingT = 799
+          t.record.results.blackhole.remainingT = 599
         },
       ],
       [

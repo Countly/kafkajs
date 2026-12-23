@@ -578,7 +578,14 @@ class JavaInteropCase {
       resourceAdmin,
       { name: this.stem, entries },
       () => this.interop(aux),
-      { signal: this.signal }
+      {
+        signal: this.signal,
+        readiness: {
+          brokers: cluster.brokers,
+          clientId: this.ids.js.producer,
+          observations: (this.results.subscriptionReadiness = []),
+        },
+      }
     )
   }
 

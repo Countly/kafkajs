@@ -226,6 +226,7 @@ class SubscriptionCases {
     expect(cluster.brokers.map((b) => [b.nodeId, b.host, b.port]).sort()).toEqual(
       PORTS.map((port, index) => [index + 1, 'localhost', port])
     )
+    this.brokers = cluster.brokers
   }
 
   /**
@@ -319,14 +320,16 @@ class SubscriptionCases {
   }
 
   /**
-   * @param {object} options resource entries and the scenario to run
-   * @param {Object<string,string>} options.entries initial resource entries
-   * @param {function():Promise<void>} work scenario body run after verified creation
+   * @param {Object<string,string>} entries initial resource entries
+   * @param {string} clientId a client id the entries match, to ask every broker with
+   * @param {function():Promise<void>} work scenario body run once every broker serves the entries
    * @returns {Promise<void>} after the resource is deleted and absence is read back
    */
-  async withResource(entries, work) {
+  async withResource(entries, clientId, work) {
+    const observations = (this.attempt.record.results.subscriptionReadiness = [])
     const receipt = await withTelemetryResource(this.aux, { name: this.stem, entries }, work, {
       signal: this.signal,
+      readiness: { brokers: this.brokers, clientId, observations },
     })
     const [owner] = Object.keys(this.attempt.observers)
     this.attempt.record.results.subscriptionDeletions = { [owner]: receipt }
@@ -360,7 +363,7 @@ class SubscriptionCases {
       match: `client_id=^${clientId}$`,
     }
     const results = (this.attempt.record.results = {})
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       await this.within(10000, 'The producer connect', () => client.connect())
       const uuid = await client.clientInstanceId({ timeout: 10000 })
       results.uuid = uuid
@@ -525,7 +528,7 @@ class SubscriptionCases {
       }
       return out
     }
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       await this.within(10000, 'The producer connect', () => client.connect())
       const uuid = (results.uuid = await client.clientInstanceId({ timeout: 10000 }))
 
@@ -670,7 +673,7 @@ class SubscriptionCases {
       match: `client_id=^(${clientId}|${rawId})$`,
     }
     const results = (this.attempt.record.results = { strictSeams: this.seamLinks() })
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       const probe = async (args) => {
         const child = new Child(['node', PROBE_FILE, ...args])
         const done = await this.within(25000, 'The wire probe', () => child.done)

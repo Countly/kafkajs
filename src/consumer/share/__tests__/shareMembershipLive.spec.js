@@ -170,7 +170,8 @@ const assertRecoveryTiming = ({
 }
 
 /**
- * Requires the undecided held record's single local loss, without conflating other partitions.
+ * Requires the undecided held record's single local loss, without conflating other partitions. A
+ * confirmed renewal before it only extended the lock and settled nothing, so it does not count.
  * @param {object} held Original held handler entry with its full immutable identity.
  * @param {object[]} outcomes The leaving member's public acknowledgement outcomes.
  * @returns {void} Throws for missing, repeated, successful or incorrectly classified settlement.
@@ -179,6 +180,7 @@ const assertHeldLeaveOutcome = (held, outcomes) => {
   const [topic, partition, offset] = JSON.parse(held.identity)
   const matching = outcomes.filter(
     (row) =>
+      !(row.type === 'renew' && row.error === null) &&
       row.topic === topic &&
       row.partition === partition &&
       BigInt(row.firstOffset) <= BigInt(offset) &&
@@ -2814,8 +2816,12 @@ describe('scripted membership clean-leave outcomes', () => {
   })
 
   it('requires one failed membership release for the original held identity', () => {
+    const renewed = { ...accepted, type: 'renew' }
+    assertHeldLeaveOutcome(held, [renewed, renewed, lost])
     for (const outcomes of [
       [],
+      [renewed],
+      [{ ...lost, type: 'renew' }, lost],
       [lost, lost],
       [{ ...lost, partition: 1 }],
       [{ ...lost, topic: 'other' }],

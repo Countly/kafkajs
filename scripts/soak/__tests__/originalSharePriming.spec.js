@@ -525,7 +525,8 @@ describe('two-scope original share driver', () => {
         fs.rmSync(root, { recursive: true, force: true })
       }
     },
-    600000
+    // Processor time of the machine, up to 13 minutes with coverage.
+    1200000
   )
 
   test('detects retained orchestration roots for the prime driver and its corpus', async () => {

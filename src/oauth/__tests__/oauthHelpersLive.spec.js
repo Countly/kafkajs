@@ -4,7 +4,13 @@ const http = require('node:http')
 const os = require('node:os')
 const path = require('node:path')
 const { Kafka, logLevel, oauthBearer } = require('../../..')
-const { saslBrokers, sslConnectionOpts, writeEvidence, wireVersionsOf } = require('testHelpers')
+const {
+  saslBrokers,
+  sslConnectionOpts,
+  waitForTopicPropagation,
+  writeEvidence,
+  wireVersionsOf,
+} = require('testHelpers')
 const { waitForCondition, withTimeout } = require('../../consumer/__tests__/fixtures/liveScenario')
 
 // Gated: it authenticates against the OAUTHBEARER compose (docker-compose.oauthbearer.yml). Run
@@ -221,6 +227,8 @@ describeLive('OAuth helpers against a live OAUTHBEARER broker', () => {
             waitForLeaders: true,
             topics: [{ topic, numPartitions: 2, replicationFactor: 2 }],
           })
+          // The leader wait asks one broker; later reads may reach any of them.
+          await waitForTopicPropagation(topic, 2)
         }
         expect((await admin.fetchTopicMetadata({ topics: [topic] })).topics[0].name).toBe(topic)
         await produce(producers[form], form, 'first')

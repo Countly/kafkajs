@@ -1074,7 +1074,14 @@ class OutcomeCase {
           },
         },
         sequence,
-        { signal: this.signal }
+        {
+          signal: this.signal,
+          readiness: {
+            brokers: cluster.brokers,
+            clientId: `${this.stem}-ready`,
+            observations: (this.results.subscriptionReadiness = []),
+          },
+        }
       )
     else await sequence()
     this.results.seams = STRICT_SEAMS.map(([file, title]) => {

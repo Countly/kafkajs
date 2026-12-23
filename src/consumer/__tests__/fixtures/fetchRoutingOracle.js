@@ -1,7 +1,9 @@
-/** Case two: longer than the blocking admin commands, so a long poll spans a move. */
+/** The long poll of the move and controller cases, long enough to be outstanding at a move. */
 const MOVE_WAIT_MS = 5000
 /** One round trip and the round that follows it, ms: the allowance of the idle and busy bounds. */
 const ROUND_ALLOWANCE_MS = 1000
+/** The longest wait for a returned broker after two were gone at once: far under `metadataMaxAge`. */
+const PAIR_RETURN_MS = 60000
 
 /**
  * How the broker of an unhinted move goes down. A clean stop runs a controlled shutdown that moves
@@ -64,6 +66,81 @@ const moveProblems = (measured) => {
  */
 const pollAtRoute = (fetches, routeAt) => fetches.filter(({ at }) => at <= routeAt).at(-1)
 
+/** The bound of a return: a fetcher starts with the next round of any fetcher, so after one long poll. */
+const RETURN_MS = MOVE_WAIT_MS + ROUND_ALLOWANCE_MS
+
+/**
+ * Finds the brokers that left the member's metadata and came back, each as the leader of a topic
+ * that only it holds, and when the member asked each for that topic again. A return counts from the
+ * Metadata answer that names the broker again. A read before that answer does not shorten the wait: a
+ * broker that was fenced and not stopped can still answer for a moment after it left. Such a read
+ * shows the return only when no later Fetch could: no Metadata answer named the broker again, or the
+ * return or the case ended before the bound had passed.
+ * @param {object} seen
+ * @param {number[]} seen.nodes the nodes that lead a topic of their own
+ * @param {Array<{ at: number, leading: number[] }>} seen.answers the Metadata answers, oldest first,
+ *   each with the nodes it named as the leader of their own topic
+ * @param {Array<{ at: number, node: number, read?: boolean }>} seen.fetches the Fetches that asked a
+ *   node for its own topic, oldest first; `read` says whether the node answered without an error, and
+ *   is left out when it did not answer
+ * @param {number} [seen.until] when the member was stopped
+ * @returns {Array<{ node: number, knownAt: number, nextAt: number|null }>} in order of return. A
+ *   return that ended again before the bound had passed proves nothing and is left out
+ */
+const brokerReturns = ({ nodes, answers, fetches, until = Infinity }) =>
+  nodes.flatMap((node) => {
+    const own = fetches.filter((fetch) => fetch.node === node)
+    const returns = []
+    let goneAt = null
+    for (const [i, { at, leading }] of [...answers, { at: Infinity, leading: nodes }].entries()) {
+      if (!leading.includes(node)) {
+        goneAt = at
+        continue
+      }
+      if (goneAt === null) continue
+      const away = own.filter((fetch) => fetch.at >= goneAt && fetch.at < at)
+      const early = away.slice(away.findLastIndex(({ read }) => read === false) + 1)
+      const readAt = early.find(({ read }) => read)?.at
+      goneAt = null
+      const knownAt = at === Infinity ? readAt : at
+      if (knownAt === undefined) continue
+      const nextAt = own.find((f) => (at === Infinity ? f.at > knownAt : f.at >= at))?.at ?? null
+      const left = answers.slice(i).find((answer) => !answer.leading.includes(node))?.at ?? until
+      if ((nextAt !== null && nextAt <= left) || left - knownAt > RETURN_MS) {
+        returns.push({ node, knownAt, nextAt })
+      } else if (readAt !== undefined) {
+        returns.push({ node, knownAt: readAt, nextAt: readAt })
+      }
+    }
+    return returns
+  })
+
+/**
+ * @param {object} seen as `brokerReturns`
+ * @returns {number[]} the nodes that some answer no longer named as the leader of their own topic
+ */
+const brokersLost = ({ nodes, answers }) =>
+  nodes.filter((node) => answers.some(({ leading }) => !leading.includes(node)))
+
+/**
+ * @param {Array<{ node: number, knownAt: number, nextAt: number|null }>} returns as `brokerReturns`
+ * @param {number} killed the node that was taken down
+ * @param {number[]} lost as `brokersLost`
+ * @returns {string[]} how the returns break the bound; empty when they meet it. A fetcher of a
+ *   returned broker starts with the next round of any fetcher, so it may wait for one long poll.
+ *   When the member lost a second broker with the killed one, its metadata refresh can wait for the
+ *   missing leaders first, so only `PAIR_RETURN_MS` bounds the return.
+ */
+const returnProblems = (returns, killed, lost) => {
+  const limit = lost.some((node) => node !== killed) ? PAIR_RETURN_MS : RETURN_MS
+  const problems = returns
+    .filter(({ knownAt, nextAt }) => nextAt === null || nextAt - knownAt > limit)
+    .map(({ node }) => `broker ${node} was not read within ${limit} ms of its return`)
+  if (!returns.some(({ node }) => node === killed))
+    problems.push('the killed broker never returned')
+  return problems
+}
+
 /**
  * Reads through DescribeTopicPartitions: a plain `fetchTopicMetadata` waits for a missing leader
  * and rejects with `KafkaJSTimeout` after 10 s, so it can never report one.
@@ -114,10 +191,14 @@ const siblingProblems = ({ outage, handled, window, events }) => {
 
 module.exports = {
   MOVE_WAIT_MS,
+  PAIR_RETURN_MS,
   ROUND_ALLOWANCE_MS,
   UNHINTED_OUTAGE,
+  brokerReturns,
+  brokersLost,
   moveProblems,
   partitionLeader,
   pollAtRoute,
+  returnProblems,
   siblingProblems,
 }

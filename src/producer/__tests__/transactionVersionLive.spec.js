@@ -429,6 +429,13 @@ describeTransactionVersion('Producer > transaction protocol versions (live)', ()
  */
 describeTransactionVersion('Producer > transactional seek fence (live)', () => {
   const GROUP_PREFIX = 'e2e-seek-fence'
+  /** The answers of a coordinator that cannot take a request yet, so the producer sends it again. */
+  const NOT_YET = [
+    'NOT_COORDINATOR_FOR_GROUP',
+    'GROUP_COORDINATOR_NOT_AVAILABLE',
+    'GROUP_LOAD_IN_PROGRESS',
+    'CONCURRENT_TRANSACTIONS',
+  ]
   const ended = []
   let cluster
   let kafka
@@ -478,6 +485,16 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
     await client.connect()
     return client
   }
+
+  /**
+   * The EndTxn requests in order. One that the coordinator could not take yet is left out when the
+   * next request asks for the same end; every other refused one stays.
+   */
+  const ends = () =>
+    ended.filter(
+      ({ transactionResult, error }, i) =>
+        !(NOT_YET.includes(error) && ended[i + 1]?.transactionResult === transactionResult)
+    )
 
   /**
    * An input topic with two records on each of its two partitions, an output topic, and a
@@ -599,7 +616,7 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: run.next, 1: '1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-control', cluster, offsets, ended })
-      expect(ended).toEqual([{ transactionResult: true, error: null }])
+      expect(ends()).toEqual([{ transactionResult: true, error: null }])
       expect(offsets).toEqual({ 0: run.next, 1: '1' })
       expect(await readCommitted(run.output, 1)).toEqual(['out'])
       expect(run.requests.includes('AddOffsetsToTxn')).toBe(cluster.level === 1)
@@ -630,7 +647,7 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: '-1', 1: '-1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-before', cluster, offsets, ended })
-      expect(ended.map(({ transactionResult }) => transactionResult)).toEqual([false])
+      expect(ends()).toEqual([{ transactionResult: false, error: null }])
       expect(offsets).toEqual({ 0: '-1', 1: '-1' })
       expect(await readCommitted(run.output, 0)).toEqual([])
     },
@@ -674,7 +691,10 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: '-1', 1: '1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-after', cluster, offsets, ended })
-      expect(ended.map(({ transactionResult }) => transactionResult)).toEqual([false, true])
+      expect(ends()).toEqual([
+        { transactionResult: false, error: null },
+        { transactionResult: true, error: null },
+      ])
       expect(offsets).toEqual({ 0: '-1', 1: '1' })
       expect(await readCommitted(run.output, 1)).toEqual(['fresh'])
     },

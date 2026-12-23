@@ -9,6 +9,7 @@ const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
 require('../../../testHelpers/shareConsumerAccess')
 const {
+  SCHEDULING_MS,
   SHUTDOWN_SEAMS: STRICT_SEAMS,
   episodeLogs,
   joinChunks,
@@ -49,10 +50,11 @@ const SCENARIO = 'telemetry-shutdown'
 const ROUNDS = 20
 const DECODERS = 4
 const FINAL_CAP_MS = 1000
-// Allow for delayed socket close callbacks on busy live runners.
-const SCHEDULING_MS = 300
-/** The admin blackhole arm's close budget, below the final cap so the remaining budget binds. */
-const BLACKHOLE_TIMEOUT_MS = 800
+/**
+ * The admin blackhole arm's close budget, with `SCHEDULING_MS` still below the final cap, so a close
+ * that waits for the cap and not for the remaining budget fails.
+ */
+const BLACKHOLE_TIMEOUT_MS = 600
 const QUIET_MS = 1000
 const clock = { now: () => performance.now() }
 
@@ -792,7 +794,7 @@ class ReopenCase {
   /**
    * The captured telemetry socket of an admin is blackholed while foreground metadata work runs
    * beside a close with a finite budget below the final cap: that work succeeds with its original
-   * result, and the telemetry cleanup closes within `min(1000, T) + 100` ms of the close, where T
+   * result, and the telemetry cleanup closes within `min(1000, T) + 300` ms of the close, where T
    * is the close's remaining budget.
    * @returns {Promise<void>} after the blackholed close and its evidence checks
    */
