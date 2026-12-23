@@ -6993,6 +6993,52 @@ describe('telemetry control warm-up', () => {
     }
   )
 
+  test('counts what the control client keeps, not what it drops just before the second reading', async () => {
+    const { ReferenceControl, CONTROL } = require('../telemetryChurn')
+    const over = CONTROL.retainedDriftBytes + 1
+    for (const leak of [0, over]) {
+      let at = 0
+      let kept = 0
+      let dropped = 0
+      let pauses = 0
+      const memory = jest.spyOn(process, 'memoryUsage').mockImplementation(() => ({
+        rss: 90000000,
+        heapUsed: 20000000 + kept + dropped,
+        external: 0,
+        arrayBuffers: 0,
+      }))
+      try {
+        const { c0, c1 } = await new ReferenceControl({
+          kind: 'consumer',
+          config: { stem: 's', topic: 's-topic', ctl: 's-ctl', group: 's-group' },
+          Kafka: function Kafka() {
+            return {
+              consumer: () => ({
+                connect: async () => {},
+                subscribe: async () => {},
+                run: async () => {},
+                disconnect: async () => {},
+              }),
+            }
+          },
+          socketFactory: () => {},
+          logLevel: { NOTHING: 0 },
+          resources: { as: (_role, work) => work(), live: new Map() },
+          clock: { now: () => at },
+          sleep: async (ms) => {
+            at += ms
+            if (ms === CONTROL.idleMs) kept += leak
+            if (ms === 100 && ++pauses === 2) setImmediate(() => (dropped = over))
+          },
+          gc: () => (dropped = 0),
+        }).run()
+        expect(c1.retained - c0.retained).toBe(leak)
+      } finally {
+        memory.mockRestore()
+      }
+    }
+  })
+
   test('tops up an idle timer that fires early so the warm-up idle lasts the full window', async () => {
     for (const kind of ['consumer', 'shareConsumer']) {
       let at = 0
