@@ -2,7 +2,13 @@ const { Kafka, logLevel, KafkaJSNoOffsetError } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { lanes } = require('../../../testHelpers/lane')
 const { readLog } = require('../../../testHelpers/rawLog')
-const { plainTextBrokers, secureRandom, writeEvidence } = require('testHelpers')
+const {
+  plainTextBrokers,
+  secureRandom,
+  waitForTopicPropagation,
+  waitForTopicRemoval,
+  writeEvidence,
+} = require('testHelpers')
 const { RecordBatch } = require('../../protocol/recordBatch/v0')
 const RecordEncoder = require('../../protocol/recordBatch/record/v0')
 const { TOPIC, TOPIC_ID } = require('./fixtures/fetchHarness')
@@ -322,7 +328,7 @@ class DockerLane {
 
   /**
    * Creates the topic through the case's admin, retrying while the cluster is not ready, and waits
-   * until the metadata shows every partition.
+   * until every broker shows every partition.
    * @returns {Promise<void>}
    */
   async createTopic() {
@@ -343,17 +349,7 @@ class DockerLane {
       },
       { delayMs: 200, label: 'The topic creation' }
     )
-    await pollUntil(
-      this.scope,
-      STEP_MS,
-      async () => {
-        const { topics } = await this.admin
-          .fetchTopicMetadata({ topics: [this.topic] })
-          .catch(() => ({ topics: [] }))
-        return topics.length === 1 && topics[0].partitions.length === PARTITIONS
-      },
-      { delayMs: 250, label: 'The topic metadata' }
-    )
+    await waitForTopicPropagation(this.topic, PARTITIONS, { signal: this.scope })
   }
 
   /**
@@ -482,12 +478,7 @@ class DockerLane {
     await bounded(this.scope, Infinity, () =>
       this.admin.deleteTopics({ topics: [this.topic], timeout: 10000 })
     )
-    await pollUntil(
-      this.scope,
-      WAIT_MS,
-      async () => !(await this.admin.listTopics()).includes(this.topic),
-      { delayMs: 250, label: 'The topic deletion' }
-    )
+    await waitForTopicRemoval(this.topic, { signal: this.scope })
     await this.createTopic()
   }
 }
@@ -990,7 +981,7 @@ describeReset.each(lanes())('Consumer > offset reset policies (live, %s lane)', 
         )
         const newAcknowledged = lane.acknowledged.filter(({ value }) => value.startsWith('new-'))
         trace.reach('wait for the recreation event')
-        await until(member, scope, () => member.recreated.length === 1, 'The recreation event')
+        await until(member, scope, () => member.recreated.length >= 1, 'The recreation event')
         trace.reach('wait for the new incarnation')
         await until(
           member,

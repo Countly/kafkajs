@@ -10,6 +10,7 @@ const {
   newLogger,
   plainTextBrokers,
   secureRandom,
+  waitForTopicPropagation,
   writeEvidence,
   evidenceLines,
 } = require('testHelpers')
@@ -940,6 +941,7 @@ describeBounce('Broker bounce: durable log, delivery and rebalances across outag
         ],
       })
     )
+    await waitForTopicPropagation(topic, PARTITIONS, { signal: scope })
 
     const { resources } = await scoped(scope, () =>
       admin.describeConfigs({

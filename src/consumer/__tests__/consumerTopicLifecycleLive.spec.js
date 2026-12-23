@@ -1,6 +1,12 @@
 const { Kafka, logLevel } = require('../../../index')
 const Cluster = require('../../cluster')
-const { plainTextBrokers, secureRandom, writeEvidence } = require('testHelpers')
+const {
+  plainTextBrokers,
+  secureRandom,
+  waitForTopicPropagation,
+  waitForTopicRemoval,
+  writeEvidence,
+} = require('testHelpers')
 
 // Gated: needs CONSUMER_TOPIC_LIFECYCLE_E2E=1 and the compose cluster (docker-compose.yml). Its
 // brokers allow automatic creation, so every client here asks for none.
@@ -63,7 +69,7 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
     await admin.disconnect().catch(() => {})
   })
 
-  /** @param {string} topic @returns {Promise<void>} once the broker serves the topic */
+  /** @param {string} topic @returns {Promise<void>} once every broker serves the topic */
   const create = async (topic) => {
     await until(async () => {
       try {
@@ -77,6 +83,7 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
         throw error
       }
     }, `creating ${topic}`)
+    await waitForTopicPropagation(topic, 1)
   }
 
   /** @param {string} topic @param {string} prefix @param {number} count */
@@ -140,10 +147,10 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
     )
 
     await admin.deleteTopics({ topics: [doomed] })
-    await until(async () => !(await admin.listTopics()).includes(doomed), 'the deletion')
+    await waitForTopicRemoval(doomed)
     await produce(healthy, 'during', 3)
     await until(() => values(healthy).length === 6, 'healthy records while the topic is gone')
-    await until(() => observed.statuses.length === 1, 'the unavailable status')
+    await until(() => observed.statuses.at(-1)?.status === 'unavailable', 'the unavailable status')
     expect(await admin.listTopics()).not.toContain(doomed)
 
     const recreatedAt = observed.records.length
@@ -153,7 +160,7 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
       () => observed.records.slice(recreatedAt).filter(({ topic }) => topic === doomed).length >= 2,
       'records from the recreated topic'
     )
-    await until(() => observed.statuses.length === 2, 'the available status')
+    await until(() => observed.statuses.at(-1).status === 'available', 'the available status')
 
     const recreated = observed.records.slice(recreatedAt).filter(({ topic }) => topic === doomed)
     const evidence = {
@@ -165,17 +172,26 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
     }
     writeEvidence(EVIDENCE, evidence)
     expect(observed.crashes).toEqual([])
-    expect(observed.statuses).toEqual([
-      {
-        groupId,
-        topic: doomed,
-        status: 'unavailable',
-        type: 'UNKNOWN_TOPIC_OR_PARTITION',
-        code: 3,
-      },
-      { groupId, topic: doomed, status: 'available', type: null, code: 0 },
-    ])
-    expect(kafka.warnings).toEqual([expect.objectContaining({ groupId, topic: doomed, code: 3 })])
+    // Only changes are reported, each warned of once. While the brokers disagree about the topic,
+    // refreshes from two of them are a change as well, so there can be more than one pair.
+    const pairs = Math.max(1, observed.statuses.length / 2)
+    expect(observed.statuses).toEqual(
+      Array.from({ length: pairs }, () => [
+        {
+          groupId,
+          topic: doomed,
+          status: 'unavailable',
+          type: 'UNKNOWN_TOPIC_OR_PARTITION',
+          code: 3,
+        },
+        { groupId, topic: doomed, status: 'available', type: null, code: 0 },
+      ]).flat()
+    )
+    expect(kafka.warnings).toEqual(
+      Array.from({ length: pairs }, () =>
+        expect.objectContaining({ groupId, topic: doomed, code: 3 })
+      )
+    )
     expect(recreated.slice(0, 2)).toEqual([
       { topic: doomed, offset: '0', value: 'new-0' },
       { topic: doomed, offset: '1', value: 'new-1' },
@@ -245,8 +261,9 @@ describeLifecycle('Consumer > a subscribed topic deleted and recreated (live)', 
       await until(() => values(healthy).length === 3, 'the first healthy records')
 
       // Created once, not through `create`: its retry would recreate the topic the hook deletes.
+      // No wait for a leader either, which the hook can delete the topic under.
       await admin.createTopics({
-        waitForLeaders: true,
+        waitForLeaders: false,
         topics: [{ topic: late, numPartitions: 1, replicationFactor: 1 }],
       })
       await until(() => observed.statuses.length >= 1, 'the unavailable status')
