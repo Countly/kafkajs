@@ -828,16 +828,12 @@ says so, `groupProtocol: 'consumer'`.
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
-  skipped because of this, except when an unclean leader election is missed as described in
-  [Known issues](#known-issues). Rarely, when a leader moves while another subscribed partition has
-  no leader, the batch that a handler is working on is delivered a second time, and a commit can
-  then move the group's committed offset back. kafkajs 2.2.4 does this too, and more often. A fix is
-  planned for 3.0.1. *What to do:* nothing new: a handler must accept a repeated record anyway. A
-  running `eachMessage` handler finishes the message it is on; the rest of that batch is not
-  delivered and is fetched again. A batch
-  already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
-  2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
-  as if nothing had changed.
+  skipped because of this, except when an unclean leader election is missed, and in rare cases a
+  batch is delivered twice: see [Known issues](#known-issues). A running `eachMessage` handler
+  finishes the message it is on; the rest of that batch is not delivered and is fetched again. A
+  batch already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek,
+  as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
+  delivered as if nothing had changed.
 
 - **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
   the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field
@@ -2551,6 +2547,15 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
   lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
   give topics with one replica a consumer of their own, in a group of its own.
+- **A batch can be delivered twice when a leader moves.** This is rare and needs three things at
+  once: a subscribed partition has no leader, for example because its only replica is on a broker
+  that is down; the leader of another partition moves while a handler works on a batch from it; and
+  the handler ends before the client has the new metadata. The consumer then gets that batch again,
+  and a commit can move the group's committed offset back. No record is skipped. When we forced the
+  first two, up to 11 of about 16 leader moves repeated a batch. Ordinary restarts of the brokers
+  repeated none. kafkajs 2.2.4 repeats batches more often. A fix is planned for 3.0.1. *What to
+  do:* let your handler accept a repeated record, as at-least-once delivery needs anyway. Give
+  topics with one replica more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends

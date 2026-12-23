@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 3.0.0 — 2026-12-22
+## 3.0.0 — 2026-12-23
 
 This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the removal and the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
@@ -26,6 +26,8 @@ After an unclean leader election, the consumer normally detects that records it 
 Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
 
 **A recreated topic and a broker that lags behind.** After a subscribed topic was deleted and created again, a broker that has not caught up can still answer a metadata request with the old topic id. The consumer then sees another recreation and resets the partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet, with `true` it can read records again. A fix is planned for 3.0.1. Workaround: stop the group's consumers before you delete the topic, and start them again once every broker shows the new one.
+
+**A batch delivered twice when a leader moves.** This can happen when the leader of a partition moves while a handler works on a batch from it and another subscribed partition has no leader, for example a topic with one replica on a broker that is down. The consumer then gets the batch a second time, and a commit can move the group's committed offset back. It is rare, and no record is skipped. kafkajs 2.2.4 repeats batches more often. A fix is planned for 3.0.1. Workaround: let the handler accept a repeated record, and give topics with one replica more replicas or a consumer in a group of its own.
 
 An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
 
