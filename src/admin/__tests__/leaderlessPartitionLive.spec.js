@@ -20,10 +20,11 @@ const EVIDENCE = 'leaderless'
 // first case to the last; a case has its own, shorter one.
 const SCENARIO_BUDGET_MS = 120000
 const CASE_BUDGET_MS = 30000
-// A stopped broker leaves the cluster's metadata within seconds, and a restarted one rejoins as
-// fast; each hook also connects and disconnects its clients.
-const HOOK_BUDGET_MS = 60000
+// A stopped broker leaves the cluster's metadata within seconds. A restarted one first starts its
+// JVM and catches up. Each hook also connects and disconnects its clients.
+const HOOK_BUDGET_MS = 90000
 const BROKER_BUDGET = { attempts: 80, delay: 250 } // 20 s
+const RESTART_BUDGET = { attempts: 180, delay: 250 } // 45 s
 const DISCONNECT_BUDGET_MS = 15000
 // A partition with no leader fails every named Metadata request until the budget runs out: kept
 // short, so the case that meets it ends in about a second. 100 ms doubling to a 400 ms cap.
@@ -125,7 +126,7 @@ describeLeaderless('Admin > a partition with no leader (live)', () => {
       restored = await waitForCondition(
         async () =>
           (await admin.describeCluster().catch(() => ({ brokers: [] }))).brokers.length === 3,
-        BROKER_BUDGET
+        RESTART_BUDGET
       )
       writeEvidence(EVIDENCE, { step: 'teardown', threeBrokers: restored })
       await admin.deleteTopics({ topics: [healthy, leaderless, created] }).catch(() => {})

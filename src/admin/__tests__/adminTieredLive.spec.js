@@ -59,6 +59,7 @@ suite('admin configured remote storage', () => {
             expect.objectContaining({ configName: name, configValue: value })
           )
         }
+        const plainTopic = await probe.topic({ name: 'plain' })
         const producer = await probe.client('producer', {
           idempotent: true,
           maxInFlightRequests: 1,
@@ -184,7 +185,6 @@ suite('admin configured remote storage', () => {
           .filter(({ apiName }) => apiName === 'ListOffsets')
           .at(-1).apiVersion
         expect(listOffsetsVersion).toBeGreaterThanOrEqual(11)
-        const plainTopic = await probe.topic({ name: 'plain' })
         const plainBounds = (await probe.invoke(() => admin.fetchTopicOffsets(plainTopic)))[0]
         const plain = {
           logStart: plainBounds.low,

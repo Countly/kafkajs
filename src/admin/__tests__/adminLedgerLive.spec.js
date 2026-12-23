@@ -805,6 +805,9 @@ class AdminLedgerScenario {
       type: 'INVALID_PRODUCER_EPOCH',
       code: INVALID_PRODUCER_EPOCH,
     })
+    // The written marker ended the first transaction only in the log. The coordinator would end it
+    // at its timeout, in the middle of a later case that compares two lists of transactions.
+    p.items(await fenceUntilSettled(p, admin, transactionalId))
     this.record('transaction isolation administrative abort and fence', {
       transactionalId,
       producerId: state.producerId,

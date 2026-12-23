@@ -1371,13 +1371,18 @@ class FloorAdminCases {
       )
     })
     expect(names.configResourceNames).toEqual(names.legacyMetricsResourceNames)
-    const described = await p.invoke(() =>
-      admin.describeConfigs({
-        resources: [
-          { type, name: createdResourceName, configNames: entries.map(({ name }) => name) },
-        ],
-      })
-    )
+    // The broker that is asked here may be a third one, which has not applied the change yet.
+    let described
+    await p.poll(async () => {
+      described = await p.invoke(() =>
+        admin.describeConfigs({
+          resources: [
+            { type, name: createdResourceName, configNames: entries.map(({ name }) => name) },
+          ],
+        })
+      )
+      return described.resources[0].configEntries.length >= entries.length
+    })
     p.items(described.resources)
     for (const { name, value } of entries) {
       expect(described.resources[0].configEntries).toContainEqual(
@@ -1817,9 +1822,10 @@ class FloorAdminCases {
     expect(await failed()).toBeInstanceOf(KafkaJSError)
     dial.holding = false
     expect(dial.attempts).toHaveLength(2)
+    // The client draws 400 to 600 ms, counted from just before the dial; a doubled time is 800 or more.
     for (const duration of dial.attempts) {
-      expect(duration).toBeGreaterThanOrEqual(400)
-      expect(duration).toBeLessThanOrEqual(750)
+      expect(duration).toBeGreaterThanOrEqual(390)
+      expect(duration).toBeLessThan(800)
     }
     await p.invoke(() => admin.connect())
     expect(await p.invoke(() => admin.listTopics())).toEqual(expect.any(Array))

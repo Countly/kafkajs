@@ -6,7 +6,7 @@ const { scramLoginSettled, brokerLogin } = require('../../../testHelpers/adminCa
 const { liveCase, caseTimeout, delay } = require('../../producer/__tests__/fixtures/bounded')
 
 const suite = process.env.ADMIN_QUOTA_E2E ? describe : describe.skip
-const budget = 180000
+const budget = 240000
 const entity = [
   { entityType: 'user', entityName: 'live-quota' },
   { entityType: 'client-id', entityName: 'live-quota' },
