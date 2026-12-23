@@ -27440,7 +27440,7 @@
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the archive binds every driver module the driver is split into",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver routes are declared for every recipient group, the seed group on the main topic too",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver topic ids are normalized to their printed form and values carry their id and transaction",
-        "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the smoke workflow runs the runbook diagnostic on dispatch or a smoke branch push, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours",
+        "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver the smoke workflow runs the runbook diagnostic on dispatch, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver weak bookkeeping the observer holds only live watched receivers after thousands were collected",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver weak bookkeeping the socket registry holds only sockets not yet collected",
         "scripts/soak/__tests__/finalSoak.spec.js \u203a final soak driver each sample reads every non-empty V8 heap space and the code statistics after its second collection",
