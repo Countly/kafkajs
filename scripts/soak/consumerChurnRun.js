@@ -279,7 +279,8 @@ class ChurnMember {
       this.handled.set(delivered, (this.handled.get(delivered) ?? 0) + 1)
     }
     this.processed.set(key, BigInt(message.offset) + 1n)
-    if (++this.sinceCommit % COMMIT_EVERY !== 0) return
+    // `stop` has its own last commit. One from here could end after the ownership it journals ended.
+    if (++this.sinceCommit % COMMIT_EVERY !== 0 || this.stopping) return
     try {
       await this.commitAll()
     } catch (error) {
