@@ -3,6 +3,7 @@ const {
   plainTextBrokers,
   secureRandom,
   waitForConsumerToJoinGroup,
+  waitForTopicPropagation,
   generateMessages,
   writeEvidence,
 } = require('testHelpers')
@@ -1009,6 +1010,8 @@ describeRecreation('Consumer > topic recreation (live)', () => {
           topics: [{ topic, numPartitions: PARTITIONS }],
           waitForLeaders: true,
         })
+        // A classic member without auto-creation fails when the broker it asks lacks the topic.
+        await waitForTopicPropagation(topic, PARTITIONS, { signal: scope })
         producer = kafka.producer({ allowAutoTopicCreation: false })
         await producer.connect()
         await startMember(groupProtocol, fromBeginning)

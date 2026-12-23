@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 3.0.0 — 2026-12-22
+## 3.0.0 — 2026-12-23
 
 This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the removal and the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
 
@@ -27,6 +27,8 @@ Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force a
 
 **A recreated topic and a broker that lags behind.** After a subscribed topic was deleted and created again, a broker that has not caught up can still answer a metadata request with the old topic id. The consumer then sees another recreation and resets the partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet, with `true` it can read records again. A fix is planned for 3.0.1. Workaround: stop the group's consumers before you delete the topic, and start them again once every broker shows the new one.
 
+**A batch delivered twice when a leader moves.** This can happen when the leader of a partition moves while a handler works on a batch from it, most often when another subscribed partition has no leader, for example a topic with one replica on a broker that is down. The consumer then gets the batch a second time, and a commit can move the group's committed offset back. It is rare, and no record is skipped. kafkajs 2.2.4 repeats batches more often. A fix is planned for 3.0.1. Workaround: let the handler accept a repeated record. More replicas for topics with one replica, or a consumer in a group of its own for them, make it rarer.
+
 An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
 
 A producer that keeps sending to a topic that does not exist asks the brokers for metadata far more often than in kafkajs 2.2.4, when automatic topic creation is off. At one send per second it reaches about 220 requests per second after two minutes, where 2.2.4 makes about 6. Create the topic first, or stop sending to it when a send fails with `UNKNOWN_TOPIC_OR_PARTITION` as its `cause`. A fix is planned for 3.0.1.
@@ -34,6 +36,8 @@ A producer that keeps sending to a topic that does not exist asks the brokers fo
 When a send has failed with its delivery timeout because brokers were unreachable or slow, `producer.disconnect()` can leave one connection open. It resolves normally and no record is lost, but a process that waits for its connections to close then does not exit until the broker closes the connection. Call `process.exit()` after `disconnect()` to avoid this. A fix is planned for 3.0.1.
 
 While partitions have no leader, for example of a topic with one replica on a broker that is down, a producer that keeps sending to them asks the brokers for metadata often. At first it asks about once a second for each such partition. After the first [delivery deadline](docs/Producing.md#delivery-timeout), 120 seconds by default, the number grows with your sends. At 50 sends per second we then measured about 60 requests per second with one such partition and about 190 with 50 of them for a producer with `idempotent: false`. The default idempotent producer made about 1 with one such partition and 20 to 56 with 50. kafkajs 2.2.4 makes fewer than 1 after a burst in the first 20 seconds. No record is lost, and sends to other partitions go on. 3.0.1 will limit these requests.
+
+The client records its errors in a table that grows with the number of errors in memory at the same time and does not shrink when they are gone, until the process ends: 512 KiB after 11,000 errors at once, 4 MiB after 100,000. kafkajs 2.2.4 has no such table. 3.0.1 will remove it.
 
 ### Bug fixes
 

@@ -9,7 +9,7 @@ const CONFIG_RESOURCE_TYPES = require('../src/protocol/configResourceTypes')
 const CONFIG_SOURCE = require('../src/protocol/configSource')
 const ALTER_CONFIG_OP_TYPES = require('../src/protocol/alterConfigOpTypes')
 const sleep = require('../src/utils/sleep')
-const { plainTextBrokers, secureRandom } = require('./index')
+const { plainTextBrokers, secureRandom, waitForTopicPropagation } = require('./index')
 const { readRequestHeader } = require('./fakeSocket')
 const shareFetch = require('./wire/shareFetchV2')
 const shareAcknowledge = require('./wire/shareAcknowledgeV2')
@@ -545,7 +545,8 @@ class ShareKafka44Fixture {
   }
 
   /**
-   * Creates a topic whose name starts with the share scenario prefix and registers its deletion.
+   * Creates a topic whose name starts with the share scenario prefix, registers its deletion and
+   * waits until every broker knows it.
    * @param {AbortSignal} scope the case scope
    * @param {object} [options]
    * @param {number} [options.partitions=1] partition count, ignored with `assignment`
@@ -574,6 +575,7 @@ class ShareKafka44Fixture {
         ],
       })
     )
+    await waitForTopicPropagation(topic, assignment?.length ?? partitions, { signal: scope })
     return topic
   }
 

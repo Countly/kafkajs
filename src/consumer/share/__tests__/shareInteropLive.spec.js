@@ -165,9 +165,10 @@ const RECORDS = 600
 const PER_PARTITION = RECORDS / PARTITIONS
 const OLD_TIMESTAMP = '1700000000000'
 const LOCK_MS = 30000
-const DISCONNECT_MS = 1500
+const DISCONNECT_MS = 5000
 const RELEASE_AFTER_MS = 300
-const HANDOVER_MS = 2000
+/** Room for the Java member's heartbeat and poll and for slow answers, far below the lock's 30 s. */
+const HANDOVER_MS = 10000
 const RECOVERY_SLACK_MS = 2000
 const JAVA_RUN_MS = { join: 35000, leave: 35000, halt: 45000 }
 const JAVA_WATCHDOG = ['--kill-after=5s', '50s']
@@ -1895,8 +1896,8 @@ class ShareInteropCase {
 
   /**
    * The JavaScript member's first handler is held while it disconnects with a short timeout; the
-   * records it acquired but had not started must reach the Java member within two seconds of the
-   * call, and no unstarted record may enter the JavaScript handler.
+   * records it acquired but had not started must reach the Java member long before their lock would
+   * expire, and no unstarted record may enter the JavaScript handler.
    * @param {AbortSignal} scope the case scope
    * @returns {Promise<void>}
    */
@@ -3099,9 +3100,9 @@ describe('share interop fixture and clocks (scripted primitives, not Kafka captu
   it('keeps the original clean-call boundary and separate disconnect settlement', () => {
     const state = {
       disconnectAt: 100,
-      settledAt: 1600,
+      settledAt: 100 + DISCONNECT_MS,
       releaseWrittenAt: 500,
-      entries: [{ identity: 'sparse-99', at: 2100 }],
+      entries: [{ identity: 'sparse-99', at: 100 + HANDOVER_MS }],
       unstarted: ['sparse-99'],
     }
     expect(cleanHandover(copy(state))).toBe(true)

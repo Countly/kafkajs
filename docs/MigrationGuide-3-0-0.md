@@ -828,16 +828,12 @@ says so, `groupProtocol: 'consumer'`.
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
-  skipped because of this, except when an unclean leader election is missed as described in
-  [Known issues](#known-issues). Rarely, when a leader moves while another subscribed partition has
-  no leader, the batch that a handler is working on is delivered a second time, and a commit can
-  then move the group's committed offset back. kafkajs 2.2.4 does this too, and more often. A fix is
-  planned for 3.0.1. *What to do:* nothing new: a handler must accept a repeated record anyway. A
-  running `eachMessage` handler finishes the message it is on; the rest of that batch is not
-  delivered and is fetched again. A batch
-  already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek, as in
-  2.2.4. Previously records fetched from a leader that had since lost the partition were delivered
-  as if nothing had changed.
+  skipped because of this, except when an unclean leader election is missed, and in rare cases a
+  batch is delivered twice: see [Known issues](#known-issues). A running `eachMessage` handler
+  finishes the message it is on; the rest of that batch is not delivered and is fetched again. A
+  batch already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek,
+  as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
+  delivered as if nothing had changed.
 
 - **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
   the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field
@@ -2551,6 +2547,17 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
   lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
   give topics with one replica a consumer of their own, in a group of its own.
+- **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
+  of a partition moves while a handler works on a batch from it. The client learns the new leader
+  and fetches the same records from it while the handler still runs. If the client then waits for a
+  metadata refresh before it delivers them, and the handler ends during that wait, the consumer
+  gets the batch again. A commit can then move the group's committed offset back. No record is
+  skipped. The wait comes most often when another subscribed partition has no leader, for example
+  because its only replica is on a broker that is down. When we forced both, up to 11 of about 16
+  leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs 2.2.4
+  repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler accept a
+  repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics with one
+  replica get more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
@@ -2581,6 +2588,14 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. A fix is
   planned for 3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then
   start the consumer again.
+- **After many errors at once, the client keeps some memory until the process ends.** It records
+  every error it creates in a table that grows with the number of errors in memory at the same
+  time, for example when many sends fail during an outage. The errors are freed, but the table does
+  not shrink. It stays at 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 4 MiB after
+  100,000 and 32 MiB after a million. More errors make it larger only when more of them are in
+  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 will remove it. *What to
+  do:* nothing in most cases. To keep it small, wait for earlier sends before you start more, so
+  that fewer can fail at once.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
   member's session expires: the group then removes it, and records are delivered again. With the

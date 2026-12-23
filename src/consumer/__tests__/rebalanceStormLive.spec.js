@@ -188,13 +188,16 @@ const keptPartitionsOf = (before, after, topic) => {
  * @param {{rebalancing: object, groupJoin: object}[]} rounds
  * @param {{[topic: string]: number[]}} beforeStorm
  * @param {string} topic
+ * @param {number[]} sent when each send to every partition was acknowledged, in order
  * @returns {{deliveries: number, roundsWithKeptPartitions: number, spansMs: number[],
  *   perRound: {member: string, isLeader: boolean, durationMs: number, keptPartitions: number[],
- *   deliveriesInRound: number, longestSilenceMs: number}[]}} `spansMs` holds one gap per round that
- *   had a delivery on both sides of it; `perRound` has one entry per round that kept partitions,
- *   where `longestSilenceMs` is the longest stretch inside the round with no delivery on them
+ *   deliveriesInRound: number, recordWaitedMs: number, longestSilenceMs: number}[]}} `spansMs` holds
+ *   one gap per round that had a delivery on both sides of it; `perRound` has one entry per round
+ *   that kept partitions. `longestSilenceMs` is the longest stretch inside the round in which a
+ *   record waited on them and none was delivered, and `recordWaitedMs` how long before the round's
+ *   end the first record waited: only a round where that is longer than the bound can break it
  */
-const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
+const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic, sent) => {
   let before = beforeStorm
   let deliveries = 0
   let roundsWithKeptPartitions = 0
@@ -219,6 +222,19 @@ const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
     )
     deliveries += insideRound.length
 
+    // Every send writes one record to each partition, so a record's offset is the index of its send.
+    const waitingSince = (mark) => {
+      const nextRecords = [...kept].map((partition) => {
+        const last = onKeptPartitions.findLast(
+          ({ timestamp, payload }) => payload.partition === partition && timestamp <= mark
+        )
+        const next = last
+          ? sent[Number(last.payload.lastOffset) + 1]
+          : sent.find((at) => at >= mark)
+        return next ?? Infinity
+      })
+      return Math.max(mark, Math.min(...nextRecords))
+    }
     const marks = [
       rebalancing.timestamp,
       ...insideRound.map(({ timestamp }) => timestamp),
@@ -230,7 +246,11 @@ const deliveriesOnKeptPartitions = (member, rounds, beforeStorm, topic) => {
       durationMs: groupJoin.timestamp - rebalancing.timestamp,
       keptPartitions: [...kept],
       deliveriesInRound: insideRound.length,
-      longestSilenceMs: Math.max(...marks.slice(1).map((mark, i) => mark - marks[i])),
+      recordWaitedMs: Math.max(0, groupJoin.timestamp - waitingSince(rebalancing.timestamp)),
+      longestSilenceMs: Math.max(
+        0,
+        ...marks.slice(1).map((mark, i) => mark - waitingSince(marks[i]))
+      ),
     })
 
     const lastBefore = onKeptPartitions
@@ -355,6 +375,7 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
         await producer.connect()
 
         let ticks = 0
+        const sent = []
         producing.on = true
         const produceLoop = (async () => {
           while (producing.on) {
@@ -366,6 +387,7 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
                 value: `v-${ticks}`,
               })),
             })
+            sent.push(Date.now())
             ticks++
             await sleep(PRODUCE_INTERVAL_MS)
           }
@@ -403,9 +425,16 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
 
         // What the storm did to A, and what kept being delivered while it did it.
         const rounds = roundsAfter(memberA, stormStartedAt)
-        const kept = deliveriesOnKeptPartitions(memberA, rounds, beforeStormOf.get(memberA), topic)
+        const kept = deliveriesOnKeptPartitions(
+          memberA,
+          rounds,
+          beforeStormOf.get(memberA),
+          topic,
+          sent
+        )
         let roundDurationMs = null
         let keptPartitions = new Set()
+        let judgedRounds = null
 
         if (groupProtocol === 'classic') {
           // The first round the storm caused on A: the slow assign must have stretched it.
@@ -430,25 +459,34 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
           // long. A member that stops delivering on partitions it keeps - for example because its
           // auto-commit waits behind its own SyncGroup - fails here whichever role it had. Every
           // stalled round is printed with its role so a failure says who stalled and for how long.
+          // A round in which the producer gave the member too little to deliver proves nothing, so
+          // only the others count towards the rounds each member needs.
           const roundsByMember = [memberA, memberB].map((member) =>
             deliveriesOnKeptPartitions(
               member,
               roundsAfter(member, stormStartedAt),
               beforeStormOf.get(member),
-              topic
+              topic,
+              sent
             )
           )
           const keptRounds = roundsByMember.flatMap(({ perRound }) => perRound)
+          judgedRounds = roundsByMember.map(
+            ({ perRound }) =>
+              perRound.filter(({ recordWaitedMs }) => recordWaitedMs > KEPT_SILENCE_IN_ROUND_MS)
+                .length
+          )
           const observed = {
             roundsWithKeptPartitions: roundsByMember.map(
               ({ roundsWithKeptPartitions }) => roundsWithKeptPartitions
             ),
+            judgedRounds,
             keptSilenceBoundMs: KEPT_SILENCE_IN_ROUND_MS,
             stalledRounds: keptRounds.filter(
               ({ longestSilenceMs }) => longestSilenceMs > KEPT_SILENCE_IN_ROUND_MS
             ),
           }
-          expect(observed.roundsWithKeptPartitions.every((n) => n >= MIN_CLASSIC_ROUNDS)).toBe(true)
+          expect(Math.min(...judgedRounds)).toBeGreaterThanOrEqual(MIN_CLASSIC_ROUNDS)
           expect(observed).toEqual({ ...observed, stalledRounds: [] })
         } else {
           // A round on this arm is one coordinator round trip long - single-digit milliseconds -
@@ -502,6 +540,7 @@ describeRebalanceStorm('Consumer > cooperative rebalance storm (live)', () => {
           firstRoundDurationMs: roundDurationMs,
           keptPartitionsOfFirstRound: [...keptPartitions],
           roundsWithKeptPartitions: kept.roundsWithKeptPartitions,
+          judgedRounds,
           deliveriesOnKeptPartitionsDuringRounds: kept.deliveries,
           keptDeliverySpansMs: kept.spansMs,
           widestKeptDeliverySpanMs: kept.spansMs.length ? Math.max(...kept.spansMs) : null,

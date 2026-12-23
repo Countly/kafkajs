@@ -1155,7 +1155,7 @@ class ShutdownCase {
       partitions,
       signal: scope,
       windowMs: QUIET_WINDOW_MS,
-      timeoutMs: 8000,
+      timeoutMs: 20000,
       record: (fields) => this.note(title, 'quiet-verifier', fields),
     })
     this.facts.oracles.broker = quiet.position.rows

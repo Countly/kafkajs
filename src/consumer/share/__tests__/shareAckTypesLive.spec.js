@@ -25,7 +25,7 @@ const {
   shareRecordIdentity,
   shareTopicName,
 } = require('../../../../testHelpers/shareFixtures')
-const { readLog } = require('../../../../testHelpers/rawLog')
+const { readLog, endOffsets } = require('../../../../testHelpers/rawLog')
 const { createResourceProbe } = require('../../../../testHelpers/resourceProbe')
 const RequestQueue = require('../../../network/requestQueue')
 const InstrumentationEventEmitter = require('../../../instrumentation/emitter')
@@ -825,9 +825,15 @@ class AckTypesCase {
    * @returns {Promise<void>}
    */
   async checkLog(scope) {
-    this.log = await bounded(scope, 20000, () =>
-      readLog({ brokers: plainTextBrokers(), topic: this.topic })
+    const source = { brokers: plainTextBrokers(), topic: this.topic }
+    // The broker answers the commit before it writes the marker.
+    await pollUntil(
+      scope,
+      20000,
+      async () => BigInt((await endOffsets(source)).get(0)) > BigInt(MARKER_OFFSET),
+      { label: 'The commit marker' }
     )
+    this.log = await bounded(scope, 20000, () => readLog(source))
     const { endOffset, records } = this.log.get(0)
     expect(endOffset).toBe('201')
     const control = records.filter(({ batchContext }) => batchContext.isControlBatch)

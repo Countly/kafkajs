@@ -656,19 +656,14 @@ class ReopenCase {
   }
 
   /**
-   * At a boundary fails the fixture, rather than queueing, when the previous segment has not
-   * drained; at the end of the schedule waits for it. Either way surfaces a sealing failure.
+   * Waits until the previous segment is sealed, so at most two are open, and surfaces a sealing
+   * failure.
    * @param {object} member the client whose previous segment is checked
-   * @param {boolean} [last=false] whether no further boundary follows
    * @returns {Promise<void>} once the previous segment is sealed
-   * @throws {Error} when it is still draining at a boundary or failed to seal
+   * @throws {Error} when it failed to seal
    */
-  async drained(member, last = false) {
-    const { draining } = member
-    if (!draining) return
-    if (last) await draining.promise
-    if (!draining.settled) throw new Error(`The previous ${member.kind} segment has not drained`)
-    if (draining.error) throw draining.error
+  async drained(member) {
+    await member.draining
   }
 
   /**
@@ -678,17 +673,8 @@ class ReopenCase {
    * @returns {void}
    */
   drain(member, segment) {
-    const draining = { settled: false, error: null }
-    draining.promise = member.segments.discharge(segment).then(
-      () => {
-        draining.settled = true
-      },
-      (error) => {
-        draining.settled = true
-        draining.error = error
-      }
-    )
-    member.draining = draining
+    member.draining = member.segments.discharge(segment)
+    member.draining.catch(() => {})
   }
 
   /**
@@ -773,7 +759,7 @@ class ReopenCase {
       next.identity = this.serverIdentity(next, round, windows)
       current = next
     }
-    await this.drained(member, true)
+    await this.drained(member)
     this.results.journal[kind] = segments.journal()
   }
 

@@ -13,6 +13,12 @@ const HOOK_BUDGET_MS = 60000
 const DISCONNECT_BUDGET_MS = 15000
 const WAIT_BUDGET = { attempts: 120, delay: 250 } // 30 s
 const RECORDS = 5
+/**
+ * What a broker answers before it can take the records at all: it does not lead the new partition
+ * yet, or the coordinator still completes the last transaction. The producer sends the same batch
+ * again, which is no answer about its id.
+ */
+const NOT_YET = [6, 51]
 // A cold cluster creates the transaction state topic on the first transactional InitProducerId and
 // answers with a retriable error until it is ready: 10 retries, 100 ms doubling to a 1 s cap, about
 // 7.5 s in all.
@@ -44,6 +50,9 @@ describeRecovery('Producer > producer-id recovery after the log start moves (liv
     const { produce, initProducerId } = Broker.prototype
     jest.spyOn(Broker.prototype, 'produce').mockImplementation(async function (request) {
       const results = await produce.call(this, request)
+      if (Array.isArray(results) && results.some((r) => NOT_YET.includes(r.errorCode))) {
+        return results
+      }
       for (const { partitions } of request.topicData) {
         for (const { firstSequence } of partitions) {
           produced.push({

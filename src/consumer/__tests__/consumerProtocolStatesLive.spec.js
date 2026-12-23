@@ -168,11 +168,13 @@ class RawMember {
     this.epoch = 0
     this.owned = []
     this.withhold = false
+    this.told = false
   }
 
   /**
    * Adopts an answer: the epoch, and the assignment as the new ownership unless this member
-   * withholds revocations, in which case it keeps every partition it already reported.
+   * withholds revocations, in which case it keeps every partition it already reported. An answer
+   * without a partition this member owns sets `told`: from then on it knows of its revocation.
    * @param {{ memberEpoch: number, assignment: object|null }} response one heartbeat answer
    * @returns {void}
    */
@@ -183,6 +185,8 @@ class RawMember {
       topicId,
       partitions: [...partitions],
     }))
+    const kept = new Set(next.flatMap(({ partitions }) => partitions))
+    this.told ||= this.owned.some(({ partitions }) => partitions.some((p) => !kept.has(p)))
     this.owned = this.withhold ? mergeOwned(this.owned, next) : next
   }
 }
@@ -388,7 +392,9 @@ class StateCapture {
 
   /**
    * Reconciling: A holds both partitions, B joins to take one, and A keeps reporting its old
-   * ownership so only the revoked partition's acknowledgement is withheld.
+   * ownership so only the revoked partition's acknowledgement is withheld. Samples count from the
+   * turn in which A hears of the revocation. When B's heartbeat makes the broker compute the new
+   * assignment, A hears of it only in the next turn, and the transfer is pending without A's doing.
    * @returns {Promise<object>} samples, the partition in transfer, the control and the transcript
    * @throws {Error} when the window is never observed, or the control accepts the wrong window
    */
@@ -409,7 +415,7 @@ class StateCapture {
       async () => {
         const { group, elapsedMs } = await this.describe()
         const partition = pendingTransfer(group, A.memberId, B.memberId)
-        if (partition !== null) {
+        if (A.told && partition !== null) {
           moving ??= partition
           samples.push({ at: Date.now(), elapsedMs, partition, group })
         }
@@ -447,7 +453,7 @@ class StateCapture {
       [A, B],
       async () => {
         const { group } = await this.describe()
-        if (pendingTransfer(group, A.memberId, B.memberId) !== null)
+        if (A.told && pendingTransfer(group, A.memberId, B.memberId) !== null)
           samples.push({ at: Date.now() })
         return (
           group.groupState === 'Stable' && partitionsOf(group, B.memberId)?.current.length === 1
@@ -489,7 +495,7 @@ class StateCapture {
     )
     const releasedAt = Date.now()
     const events = await this.gate('release')
-    await this.drive([A, B, C], () => true, DESCRIBE_BUDGET_MS, 'one heartbeat to retrigger')
+    await this.drive([A, B, C], () => true, STABLE_BUDGET_MS, 'one heartbeat to retrigger')
     const stable = await this.stabilise([A, B, C], 2)
     const final = await this.gate('read')
     return { arrived, samples, releasedAt, events: final.length ? final : events, stable }
