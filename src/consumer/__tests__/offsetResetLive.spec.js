@@ -1037,6 +1037,7 @@ describeReset.each(lanes())('Consumer > offset reset policies (live, %s lane)', 
         trace.keep({ produced, listed: { before: listedBefore, after: listedAfter } })
 
         trace.reach('assert')
+        expect(member.recreated).toHaveLength(1)
         expect(firstNew).toMatchObject({ partition: 0, offset: '0', value: 'new-0' })
         expect(restarted[0]).toMatchObject({ partition: 0, offset: '0', value: 'new-0' })
         expect(member.delivered.some(({ value }) => value === 'old-99')).toBe(true)
