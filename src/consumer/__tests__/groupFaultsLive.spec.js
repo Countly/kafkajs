@@ -1,5 +1,5 @@
 const { writeEvidence } = require('testHelpers')
-const { BrokerBouncer, NODES } = require('../../../testHelpers/leaderElection')
+const { BrokerBouncer, NODES, activeController } = require('../../../testHelpers/leaderElection')
 const {
   caseTimeout,
   delay,
@@ -33,6 +33,8 @@ const TITLES = {
 }
 const ARM_BUDGET_MS = 300000
 const SESSION_MS = 30000
+/** A short outage lasts until its broker is back in sync, which takes over 24 s on a busy machine. */
+const SHORT_ARM_SESSION_MS = 60000
 const CONSUMER_SESSION_MS = 6000
 const SHORT_FRACTION = 0.8
 const MIN_ISR = [{ name: 'min.insync.replicas', value: '2' }]
@@ -119,31 +121,52 @@ const armKind = (outageMs, windowMs) => (outageMs < SHORT_FRACTION * windowMs ? 
 
 /**
  * Takes the coordinator of a classic group and of a consumer-protocol group down, one broker
- * only, and judges each group's membership against the outage window.
+ * only, and judges each group's membership against the outage window. That broker is not the active
+ * controller, whose loss can cost the cluster a second broker (see `activeController`).
  * @param {object} ctx
  * @param {AbortSignal} ctx.scope
  * @param {import('../../producer/__tests__/fixtures/liveProbe').CleanupStack} ctx.cleanup
  * @param {LiveCorpus} ctx.corpus
  * @param {object} ctx.observed the evidence the arm accumulates
  * @param {{kind: 'stop'|'kill', holdMs: number}} ctx.outage
+ * @param {number} [ctx.sessionTimeout] the classic members' session
  * @param {number} ctx.moreRecords records produced after the outage
  * @param {string} ctx.title the arm's title, which keys the evidence rows
  * @returns {Promise<{classic: JournalMember[], consumer: JournalMember[], window: object}>}
  */
-const outageEpisode = async ({ scope, cleanup, corpus, observed, outage, moreRecords, title }) => {
+const outageEpisode = async ({
+  scope,
+  cleanup,
+  corpus,
+  observed,
+  outage,
+  sessionTimeout = SESSION_MS,
+  moreRecords,
+  title,
+}) => {
   const make = classicMembers({ scope, cleanup, corpus })
-  const nodeId = await corpus.coordinatorOf(corpus.groupId)
+  const controller = await step(
+    scope,
+    'The active controller',
+    activeController,
+    OUTAGE_ALLOWANCE_MS
+  )
+  const { nodeId } = Object.values(NODES).findLast((node) => node.nodeId !== controller)
+  corpus.groupId = await corpus.groupOn(nodeId, corpus.groupId)
   const consumerGroup = await corpus.groupOn(nodeId, `${corpus.groupId}-consumer`)
-  observed.coordinator = { nodeId, service: serviceOf(nodeId), consumerGroup }
+  observed.coordinator = { nodeId, service: serviceOf(nodeId), consumerGroup, controller }
   writeEvidence(EVIDENCE, {
     scenario: 'group-faults',
     case: title,
     stage: 'before-outage',
-    config: { outage, sessionTimeout: SESSION_MS, consumerSessionMs: CONSUMER_SESSION_MS },
+    config: { outage, sessionTimeout, consumerSessionMs: CONSUMER_SESSION_MS },
     observed: { coordinator: observed.coordinator, issuedAfter: Date.now() },
   })
   const staticId = `${corpus.id}-static`
-  const classic = [make('classic-static', { groupInstanceId: staticId }), make('classic-dynamic')]
+  const classic = [
+    make('classic-static', { groupInstanceId: staticId, sessionTimeout }),
+    make('classic-dynamic', { sessionTimeout }),
+  ]
   const consumer = ['a', 'b'].map(
     (name) =>
       new JournalMember({
@@ -186,7 +209,7 @@ const outageEpisode = async ({ scope, cleanup, corpus, observed, outage, moreRec
 
   observed.window = {
     ...window,
-    classic: armKind(window.outageMs, SESSION_MS),
+    classic: armKind(window.outageMs, sessionTimeout),
     consumer: armKind(window.outageMs, CONSUMER_SESSION_MS),
   }
   observed.membership = Object.fromEntries(
@@ -400,6 +423,7 @@ describeGroupFaults('Consumer > classic group faults (live)', () => {
             corpus,
             observed: episode,
             outage: { kind, holdMs: SHORT_HOLD_MS },
+            sessionTimeout: SHORT_ARM_SESSION_MS,
             moreRecords: MORE_RECORDS,
             title: TITLES.short,
           })
