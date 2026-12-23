@@ -287,7 +287,16 @@ class Lane {
         try {
           await this.admin.createTopics({
             waitForLeaders: true,
-            topics: [{ topic: this.topic, numPartitions: PARTITIONS, replicationFactor: 2 }],
+            topics: [
+              {
+                topic: this.topic,
+                numPartitions: PARTITIONS,
+                replicationFactor: 2,
+                // The corpus carries timestamps from 2023: the brokers' retention check, 30 s after
+                // their start and then every 5 minutes, would delete it before a member reads it.
+                configEntries: [{ name: 'retention.ms', value: '-1' }],
+              },
+            ],
           })
           return true
         } catch (error) {

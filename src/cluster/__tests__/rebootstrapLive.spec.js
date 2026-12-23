@@ -70,8 +70,10 @@ describeLive('Cluster > rebootstrap (live, cluster replaced on new ports)', () =
     const rebootstraps = []
     producer.on(producer.events.REBOOTSTRAP, (event) => rebootstraps.push(event.payload))
 
+    // The first cluster creates topics with two partitions, the fresh one with one. A record already
+    // assigned to partition 1 has nowhere to go there and holds its send for the full 30 s.
     await producer.connect()
-    await producer.send({ topic, messages: [{ value: 'before' }] })
+    await producer.send({ topic, messages: [{ value: 'before', partition: 0 }] })
 
     // Every broker the client knows about disappears, and the address list now points at a
     // cluster that shares nothing with the old one: different id, different port, empty log.
@@ -83,7 +85,7 @@ describeLive('Cluster > rebootstrap (live, cluster replaced on new ports)', () =
         const deadline = Date.now() + 60000
         while (Date.now() < deadline) {
           try {
-            await producer.send({ topic, messages: [{ value: 'after' }] })
+            await producer.send({ topic, messages: [{ value: 'after', partition: 0 }] })
             return true
           } catch (e) {
             await new Promise((resolve) => setTimeout(resolve, 500))

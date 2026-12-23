@@ -327,37 +327,46 @@ describe('Consumer > external cluster.disconnect() under a running consumer', ()
       }
 
     it('keeps the explicit run and starts no second runner while the timer is armed', async () => {
+      const { timers, clears, restartTimers } = spyOnTimers()
+      let mark
       const {
         cluster,
         records: oldRecords,
         joins,
       } = await startConsumer({
-        onCrash: delayedRestart(300),
+        onCrash: delayedRestart(LONG, () => (mark = timers.mock.calls.length)),
       })
       const records = []
       const before = joins()
 
-      await crashed(cluster)
-      await sleep(50)
-      await consumer.connect()
-      await consumer.run({ eachMessage: async ({ message }) => records.push(message.offset) })
-      expect(joins()).toBe(before + 1)
+      try {
+        await crashed(cluster)
+        const handles = restartTimers(mark)
+        expect(handles.length).toBeGreaterThan(0)
+        expect(handles.some((timer) => clears().includes(timer))).toBe(false)
 
-      await sleep(500)
-      released = true
-      const consumed = await waitForCondition(() => records.length > 0, {
-        attempts: 300,
-        delay: 10,
-      })
+        await consumer.connect()
+        await consumer.run({ eachMessage: async ({ message }) => records.push(message.offset) })
+        expect(handles.every((timer) => clears().includes(timer))).toBe(true)
+        expect(joins()).toBe(before + 1)
 
-      expect(consumed).toBe(true)
-      expect(oldRecords).toEqual([])
-      expect(joins()).toBe(before + 1)
+        released = true
+        const consumed = await waitForCondition(() => records.length > 0, {
+          attempts: 300,
+          delay: 10,
+        })
 
-      await consumer.disconnect()
-      const after = joins()
-      await sleep(100)
-      expect(joins()).toBe(after)
+        expect(consumed).toBe(true)
+        expect(oldRecords).toEqual([])
+        expect(joins()).toBe(before + 1)
+
+        await consumer.disconnect()
+        const after = joins()
+        await sleep(100)
+        expect(joins()).toBe(after)
+      } finally {
+        timers.mockRestore()
+      }
     }, 20000)
 
     it('keeps the explicit run that waited on the same held close as the restart', async () => {

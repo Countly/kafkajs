@@ -8,6 +8,7 @@ const {
   PARTITIONS,
   WORK_MULTIPLIERS,
   MeasurementCollector,
+  SIDE_DIRS,
   combine,
   compare,
   formatReport,
@@ -413,6 +414,19 @@ describe('Decoder performance comparison', () => {
     expect(saved.size).toBe(1 + calls.length)
   })
 
+  it('runs each side in its own tree, and the three trees are equal folders side by side', async () => {
+    const { collector, calls } = collectorFor()
+    const { schedule } = await collector.collect()
+    const treeOf = { A: 'OLD', C: 'CONTROL', B: 'NEW' }
+    expect(calls.map(({ cwd }) => cwd)).toEqual(
+      schedule.flatMap((order) => ARMS.flatMap(() => order.map((side) => treeOf[side])))
+    )
+    const dirs = Object.values(SIDE_DIRS)
+    expect(new Set(dirs).size).toBe(3)
+    expect(new Set(dirs.map((dir) => path.dirname(dir))).size).toBe(1)
+    expect(new Set(dirs.map((dir) => dir.length)).size).toBe(1)
+  })
+
   it('a control error invalidates its row without retry or extension', async () => {
     const setup = collectorFor()
     const measure = setup.collector.measure.bind(setup.collector)
@@ -428,13 +442,16 @@ describe('Decoder performance comparison', () => {
   })
 
   it('allows only codecs absent in both trees and preserves their availability evidence', async () => {
-    for (const missing of [['OLD', 'NEW'], ['OLD']]) {
+    for (const missing of [
+      ['OLD', 'CONTROL', 'NEW'],
+      ['OLD', 'CONTROL'],
+    ]) {
       const setup = collectorFor({ missing })
       const collected = await setup.collector.collect()
-      expect(collected.unavailable).toEqual(missing.length === 2 ? [OPTIONAL[1]] : [])
-      expect(compare(completeInput(collected)).pass).toBe(missing.length === 2)
+      expect(collected.unavailable).toEqual(missing.length === 3 ? [OPTIONAL[1]] : [])
+      expect(compare(completeInput(collected)).pass).toBe(missing.length === 3)
       expect(setup.saved.size).toBeGreaterThan(1)
-      if (missing.length === 2) {
+      if (missing.length === 3) {
         collected.unavailableInvocations[0].invocations.find(({ side }) => side === 'C').error =
           'control failed'
         expect(compare(completeInput(collected)).pass).toBe(false)
@@ -773,7 +790,7 @@ const collectorFor = ({ missing = [], now = () => 0, advance = () => {} } = {}) 
   const calls = []
   const saved = new Map()
   const collector = new MeasurementCollector({
-    trees: { old: 'OLD', new: 'NEW' },
+    trees: { A: 'OLD', C: 'CONTROL', B: 'NEW' },
     rawDir: 'raw',
     seed: 42,
     now,
@@ -790,9 +807,9 @@ const collectorFor = ({ missing = [], now = () => 0, advance = () => {} } = {}) 
           ? { available: 0 }
           : {
               available: 1,
-              [arm.metric]: cwd === 'OLD' ? 100 : 101,
+              [arm.metric]: cwd === 'NEW' ? 101 : 100,
               roundNsPerOp: Array(arm.name.startsWith('frame-') ? 7 : 5).fill(
-                cwd === 'OLD' ? 100 : 101
+                cwd === 'NEW' ? 101 : 100
               ),
               ...(arm.metric === 'nsPerFrame' && { warmupRoundNsPerOp: [120, 110, 100] }),
             }

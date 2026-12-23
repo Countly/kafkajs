@@ -61,7 +61,11 @@ describe('Broker > Produce', () => {
       logger: newLogger(),
     })
     await broker.connect()
-    await createTopic({ topic: topicName })
+    // The records carry a timestamp from 2017, which the brokers' retention check would delete.
+    await createTopic({
+      topic: topicName,
+      config: [{ name: 'retention.ms', value: '-1' }],
+    })
   })
 
   afterEach(async () => {

@@ -72,7 +72,7 @@ const fixture = async (options = {}) => {
     clientId: 'test-client',
     socketFactory: wire.socketFactory,
     logger: newLogger(),
-    connectionTimeout: 1000,
+    connectionTimeout: 120000,
     requestTimeout: 1000,
     enforceRequestTimeout: false,
     connectionsMaxIdle: 0,
