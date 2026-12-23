@@ -19,11 +19,11 @@ npm ci
 NO_LOGS=1 ./scripts/dockerComposeUp.sh
 ./scripts/waitForKafka.js
 
-HOST_IP=127.0.0.1 node examples/admin.js
-HOST_IP=127.0.0.1 node examples/producer.js
-HOST_IP=127.0.0.1 node examples/consumer.js   # in a second terminal
+node examples/admin.js
+node examples/producer.js
+node examples/consumer.js   # in a second terminal
 ```
 
-`HOST_IP` is needed because the cluster publishes its ports on 127.0.0.1 only. Press Ctrl+C to stop a program. Stop the cluster with `docker compose down`.
+The examples connect to the test cluster on `127.0.0.1`. Set `HOST_IP` only if your brokers are at another address. Press Ctrl+C to stop a program. Stop the cluster with `docker compose down`.
 
 For a first program without a login, see [Getting started](../README.md#getting-started).
