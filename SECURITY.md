@@ -1,6 +1,11 @@
 # Security policy
 
-If you find a security problem in `@countly/kafkajs`, please report it privately by email to security@count.ly. Do not open a public GitHub issue or pull request.
+If you find a security problem in `@countly/kafkajs`, please report it privately, in one of two ways:
+
+- by email to security@count.ly;
+- through the [private report form](https://github.com/Countly/kafkajs/security/advisories/new) on GitHub, which needs a GitHub account.
+
+Do not open a public GitHub issue or pull request.
 
 ## Supported versions
 
@@ -22,7 +27,7 @@ Please send one root cause per report, in plain text or Markdown. Reports produc
 
 ## What happens to a report
 
-- **Every report is evaluated.** Each report that reaches security@count.ly is recorded and assessed, and we act on what we confirm: valid issues are fixed and released according to their severity.
+- **Every report is evaluated.** Each report that reaches us by email or through the form is recorded and assessed, and we act on what we confirm: valid issues are fixed and released according to their severity.
 - **Replies are not guaranteed.** We cannot promise to acknowledge or answer every report, to give status updates, or to discuss our assessment. Not hearing back does not mean a report was not read.
 - **Fixes ship in regular releases.** Security fixes are released through the normal release process and noted in the changelog. We do not commit to a timeline for any single report.
 - **Duplicates.** Once a root cause is known to us, further reports of it are recorded against the original assessment.
