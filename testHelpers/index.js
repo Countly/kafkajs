@@ -9,7 +9,7 @@ const Cluster = require('../src/cluster')
 const Broker = require('../src/broker')
 const waitFor = require('../src/utils/waitFor')
 const { createErrorFromCode } = require('../src/protocol/error')
-const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
+const { NEVER, pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
 const { warmUpTopic } = require('./topicWarmUp')
 const connectionBuilder = require('../src/cluster/connectionPoolBuilder')
 const ConnectionPool = require('../src/network/connectionPool')
@@ -437,26 +437,34 @@ const waitForTopicPropagation = async (topic, partitions, { signal, brokers } = 
  * Waits until no broker knows `topic` any more. Each broker applies a deletion on its own schedule,
  * so one list or answer without the topic does not show that the next broker has dropped it.
  * @param {string} topic a topic that was deleted
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] cancels reads and polling under the same 30-second bound
  * @returns {Promise<void>}
- * @throws {Error} permanent metadata error or removal timeout
+ * @throws {Error} permanent metadata error, cancellation or removal timeout
  */
-const waitForTopicRemoval = async (topic) => {
-  const dropped = async (broker) => {
+const waitForTopicRemoval = async (topic, { signal = NEVER } = {}) => {
+  signal.throwIfAborted()
+  const targets = getPropagationBrokers()
+  const dropped = async (broker, scope) => {
+    const options = { guard: () => (scope.aborted ? scope.reason : null) }
     try {
-      await broker.connect()
-      await broker.metadata([topic])
+      await broker.connect(options)
+      await broker.metadata([topic], options)
       return false
     } catch (e) {
+      scope.throwIfAborted()
       if (!TOPIC_NOT_READY_ERRORS.includes(e.type)) throw e
       return e.type === 'UNKNOWN_TOPIC_OR_PARTITION'
     }
   }
-  await waitFor(
-    async () => (await Promise.all(getPropagationBrokers().map(dropped))).every(Boolean),
+  await pollUntil(
+    signal,
+    TOPIC_PROPAGATION_MAX_WAIT_MS,
+    async (scope) =>
+      (await Promise.all(targets.map((broker) => dropped(broker, scope)))).every(Boolean),
     {
-      delay: TOPIC_PROPAGATION_DELAY_MS,
-      maxWait: TOPIC_PROPAGATION_MAX_WAIT_MS,
-      timeoutMessage: `Timed out waiting for all brokers to drop topic "${topic}"`,
+      delayMs: TOPIC_PROPAGATION_DELAY_MS,
+      label: `The wait for all brokers to drop topic "${topic}"`,
     }
   )
 }

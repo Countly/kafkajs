@@ -1408,7 +1408,7 @@ class AdminLedgerScenario {
     const deletedTopicId = original.topicId
     expect(await p.invoke(() => admin.deleteTopics({ topicIds: [deletedTopicId] }))).toBeUndefined()
     await p.poll(async () => !(await p.invoke(() => admin.listTopics())).includes(topic))
-    await p.invoke(() => waitForTopicRemoval(topic))
+    await p.invoke((signal) => waitForTopicRemoval(topic, { signal }))
     expect(await p.invoke(() => admin.createTopics({ topics: [definition] }))).toBe(true)
     await served()
     const recreated = (await metadata()).topics[0]
@@ -2123,7 +2123,7 @@ class AdminLedgerScenario {
           },
           () => ({ topic: deletionTopic, topicId: deletionId, topics })
         )
-        await p.invoke(() => waitForTopicRemoval(deletionTopic))
+        await p.invoke((signal) => waitForTopicRemoval(deletionTopic, { signal }))
         expect(
           await p.invoke(() =>
             root.createTopics({
