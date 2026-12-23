@@ -479,6 +479,9 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
     return client
   }
 
+  /** The EndTxn requests the coordinator accepted, in order; one it could not take yet is resent. */
+  const acceptedEnds = () => ended.filter(({ error }) => error === null)
+
   /**
    * An input topic with two records on each of its two partitions, an output topic, and a
    * consumer whose first partition-0 batch handler stays open: `inHandler` runs work in its async
@@ -599,7 +602,7 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: run.next, 1: '1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-control', cluster, offsets, ended })
-      expect(ended).toEqual([{ transactionResult: true, error: null }])
+      expect(acceptedEnds()).toEqual([{ transactionResult: true, error: null }])
       expect(offsets).toEqual({ 0: run.next, 1: '1' })
       expect(await readCommitted(run.output, 1)).toEqual(['out'])
       expect(run.requests.includes('AddOffsetsToTxn')).toBe(cluster.level === 1)
@@ -630,7 +633,7 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: '-1', 1: '-1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-before', cluster, offsets, ended })
-      expect(ended.map(({ transactionResult }) => transactionResult)).toEqual([false])
+      expect(acceptedEnds().map(({ transactionResult }) => transactionResult)).toEqual([false])
       expect(offsets).toEqual({ 0: '-1', 1: '-1' })
       expect(await readCommitted(run.output, 0)).toEqual([])
     },
@@ -674,7 +677,10 @@ describeTransactionVersion('Producer > transactional seek fence (live)', () => {
 
       const offsets = await committedOffsets(run, { 0: '-1', 1: '1' })
       writeEvidence(EVIDENCE, { scenario: 'seek-fence-after', cluster, offsets, ended })
-      expect(ended.map(({ transactionResult }) => transactionResult)).toEqual([false, true])
+      expect(acceptedEnds().map(({ transactionResult }) => transactionResult)).toEqual([
+        false,
+        true,
+      ])
       expect(offsets).toEqual({ 0: '-1', 1: '1' })
       expect(await readCommitted(run.output, 1)).toEqual(['fresh'])
     },
