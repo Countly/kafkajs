@@ -232,9 +232,8 @@ describe('Consumer > committed leader epoch', () => {
 
   describe('read-back on assignment, on a mixed assignment', () => {
     it('seeds the committed epoch for a resolved partition and -1 for one that needed resolution', async () => {
-      // Two partitions: 0 has a committed offset carrying an epoch, 1 has none, so
-      // initializeConsumerOffsets rebuilds BOTH entries and drops committedLeaderEpoch from both.
-      // A single-partition version of this case passes even against that bug.
+      // Two partitions: 0 has a committed offset carrying an epoch, 1 has none, so only 1 is
+      // resolved through ListOffsets. The epoch of 0 must survive that.
       const coordinator = {
         isConnected: () => true,
         offsetFetch: async () => ({

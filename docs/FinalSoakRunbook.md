@@ -367,8 +367,8 @@ judged heap of its three boundaries with the matrix endpoint bound of 2,097,152 
 about 1 MiB of sustained judged growth per hour instead of about 0.1 MiB on the acceptance run) and the same slope bound per minute. Its
 verdict is at best NOT ACCEPTED. `FINAL_SOAK_DIAGNOSTIC=1` is accepted, as for a smoke.
 
-On a hosted runner, dispatch the `Final soak smoke (diagnostic)` workflow with `mode: rehearsal`. A push to one of the
-workflow's smoke branches always runs a smoke. The job takes about 3.5 hours (three hours of plan, about 15 minutes of start,
+On a hosted runner, dispatch the `Final soak smoke (diagnostic)` workflow with `mode: rehearsal`.
+The job takes about 3.5 hours (three hours of plan, about 15 minutes of start,
 teardown, dumps, heap summary, check and archive, and the upload); its runbook step is limited to 17,400 s and the job to 335
 minutes, inside the runner's six hours. Read K5 with section 6a before the acceptance run: forecast it from the judged growth
 per hour of each subject (about 9 hours separate its endpoint medians). That rehearsal snapshotted only two
@@ -401,8 +401,7 @@ one process, `cluster.metadata` counts the consumers' Metadata requests only.
 
 Every flag has a default (`LOAD_DEFAULTS` in `scripts/soak/loadProfile.js`). On a hosted runner, dispatch the
 `Load profile (diagnostic)` workflow (`.github/workflows/load-profile.yml`): choice inputs for rate, record size, topics,
-partitions, duration, codec, fault schedule, replication factor, producer processes and Node; a push to a branch that matches the workflow's
-`push` trigger runs it with the defaults.
+partitions, duration, codec, fault schedule, replication factor, producer processes and Node.
 The job is limited to 30 minutes; the 600 s default window leaves about 10 minutes of slack, 900 s leaves little.
 
 ### 7.2 The oracle

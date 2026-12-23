@@ -151,7 +151,7 @@ describe('bench.yml', () => {
     const install = stepIn(job, 'base-src')
 
     expect(install['continue-on-error']).toBe(true)
-    expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'p11/int'"))
+    expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'master'"))
     expect(runs(install)).toMatch(/\^\[A-Za-z0-9\._\/-\]\+\$/)
     expect(runs(install)).toMatch(
       /git archive origin\/bench-base \| tar -x -C "\$RUNNER_TEMP\/base-src"/
@@ -189,7 +189,7 @@ describe('bench.yml', () => {
       base_ref: {
         description: expect.any(String),
         required: false,
-        default: 'p11/int',
+        default: 'master',
         type: 'string',
       },
     })

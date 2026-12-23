@@ -66,10 +66,6 @@ module.exports = class Decoder {
     return (value >>> 1) ^ -(value & 1)
   }
 
-  static decodeZigZag64(longValue) {
-    return longValue.shiftRightUnsigned(1).xor(longValue.and(Long.fromInt(1)).negate())
-  }
-
   /**
    * Refuses a null array that the message definition does not allow to be null at the version
    * being read. `readUVarIntArray` and `readUVarIntArrayAsync` return null for a compact length
@@ -653,7 +649,7 @@ module.exports = class Decoder {
       throw new KafkaJSInvalidLongError('Invalid Long, the tenth byte carries bits beyond 64')
     }
 
-    // zigzag, as decodeZigZag64 does it
+    // zigzag
     return new Long((result >> 1n) ^ -(result & 1n))
   }
 

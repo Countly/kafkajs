@@ -2373,14 +2373,12 @@ module.exports = class OffsetManager {
 
   /**
    * Seeds the tracked epoch from what the coordinator committed, for every answered partition and
-   * not only the ones this resolution wrote, because `initializeConsumerOffsets` rebuilds the
-   * entries as `{ partition, offset }` and drops every other field. The epoch belongs to the
-   * offset it was committed with, so it is skipped for a cell that was superseded (the newer
-   * operation owns its epoch), for a position that has moved off that offset since the request
-   * was sent (one fetcher per broker runs this over the whole assignment, so a reply can land
-   * after a record was consumed), for an unset position when the cell holds another offset (a
-   * sibling's reset or a commit got there first), and when an unknown committed epoch (-1) would
-   * replace a known one.
+   * not only the ones this resolution wrote. The epoch belongs to the offset it was committed
+   * with, so it is skipped for a cell that was superseded (the newer operation owns its epoch),
+   * for a position that has moved off that offset since the request was sent (one fetcher per
+   * broker runs this over the whole assignment, so a reply can land after a record was consumed),
+   * for an unset position when the cell holds another offset (a sibling's reset or a commit got
+   * there first), and when an unknown committed epoch (-1) would replace a known one.
    * @private
    * @param {object} ticket
    * @param {{topic: string, partition: number, offset: string, epoch: number}[]} seeds
