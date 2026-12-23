@@ -49,8 +49,8 @@ const describeRouting = process.env.FETCH_ROUTING_E2E === '1' ? describe : descr
 const EVIDENCE = 'fetch-routing'
 const PREFIX = 'e2e-p9c-fetch-routing'
 const CASE_BUDGET_MS = 120000
-/** The controller case holds two waits of up to `PAIR_RETURN_MS` and the outage. */
-const CONTROLLER_BUDGET_MS = 240000
+/** The controller case holds three waits of up to `PAIR_RETURN_MS` and the outage. */
+const CONTROLLER_BUDGET_MS = 300000
 const STEP_MS = 30000
 const CLEANUP_BUDGET_MS = 25000
 const DELIVERY_BUDGET_MS = 30000
@@ -1017,9 +1017,10 @@ describeRouting('Consumer > Fetch routing around unavailable and moved leaders (
 
           episode.since = performance.now()
           const outage = startOutage(bouncer, episode, service, 'kill')
+          // Both survivors can miss their session with the killed controller; then none leads a while.
           await pollUntil(
             scope,
-            STEP_MS,
+            PAIR_RETURN_MS,
             async () => survivors.includes(await episode.leaderOf(moved)),
             { delayMs: POLL_MS, label: 'The moved leader' }
           )
