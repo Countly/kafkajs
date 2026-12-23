@@ -22765,6 +22765,7 @@
         "src/utils/swapObject.spec.js \u203a Utils > swapObject swaps keys with values",
         "src/utils/topicPropagationWait.spec.js \u203a testHelpers > waiting for a created topic to reach every broker gives the leader wait of the CreateTopics call at least the same bound",
         "src/utils/topicPropagationWait.spec.js \u203a testHelpers > waiting for a created topic to reach every broker keeps waiting through 29 seconds of brokers that have not caught up, then gives up",
+        "src/utils/topicPropagationWait.spec.js \u203a testHelpers > waiting for a created topic to reach every broker waits until the last broker has dropped a deleted topic",
         "src/utils/waitFor.spec.js \u203a Utils > waitFor rejects the promise if the callback fail",
         "src/utils/waitFor.spec.js \u203a Utils > waitFor rejects the promise if the callback never succeeds",
         "src/utils/waitFor.spec.js \u203a Utils > waitFor rejects the promise with a custom timeout message",

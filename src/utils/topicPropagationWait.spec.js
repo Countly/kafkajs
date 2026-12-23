@@ -6,6 +6,7 @@ const { Kafka } = require('../../index')
 const {
   createTopic,
   waitForTopicPropagation,
+  waitForTopicRemoval,
   disconnectPropagationBrokers,
 } = require('testHelpers')
 
@@ -49,6 +50,30 @@ describe('testHelpers > waiting for a created topic to reach every broker', () =
       name: 'KafkaJSTimeout',
       message: 'Timed out waiting for all brokers to serve metadata for topic "topic-a"',
     })
+  })
+
+  it('waits until the last broker has dropped a deleted topic', async () => {
+    jest.useFakeTimers()
+    const visible = { topicMetadata: [{ topic: 'topic-a', partitionMetadata: [{ leader: 0 }] }] }
+    let holders = 1
+    let opened = 0
+    Broker.mockImplementation(() => {
+      const index = opened++
+      const metadata = jest.fn(async () => {
+        if (index < holders) return visible
+        throw NOT_PROPAGATED
+      })
+      return { connect: jest.fn(async () => {}), metadata, disconnect: jest.fn(async () => {}) }
+    })
+    let settled = false
+    const pending = waitForTopicRemoval('topic-a').then(() => {
+      settled = true
+    })
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(settled).toBe(false)
+    holders = 0
+    await jest.advanceTimersByTimeAsync(1000)
+    await pending
   })
 
   it('gives the leader wait of the CreateTopics call at least the same bound', async () => {

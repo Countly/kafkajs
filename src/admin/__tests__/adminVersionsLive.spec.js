@@ -9,7 +9,13 @@ const {
   AclPermissionTypes,
   ResourcePatternTypes,
 } = require('../../../index')
-const { plainTextBrokers, writeEvidence, evidenceLines, wireVersionsOf } = require('testHelpers')
+const {
+  plainTextBrokers,
+  waitForTopicPropagation,
+  writeEvidence,
+  evidenceLines,
+  wireVersionsOf,
+} = require('testHelpers')
 const { problemsOf } = require('../../../scripts/evidence/verify')
 const { waitForCondition, withTimeout } = require('../../consumer/__tests__/fixtures/liveScenario')
 
@@ -193,6 +199,8 @@ describeAdminVersions(
         })
         expect(answer.topicId).toMatch(UUID)
 
+        // The leader wait asks one broker; the metadata read may reach any of them.
+        await waitForTopicPropagation(topic, 3)
         await admin.fetchTopicMetadata({ topics: [topic] })
         writeEvidence(EVIDENCE, { step: 'topic-id', createTopics: answer.topicId })
         expect(metadataIds.get(topic)).toBe(answer.topicId)

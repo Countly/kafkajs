@@ -433,6 +433,34 @@ const waitForTopicPropagation = async (topic, partitions, { signal, brokers } = 
   }
 }
 
+/**
+ * Waits until no broker knows `topic` any more. Each broker applies a deletion on its own schedule,
+ * so one list or answer without the topic does not show that the next broker has dropped it.
+ * @param {string} topic a topic that was deleted
+ * @returns {Promise<void>}
+ * @throws {Error} permanent metadata error or removal timeout
+ */
+const waitForTopicRemoval = async (topic) => {
+  const dropped = async (broker) => {
+    try {
+      await broker.connect()
+      await broker.metadata([topic])
+      return false
+    } catch (e) {
+      if (!TOPIC_NOT_READY_ERRORS.includes(e.type)) throw e
+      return e.type === 'UNKNOWN_TOPIC_OR_PARTITION'
+    }
+  }
+  await waitFor(
+    async () => (await Promise.all(getPropagationBrokers().map(dropped))).every(Boolean),
+    {
+      delay: TOPIC_PROPAGATION_DELAY_MS,
+      maxWait: TOPIC_PROPAGATION_MAX_WAIT_MS,
+      timeoutMessage: `Timed out waiting for all brokers to drop topic "${topic}"`,
+    }
+  )
+}
+
 /** The request timeout of the warm-up producer: the client default, stated so no test lowers it. */
 const WARM_UP_REQUEST_TIMEOUT_MS = 30000
 const WARM_UP_DISCONNECT_MS = 5000
@@ -603,6 +631,7 @@ module.exports = {
   createTopic,
   warmUpNewTopic,
   waitForTopicPropagation,
+  waitForTopicRemoval,
   disconnectPropagationBrokers,
   waitFor: testWaitFor,
   waitForMessages,

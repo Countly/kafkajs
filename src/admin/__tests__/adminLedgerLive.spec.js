@@ -8,7 +8,13 @@ const Pool = require('../../network/connectionPool')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const Encoder = require('../../protocol/encoder')
 const { decode: decodeDeleteTopics } = require('../../protocol/requests/deleteTopics/v6/response')
-const { saslBrokers, saslConnectionOpts } = require('testHelpers')
+const {
+  disconnectPropagationBrokers,
+  saslBrokers,
+  saslConnectionOpts,
+  waitForTopicPropagation,
+  waitForTopicRemoval,
+} = require('testHelpers')
 const {
   fenceUntilSettled,
   describeScramUntilApplied,
@@ -1079,6 +1085,9 @@ class AdminLedgerScenario {
     expect(await p.invoke(() => admin.createTopics({ topics: [definition] }))).toBe(true)
     expect(await p.invoke(() => admin.createTopics({ topics: [definition] }))).toBe(false)
     const metadata = () => p.invoke(() => admin.fetchTopicMetadata({ topics: [topic] }))
+    // The leader wait asks one broker; the metadata read may reach any of them.
+    const served = () => p.invoke((signal) => waitForTopicPropagation(topic, 1, { signal }))
+    await served()
     const original = (await metadata()).topics[0]
     expect(
       await p.invoke(() =>
@@ -1399,7 +1408,9 @@ class AdminLedgerScenario {
     const deletedTopicId = original.topicId
     expect(await p.invoke(() => admin.deleteTopics({ topicIds: [deletedTopicId] }))).toBeUndefined()
     await p.poll(async () => !(await p.invoke(() => admin.listTopics())).includes(topic))
+    await p.invoke(() => waitForTopicRemoval(topic))
     expect(await p.invoke(() => admin.createTopics({ topics: [definition] }))).toBe(true)
+    await served()
     const recreated = (await metadata()).topics[0]
     const newTopicId = recreated.topicId
     expect(newTopicId).not.toBe(deletedTopicId)
@@ -2112,6 +2123,7 @@ class AdminLedgerScenario {
           },
           () => ({ topic: deletionTopic, topicId: deletionId, topics })
         )
+        await p.invoke(() => waitForTopicRemoval(deletionTopic))
         expect(
           await p.invoke(() =>
             root.createTopics({
@@ -2119,6 +2131,7 @@ class AdminLedgerScenario {
             })
           )
         ).toBe(true)
+        await p.invoke((signal) => waitForTopicPropagation(deletionTopic, 1, { signal }))
         const recreated = await p.invoke(() => root.fetchTopicMetadata({ topics: [deletionTopic] }))
         const replacement = recreated.topics[0].topicId
         expect(replacement).not.toBe(deletionId)
@@ -2234,6 +2247,7 @@ suite('admin ledger', () => {
       const probe = new AdminLiveProbe({ stem: 'admin-ledger', signal, budgetMs: budget })
       const ledger = new AdminLedgerScenario(probe)
       await probe.finish(async () => {
+        probe.cleanup.add('topic helper disconnect', disconnectPropagationBrokers)
         await ledger.authorization()
         await ledger.offsets()
         await ledger.transactions()
