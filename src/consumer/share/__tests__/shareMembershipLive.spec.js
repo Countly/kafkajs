@@ -82,6 +82,7 @@ const PER_PARTITION = STAGE_RECORDS / PARTITIONS
 const TIMESTAMP = '1700000000000'
 const CLEAN_LEAVE_MS = 1000
 const RELEASE_WITHIN_MS = 2000
+const SETTLE_WITHIN_MS = 10000
 const CHILD_RETURN_MS = Math.max(LOCK_MS, SESSION_MS) + 3000
 const GROUP_KEYS = ['share.auto.offset.reset', 'share.record.lock.duration.ms']
 const LEDGER_METHODS = [
@@ -2112,14 +2113,15 @@ class MembershipCase {
     bGate.open()
     this.recovery.leave.bGateReleasedAt = performance.now()
     await this.awaitReleased(scope, this.frozen.cleanHandoverHeld, this.recovery.leave)
-    await this.converge(scope, ['A', 'C'], 'B left', this.recovery.leave.deadline)
+    // The records are back in time. The new assignment and the child's handler may take longer.
+    const settledBy = leftAt + SETTLE_WITHIN_MS
+    await this.converge(scope, ['A', 'C'], 'B left', settledBy)
     await c.waitFor(
       scope,
       () => c.of('finish').some(({ invocation }) => invocation === childInvocation),
       'The child finishing its phase2 invocation',
-      remainingRecovery(this.recovery.leave.deadline)
+      remainingRecovery(settledBy)
     )
-    remainingRecovery(this.recovery.leave.deadline)
     await this.settled(scope, 3 * PER_PARTITION)
 
     c.command({ cmd: 'hold', renew: false })

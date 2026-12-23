@@ -1619,7 +1619,10 @@ const assertLeaderReplayEvidence = async (evidence, terminal = false) => {
     '--partition',
     '0',
   ])
-  expect(elections[0].result.stdout).toContain('Successfully completed leader election')
+  // The controller's own election of preferred leaders can come before the command's.
+  expect(elections[0].result.stdout).toMatch(
+    /Successfully completed leader election|Valid replica already elected/
+  )
   expect(elections[0].result.stdout).toContain(`${topic}-0`)
   assertLeaderOrder(plan[0], executions[0], verifications.at(-1), elections[0])
   for (let index = 1; index < move.samples.length; index++) {
