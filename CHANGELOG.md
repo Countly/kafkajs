@@ -2,73 +2,207 @@
 
 ## Unreleased
 
-## 3.0.0 — 2026-12-23
+## 3.0.0 — 2026-12-24
 
-This is the first stable release of `@countly/kafkajs`, for Apache Kafka 4.0–4.4 and Node.js 22 and later. The client code is the same as in 3.0.0-rc.1 except for the removal and the bug fixes below. If you come from KafkaJS 2.2.4, start with the [migration guide](docs/MigrationGuide-3-0-0.md) and its [known issues](docs/MigrationGuide-3-0-0.md#known-issues); the 3.0.0-rc.0 and 3.0.0-rc.1 sections below list the changes in full.
+This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.
 
-### Removed since 3.0.0-rc.1
+- **Requirements:** Node.js 22 or later, npm 10 or later, and Apache Kafka 4.0 or later. The supported Kafka versions are 4.0–4.4.
+- **Install:** `npm install @countly/kafkajs`
+- **From KafkaJS 2.2.4:** read the [breaking changes](#from-kafkajs-224) below, then the [migration guide](docs/MigrationGuide-3-0-0.md) for every detail. You can [replace instances one at a time and go back the same way](docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
+- **From a release candidate:** read [what changed since the release candidates](#from-a-release-candidate) and the [fixes since 3.0.0-rc.1](#fixed-since-300-rc1).
+- **Known issues:** read the [list](#known-issues) before you upgrade. Most entries have a workaround.
 
-- **The share consumer is not in 3.0.0.** `kafka.shareConsumer()`, its types and `KafkaJSShareAcknowledgementError` were in the release candidates 3.0.0-rc.0 and 3.0.0-rc.1. We took them out because the share consumer could lose records: with a slow handler, for example, the broker could archive records that no handler ever saw. It is planned for 3.1, with the fixes. Do not use the share consumer of the release candidates for data that you must not lose. `kafka.consumer()` does not have this problem. The admin calls for share groups stay and are stable: `describeShareGroups`, `listShareGroupOffsets`, `alterShareGroupOffsets` and `deleteShareGroupOffsets`.
+No maximum scale was tested for this release.
 
-### Check before you upgrade from kafkajs 2.2.4
+### Breaking changes
 
-- If you set `retry.retries` on `new Kafka()` or `producer()` without `retry.maxRetryTime`, a send gives up much sooner than in 2.2.4. A producer now waits at most 1 second between the retries of a send, where 2.2.4 waited up to 30 seconds: 8 retries end after about 5.5 seconds, before Kafka may have chosen a new leader for a failed broker. Remove `retries`, so that the delivery deadline (120 seconds by default) decides, or also set `maxRetryTime`. See [Rolling out and rolling back](docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
+#### From KafkaJS 2.2.4
+
+**Installation and connections**
+
+- The package is now `@countly/kafkajs`. *What to do:* replace the dependency and change every `require('kafkajs')` and `import … from 'kafkajs'`.
+- Node.js 22 and npm 10 are the oldest supported versions; 2.2.4 ran on Node.js 14. *What to do:* upgrade Node.js first.
+- Kafka 4.0 is the oldest supported version, so clusters that use ZooKeeper do not work. *What to do:* upgrade the brokers before the clients.
+- Files under `src/` can no longer be imported. *What to do:* use the public API instead of paths such as `kafkajs/src/…`.
+- Every address in `brokers` is checked, and an IPv6 address needs brackets. *What to do:* write `'[::1]:9092'`, and give every address a port.
+- A connection attempt now has 10 seconds at first and up to 30 seconds after failures, and this includes TLS and the login. In 2.2.4 it was 1 second. *What to do:* set `connectionTimeout: 1000` if you need to fail as fast as before.
+- `connectionTimeout`, `authenticationTimeout`, `sessionTimeout` and `heartbeatInterval` must be whole numbers in range, or the client throws. *What to do:* pass integers, not `0`, `null`, fractions or text.
+- `maxInFlightRequests` is 5 by default; it was unlimited. A connection also holds at most 10,000 waiting requests or 128 MiB of them, and refuses more. *What to do:* limit how many admin calls you start at once. See the [request queue limit](docs/MigrationGuide-3-0-0.md#limited-request-queue).
+- A request that times out now closes its connection, so other requests on it can fail with `KafkaJSConnectionClosedError`. *What to do:* handle that error like a timeout; both can be retried.
+- A custom `socketFactory` must return a socket that has `destroy()` and emits `drain` after `write()` returned `false`. *What to do:* check sockets that are not a plain `net.Socket` or `tls.TLSSocket`.
+
+**Producer and transactions**
+
+- Producers are [idempotent](docs/Producing.md#idempotence) by default, so on some clusters `connect()` fails with an authorization error. *What to do:* grant the principal `IDEMPOTENT_WRITE` on the cluster or `WRITE` on a topic, or set `idempotent: false`.
+- `acks` 0 or 1, `retries: 0`, or `maxInFlightRequests` above 5 or `null` turns idempotence off and logs a warning. *What to do:* remove these settings if you want idempotence, or set `idempotent: false` to make the choice explicit.
+- If you set `retry.retries` without `retry.maxRetryTime`, a send gives up much sooner: 8 retries end after about 5.5 seconds, before Kafka may have chosen a new leader. *What to do:* remove `retries`, or also set `maxRetryTime`.
+- Without `retry.retries`, a send is retried until its [delivery deadline](docs/Producing.md#delivery-timeout), 120 seconds by default, and then rejects with `KafkaJSDeliveryTimeout`. *What to do:* handle this error. If its `outcome` is not `'unsent'`, the records may have been written.
+- A producer holds at most 32 MiB of unsent records. When it is full, a send waits up to 60 seconds and then rejects with `KafkaJSBufferExhaustedError`. *What to do:* slow down and try again, or raise [`bufferMemory`](docs/Producing.md#memory).
+- Records without a key stay on one partition for about 16 KiB before they move to the next. *What to do:* use `createPartitioner: Partitioners.DefaultPartitioner` to spread them as before. Records with a key go to the same partitions as before.
+- `send()` and `sendBatch()` return their results sorted by topic and partition. *What to do:* match results by `topicName` and `partition`, not by position.
+- A send larger than 1 MiB is split into several requests, and each partition succeeds or fails by itself, so a rejected send may have written some of its records. *What to do:* set [`maxRequestSize`](docs/Producing.md#request-size) to the broker's `message.max.bytes`, and expect duplicates if you send again.
+- Sends made at the same time can share a batch and then succeed or fail together. *What to do:* if a topic's `max.message.bytes` is below 1 MiB, set `maxRequestSize` to that value or lower.
+- Invalid input now rejects the send: an `acks` value Kafka does not know, a negative timestamp, or a partition that is not a valid number. 2.2.4 dropped records with an invalid partition without an error. *What to do:* correct the input or the custom partitioner.
+- `producer.disconnect()` sends what is still waiting and aborts an open transaction. *What to do:* call `commit()` first, and use `disconnect({ timeout })` to limit the wait.
+- A failed or refused send inside a transaction ends that transaction. *What to do:* call `abort()` and start a new one. If the error is `KafkaJSApplicationRecoverableError`, create a new producer. See [Transactions](docs/Transactions.md).
+
+**Consumer**
+
+- A handler that works on one batch for longer than `maxPollInterval`, 5 minutes by default, loses its partitions, and the records are delivered again. Calling `heartbeat()` does not prevent this. *What to do:* raise [`maxPollInterval`](docs/Consuming.md#options), or fetch smaller batches with `maxBytesPerPartition`.
+- The rebalance timeout is 5 minutes by default; it was 60 seconds. *What to do:* set `rebalanceTimeout: 60000` while 2.2.4 members are in the group.
+- The session timeout is 45 seconds by default; it was 30. *What to do:* set `sessionTimeout: 30000` if a crashed member must be replaced as fast as before.
+- A consumer now uses the client's `retry.retries`, which also decides how often a failing handler is called before the consumer crashes. *What to do:* set `retry` on the consumer if it needs another value.
+- After `stop()`, `disconnect()` or a crash, the handlers of the old run can no longer commit or seek: these calls fail with `CONSUMER_STOPPING`. *What to do:* restart the consumer, and create timers that commit or seek, outside the handlers.
+- `commitOffsets()` rejects when it could not commit. After a lost membership the error is `KafkaJSCommitFailedError`. *What to do:* await commits before `stop()`, and do not repeat a commit after this error: the records are delivered again.
+- A corrupt batch stops its partition and emits `PARTITION_HALTED`; the other partitions go on. The checksum test behind it uses more CPU. *What to do:* listen for the event and [seek past the batch](docs/Consuming.md#halted-partitions). `checkCrcs: false` turns the test off.
+- When a topic is deleted and created again, the consumer starts it from `fromBeginning` and not from the old offsets. *What to do:* do not rely on offsets that survive a recreation. See [Topic recreation](docs/Consuming.md#topic-recreation).
+- A deleted topic no longer crashes the consumer. *What to do:* listen for `TOPIC_METADATA_STATUS` if you used the crash to notice it.
+- `subscribe()` to a missing topic, with automatic topic creation off, rejects after about 7 seconds with `KafkaJSNumberOfRetriesExceeded`. *What to do:* check `error.type`, which is still `UNKNOWN_TOPIC_OR_PARTITION`.
+- A topic named next to a `RegExp` in one `subscribe()` call is no longer created. *What to do:* create it first.
+- `restartOnFailure` is now asked about every crash, except when a member was fenced or lost its membership for good. *What to do:* check that yours returns what you want for errors that cannot be retried.
+- `groupInstanceId` now has an effect: such a member keeps its partitions after `disconnect()` until the session timeout. *What to do:* remove the option if you had set it, or read [Static membership](docs/Consuming.md#static-membership).
+- Seeks and commits refuse an offset that is not a whole number, such as `NaN`; 2.2.4 used 0 for it. `seek()` also refuses a partition such as `'0'`, which 2.2.4 ignored. *What to do:* pass offsets as you received them, and partitions as numbers.
+- What a custom partition assigner returns is checked, and invalid entries fail with a `TypeError`. *What to do:* return an array with an entry for every member, also for one without partitions. See [Custom partition assigner](docs/Consuming.md#custom-partition-assigner).
+
+**Admin client**
+
+- Calls after `disconnect()` reject; 2.2.4 connected again by itself. *What to do:* call `connect()` first.
+- Each call ends after 60 seconds with `KafkaJSTimeout`. *What to do:* raise [`apiTimeout`](docs/Admin.md#call-deadlines) for long calls.
+- A change that was sent and got no usable answer is not sent again; the call rejects with `KafkaJSUnknownOutcomeError`. *What to do:* look at the current state before you repeat the call. See [Unanswered mutations](docs/Admin.md#unanswered-mutations).
+- `deleteTopicRecords()` and `alterPartitionReassignments()` refuse the whole call when one entry is invalid or listed twice. *What to do:* correct the input.
+- `describeGroups()` reports a missing group with `errorCode: 69`; it was `0`. *What to do:* check for `state === 'Dead'`, which works with both versions.
+- `fetchTopicMetadata()` without topics no longer waits until every partition has a leader. *What to do:* name the topics if you want to wait.
+
+**Errors, types and OpenTelemetry**
+
+- Some failures have a new error class, usually a subclass of the old one or with the old error as `cause`. *What to do:* check `error.type` or `error.cause` as well as the class. See [Errors and events](docs/MigrationGuide-3-0-0.md#errors-and-events).
+- Some TypeScript declarations are stricter and can stop your code from compiling. *What to do:* see [TypeScript](docs/MigrationGuide-3-0-0.md#typescript).
+- `@opentelemetry/instrumentation-kafkajs` does not work with this package. *What to do:* use [`@countly/opentelemetry-instrumentation-kafkajs`](otel/README.md), which needs Node.js 22.15 or later and `@opentelemetry/api` 1.10.x. Span and metric names are the same. The cluster id is not recorded, and the message key only with `captureMessageKey: true`.
+
+#### From a release candidate
+
+- **The share consumer is not in 3.0.0.** `kafka.shareConsumer()`, its types and `KafkaJSShareAcknowledgementError` are gone, because it could lose records: with a slow handler, for example, the broker could archive records that no handler ever saw. It is planned for 3.1, with the fixes. *What to do:* move the work to `kafka.consumer()`, which does not have this problem, or wait for 3.1. Do not use the share consumer of the release candidates for data that you must not lose. The [admin calls for share groups](docs/Admin.md#describe-share-groups) stay.
+- The package installs from npm. *What to do:* replace the archive or Git dependency with `npm install @countly/kafkajs@3.0.0`, and commit the new lockfile.
+- In the release candidates, `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` committed nothing and gave no error. *What to do:* if you use it with `autoCommit: false`, look at the group's offsets with `admin.fetchOffsets()` first. The first start of 3.0.0 reads again from the last offset that was really committed.
+- The first send to a partition without a leader now waits for the delivery deadline, 120 seconds by default; it failed after about 16 to 24 seconds. *What to do:* set a lower `deliveryTimeout` if that is too long.
+- A topic matched by a `RegExp` that disappears and comes back starts from the group's committed offset; it was always reset. *What to do:* see [Topic recreation](docs/Consuming.md#topic-recreation) for when Kafka can still hold an old offset.
+- Some event fields are now declared as `null` or `undefined`, as they always could be at run time. *What to do:* search the [TypeScript part of the guide](docs/MigrationGuide-3-0-0.md#typescript) for "If you used an earlier 3.0.0 prerelease".
+- If you come from 3.0.0-rc.0, also read the changes in [3.0.0-rc.1](#300-rc1--2026-12-20).
+
+### New
+
+This and the next two sections compare 3.0.0 with KafkaJS 2.2.4, unless they say otherwise.
+
+- Support for Kafka 4.0–4.4, with topic IDs, leader hints and the newer transaction protocol where the broker offers them. See [Kafka compatibility](docs/KafkaCompatibility.md).
+- **Producer:** [batching](docs/Producing.md#accumulator) with `linger` and `batchSize`, `flush()`, and `disconnect({ timeout })`.
+- **Producer:** built-in Snappy, Zstandard (Node.js 22.15 or later, 23.8 or later on 23.x) and LZ4 (with the optional package `lz4-napi`), and [compression levels](docs/Producing.md#compression) for gzip and Zstandard. A codec that you register yourself still wins.
+- **Producer:** [rack-aware partitioning](docs/Producing.md#rack-aware-partitioning).
+- **Transactions:** pass `consumer.groupMetadata()` to `sendOffsets()`, so that the broker can refuse offsets from a member that has left the group.
+- **Consumer:** the broker-managed [group protocol](docs/Consuming.md#group-protocols) with `groupProtocol: 'consumer'`, and subscriptions by a regular expression that the broker evaluates.
+- **Consumer:** [range, sticky and cooperative sticky assignment](docs/Consuming.md#partition-assigners). Changing a running group to cooperative needs [two deployments](docs/Consuming.md#cooperative-rebalancing).
+- **Consumer:** [static membership](docs/Consuming.md#static-membership), [manual assignment](docs/Consuming.md#manual-assignment) with `assign()`, and [rebalance listeners](docs/Consuming.md#rebalance-listeners) that are awaited.
+- **Consumer:** [`offsetReset`](docs/Consuming.md#from-beginning) per topic: earliest, latest, none, or a duration such as the last day.
+- **Consumer:** `assignment()`, `subscription()`, `position()`, `committed()`, `unsubscribe()` and `enforceRebalance()`. See [the consumer's getters](docs/Consuming.md#consumer-getters).
+- **Consumer:** optional [fetch sessions](docs/Consuming.md#fetch-sessions) with `fetchSessions: true`, which make fetch requests smaller.
+- **Consumer:** detection of records that were replaced after an unclean leader election, with the event `LOG_TRUNCATION`. The [known issues](#known-issues) list where it can miss them.
+- **Admin:** [incremental configuration changes](docs/Admin.md#incremental-alter-configs), log directories, quotas, SCRAM users, delegation tokens, leader elections, cluster features, and controller removal on Kafka 4.4 or later.
+- **Admin:** inspect and abort transactions, fence producers, remove group members, delete committed offsets, read the offsets of several groups at once, and manage [share group offsets](docs/Admin.md#describe-share-groups).
+- **Login:** [OAuth helpers](docs/OAuth.md) that fetch and renew tokens, and [Kerberos (GSSAPI)](docs/Configuration.md#gssapi-kerberos) with the optional package `kerberos`.
+- **Connections:** when all known brokers are gone, the client [starts again from your `brokers` list](docs/Configuration.md#metadata-recovery).
+- **Retries:** `retry.maxTotalTime` limits the retries of a call by time. See [Default retry](docs/Configuration.md#default-retry) for the calls that use it.
+- **Observability:** more [events](docs/InstrumentationEvents.md), such as `AUTHENTICATION_FAILURE`, `PARTITION_HALTED` and `TOPIC_RECREATED`, which are also available as Node.js diagnostics channels.
+- **Observability:** optional [client telemetry](docs/ClientTelemetry.md) that sends client metrics to the broker with `enableMetricsPush: true`.
+- **Observability:** an [OpenTelemetry instrumentation](otel/README.md) as a separate package.
+- `import` has its own entry point, so every export can be imported by name.
+
+### Changed
+
+- The client reports itself to brokers as `countly-kafkajs` with its version.
+- Connections open when they are needed and close after 9 minutes without use. `connectionsMaxIdle: 0` keeps them open.
+- Records without a key go less often to partitions whose batches are waiting, for example on a slow broker.
+- Consumer heartbeats run on a timer. A handler that blocks the event loop still stops them.
+- Before a consumer rejoins its group in a rebalance, it waits until its running handlers have returned. Cooperative rebalancing does not need this wait.
+- Automatic commits send the leader epoch, which the truncation check needs after a restart.
+- The warning about the default partitioner is gone, and `KAFKAJS_NO_PARTITIONER_WARNING` has no effect.
+- Several messages in one `send()` are about 30% faster in our benchmark, but one awaited message per `send()` is about 14% slower. See [the cost of one `send()` call](docs/Producing.md#send-cost).
+- The license is `(MIT AND Apache-2.0)`, because parts are ported from Apache Kafka.
+
+### Fixed
+
+#### Fixed since KafkaJS 2.2.4
+
+- An idempotent producer with several sends to one partition at the same time no longer loses or repeats acknowledged records after a lost answer.
+- A producer no longer grows without limit when it sends faster than the brokers accept.
+- Sends started together to one partition are written in the order of the calls.
+- An error on one partition no longer discards the records of the other partitions in the same fetch, and no longer makes the consumer rejoin its group.
+- A broker outage shorter than the session timeout no longer crashes a consumer of the classic protocol, and a moved group coordinator no longer causes a rebalance.
+- One unreachable broker, or a broker that joins or leaves, no longer stops fetching from the others.
+- `resume()` and `seek()` take effect at once, also when all partitions were paused.
+- Pausing single partitions of a paused topic no longer resumes its other partitions.
+- A seek or commit made while the consumer looks up its first offsets is no longer overwritten.
+- `roundRobin` gives a partition only to a member that subscribed to its topic. Before, some partitions could stay unread.
+- A `read_committed` consumer no longer receives aborted records when their producer also wrote a record with a key of four zero bytes.
+- A `RegExp` subscription, `listTopics()` and `describeCluster()` no longer fail because a partition of another topic has no leader.
+- `createTopics()` with `waitForLeaders` no longer fails while the new topic spreads through the cluster.
+- `setOffsets()` and `resetOffsets()` reject when the offsets were not stored; before, they could resolve.
+- An OAuth token that the broker refuses now fails `connect()`; before, the next request failed.
+- A log function that throws no longer breaks the client.
+
+#### Fixed since 3.0.0-rc.1
+
+- After a topic was deleted and created again, a consumer no longer ignores the offsets that other members of its group committed on the new topic. Before, it could skip or repeat records.
+- `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` commits again, as in KafkaJS 2.2.4.
+- `consumer.pause()` and `consumer.resume()` no longer throw in a timer that a handler started before the consumer restarted or stopped.
+- A producer keeps sending while one of its topics has a partition without a leader. Before, and in KafkaJS 2.2.4, it could stop sending to all its topics after about 5 minutes.
+- A producer that always has several sends in flight no longer keeps finished sends and their records in memory.
+- A broker that stops answering while its connections stay open is no longer chosen again and again for metadata. Before, a consumer could fetch nothing for minutes.
+- The client no longer writes to your `sasl` object. Before, and in KafkaJS 2.2.4, a copy of it with another user name logged in with the credentials of the first.
+- `listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics work again after all brokers were replaced with new addresses.
+
+### Security
+
+- **Replace the old proxy example.** If your `socketFactory` is based on the proxy example of KafkaJS 2.x or of the release candidates, it does not verify the broker's certificate. *What to do:* use the [new example](docs/Configuration.md#proxy-support), and replace the passwords, tokens and keys that your clients logged in with through the old one: they may have been exposed.
+- Limits protect a client from a faulty or hostile broker or record: on [response size](docs/Configuration.md#max-response-size), [decompressed data](docs/Consuming.md#decompression-bound), the number of elements in a response, login answers and broker throttle times.
+- SCRAM logins check the server's nonce, iteration count and signature more strictly.
+- Login errors, logs and events no longer contain text that the broker or the token server sent during a login.
+- User names, passwords and OAuth values that contain the separator characters of their login message are refused before anything is sent.
+- OAuth token and key files must be regular files of at most 1 MiB, and a token that the broker refuses is not used again.
+- The OpenTelemetry instrumentation ignores trace headers above 16 KiB and does not record message keys unless you ask for them.
 
 ### Known issues
 
-After an unclean leader election, the consumer normally detects that records it already consumed were replaced. It then moves the partition to a new position, or halts it under `offsetReset: 'none'`, and emits `LOG_TRUNCATION`. In these cases it can instead skip valid replacement records without that event. A fix is planned for 3.0.1.
+The [migration guide](docs/MigrationGuide-3-0-0.md#known-issues) has the details and measurements for each.
 
-- **`eachBatch` with an offset not written exactly like `message.offset`.** This happens when `resolveOffset` gets a number, a bigint or a string such as `"006"`, and the handler stops or throws partway through the batch, or the leader changes while the handler is running. Workaround: call `resolveOffset(message.offset)`.
-- **A position check that fails.** When the partition's leader changes, the client asks the new leader whether its position is still valid. If the check fails, the client fetches from its current position without it. One failure is enough if the client cannot connect to the new leader, or if the answer leaves the partition out or has an unexpected error code. The check is asked again, at most twice, if its connection closes, if it times out, or if the answer asks for a retry, such as after another leader change. The client has no workaround.
-- **Other partitions after an unexpected error code.** After such a code for one partition, the consumer stops checking all its partitions until its next full assignment. It logs `Positions cannot be validated, continuing without validation`. Restart the consumer to turn the checks on again.
-- **A handler that moves the position while a check fails.** This happens when a running handler resolves an offset during the check. The client has no workaround.
+#### Fix planned for 3.0.1
 
-Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election. The migration guide lists the other [known issues](docs/MigrationGuide-3-0-0.md#known-issues).
+- **After an unclean leader election, the consumer can skip valid replacement records without a `LOG_TRUNCATION` event.** This happens when the position check at the new leader fails, when an earlier check got an unexpected error code, or when `resolveOffset` in `eachBatch` gets an offset that is not written exactly like `message.offset`. *Workaround:* call `resolveOffset(message.offset)`, keep `unclean.leader.election.enable=false`, which is Kafka's default, and do not force an unclean election by hand. Restart the consumer if it logs `Positions cannot be validated, continuing without validation`. A check that fails has no workaround in the client.
+- **A recreated topic can be reset twice** when a broker that lags behind still answers with the old topic. The consumer can then skip or repeat records of that topic. *Workaround:* stop the group's consumers before you delete the topic, and start them again once every broker shows the new one.
+- **A batch can be delivered twice when a leader moves** while a handler works on it, most often when another subscribed partition has no leader, for example a topic with one replica on a broker that is down. A commit can then move the group's committed offset back. It is rare, and no record is skipped. KafkaJS 2.2.4 repeats batches more often. *Workaround:* let the handler accept a repeated record. More replicas for topics with one replica, or a consumer in a group of its own for them, make it rarer.
+- **A consumer does not follow a moved leader while another of its partitions has no leader,** for example a topic with one replica on a broker that is down. With the classic protocol the other partitions also stop after about two minutes. No record is lost, and reading goes on when the broker is back. KafkaJS 2.2.4 stops earlier. *Workaround:* give topics with one replica more replicas, or a consumer in a group of its own.
+- **A producer that keeps sending to a topic that does not exist asks for metadata very often** when automatic topic creation is off: about 220 requests per second at one send per second. KafkaJS 2.2.4 makes about 6. *Workaround:* create the topic first, and stop sending when a send fails with `UNKNOWN_TOPIC_OR_PARTITION` as its `cause`.
+- **A producer that keeps sending to partitions without a leader asks for metadata often.** At 50 sends per second to 50 such partitions we measured up to 56 requests per second, and about 190 with `idempotent: false`. No record is lost, and sends to other partitions go on. *Workaround:* give such topics more than one replica.
+- **`producer.disconnect()` can leave one connection open** when a send has failed with its delivery timeout because brokers were unreachable or slow. No record is lost, but the process may not exit by itself. *Workaround:* call `process.exit()` after `disconnect()`.
+- **A consumer that joins a group can crash once and restart** when the handler of another member runs longer than the rebalance timeout. This happens with the default assignment. *Workaround:* none is needed, unless your `restartOnFailure` returns `false`: then start the consumer again.
+- **After many errors at once, the client keeps some memory until the process ends:** 512 KiB after 11,000 errors in memory at the same time, 4 MiB after 100,000. *Workaround:* wait for earlier sends before you start more, so that fewer can fail at once.
+- **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover after all brokers were replaced with new addresses.** KafkaJS 2.2.4 does the same. *Workaround:* call `disconnect()` and `connect()`.
 
-**A recreated topic and a broker that lags behind.** After a subscribed topic was deleted and created again, a broker that has not caught up can still answer a metadata request with the old topic id. The consumer then sees another recreation and resets the partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet, with `true` it can read records again. A fix is planned for 3.0.1. Workaround: stop the group's consumers before you delete the topic, and start them again once every broker shows the new one.
+#### Other known issues
 
-**A batch delivered twice when a leader moves.** This can happen when the leader of a partition moves while a handler works on a batch from it, most often when another subscribed partition has no leader, for example a topic with one replica on a broker that is down. The consumer then gets the batch a second time, and a commit can move the group's committed offset back. It is rare, and no record is skipped. kafkajs 2.2.4 repeats batches more often. A fix is planned for 3.0.1. Workaround: let the handler accept a repeated record. More replicas for topics with one replica, or a consumer in a group of its own for them, make it rarer.
-
-An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover when every broker address it knows is gone, for example after all brokers were replaced with new addresses. These calls fail until you call `disconnect()` and `connect()`, or a method that names a topic. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1.
-
-A producer that keeps sending to a topic that does not exist asks the brokers for metadata far more often than in kafkajs 2.2.4, when automatic topic creation is off. At one send per second it reaches about 220 requests per second after two minutes, where 2.2.4 makes about 6. Create the topic first, or stop sending to it when a send fails with `UNKNOWN_TOPIC_OR_PARTITION` as its `cause`. A fix is planned for 3.0.1.
-
-When a send has failed with its delivery timeout because brokers were unreachable or slow, `producer.disconnect()` can leave one connection open. It resolves normally and no record is lost, but a process that waits for its connections to close then does not exit until the broker closes the connection. Call `process.exit()` after `disconnect()` to avoid this. A fix is planned for 3.0.1.
-
-While partitions have no leader, for example of a topic with one replica on a broker that is down, a producer that keeps sending to them asks the brokers for metadata often. At first it asks about once a second for each such partition. After the first [delivery deadline](docs/Producing.md#delivery-timeout), 120 seconds by default, the number grows with your sends. At 50 sends per second we then measured about 60 requests per second with one such partition and about 190 with 50 of them for a producer with `idempotent: false`. The default idempotent producer made about 1 with one such partition and 20 to 56 with 50. kafkajs 2.2.4 makes fewer than 1 after a burst in the first 20 seconds. No record is lost, and sends to other partitions go on. 3.0.1 will limit these requests.
-
-The client records its errors in a table that grows with the number of errors in memory at the same time and does not shrink when they are gone, until the process ends: 512 KiB after 11,000 errors at once, 4 MiB after 100,000. kafkajs 2.2.4 has no such table. 3.0.1 will remove it.
-
-### Bug fixes
-
-- After a topic was deleted and created again, a consumer no longer ignores the offsets that other members of its group committed on the new topic. Before, each member marked every partition of the topic for a reset, also the partitions of other members. A member that later took over such a partition skipped the records waiting there (`fromBeginning: false`) or read the partition again (`true`). Now a member resets only the partitions it holds, and has already read from, when it notices the recreation. Any other partition starts from the group's committed offset.
-- **Changed with this fix:** a topic matched by a client-side `RegExp` that disappears and comes back recreated also starts from the group's committed offset, because no member holds its partitions in between. It was always reset before. See [Topic recreation](docs/Consuming.md#topic-recreation) for the case where Kafka still holds an offset of the old topic.
-- A producer keeps sending while one of its topics has a partition without a leader, such as a topic with one replica on a broker that is down. Before, that one partition made every metadata refresh of the producer fail. The producer then did not follow a leader that moved in its other topics, and after about 5 minutes it could send to none of its topics until the partition had a leader again. A new producer could not send to the healthy partitions of such a topic either. kafkajs 2.2.4 has the same problem. Now only the sends to the partition without a leader wait. **Visible change:** a producer's first send to a partition without a leader waits for the [delivery deadline](docs/Producing.md#delivery-timeout) (120 seconds by default) and then rejects with `KafkaJSDeliveryTimeout`. Before, it failed after about 16 to 24 seconds.
-- A broker that stops answering while its connections stay open is no longer chosen again and again for metadata while other brokers answer. The client counted such a broker as connected because of its idle fetch connection. A consumer whose only connected broker was the silent one could then fetch nothing for minutes, also after a new leader was elected. The client now looks for a broker whose request connection is up. When there is none, it tries the known brokers in turn. One that does not answer costs one connection attempt per pass, and its fetch connection stays open. The fix covers consumers, producers and the admin client. Calls that try every broker in turn, such as `admin.fetchTopicMetadata`, still do so and can still wait for a silent broker. With topic names, that call can first refresh the metadata, and that refresh has the fix.
-- The client no longer writes to your `sasl` object. Before, and in kafkajs 2.2.4, it stored its login provider there, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own mechanism and credentials. The built-in providers read your original object once, at the start of every login. A password that you change inside it is used at the next login, also by the telemetry connection, and a change while a login is running no longer mixes old and new values in that login. An AWS-IAM login no longer adds an empty `sessionToken` to the object. A frozen `sasl` object now works, and an own `authenticationProvider` is called as before.
-- `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover when every broker address the client knows is gone, for example after all brokers were replaced with new addresses. The client then reads your configured `brokers` list again, as it already did for calls that name a topic, unless `metadataRecoveryStrategy` is `'none'`. In the release candidates these calls kept failing until a reconnect or a call that names a topic.
-- `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` commits the offsets again, as in kafkajs 2.2.4. In the release candidates it committed nothing and gave no error, so with `autoCommit: false` the consumer read the same records again after a restart.
-- `consumer.pause()` and `consumer.resume()` no longer throw in a timer that a message handler started before the consumer restarted or stopped. After a restart, the call applies to the new run, as in kafkajs 2.2.4; the release candidates threw `CONSUMER_STOPPING`. After `stop()` or `disconnect()`, it does nothing; before, and in kafkajs 2.2.4, it threw.
-- A producer that always has several sends in flight no longer keeps its finished sends and their records in memory. Memory grew until the producer was idle for a moment.
-
-### Installation
-
-- The package installs from npm with `npm install @countly/kafkajs`. The OpenTelemetry instrumentation is a separate package, `@countly/opentelemetry-instrumentation-kafkajs`.
-
-### Documentation
-
-- The README, Getting Started, Pre-releases and OpenTelemetry pages give npm install steps instead of the release candidate archive.
-- The [proxy example](docs/Configuration.md#proxy-support) verifies the broker's certificate and closes its tunnel with the connection. If your `socketFactory` is based on the earlier example, which is also in the kafkajs 2.x documentation, replace it with the new one. The earlier example did not verify the certificate, so also replace the passwords, tokens and keys that your clients logged in with through it: they may have been exposed.
-- No maximum scale was tested for this release. The [producing guide](docs/Producing.md#high-throughput) no longer refers to one.
-
-### Tests and tooling
-
-- Two tests cover the decode budget charge of record headers and the new secure context built when a TLS option entry is replaced.
-- The final soak retries a cleanup deletion whose outcome is unknown and logs the cause of each failure. Mutation runs have a memory bound that counts child processes. The exit gate judges each check by its newest attempt after a rerun and fails when the decoder combine job fails.
+- **A handler that awaits `stop()`, `disconnect()` or `unsubscribe()` never finishes.** A fix is planned for 3.1. *Workaround:* call them [without `await`](docs/Consuming.md#stop-in-handler) and return.
+- **The truncation check does not cover offsets that you commit with `consumer.commitOffsets()`** after a restart, because they carry no leader epoch. *Workaround:* use automatic commits, or `commitOffsetsIfNecessary()` in `eachBatch`.
+- **A change of the system clock affects running clients.** Set back, it stops a consumer's heartbeats until the clock has caught up; set forward, it can end a send early. *Workaround:* let your time service correct the clock gradually, and restart consumers after the clock was set back.
+- **`alterConfigs()` can put configuration values, passwords included, into an error text** when an entry has a name or a value that is not a string, or the resource has an unknown type or no name. `incrementalAlterConfigs()` does so for such a resource. *Workaround:* check your input first, and do not log the message of this error.
+- **`deleteTopics({ topics })` deletes whatever topic has that name when the broker handles the call,** also one that was just created again. *Workaround:* use `deleteTopics({ topicIds })`.
+- **An offset that was already on its way when a topic was recreated can be stored for the new topic.** *Workaround:* stop everything that commits for the group before you recreate a topic, and check the offsets before you start again.
+- **An admin client keeps asking for every topic whose offsets it has read.** If another client deletes such a topic, later calls fail with `UNKNOWN_TOPIC_OR_PARTITION`, as in KafkaJS 2.2.4. *Workaround:* create a new admin client.
+- **`fetchTopicOffsets()` calls that run in parallel can fail with a `TypeError`** when one reads a topic for the first time, as in KafkaJS 2.2.4. *Workaround:* read each topic once, awaited, before you read in parallel.
+- **After the client started again from your `brokers` list, a late answer can still send a request to the old cluster** if that cluster is reachable. *Workaround:* shut the old cluster down first, or restart the clients after you replaced it.
+- **Admin calls that ask every broker in turn, such as `fetchTopicMetadata()`, can wait for a broker that stopped answering.** *Workaround:* set a lower [`apiTimeout`](docs/Admin.md#call-deadlines) for them, and repeat the call.
+- **One awaited message per `send()` uses more CPU than in KafkaJS 2.2.4.** *Workaround:* pass several messages to one `send()`, or keep several sends in flight.
 
 ### Credits
 
-- This release builds on work by kafkajs contributors. Pull requests #1779, #1695, #1738, #1576 and #1558 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. From #1594, static membership uses the part that passes `groupInstanceId` from the consumer to the group requests. The request queue fix is informed by #1755, #1768, #1667 and #1572. Thank you to their authors.
+- This release builds on work by KafkaJS contributors. Pull requests #1779, #1695, #1738, #1576 and #1558 of [tulios/kafkajs](https://github.com/tulios/kafkajs/pulls) are adopted directly. From #1594, static membership uses the part that passes `groupInstanceId` from the consumer to the group requests. The request queue fix is informed by #1755, #1768, #1667 and #1572. Thank you to their authors.
 
 ## 3.0.0-rc.1 — 2026-12-20
 
@@ -150,7 +284,7 @@ See [Pre-releases](docs/PreReleases.md) for the GitHub package and the [migratio
 
 ### Share groups
 
-- The share consumer described here is not in 3.0.0; see [Removed since 3.0.0-rc.1](#removed-since-300-rc1).
+- The share consumer described here is not in 3.0.0; see [From a release candidate](#from-a-release-candidate).
 - Share groups require Kafka 4.2+ with share groups enabled. [`kafka.shareConsumer()`](docs/ShareConsumer.md) supports message and batch handlers, implicit or explicit acknowledgements, lock renewal and delivery counts. Accept, release or reject individual records. In implicit mode, a successful return accepts undecided records and a thrown error releases them.
 - Share consumers filter assignments to subscribed topics and enforce `record_limit` before delivery. The per-node decompression budget (`maxDecompressedBatchBytes`) defaults to 64 MiB.
 - Large responses decode in parts. Records whose locks expire before decoding are skipped for redelivery. Admin APIs describe share groups and list, alter or delete their offsets.

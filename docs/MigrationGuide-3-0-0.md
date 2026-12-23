@@ -66,6 +66,10 @@ What to change to install the package and run it on a Kafka 4.x cluster.
 
 To use GSSAPI, install `kerberos@7.0.0` yourself. The client loads this optional peer at the first GSSAPI authentication. Provide credentials through `KRB5CCNAME` and `KRB5_CONFIG`; a client keytab through `KRB5_CLIENT_KTNAME` depends on the platform's Kerberos implementation. Ticket acquisition and renewal are the deployment's job. The client runs no `kinit` or subprocess and has no Linux or macOS password option. Existing custom authentication providers retain precedence.
 
+- **Replace a `socketFactory` that is based on the old proxy example.** The proxy example in the kafkajs 2.x documentation, and in the documentation of the release candidates, creates the TLS connection with `new tls.TLSSocket()`, which does not verify the broker's certificate. *What to do:* use the [new example](Configuration.md#proxy-support), and replace the passwords, tokens and keys that your clients logged in with through the old one: they may have been exposed.
+- **The client no longer writes to your `sasl` object.** kafkajs 2.2.4 stored its login provider on it, so a copy made after the first login, such as `{ ...sasl, username, password }`, logged in with the credentials of the first. A copy now logs in with its own values, and a frozen object works. The built-in mechanisms read your object once at the start of every login, so a password you change in it is used at the next login. *What to do:* nothing.
+- **Some credentials are refused before anything is sent.** PLAIN and AWS-IAM refuse a value that contains a NUL character, and OAUTHBEARER refuses an `authorizationIdentity` that contains the character 0x01, with `KafkaJSSASLAuthenticationError`: these characters separate the fields of the login message. *What to do:* nothing, unless a credential contains one of them; no broker can read such a login correctly.
+
 - **SCRAM server checks.** SCRAM authentication now refuses, before deriving any key, a server-first message whose nonce does not extend the client's (an equal nonce included), whose iteration count is not an integer or is above 1 048 576, or that has a mandatory-extension, unknown or repeated attribute; it compares the server signature in constant time, and a server error attribute fails the exchange without its text. *What to do:* nothing for a Kafka broker, whose credentials allow at most 16 384 iterations. A server that asks for more needs the credential's iteration count lowered; there is no option to relax the checks.
 
 - **ApiVersions v5 checks the cluster and node ids (KIP-1242).** Against Kafka 4.4 brokers, ApiVersions v5 sends the intended cluster and node ids once both are known. A broker reporting `REBOOTSTRAP_REQUIRED` invokes the existing rebootstrap recovery. `metadataRecoveryStrategy: 'none'` disables identity checking and this recovery trigger. Older brokers retain the v4 path: on Kafka 4.0 to 4.3 they refuse the v5 request and the client completes ApiVersions v4, so each new connection, an idle reconnect included, costs one extra round trip. *What to do:* nothing for a cluster whose advertised addresses reach the brokers they name. A deployment that routes a node's advertised address to a different broker now sees `REBOOTSTRAP_REQUIRED` on Kafka 4.4: the client rebootstraps and the operation that opened the connection fails, and a routing that stays wrong rebootstraps again on each later attempt. Fix the routing, set `metadataClusterCheck: false` to stop naming the identity while keeping the other rebootstrap triggers, or set `metadataRecoveryStrategy: 'none'`.
@@ -835,16 +839,18 @@ says so, `groupProtocol: 'consumer'`.
   as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
   delivered as if nothing had changed.
 
-- **Committed offsets now carry the leader epoch.** `consumer.commitOffsets` and auto-commit send
-  the epoch of the record whose offset is being committed (the `CommittedLeaderEpoch` field
-  OffsetCommit gained at v6, which this client previously always sent as `-1`), and read it back on
-  assignment. That epoch is what makes the truncation check ("Log truncation is detected and acted
-  on.") possible. Offsets committed by an older client have no epoch, so the first assignment after
-  upgrading validates nothing; from the first commit onwards it does. An offset you commit yourself
-  through `consumer.commitOffsets(offsets)` still carries no epoch — the API takes a topic, a
-  partition and an offset, and the client will not guess which epoch you meant — and neither does an
-  offset resolved to a position with no record behind it, such as one reached by a seek or by a
-  log-compacted advance.
+- **Committed offsets now carry the leader epoch.** Automatic commits and
+  `commitOffsetsIfNecessary()` in `eachBatch` send the epoch of the record whose offset is being
+  committed (the `CommittedLeaderEpoch` field OffsetCommit gained at v6, which this client
+  previously always sent as `-1`), and the consumer reads it back on assignment. That epoch is what
+  makes the truncation check ("Log truncation is detected and acted on.") possible after a restart.
+  Offsets committed by an older client have no epoch, so the first assignment after upgrading
+  validates nothing; from the first commit onwards it does. An offset you commit yourself through
+  `consumer.commitOffsets(offsets)` still carries no epoch, because the API takes a topic, a
+  partition and an offset, and the client does not guess which epoch you meant. The same holds for
+  an offset resolved to a position with no record behind it, such as one reached by a seek or by a
+  log-compacted advance. *What to do:* nothing with automatic commits; if you commit with
+  `consumer.commitOffsets()`, see [Known issues](#known-issues).
 
 - **A leader change sends a rack-aware consumer back to the leader for one round.** When a
   partition's leader epoch changes, the consumer now drops that partition's preferred read replica
@@ -1897,10 +1903,12 @@ now logged.
 - **`@opentelemetry/instrumentation-kafkajs` does not instrument this package.** It hooks the
   package `kafkajs` below version 3 only. `@countly/opentelemetry-instrumentation-kafkajs` does,
   whether the library is installed as `@countly/kafkajs` or as `kafkajs` through an npm alias,
-  with the same span names, metric names and attributes, except `messaging.kafka.cluster.id`,
-  which it never sets. *What to do:* replace the instrumentation package and construct
+  with the same span names, metric names and attributes, with two exceptions: it never sets
+  `messaging.kafka.cluster.id`, and it sets `messaging.kafka.message.key` only with
+  `captureMessageKey: true`, because keys may hold personal data. It needs Node.js 22.15 or later
+  and `@opentelemetry/api` 1.10.x. *What to do:* replace the instrumentation package and construct
   `KafkaJsInstrumentation` from it as before; dashboards keyed on span or metric names keep
-  working, and one attribute is gone. ESM applications start Node.js with
+  working. Set `captureMessageKey: true` if you use the message key. ESM applications start Node.js with
   `--experimental-loader=@opentelemetry/instrumentation/hook.mjs`, as with the upstream package.
   A `transaction` span ends at the first `commit()` or `abort()` that settles: if it ends in an
   error that is retriable, the outcome of the commit is unknown, not aborted, and a later
@@ -2513,7 +2521,7 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 ### Known issues
 
-These issues are known in 3.0.0. A fix for each is planned for a later release.
+These issues are known in 3.0.0. Where a fix has a planned version, the entry names it.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
   replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
@@ -2532,6 +2540,11 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
     `Positions cannot be validated, continuing without validation`. *What to do:* restart the
     consumer when you see that warning.
 
+  One more case is not part of the fix for 3.0.1. An offset that you committed with
+  `consumer.commitOffsets()` carries no leader epoch, so after a restart or a rebalance the consumer
+  has nothing to check it with. *What to do:* use automatic commits, or `commitOffsetsIfNecessary()`
+  in `eachBatch`; both store the epoch.
+
   Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
   setting does not stop a forced election.
@@ -2545,8 +2558,13 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   until the partition without a leader has one again. With the classic protocol, the healthy
   partitions stop too after about two minutes, and the consumer crashes and restarts until then.
   With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops earlier. No record is
-  lost: every record is delivered once the broker is back. A fix is planned for 3.0.1. *What to do:*
-  give topics with one replica a consumer of their own, in a group of its own.
+  lost: every record is delivered once the broker is back. A broker that was away only briefly can
+  take longer to be read again: up to about 13 seconds in our tests. With the default retry settings
+  the healthy partitions stopped after about 100 to 130 seconds. With
+  `retry: { initialRetryTime: 100, retries: 8 }` we measured no crash in two outages of three
+  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. A fix is planned
+  for 3.0.1. *What to do:* give topics with one replica more than one replica where you can, or
+  give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
   of a partition moves while a handler works on a batch from it. The client learns the new leader
   and fetches the same records from it while the handler still runs. If the client then waits for a
@@ -2678,7 +2696,12 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   rebootstrap cannot fill the emptied broker list: it changes nothing until a Metadata answer
   names brokers. A broker chosen just
   before a rebootstrap can be handed to a caller; its request may fail with a retriable connection
-  error or may still succeed on the old cluster.
+  error or may still succeed on the old cluster. *What to do:* when you replace a cluster, shut the
+  old one down before the clients move to the new one, or restart the clients afterwards.
+- **A few admin calls can wait for a broker that stopped answering.** `fetchTopicMetadata()` and other
+  calls that ask every broker in turn can still wait for a broker whose connections are open but that
+  does not answer. *What to do:* set a lower [`apiTimeout`](Admin.md#call-deadlines) for these calls,
+  and repeat them.
 
 ### Coming from the Java or Go client
 
