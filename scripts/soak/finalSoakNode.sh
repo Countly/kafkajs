@@ -351,7 +351,8 @@ stall_s=900
       fi
       if ((now - moved >= stall_s)); then reason="wrote no stream bytes for $stall_s s"; fi
     fi
-    if [[ -n "$reason" ]]; then
+    # Until setsid has run there is no group to stop, so the watchdog looks again.
+    if [[ -n "$reason" ]] && kill -0 -- "-$driver_group" 2> /dev/null; then
       stop_group "driver $reason" 60
       break
     fi
