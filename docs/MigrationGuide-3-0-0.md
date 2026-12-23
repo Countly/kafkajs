@@ -2581,6 +2581,14 @@ These issues are known in 3.0.0. A fix for each is planned for a later release.
   `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. A fix is
   planned for 3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then
   start the consumer again.
+- **After many errors at once, the client keeps some memory until the process ends.** It records
+  every error it creates in a table that grows with the number of errors in memory at the same
+  time, for example when many sends fail during an outage. The errors are freed, but the table does
+  not shrink. It stays at 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 4 MiB after
+  100,000 and 32 MiB after a million. More errors make it larger only when more of them are in
+  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 will remove it. *What to
+  do:* nothing in most cases. To keep it small, wait for earlier sends before you start more, so
+  that fewer can fail at once.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
   member's session expires: the group then removes it, and records are delivered again. With the

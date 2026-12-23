@@ -35,6 +35,8 @@ When a send has failed with its delivery timeout because brokers were unreachabl
 
 While partitions have no leader, for example of a topic with one replica on a broker that is down, a producer that keeps sending to them asks the brokers for metadata often. At first it asks about once a second for each such partition. After the first [delivery deadline](docs/Producing.md#delivery-timeout), 120 seconds by default, the number grows with your sends. At 50 sends per second we then measured about 60 requests per second with one such partition and about 190 with 50 of them for a producer with `idempotent: false`. The default idempotent producer made about 1 with one such partition and 20 to 56 with 50. kafkajs 2.2.4 makes fewer than 1 after a burst in the first 20 seconds. No record is lost, and sends to other partitions go on. 3.0.1 will limit these requests.
 
+The client records its errors in a table that grows with the number of errors in memory at the same time and does not shrink when they are gone, until the process ends: 512 KiB after 11,000 errors at once, 4 MiB after 100,000. kafkajs 2.2.4 has no such table. 3.0.1 will remove it.
+
 ### Bug fixes
 
 - After a topic was deleted and created again, a consumer no longer ignores the offsets that other members of its group committed on the new topic. Before, each member marked every partition of the topic for a reset, also the partitions of other members. A member that later took over such a partition skipped the records waiting there (`fromBeginning: false`) or read the partition again (`true`). Now a member resets only the partitions it holds, and has already read from, when it notices the recreation. Any other partition starts from the group's committed offset.

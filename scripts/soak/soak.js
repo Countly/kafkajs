@@ -78,7 +78,13 @@ const { peakReadingDecreases } = require('../../testHelpers/processMemory')
 const fs = require('node:fs')
 const { AsyncLocalStorage } = require('node:async_hooks')
 const path = require('node:path')
-const { Kafka, KafkaJSBufferExhaustedError, logLevel, PartitionAssigners } = require('../../index')
+const {
+  Kafka,
+  KafkaJSBufferExhaustedError,
+  KafkaJSError,
+  logLevel,
+  PartitionAssigners,
+} = require('../../index')
 require('../../testHelpers/shareConsumerAccess')
 const Broker = require('../../src/broker')
 const ConnectionPool = require('../../src/network/connectionPool')
@@ -2327,6 +2333,11 @@ class ProducerChurn {
       await this.admin.connect()
     }
     if (!this.captured) {
+      // The client keeps a table of its errors that never shrinks. As many errors as the run can
+      // cause between two readings give the table its size before the first one (see
+      // `RETAINED_BYTES`).
+      const errors = (this.settings.rate * SAMPLE_MS) / 1000
+      Array.from({ length: errors }, () => new KafkaJSError('burst'))
       const status = await this.admissionProbe.capture(() => this.#offer(this.settings.steadyBytes))
       if (status !== STATUS.ACK) throw new Error('The first send of the run was not acknowledged')
       this.captured = true
