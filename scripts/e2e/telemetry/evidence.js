@@ -2193,7 +2193,7 @@ const verifyBoundary = ({
 /**
  * Re-derives the complete close-and-reopen proof from the sealed segments: the fixed catalogue,
  * per-segment wire, payload, decode and sink joins, each lifecycle boundary, the four timeout-zero
- * arms, the blackhole arm's cap of `min(1000, T) + 100` ms for its finite remaining budget T,
+ * arms, the blackhole arm's cap of `min(1000, T) + 300` ms for its finite remaining budget T,
  * budgets and the strict-seam links. Resource acceptance is replayed only in memory-gates.
  * Advertised summaries are never trusted.
  * @param {object} record stamped evidence
