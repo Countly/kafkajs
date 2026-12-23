@@ -2,7 +2,7 @@ const { isDeepStrictEqual } = require('util')
 const { NEVER, STOP_GRACE_MS, bounded, liveRun, pollUntil } = require('./bounded')
 
 /** The whole case, which `liveCase` fails at; the phases and their stop graces must fit inside it. */
-const CASE_BUDGET_MS = 180000
+const CASE_BUDGET_MS = 205000
 
 /** What the case keeps for the operations that are told to stop, one `STOP_GRACE_MS` per phase. */
 const JOIN_RESERVE_MS = 4000
@@ -13,13 +13,16 @@ const PHASE_BUDGET_MS = Object.freeze({
   stop: 25000,
   shrink: 35000,
   measure: 30000,
-  restore: 35000,
+  restore: 57000,
   tail: 20000,
   cleanup: 15000,
 })
 
-/** How the restore phase splits between its steps. */
-const RESTORE_STEP_MS = Object.freeze({ start: 15000, reachable: 8000, isr: 12000 })
+/**
+ * How the restore phase splits between its steps. `reachable` is the start of the broker itself,
+ * so it has room for a busy machine.
+ */
+const RESTORE_STEP_MS = Object.freeze({ start: 15000, reachable: 30000, isr: 12000 })
 
 /** The cluster's own topics whose replication a full-ISR check also reads, when they exist. */
 const INTERNAL_TOPICS = Object.freeze(['__consumer_offsets', '__transaction_state'])

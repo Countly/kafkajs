@@ -1664,7 +1664,7 @@ describe('Producer > the live scenarios harness', () => {
       const phases = Object.values(PHASE_BUDGET_MS).reduce((sum, ms) => sum + ms, 0)
       const steps = Object.values(RESTORE_STEP_MS).reduce((sum, ms) => sum + ms, 0)
 
-      expect(CASE_BUDGET_MS).toBe(180000)
+      expect(CASE_BUDGET_MS).toBe(205000)
       expect(() => new CaseTimeline()).not.toThrow()
       expect(phases + JOIN_RESERVE_MS).toBeLessThan(CASE_BUDGET_MS)
       expect(Object.keys(PHASE_BUDGET_MS).length * STOP_GRACE_MS).toBeLessThanOrEqual(

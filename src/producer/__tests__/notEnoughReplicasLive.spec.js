@@ -75,10 +75,10 @@ const guardedRun = createBrokerRun(GUARD_MS)
  * replica sets the pinned ones; any other movement fails the case and its snapshots are stamped
  * in the evidence.
  *
- * Budget, serial and inside the 180 s of the case (`PHASE_BUDGET_MS`): 15 s setup, 25 s to refuse
+ * Budget, serial and inside the 205 s of the case (`PHASE_BUDGET_MS`): 15 s setup, 25 s to refuse
  * a bad cluster and stop the follower, 35 s for the leaders to drop it from the ISR, 30 s for the
- * four measured sends with their topology reads, 35 s to restore it and wait for the full ISR
- * (15 s start, 8 s reachable, 12 s ISR), 20 s for the markers and the probe and 15 s for the
+ * four measured sends with their topology reads, 57 s to restore it and wait for the full ISR
+ * (15 s start, 30 s reachable, 12 s ISR), 20 s for the markers and the probe and 15 s for the
  * cleanup, and a reserve of 4 s for the operations a phase told to stop. The case has one owner,
  * the `AbortController` of its `CaseTimeline`, and every phase takes its signal: each awaited
  * step is a `bounded` call, so a phase that runs out of time aborts its scope, the step that was
