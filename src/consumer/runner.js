@@ -210,6 +210,7 @@ module.exports = class Runner extends EventEmitter {
       handler: (batch) => this.handleBatch(batch, true),
       concurrency,
     })
+    consumerGroup.onNodesRouted = () => this.fetchManager.syncNodes()
 
     /**
      * The run's awaited rebalance callbacks, or null without a listener: every listener-only branch

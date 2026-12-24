@@ -593,6 +593,8 @@ module.exports = class ConsumerGroup {
      * failure, once it failed.
      * @type {{ promise: Promise<void>, error?: Error }|null}
      */
+    /** @type {(() => void)|null} the runner's: the fetchers follow the broker nodes known now */
+    this.onNodesRouted = null
     this.leaderlessRefresh = null
     this.leaderlessRefreshAt = -Infinity
     this.leaderlessRefreshInterval =
@@ -864,7 +866,12 @@ module.exports = class ConsumerGroup {
     run.fence.register(unwatchPartitions)
     this.ownership.startRun(run.fence)
     const unsubscribe = this.cluster.onRoutingChange?.(() => {
-      if (!run.fence.closed) this.routingChanged()
+      if (run.fence.closed) return
+      this.routingChanged()
+      // After the install that published the change, which a new fetcher must find complete.
+      queueMicrotask(() => {
+        if (!run.fence.closed) this.onNodesRouted?.()
+      })
     })
     if (unsubscribe) run.fence.register(unsubscribe)
     run.fence.register(this.operations.onRelease(() => run.wake()))
@@ -3456,6 +3463,7 @@ module.exports = class ConsumerGroup {
             ? null
             : this.trackFetch(registry, nodeId, sent, topicIds, usesTopicIds)
         expansionTurn = this.deferredPartitions.size === 0 ? null : this.expansionTurnFor(sent)
+        const endWatch = prepared.leaderless ? this.watchLeaders(nodeId, authority) : null
         try {
           response = await broker.fetch({
             guard,
@@ -3498,6 +3506,8 @@ module.exports = class ConsumerGroup {
           // A stale session's failure belongs to a node or run that moved on: it recovers nothing.
           if (tracked && !this.failTrackedFetch(tracked, sent)) return []
           throw error
+        } finally {
+          endWatch?.()
         }
       }
 
@@ -6028,6 +6038,47 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * @private
+   * @returns {number} the milliseconds until `refreshLeaderlessMetadata` may ask again; 0 or less
+   *   when it may ask now
+   */
+  leaderlessRefreshDue() {
+    const interval = this.leaderlessRefreshInterval
+    const pause = Math.min(
+      interval * 2 ** Math.max(0, this.leaderlessRefreshes - 1),
+      Math.max(interval, LEADERLESS_REFRESH_MAX)
+    )
+    return this.leaderlessRefreshAt + pause - performance.now()
+  }
+
+  /**
+   * Keeps looking for missing leaders while a Fetch waits at its broker, so a leader that is
+   * elected meanwhile is read without waiting for that Fetch. Asks only through
+   * `refreshLeaderlessMetadata`, at its pace, and only while a partition still has no leader.
+   * @private
+   * @param {number} nodeId the broker the Fetch waits at
+   * @param {Generation} fence the calling round's fetch authority
+   * @returns {() => void} ends it; the round calls it when its Fetch ended
+   */
+  watchLeaders(nodeId, fence) {
+    let timer = null
+    let ended = false
+    const arm = () => {
+      if (ended || fence.closed || !this.routeNode(nodeId, fence).leaderless) return
+      timer = setTimeout(look, Math.max(1, this.leaderlessRefreshDue()))
+    }
+    const look = async () => {
+      await this.refreshLeaderlessMetadata(fence)
+      arm()
+    }
+    arm()
+    return () => {
+      ended = true
+      clearTimeout(timer)
+    }
+  }
+
+  /**
    * Refreshes the metadata because a partition has no leader or a topic has no id, once for all
    * the nodes' fetchers of a run. Callers share the pending refresh, and a new one starts at most
    * once per initial retry interval, measured start to start. While a partition has no leader the
@@ -6050,14 +6101,8 @@ module.exports = class ConsumerGroup {
     if (fence.closed) return
     let attempt = this.leaderlessRefresh
     if (attempt?.fence !== fence) {
-      const now = performance.now()
-      const interval = this.leaderlessRefreshInterval
-      const pause = Math.min(
-        interval * 2 ** Math.max(0, this.leaderlessRefreshes - 1),
-        Math.max(interval, LEADERLESS_REFRESH_MAX)
-      )
-      if (now - this.leaderlessRefreshAt < pause) return
-      this.leaderlessRefreshAt = now
+      if (this.leaderlessRefreshDue() > 0) return
+      this.leaderlessRefreshAt = performance.now()
       this.leaderlessRefreshes++
       attempt = { promise: null, fence }
       attempt.promise = this.refreshCluster({ fence })

@@ -10,6 +10,7 @@
 - **A consumer follows a moved leader while another of its partitions has no leader,** for example a topic with one replica on a broker that is down. Its other partitions go on, and it no longer crashes and restarts during such an outage. A warning names the partitions that are not read, after 5 seconds and then once a minute. `subscribe()` still fails when a topic it adds has a partition without a leader.
 - **A member that joins an eager group no longer crashes once** when the handler of another member runs longer than the rebalance timeout. It now waits up to 5 seconds longer than that timeout for the group's answer, so a join that gets no answer at all is also reported 5 seconds later.
 - **A consumer no longer crashes with `No broker available`** when it begins to fetch while the client has lost all brokers and starts again from your `brokers` list. It loads the brokers again and reads on.
+- **A consumer reads a broker that came back as soon as it knows about it.** Before, it first waited for a running fetch of another broker, up to `maxWaitTimeInMs`. While a partition has no leader, it also looks for one during such a fetch.
 
 ### Added
 
