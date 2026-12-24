@@ -16,11 +16,11 @@ describe('Instrumentation > channels', () => {
     }
   })
 
-  test('forty-five channels, each with a distinct name', () => {
+  test('forty-six channels, each with a distinct name', () => {
     const names = KINDS.flatMap((kind) => Object.values(channels[kind]).map(({ name }) => name))
 
-    expect(names).toHaveLength(45)
-    expect(new Set(names).size).toBe(45)
+    expect(names).toHaveLength(46)
+    expect(new Set(names).size).toBe(46)
   })
 
   test('the channel of a public name is the one Node hands to anybody who asks for it by name', () => {

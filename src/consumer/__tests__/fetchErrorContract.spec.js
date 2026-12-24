@@ -1,7 +1,6 @@
 const {
   partitionFetchAction,
   topLevelFetchAction,
-  validationPartitionAction,
   fetchedPartitionDropReason,
 } = require('../fetchErrorContract')
 
@@ -51,23 +50,6 @@ describe('Consumer > fetch error contract', () => {
     })
   })
 
-  describe('validationPartitionAction', () => {
-    test('no error is ok', () => {
-      expect(validationPartitionAction(0)).toEqual('ok')
-    })
-
-    test.each([[3], [5], [6], [9], [56], [74], [75], [78]])(
-      'code %i is retried against the leader',
-      (code) => {
-        expect(validationPartitionAction(code)).toEqual('retry')
-      }
-    )
-
-    test.each([[29], [58], [9999]])('code %i is fatal for this assignment', (code) => {
-      expect(validationPartitionAction(code)).toEqual('fatal')
-    })
-  })
-
   describe('fetchedPartitionDropReason', () => {
     test('returns null when nothing drops the partition', () => {
       expect(fetchedPartitionDropReason(false, false, false)).toBeNull()
@@ -95,21 +77,19 @@ describe('Consumer > fetch error contract', () => {
     // Keying by number exists so a failing partition costs a Map lookup rather than an Error
     // construction or a scan of the 134-entry error table. That cost is measured by the
     // consume benchmark, not here. What this case pins is the *shape* the claim depends on: the
-    // module exports four pure functions and **no factory**, so nothing can construct per-call
+    // module exports three pure functions and **no factory**, so nothing can construct per-call
     // state through this surface. The export-key-set and arity assertions are the two that
     // discriminate; the identity ones only pin the module's shape against a refactor.
     const again = require('../fetchErrorContract')
 
     expect(again.partitionFetchAction).toBe(partitionFetchAction)
     expect(again.topLevelFetchAction).toBe(topLevelFetchAction)
-    expect(again.validationPartitionAction).toBe(validationPartitionAction)
     expect(again.fetchedPartitionDropReason).toBe(fetchedPartitionDropReason)
 
     expect(Object.keys(again).sort()).toEqual([
       'fetchedPartitionDropReason',
       'partitionFetchAction',
       'topLevelFetchAction',
-      'validationPartitionAction',
     ])
 
     expect(partitionFetchAction.length).toEqual(1) // takes a code, not a factory argument

@@ -796,7 +796,9 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. [Known issues](#known-issues) lists the cases where it can miss a truncation. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
+  consumed, and reads the partition only once the new leader has answered. The
+  [exceptions](Consuming.md#log-truncation-exceptions) list the cases where it can miss a
+  truncation. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
   the divergence point is known, as the Java client raises `LogTruncationException`: one
   `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
   `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
@@ -831,13 +833,13 @@ says so, `groupProtocol: 'consumer'`.
   as it did before.
 
 - **Fetched records are used only at the leader epoch they were fetched at.** A partition is
-  fetched only after its position was checked against the current leader epoch, or after that check
-  could not be completed, and its records
+  fetched only after its position was checked against the current leader epoch, and its records
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
-  skipped because of this, except when an unclean leader election is missed, and in rare cases a
-  batch is delivered twice: see [Known issues](#known-issues). A running `eachMessage` handler
+  skipped because of this, except when an [unclean leader election is
+  missed](Consuming.md#log-truncation-exceptions). In 3.0.0 a batch is in rare cases delivered
+  twice: see [Known issues](#known-issues). A running `eachMessage` handler
   finishes the message it is on; the rest of that batch is not delivered and is fetched again. A
   batch already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek,
   as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
@@ -890,13 +892,13 @@ says so, `groupProtocol: 'consumer'`.
 - **A fetch round can pause briefly after a leader election while positions are checked.** The
   truncation check ("Log truncation is detected and acted on.") is a gate rather than a background
   task: when a partition's leader epoch changes, that partition is held out of the next fetch
-  request until the new leader has answered for it. The check has its own small budget — at most two
-  retries, capped at five seconds of backoff — and is not governed by your `retry` options. If the
-  check fails, the round fetches that partition unvalidated. One failure to connect to the new
-  leader, or one unexpected answer, is enough. After an unclean leader election, that fetch can skip
-  valid replacement records without a `LOG_TRUNCATION` event (see [Known issues](#known-issues)).
-  Other partitions fetched from the same broker wait for the check too; partitions on other brokers
-  are fetched throughout. In practice this is a latency change measured in milliseconds, visible
+  request until the new leader has answered for it. A failed check is repeated, at most a second
+  apart, until it is answered; it is not governed by your `retry` options. Other partitions fetched
+  from the same broker wait at most one second for the check; partitions on other brokers are
+  fetched throughout. A partition that waits longer than five seconds is reported by a warning and
+  by the event `consumer.events.POSITION_CHECK_DELAYED`, and again once a minute. In 3.0.0 a check
+  that failed was given up and the partition was fetched without it (see
+  [Known issues](#known-issues)). In practice this is a latency change measured in milliseconds, visible
   only around leader elections and at the first fetch of a new assignment. Each of its requests
   waits for an answer up to `requestTimeout`, like any other request, and without a limit when
   `enforceRequestTimeout` is false.
@@ -2528,7 +2530,7 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 These issues are known in 3.0.0. Where a fix has a planned version, the entry names it.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
-  replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
+  replacement records without a `LOG_TRUNCATION` event. These cases are fixed in 3.0.1:
   - In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like
     `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch,
     or the leader changes while the handler is running. *What to do:* call
@@ -2568,8 +2570,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   take longer to be read again: up to about 13 seconds in our tests. With the default retry settings
   the healthy partitions stopped after about 100 to 130 seconds. With
   `retry: { initialRetryTime: 100, retries: 8 }` we measured no crash in two outages of three
-  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. A fix is planned
-  for 3.0.1. *What to do:* give topics with one replica more than one replica where you can, or
+  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. Fixed in 3.0.1.
+  *What to do:* give topics with one replica more than one replica where you can, or
   give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
   of a partition moves while a handler works on a batch from it. The client learns the new leader
@@ -2580,7 +2582,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   repeats nothing. The wait comes most often when another subscribed partition has no leader, for
   example because its only replica is on a broker that is down. When we forced both, up to 11 of
   about 16 leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs
-  2.2.4 repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler
+  2.2.4 repeats batches more often. Fixed in 3.0.1. *What to do:* let your handler
   accept a repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics
   with one replica get more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
@@ -2610,9 +2612,9 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with
-  `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. A fix is
-  planned for 3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then
-  start the consumer again.
+  `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. Fixed in
+  3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then start the
+  consumer again.
 - **After many errors at once, the client keeps some memory until the process ends.** It records
   every error it creates in a table that grows with the number of errors in memory at the same
   time, for example when many sends fail during an outage. The errors are freed, but the table does
@@ -2651,7 +2653,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   subscribed topic was deleted and created again, a broker that has not caught up can still answer a
   metadata request with the old topic id. The consumer then sees another recreation and resets the
   partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet,
-  with `true` it can read records again. A fix is planned for 3.0.1. *What to do:* stop the group's
+  with `true` it can read records again. Fixed in 3.0.1. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
   checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0, with `eachBatch` and a
@@ -2678,7 +2680,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   cut 36 consumers off from the brokers for 150 seconds, 2 to 8 of them crashed, and 11 to 17 with
   kafkajs 2.2.4. No record is lost. The new run starts from the last committed offsets, so records
   after them can be delivered again. The old member cannot leave the group while no broker answers,
-  so the group can also wait until its `sessionTimeout` has passed. *What to do:* nothing, unless
+  so the group can also wait until its `sessionTimeout` has passed. Fixed in 3.0.1. *What to do:* nothing, unless
   your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
   again.
 - **A consumer sends very many fetch requests while a handler is still busy with a partition whose

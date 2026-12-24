@@ -1,7 +1,7 @@
 /**
- * How the consumer reacts to the error codes a Fetch or OffsetForLeaderEpoch response carries.
+ * How the consumer reacts to the error codes a Fetch response carries.
  *
- * Three lookups, all keyed by **numeric** code and built once at module load. Keying by error
+ * Two lookups, both keyed by **numeric** code and built once at module load. Keying by error
  * *type* would mean constructing an error object (which builds a stack) or scanning the error
  * table for every failing partition of every fetch round, on the consume hot path; the type names
  * live here as comments instead.
@@ -47,23 +47,6 @@ const TOP_LEVEL_ACTIONS = new Map([
 ])
 
 /**
- * Retriable per-partition codes on an OffsetForLeaderEpoch response. Anything else is fatal for
- * the assignment - `TOPIC_AUTHORIZATION_FAILED` (29) is the one to expect, since v3 is the version
- * that relaxes the ACL to TOPIC Describe.
- * @type {Set<number>}
- */
-const RETRIABLE_VALIDATION_CODES = new Set([
-  3, // UNKNOWN_TOPIC_OR_PARTITION
-  5, // LEADER_NOT_AVAILABLE
-  6, // NOT_LEADER_FOR_PARTITION
-  9, // REPLICA_NOT_AVAILABLE
-  56, // KAFKA_STORAGE_ERROR
-  74, // FENCED_LEADER_EPOCH
-  75, // UNKNOWN_LEADER_EPOCH
-  78, // OFFSET_NOT_AVAILABLE
-])
-
-/**
  * Classifies a failing partition-level fetch error code. Only meaningful for a non-zero code:
  * a successful partition (code 0) is never classified, it is delivered.
  * @param {number} errorCode
@@ -83,20 +66,6 @@ const partitionFetchAction = (errorCode) => PARTITION_ACTIONS.get(errorCode) || 
 const topLevelFetchAction = (errorCode, { session = false } = {}) => {
   if (session && (errorCode === 70 || errorCode === 71)) return 'session-reset'
   return TOP_LEVEL_ACTIONS.get(errorCode) || 'throw'
-}
-
-/**
- * @param {number} errorCode
- * @returns {'ok'|'retry'|'fatal'} `'fatal'` means a non-retriable per-partition code. It is
- *   distinct from "the broker does not advertise this API at all", which is decided from the
- *   broker's advertised versions before any request and never reaches this function.
- */
-const validationPartitionAction = (errorCode) => {
-  if (errorCode === 0) {
-    return 'ok'
-  }
-
-  return RETRIABLE_VALIDATION_CODES.has(errorCode) ? 'retry' : 'fatal'
 }
 
 /**
@@ -124,6 +93,5 @@ const fetchedPartitionDropReason = (seeked, paused, awaitingValidation) => {
 module.exports = {
   partitionFetchAction,
   topLevelFetchAction,
-  validationPartitionAction,
   fetchedPartitionDropReason,
 }

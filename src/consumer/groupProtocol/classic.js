@@ -697,7 +697,8 @@ module.exports = class ClassicGroupProtocol {
             usedBinding = binding
             this.coordinator = broker
             this.coordinatorUnknown = false
-            return await broker.joinGroup(joinRequest, joinOptions)
+            const send = () => broker.joinGroup(joinRequest, joinOptions)
+            return await (round?.awaitJoinAnswer?.(send) ?? send())
           },
           { fence: round?.fence, guard: joinRefusal, origin: 'round' }
         )

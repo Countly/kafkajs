@@ -19,6 +19,7 @@ const {
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const CoordinatorLookup = require('../coordinatorLookup')
+const leaderlessPartitions = require('../leaderlessPartitions')
 const { isCallDeadline } = require('../groupProtocol/interface')
 const { ON_WRITE, ON_DECODED, acceptedIndex } = require('../../broker/privateOptions')
 const {
@@ -85,10 +86,16 @@ const memberEpochRefusal = (membershipProtocol, { groupGenerationId }) =>
 
 /**
  * @param {{topic: string, partitions: object[]}[]} topics the cells of an OffsetCommit
- * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell
+ * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell and its `Long`
  */
 const copyCells = (topics) =>
-  topics.map((entry) => ({ ...entry, partitions: entry.partitions.map((cell) => ({ ...cell })) }))
+  topics.map((entry) => ({
+    ...entry,
+    partitions: entry.partitions.map((cell) => ({
+      ...cell,
+      offset: typeof cell.offset === 'object' ? Long.fromValue(cell.offset) : cell.offset,
+    })),
+  }))
 
 /**
  * The cells of an OffsetCommit that its decoded reply accepted (`acceptedIndex`), in one pass over
@@ -340,6 +347,13 @@ module.exports = class OffsetManager {
      * @type {Map<string, {refusal: object, taken: boolean}>}
      */
     this.resetRefusals = new Map()
+    /**
+     * The positions a topic had under the topic id it left last, because a broker that lags behind
+     * can answer with an old id once more: they are valid again when the topic returns to that id.
+     * `superseded` says that the id was seen before the one that replaced it.
+     * @type {Map<string, {topicId: string, superseded: boolean, positions: Map<number, {offset: string, epoch: number}>}>}
+     */
+    this.leftPositions = new Map()
     this.topics = keys(memberAssignment)
     this.obligations.claimAssignment(this.assignedPartitions, partial)
     this.clearAllOffsets()
@@ -366,7 +380,7 @@ module.exports = class OffsetManager {
       return Long.fromValue(isInvalidOffset(committedOffset) ? '0' : committedOffset)
     }
 
-    if (!resolved[partition] && committedOffset != null) {
+    if (resolved[partition] == null && committedOffset != null) {
       resolved[partition] = committedOffset
       this.resolvedCount = null
     }
@@ -389,7 +403,7 @@ module.exports = class OffsetManager {
    * @returns {Long} the resolved offset, else the committed one, else 0 when neither is valid
    */
   peekNextOffset(topic, partition) {
-    let offset = this.resolvedOffsets[topic][partition] || this.heldOffsetAt(topic, partition)
+    let offset = this.resolvedOffsets[topic][partition] ?? this.heldOffsetAt(topic, partition)
     if (isInvalidOffset(offset)) {
       offset = '0'
     }
@@ -408,7 +422,7 @@ module.exports = class OffsetManager {
    *   and `null` when the partition holds neither
    */
   positionOf(topic, partition) {
-    const offset = this.resolvedOffsets[topic]?.[partition] || this.heldOffsetAt(topic, partition)
+    const offset = this.resolvedOffsets[topic]?.[partition] ?? this.heldOffsetAt(topic, partition)
     if (offset == null) return null
     return isInvalidOffset(offset) ? '0' : String(offset)
   }
@@ -709,12 +723,45 @@ module.exports = class OffsetManager {
   }
 
   /**
+   * The positions this member held when the topic last left this topic id.
+   * @param {string} topic
+   * @param {string} [topicId]
+   * @returns {Map<number, {offset: string, epoch: number}>} by partition, empty for any other id
+   */
+  positionsLeftUnder(topic, topicId) {
+    const left = this.leftPositions.get(topic)
+    return left !== undefined && left.topicId === topicId ? left.positions : new Map()
+  }
+
+  /**
    * Forgets every offset this member holds for one topic, re-seeding rather than deleting: the
    * topic stays assigned, so its local keys stay in place for the fetch loop and `nextOffset`.
+   * Given the ids of a recreation, it keeps the positions under the id the topic leaves and holds
+   * those it left under the new one again. A default commit sends them, unless that id was already
+   * superseded: the group's offsets then belong to its successor.
    * @param {string} topic
+   * @param {{previousTopicId?: string, topicId?: string}} [recreation]
    * @returns {void}
    */
-  resetOffsetsForTopic(topic) {
+  resetOffsetsForTopic(topic, { previousTopicId, topicId } = {}) {
+    const returning = this.positionsLeftUnder(topic, topicId)
+    const wasSuperseded = this.leftPositions.get(topic)?.superseded ?? false
+    if (previousTopicId) {
+      const superseded = !(wasSuperseded && this.leftPositions.get(topic).topicId === topicId)
+      const positions = new Map()
+      for (const partition of this.memberAssignment[topic] || []) {
+        const offset =
+          this.resolvedOffsets[topic]?.[partition] ?? this.heldOffsetAt(topic, partition)
+        if (!isInvalidOffset(offset)) {
+          positions.set(partition, {
+            offset: String(offset),
+            epoch: this.lastConsumedEpoch(topic, partition),
+          })
+        }
+      }
+      this.leftPositions.set(topic, { topicId: previousTopicId, superseded, positions })
+    }
+
     this.committedOffsets()
     this.operations.invalidateTopic(topic)
     this.retireResetRefusals(topic)
@@ -725,6 +772,10 @@ module.exports = class OffsetManager {
     this.resolvedOffsets[topic] = {}
     this.resolvedEpochs[topic] = {}
     this.resolvedCount = null
+    for (const [partition, { offset, epoch }] of returning) {
+      if (wasSuperseded) this.holdResetPosition(topic, partition, offset)
+      else this.installSeekPosition(topic, partition, offset, { local: true, epoch })
+    }
   }
 
   /**
@@ -809,6 +860,7 @@ module.exports = class OffsetManager {
         this.clearOffsets({ topic, partition })
         this.retireResetRefusals(topic, partition)
         this.operations.touch(topic, partition)
+        this.leftPositions.get(topic)?.positions.delete(partition)
       }
     }
 
@@ -816,6 +868,9 @@ module.exports = class OffsetManager {
       for (const topic of keys(table)) {
         if (!this.assignedPartitions.has(topic)) delete table[topic]
       }
+    }
+    for (const topic of this.leftPositions.keys()) {
+      if (!this.assignedPartitions.has(topic)) this.leftPositions.delete(topic)
     }
     this.obligations.retireUnowned()
   }
@@ -883,25 +938,6 @@ module.exports = class OffsetManager {
   lastConsumedEpoch(topic, partition) {
     const epoch = this.resolvedEpochs[topic] && this.resolvedEpochs[topic][partition]
     return typeof epoch === 'number' ? epoch : -1
-  }
-
-  /**
-   * Forgets the tracked epoch **without touching the offset** - the only writer that does.
-   *
-   * It exists for the one transition that needs it: position validation gave up on a partition
-   * (its bounded retries were exhausted), so the partition must be fetched again unvalidated, from
-   * the same offset. `resolveOffset` would advance the offset, and every other clearing path
-   * (`seek`, `setDefaultOffset`, `clearOffsets`, `clearAllOffsets`, `resetOffsetsForTopic`) drops
-   * the committed offset too.
-   *
-   * @param {string} topic
-   * @param {number} partition
-   * @returns {void}
-   */
-  forgetConsumedEpoch(topic, partition) {
-    if (this.resolvedEpochs[topic]) {
-      this.resolvedEpochs[topic][partition] = -1
-    }
   }
 
   /**
@@ -1757,7 +1793,7 @@ module.exports = class OffsetManager {
    * (`GroupOwnership#publishes`: the run ended for good, or the token's assignment was withheld,
    * also when a loss followed); a loss alone still reports the commit. It records after the emit,
    * so a listener that replaces or edits the reported cells changes nothing recorded. The copy is
-   * made only when something listens: one object per topic and per cell.
+   * made only when something listens: one object per topic, per cell and per `Long` offset.
    *
    * A default selection (`since`) is sent once, under this one ticket, with only its cells that
    * are still authorized at the write: a cell sought or acquired again since the selection is
@@ -1814,11 +1850,14 @@ module.exports = class OffsetManager {
         })
       }
     } finally {
-      const refusal = accepted !== null && options?.guard?.()
-      if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
-        this.recordCommitted(ticket, accepted, requestedIds)
+      try {
+        const refusal = accepted !== null && options?.guard?.()
+        if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
+          this.recordCommitted(ticket, accepted, requestedIds)
+        }
+      } finally {
+        this.operations.end(ticket)
       }
-      this.operations.end(ticket)
     }
     const refusal = options?.guard?.()
     if (refusal) throw refusal
@@ -1910,6 +1949,9 @@ module.exports = class OffsetManager {
    * only when a concrete new-incarnation commit is confirmed, so local publication, local seek
    * and a failed ListOffsets leave the reset owed.
    *
+   * A partition without a leader is left alone until it has one: ListOffsets has no broker to ask,
+   * and its failure would keep the other partitions without a position.
+   *
    * A cell whose answer was dropped keeps its invalid offset and is resolved again, at once by the
    * caller (`ConsumerGroup#seekOffsets`) and at the latest by the next fetch round.
    *
@@ -1936,8 +1978,14 @@ module.exports = class OffsetManager {
    */
   async resolveOffsets(preparation) {
     this.refuse(preparation)
+    const withoutLeader = new Map(
+      preparation?.leaderless
+        ? this.topics.map((topic) => [topic, leaderlessPartitions(this.cluster, topic)])
+        : []
+    )
     const invalidOffset = (topic) => (partition) => {
       return (
+        !withoutLeader.get(topic)?.has(partition) &&
         !this.resetRefusals.get(topic)?.has(partition) &&
         (this.pendingSeekTimestamp(topic, partition) !== undefined ||
           isInvalidOffset(this.heldOffsetAt(topic, partition))) &&
@@ -2393,8 +2441,8 @@ module.exports = class OffsetManager {
       }
 
       const position = this.resolvedOffsets[topic] && this.resolvedOffsets[topic][partition]
-      const held = this.heldOffsetAt(topic, partition)
-      if (position != null ? position !== offset : held !== offset) {
+      const current = position ?? this.heldOffsetAt(topic, partition)
+      if (current == null || !Long.fromValue(current).equals(Long.fromValue(offset))) {
         continue
       }
 

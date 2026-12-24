@@ -1,6 +1,7 @@
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { KafkaJSSASLAuthenticationError } = require('../../errors')
 const {
-  events: { LOG_TRUNCATION },
+  events: { LOG_TRUNCATION, POSITION_CHECK_DELAYED },
 } = require('../instrumentationEvents')
 const {
   NODE_ID,
@@ -11,9 +12,11 @@ const {
   scriptedEpochLog,
   createFetchGroup,
   trackFixtures,
+  withheldAnswer,
 } = require('./fixtures/fetchHarness')
 
 trackFixtures()
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms))
 beforeAll(prepareRecordBatches)
 
 /**
@@ -25,9 +28,6 @@ const SCENARIOS = {
   truncated: { position: '120', endOffset: '100' },
   reset: { position: '120', endOffset: '-1' },
   discarded: { position: '120', endOffset: '100', seekDuringValidation: true },
-  'retriable-exhausted': { validationErrorCode: 6 },
-  'non-retriable': { validationErrorCode: 29 },
-  'transport-failure': { validationThrows: true },
   'unsupported-api': { advertiseOffsetForLeaderEpoch: false },
 }
 
@@ -87,7 +87,7 @@ describe('Consumer > position validation', () => {
     expect(findBrokerCalls).toContainEqual(expect.objectContaining({ nodeId: 0 })) // the leader, not the replica
   })
 
-  test('validatePositions never returns with a partition still awaiting', async () => {
+  test('validatePositions returns with nothing awaiting once every partition was answered', async () => {
     for (const scenario of Object.keys(SCENARIOS)) {
       const { group } = await createGroup({ validationScenario: scenario })
 
@@ -95,15 +95,6 @@ describe('Consumer > position validation', () => {
 
       expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
     }
-  })
-
-  test('a partition whose reply never arrives does not stay awaiting either', async () => {
-    const { group } = await createGroup({ partitions: [0, 1], withholdValidationFor: [0] })
-
-    await group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
-
-    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
-    expect(group.positionValidator.isAwaiting(TOPIC, 1)).toBe(false)
   })
 
   test('a leader that does not advertise OffsetForLeaderEpoch is never asked', async () => {
@@ -129,15 +120,6 @@ describe('Consumer > position validation', () => {
     expect(validationCount(requests)).toEqual(0)
   })
 
-  test('while validation is disabled, a leader-epoch change still clears the preferred read replica', async () => {
-    const { group } = await createGroup({ preferredReadReplica: 2 })
-    group.positionValidator.disable()
-
-    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
-
-    expect(group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
-  })
-
   test('entering validation clears the partition preferred read replica', async () => {
     const { group } = await createGroup({ preferredReadReplica: 2 })
 
@@ -147,50 +129,20 @@ describe('Consumer > position validation', () => {
     expect(group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
   })
 
-  test('a non-retriable validation error disables validation for the assignment, and sync re-arms it', async () => {
-    // Two partitions on two different leaders, both read from node 0 through a replica preference,
-    // so one round asks two brokers: the first answers non-retriable and the second must never be
-    // asked at all.
-    const { group, cluster, logger, requests, setResponse, sync } = await createGroup({
-      validationScenario: 'non-retriable',
-      partitions: [0, 1],
-      partitionLeaders: { 0: 0, 1: 1 },
-      preferredReadReplica: NODE_ID,
-    })
-    const warn = jest.spyOn(logger, 'warn')
-    // The round fetches partition 0 alone, so the broker answers for that partition only.
-    setResponse(fetchResponse([{ partition: 0, errorCode: 0 }]))
-
-    await group.fetch(NODE_ID)
-
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(validationCount(requests)).toEqual(1)
-    expect(group.positionValidator.isDisabled()).toBe(true)
-
-    // Partition 1 went back to its own leader when validation dropped its replica preference, so
-    // this round is node 0's partition alone.
-    cluster.leaderEpoch = () => 6
-    setResponse(fetchResponse([{ partition: 0, errorCode: 0 }]))
-    await group.fetch(NODE_ID)
-
-    expect(warn).toHaveBeenCalledTimes(1) // one warn per assignment, not per round
-    expect(validationCount(requests)).toEqual(1)
-
-    await sync()
-    expect(group.positionValidator.isDisabled()).toBe(false)
-  })
-
-  test('nothing thrown inside validation reaches the fetch', async () => {
+  test('a check that cannot start is warned, fetches nothing, and starts with the next round', async () => {
     const { group, cluster, logger, requests, requestRejoin } = await createGroup()
     const warn = jest.spyOn(logger, 'warn')
-    cluster.findLeaderForPartitions = () => {
+    jest.spyOn(cluster, 'findLeaderForPartitions').mockImplementationOnce(() => {
       throw new Error('metadata gone')
-    }
+    })
+
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+    expect(warn).toHaveBeenCalledTimes(1)
+    expect(group.buildFetchRequests([{ topic: TOPIC, partitions: [0] }])).toEqual([])
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
 
     await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
-    expect(warn).toHaveBeenCalledTimes(1)
-    expect(apiKeysOf(requests)).toContain(apiKeys.Fetch)
-    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    expect(validationCount(requests)).toEqual(1)
     expect(requestRejoin).not.toHaveBeenCalled()
   })
 
@@ -215,21 +167,6 @@ describe('Consumer > position validation', () => {
       { topic: TOPIC, partition: 0, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
     ])
     expect(offsetManager.nextOffset(TOPIC, 0).toString()).toEqual('100')
-  })
-
-  test('an unexpected failure inside validation is warned, never thrown, and asked once', async () => {
-    const { group, logger, requests, requestRejoin, setValidationResponse } = await createGroup()
-    const warn = jest.spyOn(logger, 'warn')
-    setValidationResponse(() => {
-      throw new TypeError('answer is not a function')
-    })
-
-    await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
-    expect(warn).toHaveBeenCalledTimes(1)
-    // An unrecoverable error is not retried, so the round costs exactly one attempt.
-    expect(validationCount(requests)).toEqual(1)
-    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
-    expect(requestRejoin).not.toHaveBeenCalled()
   })
 
   test('a rebalance during a failing validation leaves the tracked epoch alone', async () => {
@@ -366,19 +303,6 @@ describe('Consumer > position validation', () => {
         expect(offsetCommit).not.toHaveBeenCalled()
       }
     )
-
-    test('retriable exhausted: the epoch is cleared, the offset is not moved, the partition is fetched', async () => {
-      const { group, offsetManager } = await createGroup({
-        validationScenario: 'retriable-exhausted',
-        position: '120',
-      })
-
-      const batches = await group.fetch(NODE_ID)
-
-      expect(offsetManager.lastConsumedEpoch(TOPIC, 0)).toEqual(-1)
-      expect(offsetManager.nextOffset(TOPIC, 0).toString()).toEqual('120')
-      expect(batches).toHaveLength(1)
-    })
   })
 
   test('a truncation repositions the partition in the same round', async () => {
@@ -463,19 +387,6 @@ describe('Consumer > position validation', () => {
     expect(group.isPaused(TOPIC, 0)).toBe(true)
   })
 
-  test('the validation retrier is bounded and does not spend the user retry budget', async () => {
-    const { group, requests } = await createGroup({
-      validationScenario: 'retriable-exhausted',
-      retry: { retries: 50 },
-    })
-
-    await group.fetch(NODE_ID)
-
-    // createRetry({ retries: 2 }) means three attempts, not fifty-one.
-    expect(validationCount(requests)).toEqual(3)
-    expect(apiKeysOf(requests)).toContain(apiKeys.Fetch)
-  })
-
   test('a retry is narrowed to the partitions that asked for one', async () => {
     const { group, validationRequests, setValidationResponse } = await createGroup({
       partitions: [0, 1],
@@ -483,7 +394,10 @@ describe('Consumer > position validation', () => {
 
     setValidationResponse((partitions) =>
       offsetForLeaderEpochResponse(
-        partitions.map((partition) => ({ partition, errorCode: partition === 0 ? 6 : 0 }))
+        partitions.map((partition) => ({
+          partition,
+          errorCode: partition === 0 && validationRequests().length < 3 ? 6 : 0,
+        }))
       )
     )
 
@@ -735,7 +649,7 @@ describe('Consumer > validation outcome publication', () => {
     ])
   })
 
-  test('a fatal sibling row does not mark validated a partition whose rewind was refused', async () => {
+  test('a failed sibling row validates neither itself nor a partition whose rewind was refused', async () => {
     const events = []
     const { group, offsetManager, setValidationResponse } = await createGroup({
       validationScenario: 'truncated',
@@ -759,7 +673,7 @@ describe('Consumer > validation outcome publication', () => {
     expect(offsetManager.positionOf(TOPIC, 0)).toEqual('120')
     expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
     expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
-    expect(group.positionValidator.validatedAgainst(TOPIC, 1)).toEqual(5)
+    expect(group.positionValidator.isAwaiting(TOPIC, 1)).toBe(true)
   })
 
   test('a Fetch built by a second node in the same turn as the answer uses the rewound position', async () => {
@@ -871,5 +785,237 @@ describe('Consumer > validation outcome publication', () => {
 
     expect(fetchRequestOffsets()).toEqual(['500'])
     expect(seen).toHaveLength(1)
+  })
+})
+
+describe('Consumer > a partition whose position check fails', () => {
+  /** Every fetched partition with its offset, over all Fetch frames written so far. */
+  const fetched = ({ fetchFrames }) =>
+    fetchFrames().flatMap(({ topics }) =>
+      topics.flatMap(({ partitions }) =>
+        partitions.map(({ partition, fetchOffset }) => [partition, fetchOffset])
+      )
+    )
+
+  const emptyResponse = (partition) => fetchResponse([{ partition, errorCode: 0 }])
+
+  test.each([
+    ['error code 6', (partition) => ({ partition, errorCode: 6 })],
+    ['error code 29', (partition) => ({ partition, errorCode: 29 })],
+    ['error code -1', (partition) => ({ partition, errorCode: -1 })],
+    ['an answer without it', () => null],
+    ['an unexpected failure', () => new TypeError('answer is not a function')],
+  ])(
+    'after %s it is not fetched while the other partitions are, and is rewound once its leader answers',
+    async (_name, answerFor) => {
+      const events = []
+      const harness = await createGroup({
+        position: '120',
+        partitions: [0, 1],
+        partitionLeaders: { 0: 0, 1: 1 },
+      })
+      const { group, setResponse, setValidationResponse } = harness
+      group.instrumentationEmitter.addListener(LOG_TRUNCATION, (e) => events.push(e.payload))
+      let answered = false
+      setValidationResponse(([partition]) => {
+        if (partition === 1) {
+          return offsetForLeaderEpochResponse([{ partition, endOffset: '200' }])
+        }
+        if (answered) return offsetForLeaderEpochResponse([{ partition, endOffset: '100' }])
+        const row = answerFor(partition)
+        if (row instanceof Error) throw row
+        return offsetForLeaderEpochResponse(row ? [row] : [])
+      })
+
+      await group.fetch(0)
+      setResponse(emptyResponse(1))
+      await group.fetch(1)
+      expect(fetched(harness)).toEqual([[1, '120']])
+      expect(events).toEqual([])
+
+      answered = true
+      while (group.positionValidator.isAwaiting(TOPIC, 0)) await sleep(20)
+      setResponse(emptyResponse(0))
+      await group.fetch(0)
+
+      expect(fetched(harness)).toEqual([
+        [1, '120'],
+        [0, '100'],
+      ])
+      expect(events).toEqual([
+        { topic: TOPIC, partition: 0, offset: '120', divergingOffset: '100', leaderEpoch: 4 },
+      ])
+    }
+  )
+
+  test('a check answered with an unexpected code does not end the checks of the other partitions', async () => {
+    const harness = await createGroup({ position: '120', partitions: [0, 1] })
+    const { group, cluster, offsetManager, setResponse, setValidationResponse } = harness
+    let end = '200'
+    setValidationResponse((partitions) =>
+      offsetForLeaderEpochResponse(
+        partitions.map((partition) =>
+          partition === 0 ? { partition, errorCode: -1 } : { partition, endOffset: end }
+        )
+      )
+    )
+    setResponse(emptyResponse(1))
+    await group.fetch(NODE_ID)
+
+    end = '100'
+    cluster.leaderEpoch = () => 6
+    await group.fetch(NODE_ID)
+
+    expect(offsetManager.positionOf(TOPIC, 1)).toEqual('100')
+    expect(fetched(harness)).toEqual([
+      [1, '120'],
+      [1, '100'],
+    ])
+  })
+
+  test('a login the leader refuses fails the round, as it fails a Fetch', async () => {
+    const { group, cluster, requests } = await createGroup()
+    const refused = new KafkaJSSASLAuthenticationError('refused')
+    cluster.findBroker = async () => {
+      throw refused
+    }
+
+    await expect(group.fetch(NODE_ID)).rejects.toBe(refused)
+    expect(apiKeysOf(requests)).not.toContain(apiKeys.Fetch)
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+  })
+
+  test('a login the leader refuses after the round went on fails the next round', async () => {
+    const { group, cluster } = await createGroup()
+    const refused = new KafkaJSSASLAuthenticationError('refused')
+    const { findBroker } = cluster
+    let failure = new Error('connection lost')
+    cluster.findBroker = async () => {
+      throw failure
+    }
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(true)
+
+    failure = refused
+    while (group.positionValidator.isAwaiting(TOPIC, 0)) await sleep(10)
+    cluster.findBroker = findBroker
+
+    await expect(group.fetch(NODE_ID)).rejects.toBe(refused)
+    await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
+  })
+
+  test('a partition answered after the round went on is read while its sibling still waits', async () => {
+    const { group, setValidationResponse, setResponse, fetchRequestPartitions } = await createGroup(
+      { partitions: [0, 1] }
+    )
+    let failing = [0, 1]
+    setValidationResponse((partitions) =>
+      offsetForLeaderEpochResponse(
+        partitions.map((partition) => ({
+          partition,
+          errorCode: failing.includes(partition) ? 6 : 0,
+        }))
+      )
+    )
+    const routingChanged = jest.spyOn(group, 'routingChanged')
+    await group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
+
+    failing = [1]
+    while (group.positionValidator.isAwaiting(TOPIC, 0)) await sleep(10)
+    expect(routingChanged).toHaveBeenCalled()
+    setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+    await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
+    expect(fetchRequestPartitions()).toEqual([0])
+    expect(group.positionValidator.isAwaiting(TOPIC, 1)).toBe(true)
+  })
+
+  test('a position that moved while a leader without the check was looked up is examined again', async () => {
+    const { group, cluster, offsetManager } = await createGroup({
+      validationScenario: 'unsupported-api',
+    })
+    const { findBroker } = cluster
+    cluster.findBroker = async (options) => {
+      offsetManager.resolveOffset({ topic: TOPIC, partition: 0, offset: '10' })
+      return findBroker(options)
+    }
+
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
+  })
+
+  describe('reports', () => {
+    beforeEach(() => {
+      jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })
+    })
+    afterEach(() => jest.useRealTimers())
+
+    /** A group whose leader does not answer, with its first round gone on, and what it reported. */
+    const silent = async () => {
+      const harness = await createGroup({ partitions: [0, 1] })
+      const answer = withheldAnswer()
+      harness.setValidationResponse(() => answer.promise)
+      const events = []
+      harness.group.instrumentationEmitter.addListener(POSITION_CHECK_DELAYED, ({ payload }) =>
+        events.push(payload)
+      )
+      const warn = jest.spyOn(harness.logger, 'warn')
+      const round = harness.group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
+      await jest.advanceTimersByTimeAsync(1000)
+      await round
+      return { ...harness, answer, events, warn }
+    }
+    const immediate = () => new Promise((resolve) => setImmediate(resolve))
+
+    test('a leader that never answers after 5 seconds and then every minute, until it answers', async () => {
+      const { group, answer, events, warn } = await silent()
+      await jest.advanceTimersByTimeAsync(3999)
+      expect(events).toEqual([])
+
+      await jest.advanceTimersByTimeAsync(1)
+      expect(events).toEqual([
+        {
+          groupId: 'test-group',
+          memberId: null,
+          nodeId: NODE_ID,
+          partitions: [{ topic: TOPIC, partitions: [0, 1] }],
+          waitedMs: 5000,
+          error: null,
+        },
+      ])
+      await jest.advanceTimersByTimeAsync(60000)
+      expect(events.map(({ waitedMs }) => waitedMs)).toEqual([5000, 65000])
+      expect(warn).toHaveBeenCalledTimes(2)
+
+      const routing = group.routingVersion
+      answer.resolve(
+        offsetForLeaderEpochResponse([
+          { partition: 0, endOffset: '20' },
+          { partition: 1, endOffset: '20' },
+        ])
+      )
+      while (group.positionValidator.isAwaiting(TOPIC, 0)) await immediate()
+      await immediate()
+      expect(group.routingVersion).toBeGreaterThan(routing)
+      expect(jest.getTimerCount()).toBe(0)
+      await jest.advanceTimersByTimeAsync(600000)
+      expect(events).toHaveLength(2)
+    })
+
+    test('nothing after a stop, which ends the check at once', async () => {
+      const { group, teardown, events, validationRequests } = await silent()
+
+      group.idleWait.dispose()
+      await immediate()
+
+      expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+      expect(jest.getTimerCount()).toBe(0)
+      await jest.advanceTimersByTimeAsync(600000)
+      expect(events).toEqual([])
+      expect(validationRequests()).toHaveLength(1)
+      await teardown()
+    })
   })
 })

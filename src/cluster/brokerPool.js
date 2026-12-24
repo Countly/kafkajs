@@ -2217,7 +2217,10 @@ module.exports = class BrokerPool {
    * code wins over code 3, whatever the wire order, so a missing topic never hides a fatal one (17,
    * 29); between two such codes the first in wire order wins. The healthy topics' partitions are
    * checked only then, so a topic error takes precedence over a partition error as in the strict
-   * parse, and nothing changes before the whole answer passed. Then the healthy topics are
+   * parse, and nothing changes before the whole answer passed. A partition without a leader is
+   * installed as leader -1 for an established target, so it does not keep the consumer's other
+   * partitions from their new leaders; for a topic no answer accepted yet it is an error, so
+   * `subscribe()` reports it. Then the healthy topics are
    * established and installed. A topic that stopped being a target since the refresh began (a
    * withdrawn first-add row, say), or that the refresh did not ask for, is left out first: it is
    * neither judged, installed nor reported.
@@ -2229,7 +2232,8 @@ module.exports = class BrokerPool {
    * recreation is seen against its kept id and reset as any recreation is.
    * @param {object[]} answered the answer's topics, topic and partition errors retained
    * @param {TargetEstablishment} establishment captured when the refresh began
-   * @param {{ allowLeaderless?: boolean }} options lets a partition without a leader through
+   * @param {{ allowLeaderless?: boolean }} options lets a partition of any topic without a leader
+   *   through
    * @returns {object[]} the topics answered without an error
    * @throws {import('../errors').KafkaJSProtocolError} the first topic error other than code 3,
    *   else the first code 3 not isolated, else the first partition error
@@ -2246,7 +2250,8 @@ module.exports = class BrokerPool {
     const healthy = failed.length
       ? topicMetadata.filter((entry) => !failed.includes(entry))
       : topicMetadata
-    checkPartitions(healthy, { allowLeaderless })
+    checkPartitions(healthy, { allowLeaderless: true })
+    if (!allowLeaderless) checkPartitions(healthy.filter(({ topic }) => !isEstablished(topic)))
     establish(healthy.map(({ topic }) => topic))
     this.isolatedRecheckAt = Date.now() + Math.min(this.metadataMaxAge, ISOLATED_RECHECK_MS)
 

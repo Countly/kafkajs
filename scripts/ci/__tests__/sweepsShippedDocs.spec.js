@@ -152,7 +152,7 @@ describe('scripts/ci/sweeps.sh private working-process wording', () => {
 
   it('passes the shipped guides, changelog, script Markdown and workflow comments of this tree', () => {
     const files = { ...realDocs(), ...realExtras() }
-    expect(files['CHANGELOG.md']).toContain('## Unreleased')
+    expect(files['CHANGELOG.md']).toContain('## 3.0.0 — 2026-12-24')
     expect(files['scripts/e2e/telemetry/README.md']).toContain('# Broker telemetry fixture')
     expect(files['.github/workflows/gate.yml']).toContain('name: Exit gate')
 

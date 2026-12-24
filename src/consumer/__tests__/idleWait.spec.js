@@ -1666,7 +1666,7 @@ describe('terminal run cancellation of work started by a run', () => {
 })
 
 describe('validation response continuation', () => {
-  it('leaves validation enabled once its run retires during the last outcome', async () => {
+  it('validates nothing without an answer once its run retires during the last outcome', async () => {
     const group = idleGroup()
     group.offsetManager = { clearPendingSeeks() {} }
     const { FetchPreparation } = require('../fetchPreparation')
@@ -1697,7 +1697,7 @@ describe('validation response continuation', () => {
     group.logger.warn = jest.fn()
     jest
       .spyOn(group.positionValidator, 'complete')
-      .mockReturnValueOnce({ action: 'fatal' })
+      .mockReturnValueOnce({ action: 'retry' })
       .mockReturnValueOnce({ action: 'truncated', divergingOffset: '0', leaderEpoch: 1 })
     group.instrumentationEmitter = new InstrumentationEventEmitter()
     group.instrumentationEmitter.addListener(
@@ -1707,7 +1707,6 @@ describe('validation response continuation', () => {
         group.startIdleWait()
       }
     )
-    const disable = jest.spyOn(group.positionValidator, 'disable')
     const markAll = jest.spyOn(group, 'markAllValidated')
     await group
       .applyValidationResponse(
@@ -1733,7 +1732,6 @@ describe('validation response continuation', () => {
       .catch(() => {})
     expect(group.positionValidator.complete).toHaveBeenCalledTimes(2)
     expect(prep.fence.closed).toBe(true)
-    expect(disable).not.toHaveBeenCalled()
     expect(markAll).not.toHaveBeenCalled()
     group.onStopRequested()
   })

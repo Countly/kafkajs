@@ -54,16 +54,6 @@ describe('Consumer > PositionValidator', () => {
         expect(validator.validatedAgainst(TOPIC, 0)).toEqual(currentLeaderEpoch)
       }
     )
-
-    it('answers validated while disabled', () => {
-      const validator = create()
-      validator.disable()
-
-      expect(
-        validator.request(TOPIC, 0, { offset: '10', trackedEpoch: 4, currentLeaderEpoch: 5 }).action
-      ).toEqual('validated')
-      expect(validator.isDisabled()).toBe(true)
-    })
   })
 
   describe('complete', () => {
@@ -158,20 +148,6 @@ describe('Consumer > PositionValidator', () => {
         expect(validator.isAwaiting(TOPIC, 0)).toBe(true)
       }
     )
-
-    it('answers fatal for a non-retriable code', () => {
-      const { validator, generation } = awaiting(create())
-
-      expect(
-        validator.complete(TOPIC, 0, position('10', 4), {
-          errorCode: 29,
-          endOffset: '-1',
-          leaderEpoch: -1,
-          seekQueued: false,
-          generation,
-        })
-      ).toEqual({ action: 'fatal', divergingOffset: null, leaderEpoch: -1 })
-    })
 
     describe('discards, each returning the partition to unvalidated', () => {
       it('when the partition is no longer awaiting', () => {
@@ -318,7 +294,6 @@ describe('Consumer > PositionValidator', () => {
 
       it.each([
         ['retry', { errorCode: 6, endOffset: '-1', leaderEpoch: -1 }],
-        ['fatal', { errorCode: 29, endOffset: '-1', leaderEpoch: -1 }],
         ['truncated', { endOffset: '5' }],
         // A broker's undefined answer is -1 with -1; an error row is -1 with -1 as well.
         ['reset', { endOffset: '-1', leaderEpoch: -1 }],
@@ -388,7 +363,7 @@ describe('Consumer > PositionValidator', () => {
   })
 
   describe('lifetime', () => {
-    it('clear drops every key, stamps a new generation and re-arms validation', () => {
+    it('clear drops every key and stamps a new generation', () => {
       const validator = create()
       const observe = () =>
         validator.request('generation-probe', 0, {
@@ -398,13 +373,11 @@ describe('Consumer > PositionValidator', () => {
         }).generation
 
       validator.markValidated(TOPIC, 0, 5)
-      validator.disable()
       const before = observe()
 
       validator.clear()
 
       expect(validator.validatedAgainst(TOPIC, 0)).toBeUndefined()
-      expect(validator.isDisabled()).toBe(false)
       expect(observe()).not.toEqual(before)
     })
 

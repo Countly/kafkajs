@@ -23,6 +23,8 @@ const GROUP = 'teardown-group'
 const RETRY = { retries: 0, initialRetryTime: 100, maxRetryTime: 200 }
 /** The join deadline of a round: the consumer's `maxPollInterval`, also its rebalance timeout. */
 const ROUND_MS = 60000
+/** How long after the round's budget a JoinGroup answer may still arrive. */
+const JOIN_ANSWER_MS = 5000
 /** Longer than any case runs, so a close that waited for an unanswered request would show. */
 const REQUEST_TIMEOUT = 30000
 /** A close bound well under `REQUEST_TIMEOUT`, and well past the time a leave takes. */
@@ -178,18 +180,19 @@ describe('Consumer > teardown over real coordinator connections', () => {
     schedule.hold({ api: 'JoinGroup' })
     await advanceUntil(settled(consumer.connect()), 5000)
     await advanceUntil(settled(consumer.subscribe({ topic: TOPIC, fromBeginning: true })), 5000)
-    // The run settles with its first round, which the held JoinGroup ends at the deadline.
+    // The run settles with its first round, which the held JoinGroup ends 5 s after the
+    // rebalance timeout: the time its answer may still take.
     const running = consumer.run({ eachMessage: async () => {} })
     running.catch(() => {})
     await advanceUntil(() => requests('JoinGroup').length === 1, 5000)
 
     const restartedAfter = await advanceUntil(
       () => requests('JoinGroup').length === 2,
-      ROUND_MS + 5000
+      ROUND_MS + JOIN_ANSWER_MS + 5000
     )
     expect(crashes).toHaveLength(1)
     expect(crashes[0].restart).toBe(true)
-    expect(restartedAfter).toBeLessThanOrEqual(ROUND_MS + RESTART_SLACK_MS)
+    expect(restartedAfter).toBeLessThanOrEqual(ROUND_MS + JOIN_ANSWER_MS + RESTART_SLACK_MS)
 
     const closing = consumer.disconnect()
     expect(await advanceUntil(settled(closing), 5000)).toBeLessThan(5000)

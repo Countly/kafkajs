@@ -117,6 +117,28 @@ describe('Cluster > a consumer target answered UNKNOWN_TOPIC_OR_PARTITION', () =
     expect(reports).toEqual([UNAVAILABLE])
   })
 
+  test('a partition without a leader keeps no other target from its new leader', async () => {
+    const { cluster, epochs, partitionErrors } = build()
+    await cluster.addMultipleTargetTopics(['healthy', 'other'])
+    partitionErrors.set('other', 5)
+    epochs.set('healthy', 7)
+
+    await cluster.refreshMetadata()
+
+    expect(cluster.findTopicPartitionMetadata('healthy')[0]).toMatchObject({ leaderEpoch: 7 })
+    expect(cluster.findTopicPartitionMetadata('other')[0].partitionErrorCode).toBe(5)
+  })
+
+  test('a new target with a partition without a leader is still an error', async () => {
+    const { cluster, partitionErrors } = build()
+    await cluster.addTargetTopic('healthy')
+    partitionErrors.set('other', 5)
+
+    await expect(cluster.addTargetTopic('other')).rejects.toMatchObject({
+      type: 'LEADER_NOT_AVAILABLE',
+    })
+  })
+
   test('a fresh cache does not ask again for the missing topic before its metadata expires', async () => {
     const { cluster, broker, refused } = build({ metadataMaxAge: 1000 })
     await cluster.addMultipleTargetTopics(['healthy', 'doomed'])
