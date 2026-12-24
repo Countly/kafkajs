@@ -2612,9 +2612,9 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with
-  `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. A fix is
-  planned for 3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then
-  start the consumer again.
+  `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. Fixed in
+  3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then start the
+  consumer again.
 - **After many errors at once, the client keeps some memory until the process ends.** It records
   every error it creates in a table that grows with the number of errors in memory at the same
   time, for example when many sends fail during an outage. The errors are freed, but the table does

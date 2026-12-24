@@ -208,6 +208,14 @@ const HELD_REPORT_AFTER = 5000
 /** How often it is reported while it stays unread, in milliseconds. */
 const HELD_REPORT_EVERY = 60000
 
+/**
+ * How much longer than the rebalance timeout a member waits for the coordinator's answer to its
+ * JoinGroup, in milliseconds: the coordinator waits that timeout for a member whose handler is
+ * still busy, and answers the others when it ends.
+ * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/consumer/internals/AbstractCoordinator.java
+ */
+const JOIN_ANSWER_ALLOWANCE = 5000
+
 /** The longest pause between two metadata refreshes for a partition without a leader, in ms. */
 const LEADERLESS_REFRESH_MAX = 2000
 
@@ -1985,7 +1993,8 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Captures the run and one monotonic round budget before any round callback.
+   * Captures the run and one monotonic round budget before any round callback. Only the wait for a
+   * JoinGroup answer may pass it, by `JOIN_ANSWER_ALLOWANCE`.
    * @returns {object} immutable identity plus guarded remaining-time waits
    * @throws {Error} an expired wait rejects with the existing retriable join-deadline error
    */
@@ -1994,9 +2003,10 @@ module.exports = class ConsumerGroup {
     this.leaderUnionWatch?.clear()
     const run = this.idleWait
     const leaderAttempt = Symbol('leader attempt')
-    const roundDeadlineAt =
+    const budgetEndsAt =
       performance.now() +
       (this.groupMembership?.joinBudget?.(this.rebalanceTimeout) ?? this.rebalanceTimeout)
+    let roundDeadlineAt = budgetEndsAt
     const expired = joinDeadlineError({
       rebalanceTimeoutMs: this.rebalanceTimeout,
     })
@@ -2011,7 +2021,27 @@ module.exports = class ConsumerGroup {
     const round = {
       run,
       leaderAttempt,
-      roundDeadlineAt,
+      get roundDeadlineAt() {
+        return roundDeadlineAt
+      },
+      /**
+       * Runs one JoinGroup, whose answer may arrive up to `JOIN_ANSWER_ALLOWANCE` after the round's
+       * budget. An answer that used that time leaves the rest of it to the sync and the apply.
+       * @param {() => Promise<*>} send sends the request
+       * @returns {Promise<*>} its answer
+       * @throws {Error} what `send` failed with
+       */
+      awaitJoinAnswer: async (send) => {
+        roundDeadlineAt = budgetEndsAt + JOIN_ANSWER_ALLOWANCE
+        let answered = false
+        try {
+          const answer = await send()
+          answered = true
+          return answer
+        } finally {
+          if (!answered || performance.now() < budgetEndsAt) roundDeadlineAt = budgetEndsAt
+        }
+      },
       /**
        * The withdrawal count when the round began: a withdrawal after it, in any callback, join or
        * apply of the round, stops everything the round would still claim.
@@ -2036,6 +2066,9 @@ module.exports = class ConsumerGroup {
         const guard = () => round.guard() || (currentAttempt !== token ? expired : null)
         return Object.freeze({
           ...round,
+          get roundDeadlineAt() {
+            return roundDeadlineAt
+          },
           leaderAttempt: token,
           guard,
           wait: (work) =>
@@ -2108,10 +2141,12 @@ module.exports = class ConsumerGroup {
         const stopped = new Promise((_, reject) => {
           rejectWait = reject
           waiters.add(reject)
-          timer = setTimeout(
-            () => round.retire(expired),
-            Math.max(0, roundDeadlineAt - performance.now())
-          )
+          const expire = () => {
+            const left = roundDeadlineAt - performance.now()
+            if (left > 0) timer = setTimeout(expire, left)
+            else round.retire(expired)
+          }
+          timer = setTimeout(expire, Math.max(0, roundDeadlineAt - performance.now()))
         })
         const task = Promise.resolve()
           .then(() => {
