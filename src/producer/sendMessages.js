@@ -38,7 +38,7 @@ const { seeAnswers, answerOccurrence, unresolvedIndices } = require('./state/rec
 const MetadataRequests = require('./metadataRequests')
 
 const { keys } = Object
-const { RETRY_METADATA_AGE } = MetadataRequests
+const { RETRY_METADATA_AGE, loadFailure } = MetadataRequests
 
 // v11 is the retained ceiling for a request that carries no topic ids (safe for transaction
 // version 1); v12 is still name-keyed, v13+ uses TopicId.
@@ -908,14 +908,6 @@ const MAX_REQUESTS_PER_BROKER = 5
 
 const RESOLVED = Promise.resolve()
 const ignore = () => {}
-
-/**
- * A producer lifecycle as the trailing argument of a cluster call, or no argument at all: a call
- * with no lifecycle keeps the shape it always had.
- * @param {import('./generation')} [fence]
- * @returns {[{ fence: import('./generation') }]|[]}
- */
-const fenceArgs = (fence) => (fence ? [{ fence }] : [])
 
 /**
  * The idempotent send path: per-partition batches queued in the producer's `ProducerStateManager`
@@ -2368,6 +2360,19 @@ const createSendMessages = ({
   }
 
   /**
+   * @param {import('./generation')} [fence]
+   * @returns {Promise<void>}
+   * @throws {Error} see `MetadataRequests.loadFailure`
+   */
+  const refreshIfNecessary = async (fence) => {
+    try {
+      await cluster.refreshMetadataIfNecessary({ fence, background: true })
+    } catch (e) {
+      throw loadFailure(e)
+    }
+  }
+
+  /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
    * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
    * refreshes its metadata, and stale metadata is refreshed. Leader hints were published with
@@ -2517,15 +2522,14 @@ const createSendMessages = ({
     const send = Array.isArray(source) ? { records: source } : source
     const attempt = async (bail) => {
       send.refused = false
+      let loading = true
       try {
         fence?.check()
-        await cluster.addMultipleTargetTopics(
-          recordsOf(send).map(({ topic }) => topic),
-          ...fenceArgs(fence)
-        )
+        await sharedMetadata(fence).load(recordsOf(send).map(({ topic }) => topic))
         fence?.check()
         recordsOf(send)
-        await cluster.refreshMetadataIfNecessary({ fence, background: true })
+        loading = false
+        await refreshIfNecessary(fence)
         fence?.check()
 
         const entries = []
@@ -2557,7 +2561,9 @@ const createSendMessages = ({
       } catch (e) {
         if (send.settled) return bail(e)
         fence?.check()
-        if (!send.refused && refreshesMetadata(e)) {
+        send.lastError = send.refused ? null : e
+        // A failed load has just asked.
+        if (!loading && !send.refused && refreshesMetadata(e)) {
           await sharedMetadata(fence).request()
         }
         if (send.settled) return bail(e)
@@ -2579,6 +2585,8 @@ const createSendMessages = ({
       fence
     )(pinned).catch((error) => {
       if (send.settled || fence?.closed) throw error
+      // No batch carries its records yet.
+      if (error instanceof KafkaJSDeliveryTimeout) error.outcome ??= 'unsent'
       if (DeliveryCallbacks.unreadable(error)) throw inTransaction(error)
       throw send.refused || error instanceof KafkaJSInvalidConfigurationError
         ? error
@@ -3220,7 +3228,7 @@ const createSendMessages = ({
           while (unsettled.size > 0) {
             const topics = [...new Set([...unsettled].map(({ topic }) => topic))]
             generation?.check()
-            await cluster.addMultipleTargetTopics(topics, ...fenceArgs(generation))
+            await shared.load(topics)
             generation?.check()
             if (unsettled.size === 0) return
             let waiting
@@ -3228,7 +3236,7 @@ const createSendMessages = ({
             let errors
             const requests = []
             try {
-              await cluster.refreshMetadataIfNecessary({ fence: generation, background: true })
+              await refreshIfNecessary(generation)
               generation?.check()
               if (unsettled.size === 0) return
               waiting = unsettled.size

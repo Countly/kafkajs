@@ -2585,10 +2585,19 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
-  per second, sends of the same producer to other topics can also time out, as in 2.2.4. A fix is
-  planned for 3.0.1. *What to do:* create the topic before you send to it, and stop sending to it
-  when a send rejects with a `KafkaJSDeliveryTimeout` whose `cause` has the type
-  `UNKNOWN_TOPIC_OR_PARTITION`.
+  per second, sends of the same producer to other topics can also time out, as in 2.2.4. Fixed in
+  3.0.1, which asks about once a second however often you send. *What to do:* upgrade to 3.0.1. On
+  3.0.0, create the topic before you send to it, and stop sending to it when a send rejects with a
+  `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
+- **While no broker can be reached, a send can fail long before its delivery deadline.** After a
+  short time without any broker the client drops its metadata and loads it again. In 3.0.0 a send
+  that needs this load fails with `KafkaJSNumberOfRetriesExceeded` after the retries of the client,
+  about 9 seconds, or with `KafkaJSLockTimeout` after 30 seconds, although `deliveryTimeout` is 120
+  seconds. In a test with an outage of 60 seconds about half of the sends failed this way, and none of
+  them was written. Fixed in 3.0.1: the send is tried again until its own deadline or its own
+  `retry.retries`. *What to do:* upgrade to 3.0.1. On 3.0.0, send the records again when a send
+  rejects with one of these two errors during an outage; if an earlier attempt of the send reached a
+  broker, this can write them twice.
 - **A producer asks the brokers for metadata often while partitions have no leader.** This happens
   while it keeps sending to such partitions, for example of topics with one replica on a broker that
   is down. At first it asks about once a second for each such partition. After the first delivery

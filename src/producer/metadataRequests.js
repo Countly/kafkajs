@@ -1,3 +1,5 @@
+const { KafkaJSDeliveryTimeout, KafkaJSNumberOfRetriesExceeded } = require('../errors')
+
 /**
  * How much older than the end of a backoff, in ms, the metadata of the retry after it may be. All
  * retries that come due within it share one request, so however many partitions retry, they ask
@@ -8,8 +10,26 @@
  */
 const RETRY_METADATA_AGE = 100
 
-/** The longest pause, in ms, between two requests that only look for missing leaders. */
+/**
+ * The longest pause, in ms, between two requests that only look for missing leaders, and between
+ * two loads of a topic that failed.
+ */
 const MAX_LEADER_PAUSE = 1000
+
+/**
+ * What a failed metadata load means for a send. The client's own retries around one load are not
+ * the send's: when they ended on an error that can still pass, such as brokers that cannot be
+ * reached, that error is the answer, and the send's retries and delivery deadline decide. A topic
+ * that the brokers do not know stays final once those retries have waited for its creation.
+ * @param {Error} error
+ * @returns {Error}
+ */
+const loadFailure = (error) =>
+  (error instanceof KafkaJSNumberOfRetriesExceeded || error instanceof KafkaJSDeliveryTimeout) &&
+  error.cause?.retriable &&
+  error.type !== 'UNKNOWN_TOPIC_OR_PARTITION'
+    ? error.cause
+    : error
 
 /**
  * When one producer lifecycle asks the brokers for metadata because of its sends. One answer covers
@@ -17,9 +37,11 @@ const MAX_LEADER_PAUSE = 1000
  * - a failed attempt asks at once (`request`), and its retry again after the backoff, unless an
  *   answer at most `RETRY_METADATA_AGE` old is there (`age`, `renew`);
  * - a partition without a leader waits for the next shared request (`leader`). The first is sent at
- *   once, later ones after a pause that doubles up to `MAX_LEADER_PAUSE`.
- * Every request is best effort: these promises never reject, and a request that failed ends the
- * wait for it like an answer.
+ *   once, later ones after a pause that doubles up to `MAX_LEADER_PAUSE`;
+ * - sends to a topic whose metadata is not loaded share its load (`load`), and after a failure the
+ *   next one, on the same pace.
+ * Every request but a load is best effort: its promise never rejects, and a request that failed
+ * ends the wait for it like an answer.
  */
 class MetadataRequests {
   #cluster
@@ -31,6 +53,8 @@ class MetadataRequests {
   #leader = null
   #leaderPause = 0
   #leaderEndedAt = -Infinity
+  /** @type {Map<string, { running: ?Promise<void>, pause: number, endedAt: number }>} by topics */
+  #loads = new Map()
 
   /**
    * @param {object} options
@@ -85,6 +109,53 @@ class MetadataRequests {
     await this.#leader
   }
 
+  /**
+   * Makes `topics` targets of the cluster, loading their metadata when it is missing. The wait for
+   * the pace is part of the attempt, so it uses up none of a send's retries.
+   * @param {string[]} topics
+   * @returns {Promise<void>}
+   * @throws {Error} see `loadFailure`
+   */
+  load(topics) {
+    const key = topics.length === 1 ? topics[0] : [...new Set(topics)].sort().join('\0')
+    let load = this.#loads.get(key)
+    if (load === undefined) {
+      load = { running: null, pause: 0, endedAt: -Infinity }
+      this.#loads.set(key, load)
+    }
+    load.running ??= this.#load(key, load, topics)
+    return load.running
+  }
+
+  async #load(key, load, topics) {
+    const since = performance.now() - load.endedAt
+    if (since > 2 * MAX_LEADER_PAUSE) load.pause = 0
+    if (load.pause > since) await this.#sleep(load.pause - since)
+    try {
+      await this.#cluster.addMultipleTargetTopics(topics, ...this.#fenced())
+      this.#loads.delete(key)
+    } catch (e) {
+      const error = loadFailure(e)
+      load.pause = Math.min(MAX_LEADER_PAUSE, Math.max(RETRY_METADATA_AGE, 2 * load.pause))
+      load.endedAt = performance.now()
+      load.running = null
+      if (!error?.retriable) this.#loads.delete(key)
+      for (const [other, { running, endedAt }] of this.#loads) {
+        if (running === null && load.endedAt - endedAt > 2 * MAX_LEADER_PAUSE)
+          this.#loads.delete(other)
+      }
+      throw error
+    }
+  }
+
+  /**
+   * @returns {[{ fence: import('./generation') }]|[]} the lifecycle as the trailing argument of a
+   *   cluster call, or no argument at all: a call with no lifecycle keeps the shape it always had
+   */
+  #fenced() {
+    return this.#generation ? [{ fence: this.#generation }] : []
+  }
+
   async #askForLeader() {
     const since = performance.now() - this.#leaderEndedAt
     if (since > 2 * MAX_LEADER_PAUSE) this.#leaderPause = 0
@@ -117,7 +188,7 @@ class MetadataRequests {
   }
 
   async #ask() {
-    const fenced = this.#generation ? [{ fence: this.#generation }] : []
+    const fenced = this.#fenced()
     try {
       if (!this.#isOpen()) return
       if (!this.#cluster.isConnected()) await this.#cluster.connect(...fenced)
@@ -128,6 +199,7 @@ class MetadataRequests {
   }
 }
 
+MetadataRequests.loadFailure = loadFailure
 MetadataRequests.RETRY_METADATA_AGE = RETRY_METADATA_AGE
 
 module.exports = MetadataRequests

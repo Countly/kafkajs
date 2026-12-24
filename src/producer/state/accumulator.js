@@ -1187,6 +1187,8 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
+    /** @type {?Error} what its last attempt to load its topics' metadata failed with */
+    this.lastError = null
   }
 
   /**
@@ -2169,10 +2171,10 @@ class Accumulator {
    * @returns {KafkaJSDeliveryTimeout} the error of a send whose deadline passed before any request
    *   carried its records
    */
-  #timedOut({ deadline }) {
+  #timedOut({ deadline, lastError }) {
     return new KafkaJSDeliveryTimeout(
       `Gave up before the send reached a broker: its ${deadline.budgetMs} ms delivery deadline passed`,
-      { outcome: 'unsent' }
+      { cause: lastError ?? undefined, outcome: 'unsent' }
     )
   }
 

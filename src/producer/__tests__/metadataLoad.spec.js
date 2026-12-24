@@ -1,0 +1,133 @@
+const createProducer = require('../index')
+const { createFakeCluster } = require('./fixtures/fakeCluster')
+const {
+  KafkaJSConnectionClosedError,
+  KafkaJSConnectionError,
+  KafkaJSNumberOfRetriesExceeded,
+} = require('../../errors')
+const { createErrorFromCode } = require('../../protocol/error')
+const { newLogger } = require('testHelpers')
+
+const TOPIC = 'topic-a'
+const UNKNOWN_TOPIC_OR_PARTITION = 3
+const unreachable = new KafkaJSConnectionError('connect ECONNREFUSED')
+/** what a load ends with once the retries of the shared client are used up */
+const spent = (error) => new KafkaJSNumberOfRetriesExceeded(error, { retryCount: 5, retryTime: 9 })
+
+describe.each([
+  ['idempotent', true],
+  ['not idempotent', false],
+])('Producer > a send whose topic data has to be loaded, %s', (_name, idempotent) => {
+  let cluster
+  let producer
+  /** what every load fails with; null lets it succeed */
+  let failure
+
+  const start = async (options) => {
+    failure = null
+    cluster = createFakeCluster()
+    cluster.addMultipleTargetTopics.mockImplementation(async () => {
+      if (failure) throw failure
+    })
+    producer = createProducer({ cluster, logger: newLogger(), idempotent, ...options })
+    await producer.connect()
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] })
+  }
+  const send = () => {
+    const sent = { result: null }
+    producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).then(
+      () => (sent.result = 'sent'),
+      (error) => (sent.result = error)
+    )
+    return sent
+  }
+
+  afterEach(() => jest.useRealTimers())
+
+  test('is delivered when the brokers are back within its delivery deadline', async () => {
+    await start({ deliveryTimeout: 60000 })
+    failure = spent(unreachable)
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(50000)
+    expect(sent.result).toBe(null)
+    failure = null
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(sent.result).toBe('sent')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+  })
+
+  test('ends at its delivery deadline with the reason, unsent', async () => {
+    await start({ deliveryTimeout: 20000 })
+    failure = spent(unreachable)
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(20000)
+
+    expect(sent.result).toMatchObject({
+      name: 'KafkaJSDeliveryTimeout',
+      outcome: 'unsent',
+      cause: unreachable,
+    })
+  })
+
+  test("ends after the producer's own retries when they are set", async () => {
+    await start({ retry: { retries: 2, initialRetryTime: 1000, maxRetryTime: 1000 } })
+    failure = spent(unreachable)
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(10000)
+
+    expect(sent.result).toMatchObject({
+      name: 'KafkaJSNumberOfRetriesExceeded',
+      retryCount: 2,
+      cause: unreachable,
+    })
+    expect(cluster.addMultipleTargetTopics).toHaveBeenCalledTimes(3)
+  })
+
+  test('fails at once for a topic that was still unknown after the retries of the client', async () => {
+    await start()
+    failure = spent(createErrorFromCode(UNKNOWN_TOPIC_OR_PARTITION))
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(10)
+
+    expect(sent.result).toMatchObject({ type: 'UNKNOWN_TOPIC_OR_PARTITION' })
+  })
+
+  test('shares one load a second with all sends to a topic that does not exist', async () => {
+    await start({ deliveryTimeout: 60000 })
+    failure = createErrorFromCode(UNKNOWN_TOPIC_OR_PARTITION)
+    const sent = []
+    const sendFor = async (ms) => {
+      for (let elapsed = 0; elapsed < ms; elapsed += 100) {
+        sent.push(send())
+        await jest.advanceTimersByTimeAsync(100)
+      }
+    }
+    await sendFor(5000)
+    cluster.addMultipleTargetTopics.mockClear()
+    await sendFor(10000)
+
+    expect(cluster.addMultipleTargetTopics.mock.calls.length).toBeGreaterThanOrEqual(8)
+    expect(cluster.addMultipleTargetTopics.mock.calls.length).toBeLessThanOrEqual(11)
+    expect(cluster.refreshMetadata).not.toHaveBeenCalled()
+
+    failure = null
+    await jest.advanceTimersByTimeAsync(2100)
+    expect(new Set(sent.map(({ result }) => result))).toEqual(new Set(['sent']))
+  })
+
+  test('is delivered when the topic data was dropped after its first attempt', async () => {
+    await start({ deliveryTimeout: 60000 })
+    cluster.broker.produce.mockImplementationOnce(async () => {
+      failure = spent(unreachable)
+      throw new KafkaJSConnectionClosedError('Closed connection', { host: 'h', port: 1 })
+    })
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(30000)
+    failure = null
+    await jest.advanceTimersByTimeAsync(2000)
+
+    expect(sent.result).toBe('sent')
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+  })
+})
