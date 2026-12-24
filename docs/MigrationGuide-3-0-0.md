@@ -2592,7 +2592,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
 - **With only `retry.retries` set, a send can give up before Kafka has chosen a new leader.** Its
   waits start at 100 ms and stop growing at 1 second, so 8 retries end after about 5.5 seconds;
-  kafkajs 2.2.4 waited up to 30 seconds. This is not changed in 3.0.1. *What to do:* leave `retries`
+  kafkajs 2.2.4 waited up to 30 seconds. A change is planned for 3.1. *What to do:* leave `retries`
   unset, so that the [delivery deadline](Producing.md#delivery-timeout) decides, or also set
   `initialRetryTime: 300` and `maxRetryTime: 30000`.
 - **While no broker can be reached, a send can fail long before its delivery deadline.** After a
