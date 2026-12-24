@@ -227,7 +227,7 @@ describe('Network > Connection', () => {
         destroy() {},
         unref() {},
       }
-      const before = Date.now()
+      const before = performance.now()
       await connection.send(protocol)
       expect(connection.requestQueue.throttledUntil).toBeGreaterThanOrEqual(
         before + clientSideThrottleTime

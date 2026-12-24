@@ -1277,7 +1277,7 @@ module.exports = class Cluster {
     if (this.targetTopicState === null || !this.targetTopics.has(topic)) return
     const previous = this.targetTopicState.get(topic)
     this.targetTopicState.set(topic, {
-      lastUsed: Date.now(),
+      lastUsed: performance.now(),
       incarnation: previous?.incarnation ?? ++this.nextTopicIncarnation,
     })
   }
@@ -1312,7 +1312,7 @@ module.exports = class Cluster {
    */
   pruneTargetTopics() {
     if (this.targetTopicState === null) return
-    const now = Date.now()
+    const now = performance.now()
     for (const [topic, { lastUsed }] of this.targetTopicState) {
       if (this.topicPins.has(topic) || now - lastUsed < this.metadataMaxIdle) continue
       this.forgetTargetTopic(topic)

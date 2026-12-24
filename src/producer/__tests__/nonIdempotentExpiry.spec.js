@@ -5,6 +5,7 @@ const { Schedule } = require('../../../testHelpers/schedule')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { WireOrder } = require('../../../testHelpers/wireOrder')
 const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 describe('Non-idempotent producer delivery expiry', () => {
   let producer, cluster, gate, pending, observation
@@ -219,7 +220,10 @@ describe('a plain request with different delivery deadlines', () => {
   const { createFakeCluster } = require('./fixtures/fakeCluster')
   const { newLogger } = require('testHelpers')
   let release, work
-  beforeEach(() => jest.useFakeTimers({ now: 500 }))
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 500 })
+    skipMonotonicTo(500)
+  })
   afterEach(async () => {
     release?.()
     await jest.advanceTimersByTimeAsync(2000)
@@ -404,7 +408,7 @@ describe('a plain request with different delivery deadlines', () => {
       expect(settler.reject).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'unknown' }))
       expect(settler.resolve).not.toHaveBeenCalled()
     }
-    expect(Date.now()).toBe(1000)
+    expect(performance.now()).toBe(1000)
     expect(timersAtWrite).toBe(1)
     expect(jest.getTimerCount()).toBe(0)
     release()

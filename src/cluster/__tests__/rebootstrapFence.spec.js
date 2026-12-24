@@ -97,7 +97,7 @@ describe('rebootstrap and the producer lifecycle that asked for it', () => {
     const { cluster, pool, builds } = await rebootstrappingCluster(new Error('down'))
     const stalePool = poolDouble('stale')
     const generation = new Generation()
-    pool.metadataUnavailableSince = Date.now() - 5000
+    pool.metadataUnavailableSince = performance.now() - 5000
     const seed = pool.seedBroker
     const refreshing = watch(cluster.refreshMetadata({ fence: generation }))
     try {

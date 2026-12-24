@@ -27,6 +27,12 @@
 
 - The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance keeps the original deadline for a partition the consumer retains at the same position. A partition that leaves and comes back gets a fresh 5 seconds. *What to do:* if you see it, check the broker it names.
 
+## 3.0.1 (unreleased)
+
+### Bug fixes
+
+- **A change of the system clock no longer affects running clients.** Heartbeats, send deadlines, request timeouts and the age of metadata are now measured on a clock that only moves forward. In 3.0.0 a clock set back stopped a consumer's heartbeats, and a clock set forward could end a send early. This was a known issue of 3.0.0. OAuth token expiry still follows the system clock, because the token itself does.
+
 ## 3.0.0 — 2026-12-24
 
 This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.

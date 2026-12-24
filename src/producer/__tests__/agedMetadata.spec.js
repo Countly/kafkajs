@@ -632,7 +632,7 @@ describe('Cluster > refreshMetadataIfNecessary without the producer option', () 
     cluster.targetTopics.add(TOPIC)
     const pool = cluster.brokerPool
     pool.metadata = { brokers: [], topicMetadata: [{ topic: TOPIC, partitionMetadata: [] }] }
-    pool.metadataExpireAt = Date.now() - 1
+    pool.metadataExpireAt = performance.now() - 1
     const held = hold()
     pool.refreshMetadata = jest.fn(() => held.promise)
     return { cluster, held }
@@ -663,7 +663,7 @@ describe('Cluster > refreshMetadataIfNecessary without the producer option', () 
     'a closed producer lifecycle is refused with its close error on %s cached metadata, and nothing refreshes',
     async (_name, expiresIn) => {
       const { cluster } = agedCluster()
-      cluster.brokerPool.metadataExpireAt = Date.now() + expiresIn
+      cluster.brokerPool.metadataExpireAt = performance.now() + expiresIn
       const fence = new Generation()
       const closed = new Error('The producer was closed')
       fence.close(closed)

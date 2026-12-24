@@ -34,7 +34,7 @@ const refusalOf = async (promise) => {
 }
 
 /** A deadline that never comes. */
-const noDeadline = () => new Deadline(Date.now(), null)
+const noDeadline = () => new Deadline(performance.now(), null)
 
 describe('Producer > the buffer > admission', () => {
   beforeEach(() => {

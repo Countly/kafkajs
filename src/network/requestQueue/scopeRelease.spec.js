@@ -62,7 +62,11 @@ describe('Network > RequestQueue > timer release', () => {
       expect(queue.requestTimeoutIntervalId).not.toBeNull()
       expect(jest.getTimerCount()).toBe(1)
       const timeout = jest.fn()
-      queue.inflight.set(1, { sentAt: Date.now(), requestTimeout: 100, timeoutRequest: timeout })
+      queue.inflight.set(1, {
+        writtenAt: performance.now(),
+        requestTimeout: 100,
+        timeoutRequest: timeout,
+      })
       jest.advanceTimersByTime(200)
       expect(timeout).toHaveBeenCalledTimes(1)
       queue.destroy()

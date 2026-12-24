@@ -432,7 +432,7 @@ describe('Fetch sessions through the consumer group', () => {
     const late = harness.group.fetch(NODE_ID)
     await until(() => held.pending() === 1)
     harness.group.startIdleWait()
-    const hint = { nodeId: NODE_ID, expireAt: Date.now() + 60000 }
+    const hint = { nodeId: NODE_ID, expireAt: performance.now() + 60000 }
     harness.group.preferredReadReplicasPerTopicPartition[TOPIC] = { 0: hint }
 
     held.release()
@@ -564,7 +564,7 @@ describe('Fetch sessions through the consumer group', () => {
 
   test('clears preferred replicas only for a current failed session send', async () => {
     const { KafkaJSConnectionClosedError } = require('../../errors')
-    const hint = () => ({ 0: { nodeId: NODE_ID, expireAt: Date.now() + 60000 } })
+    const hint = () => ({ 0: { nodeId: NODE_ID, expireAt: performance.now() + 60000 } })
     const families = [
       new KafkaJSRequestTimeoutError('Request timed out', {}),
       new Error('socket reset'),

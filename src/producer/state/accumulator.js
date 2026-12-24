@@ -694,7 +694,7 @@ class JoinStep {
   armed = false
   /** at most how many ms that timer waits from when it is set: the linger of a new batch */
   cap = Infinity
-  /** the epoch ms that timer fires by at the latest: its delivery deadline or original linger */
+  /** the monotonic ms that timer fires by at the latest: its delivery deadline or original linger */
   expiresAt = Infinity
   /** @type {?PendingBatch} the pending batch placement read for it, which must still be pending */
   found = null
@@ -1711,7 +1711,7 @@ class Accumulator {
    * @param {{ topic: string, messages: object[] }[]} request.topicMessages the producer's own
    *   copy, which nothing changes afterwards; a `CapturedSend` keeps the Buffer views it holds,
    *   any other list has each Buffer captured where its records join batches
-   * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
+   * @param {number} [request.startedAt] when the public call began, in monotonic ms; now when absent
    * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
    * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
    * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
@@ -1732,7 +1732,7 @@ class Accumulator {
     compression,
     codec,
     topicMessages,
-    startedAt = Date.now(),
+    startedAt = performance.now(),
     generation = this.#getGeneration(),
     prepared = false,
     onAdmitted,
@@ -2142,7 +2142,7 @@ class Accumulator {
 
   /**
    * The timer of the deadline registry: every send due now is rejected and dropped.
-   * @param {number} now epoch ms
+   * @param {number} now monotonic ms
    * @returns {number} the deadline of the next send still waiting, or Infinity
    */
   #expireHolders(now) {
@@ -2252,7 +2252,7 @@ class Accumulator {
       compression,
       codec,
       createdAt,
-      dueAt: Date.now() + this.#linger,
+      dueAt: performance.now() + this.#linger,
     }
     let measured
     try {
@@ -2634,14 +2634,14 @@ class Accumulator {
    * creation let that happen is cleared at once.
    * @param {PendingBatch} batch
    * @param {number} cap ms
-   * @param {number} expiresAt epoch ms, or Infinity
+   * @param {number} expiresAt monotonic ms, or Infinity
    * @returns {void}
    */
   #setTimer(batch, cap, expiresAt) {
     if (this.#pending.get(batch.key) !== batch || batch.timer !== null) {
       return
     }
-    const bound = expiresAt === Infinity ? cap : Math.min(cap, expiresAt - Date.now())
+    const bound = expiresAt === Infinity ? cap : Math.min(cap, expiresAt - performance.now())
     const delay = Math.min(MAX_DELAY, Math.max(0, bound))
     const timer = batch.due
       ? setTimeout(() => this.#flushBatch(batch), delay)
@@ -2732,8 +2732,8 @@ class Accumulator {
    * @returns {void}
    */
   #expire(expired) {
-    // Timers run on the event loop's cached clock, which can lag `Date.now()`.
-    const now = Math.max(Date.now(), expired.dueAt)
+    // Timers run on the event loop's cached clock, which can lag `performance.now()`.
+    const now = Math.max(performance.now(), expired.dueAt)
     /** @type {Set<string>} */
     const ready = new Set()
     for (const batch of this.#pending.values()) {

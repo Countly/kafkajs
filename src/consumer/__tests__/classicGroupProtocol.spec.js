@@ -1212,13 +1212,13 @@ describe('Consumer > classic group protocol > the idle heartbeat probe', () => {
     const coordinator = { heartbeat: jest.fn(answer), isConnected: () => true }
     const protocol = buildProtocol({ cluster: withGroupCoordinator({}, coordinator) })
     Object.assign(protocol, { memberId: 'seam-member', generationId: 1 })
-    protocol.lastRequest = Date.now()
+    protocol.lastRequest = performance.now()
     return { protocol, coordinator }
   }
 
   beforeEach(() => {
     now = 1_000_000
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
   })
 
   afterEach(() => jest.restoreAllMocks())
@@ -3390,7 +3390,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             .writeBytes(Buffer.alloc(0)).buffer
 
           scripted.answer('JoinGroup', ({ protocolType, groupProtocols: [protocol] }) => {
-            joinTimes.push(Date.now())
+            joinTimes.push(performance.now())
             const members = [
               { memberId: 'member-1', groupInstanceId: null, memberMetadata: protocol.metadata },
             ]
@@ -3426,7 +3426,7 @@ describe('Consumer > classic group protocol > the protocols a join offers', () =
             logLevel: LEVELS.ERROR,
             logCreator: () => (entry) => {
               if (entry.level === LEVELS.ERROR && entry.log.memberId === 'bad-member') {
-                errorTimes.push(Date.now())
+                errorTimes.push(performance.now())
               }
             },
           })

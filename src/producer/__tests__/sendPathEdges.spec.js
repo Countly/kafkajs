@@ -14,6 +14,7 @@ const {
 } = require('../../errors')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { newLogger } = require('testHelpers')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 const TOPIC = 'topic-a'
 const OTHER_TOPIC = 'topic-b'
@@ -345,12 +346,12 @@ describe('Producer > send path edges', () => {
     beforeEach(() => jest.useFakeTimers({ now: 0, ...FAKE_TIME }))
 
     test('a clock tick between a batch’s deadline and the start of its work expires it unsent', async () => {
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       const { sender, cluster } = createSender({})
       const late = batch(0)
       Object.defineProperty(late, 'createdAt', {
         get: () => {
-          jest.setSystemTime(1001)
+          skipMonotonicTo(1001)
           return 1001 - DELIVERY_TIMEOUT
         },
       })
@@ -417,7 +418,7 @@ describe('Producer > send path edges', () => {
     })
 
     test('a later batch of a partition that becomes its head during a lookup goes out in the next round', async () => {
-      jest.setSystemTime(500)
+      skipMonotonicTo(500)
       const lookup = deferred()
       const { sender, cluster } = createSender({})
       cluster.findBroker.mockImplementationOnce(() => lookup.promise)
@@ -435,7 +436,7 @@ describe('Producer > send path edges', () => {
     })
 
     test('a topic whose batches all settle during the metadata refresh is skipped while the others go out', async () => {
-      jest.setSystemTime(500)
+      skipMonotonicTo(500)
       const refreshed = deferred()
       const { sender, cluster } = createSender({})
       cluster.refreshMetadataIfNecessary.mockImplementationOnce(() => refreshed.promise)

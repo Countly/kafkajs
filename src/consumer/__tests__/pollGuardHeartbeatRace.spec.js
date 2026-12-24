@@ -945,7 +945,7 @@ describe('Consumer > classic protocol > heartbeat outage clock', () => {
 
   it('a handler heartbeat the interval gate holds back sends nothing, resolves undefined and ends the outage', async () => {
     const outage = await startWithOutage()
-    rig.group.groupMembership.lastRequest = Date.now()
+    rig.group.groupMembership.lastRequest = performance.now()
     const beatsBefore = rig.beats()
 
     await expect(rig.runner.heartbeat()).resolves.toBeUndefined()

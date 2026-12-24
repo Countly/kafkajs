@@ -66,7 +66,7 @@ const wouldRefresh = async (pool, topics) => {
 const oldCovers = (pool, topics) =>
   topics.every(
     (topic) =>
-      (pool.unavailableTopics?.has(topic) && Date.now() <= pool.isolatedRecheckAt) ||
+      (pool.unavailableTopics?.has(topic) && performance.now() <= pool.isolatedRecheckAt) ||
       pool.metadata.topicMetadata.some((entry) => entry.topic === topic)
   )
 
@@ -117,8 +117,8 @@ describe('Cluster > metadata indexes', () => {
           const rows = names.filter(() => next() < 0.8)
           if (rows.length && next() < 0.5) rows.push(rows[0])
           pool.metadata = answer(rows)
-          pool.metadataExpireAt = Date.now() + 100000
-          pool.isolatedRecheckAt = Date.now() + (next() < 0.5 ? 100000 : -1)
+          pool.metadataExpireAt = performance.now() + 100000
+          pool.isolatedRecheckAt = performance.now() + (next() < 0.5 ? 100000 : -1)
           for (const name of names) if (next() < 0.1) pool.unavailableTopics.add(name)
           const targets = [...names.filter(() => next() < 0.6), 'absent', '__proto__']
           for (const topics of [targets, targets.slice(0, -2), names.slice(0, 3), []]) {
@@ -169,7 +169,7 @@ describe('Cluster > metadata indexes', () => {
       await pool.refreshMetadata(['a', 'b'])
       expect(statuses).toHaveLength(1)
       expect(cluster.findTopicPartitionMetadata('b')).toEqual([])
-      pool.isolatedRecheckAt = Date.now() - 1
+      pool.isolatedRecheckAt = performance.now() - 1
       expect(await wouldRefresh(pool, ['b'])).toBe(true)
       expect(await wouldRefresh(pool, ['a'])).toBe(false)
     })
@@ -178,7 +178,7 @@ describe('Cluster > metadata indexes', () => {
       cluster = newCluster()
       const pool = cluster.brokerPool
       pool.metadata = answer(['a', 'b'])
-      pool.metadataExpireAt = Date.now() + 100000
+      pool.metadataExpireAt = performance.now() + 100000
       expect(await wouldRefresh(pool, ['a', 'b'])).toBe(false)
 
       pool.forgetTopic('b')
@@ -192,7 +192,7 @@ describe('Cluster > metadata indexes', () => {
       const pool = cluster.brokerPool
       const seed = stubBrokers(cluster, [answer(['b'])])
       pool.metadata = answer(['a'])
-      pool.metadataExpireAt = Date.now() + 100000
+      pool.metadataExpireAt = performance.now() + 100000
       expect(await wouldRefresh(pool, ['a'])).toBe(false)
       const fresh = { ...seed }
       pool.bootstrap.replace = async () => {
@@ -212,13 +212,13 @@ describe('Cluster > metadata indexes', () => {
       cluster = newCluster()
       const pool = cluster.brokerPool
       pool.metadata = answer(['a'])
-      pool.metadataExpireAt = Date.now() + 100000
+      pool.metadataExpireAt = performance.now() + 100000
       expect(await wouldRefresh(pool, ['a'])).toBe(false)
 
       await pool.disconnect({ drainTimeout: 0 })
       expect(await wouldRefresh(pool, ['a'])).toBe(true)
       pool.metadata = answer(['b'])
-      pool.metadataExpireAt = Date.now() + 100000
+      pool.metadataExpireAt = performance.now() + 100000
       expect(await wouldRefresh(pool, ['a'])).toBe(true)
       expect(await wouldRefresh(pool, ['b'])).toBe(false)
     })
@@ -227,7 +227,7 @@ describe('Cluster > metadata indexes', () => {
       cluster = newCluster()
       const pool = cluster.brokerPool
       pool.metadata = answer(['a'])
-      pool.metadataExpireAt = Date.now() + 100000
+      pool.metadataExpireAt = performance.now() + 100000
       expect(await wouldRefresh(pool, ['a'])).toBe(false)
 
       pool.metadata = { ...pool.metadata, topicMetadata: answer(['b']).topicMetadata }
@@ -251,7 +251,7 @@ describe('Cluster > metadata indexes', () => {
             partitionMetadata: [],
           })),
         }
-        pool.metadataExpireAt = Date.now() + 100000
+        pool.metadataExpireAt = performance.now() + 100000
         for (const name of names) {
           cluster.targetTopics.add(name)
           cluster.touchTargetTopic(name)

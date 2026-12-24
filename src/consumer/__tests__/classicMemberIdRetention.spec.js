@@ -565,7 +565,7 @@ describe('Consumer > classic member id retention', () => {
       it('leaves the replacement alone when the heartbeat it answered is obsolete', async () => {
         const { protocol, coordinator, retire } = withReplacement(replacement)
         protocol.generationId = 1
-        protocol.lastRequest = 0
+        protocol.lastRequest = -Infinity
         coordinator.heartbeat.mockImplementation(async () => {
           retire()
           throw unknownMember()

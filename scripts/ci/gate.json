@@ -14901,7 +14901,7 @@
         "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer copies protocol cause fields and keeps a fresh unsent outcome",
         "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer has an absolute deadline and never returns negative remaining time",
         "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer keeps one handle, moves earlier, and expires every due delivery before rearming",
-        "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer rechecks the wall clock at the scheduled wake after backward and forward steps",
+        "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer rechecks the clock at the scheduled wake after backward and forward steps",
         "src/producer/__tests__/expiryTimer.spec.js \u203a delivery deadlines and their owner timer steps a delay longer than one timer interval without expiring early",
         "src/producer/__tests__/flush.spec.js \u203a producer flush semantics a failed send does not reject flush, and its own promise carries the failure",
         "src/producer/__tests__/flush.spec.js \u203a producer flush semantics a timeout of \"10\" is refused before anything changes",

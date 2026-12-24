@@ -868,9 +868,9 @@ describe('Producer > send options', () => {
 
     test('startedAt is taken before the first option is read: a getter that spends the delivery deadline makes the send time out unsent', async () => {
       rig = await Rig.start({ deliveryTimeout: 5000 })
-      const now = Date.now
+      const now = performance.now.bind(performance)
       let shift = 0
-      jest.spyOn(Date, 'now').mockImplementation(() => now() + shift)
+      jest.spyOn(performance, 'now').mockImplementation(() => now() + shift)
 
       const error = await rig.producer
         .send({

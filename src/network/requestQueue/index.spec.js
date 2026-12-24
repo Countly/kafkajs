@@ -53,7 +53,7 @@ describe('Network > RequestQueue', () => {
       return entry
     }
     requestQueue.maybeThrottle(2147483647)
-    expect(requestQueue.throttledUntil).toBeLessThanOrEqual(Date.now() + 60000)
+    expect(requestQueue.throttledUntil).toBeLessThanOrEqual(performance.now() + 60000)
     push()
     expect(push().reject).toHaveBeenCalledWith(expect.objectContaining({ retriable: false }))
     expect(requestQueue.revokePending(owner, new Error())).toBe(1)
@@ -222,13 +222,13 @@ describe('Network > RequestQueue', () => {
     it('respects the client-side throttling', async () => {
       const sendDone = new Promise((resolve) => {
         request.sendRequest = () => {
-          resolve(Date.now())
+          resolve(performance.now())
         }
       })
 
       expect(requestQueue.canSendSocketRequestImmediately()).toBe(true)
 
-      const before = Date.now()
+      const before = performance.now()
       const throttledUntilBefore = requestQueue.throttledUntil
       expect(throttledUntilBefore).toBeLessThan(before)
 
@@ -244,7 +244,7 @@ describe('Network > RequestQueue', () => {
     it('ensure request is sent when client-side throttling delay is marginal', async () => {
       const sendDone = new Promise((resolve) => {
         request.sendRequest = () => {
-          resolve(Date.now())
+          resolve(performance.now())
         }
       })
 
@@ -252,7 +252,7 @@ describe('Network > RequestQueue', () => {
       const socketRequest = requestQueue.createSocketRequest(request)
       requestQueue.pending.push(socketRequest)
 
-      const before = Date.now()
+      const before = performance.now()
       const clientSideThrottleTime = 1
       requestQueue.maybeThrottle(clientSideThrottleTime)
       // Sleep until the marginal delay is passed before calling scheduleCheckPendingRequests()
