@@ -35,10 +35,11 @@ const lockFailure = (error) => {
 }
 
 /**
- * What a failed metadata load means for a send. The client's own retries around one load are not
- * the send's: when they ended on an error that can still pass, such as brokers that cannot be
- * reached, that error is the answer, and the send's retries and delivery deadline decide. A topic
- * that the brokers do not know stays final once those retries have waited for its creation.
+ * What a failed metadata load, or a failed connection to the leader, means for a send. The
+ * client's own retries around one of them are not the send's: when they ended on an error that can
+ * still pass, such as brokers that cannot be reached, that error is the answer, and the send's
+ * retries and delivery deadline decide. A topic that the brokers do not know stays final once
+ * those retries have waited for its creation.
  * @param {Error} error
  * @returns {Error}
  */
@@ -274,7 +275,6 @@ class MetadataRequests {
 }
 
 MetadataRequests.loadFailure = loadFailure
-MetadataRequests.lockFailure = lockFailure
 MetadataRequests.RETRY_METADATA_AGE = RETRY_METADATA_AGE
 
 module.exports = MetadataRequests

@@ -38,7 +38,7 @@ const { seeAnswers, answerOccurrence, unresolvedIndices } = require('./state/rec
 const MetadataRequests = require('./metadataRequests')
 
 const { keys } = Object
-const { RETRY_METADATA_AGE, loadFailure, lockFailure } = MetadataRequests
+const { RETRY_METADATA_AGE, loadFailure } = MetadataRequests
 
 // v11 is the retained ceiling for a request that carries no topic ids (safe for transaction
 // version 1); v12 is still name-keyed, v13+ uses TopicId.
@@ -1753,7 +1753,7 @@ class DrainLoop {
         ...(this.#generation ? { fence: this.#generation } : {}),
       })
     } catch (error) {
-      throw lockFailure(error)
+      throw loadFailure(error)
     }
     const refused = attempt.guard()
     if (refused) throw refused
@@ -3331,7 +3331,7 @@ const createSendMessages = ({
                     })
                     generation?.check()
                   } catch (error) {
-                    leave(candidates, lockFailure(error))
+                    leave(candidates, loadFailure(error))
                     continue
                   }
                   const live = []

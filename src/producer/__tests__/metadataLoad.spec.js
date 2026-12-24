@@ -141,6 +141,18 @@ describe.each([
     expect(cluster.findBroker.mock.calls.length).toBeGreaterThan(1)
   })
 
+  test('asks for the leader again when the connection to its broker kept closing', async () => {
+    await start({ deliveryTimeout: 60000 })
+    const closed = new KafkaJSConnectionClosedError('Closed connection', { host: 'a', port: 1 })
+    cluster.findBroker.mockRejectedValueOnce(spent(closed))
+    const asked = cluster.refreshMetadata.mock.calls.length
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(5000)
+
+    expect(sent.result).toBe('sent')
+    expect(cluster.refreshMetadata.mock.calls.length).toBeGreaterThan(asked)
+  })
+
   test("ends after the producer's own retries when they are set", async () => {
     await start({ retry: { retries: 2, initialRetryTime: 1000, maxRetryTime: 1000 } })
     failure = spent(unreachable)
