@@ -153,15 +153,16 @@ describe('Consumer > broker outages', () => {
   /**
    * @param {object} [options] consumer options over the scenario's
    * @param {object} [kafkaOptions]
-   * @param {{ batches?: number, nodes?: object[], partitions?: number }} [script] how many Fetches carry the record batch
+   * @param {{ batches?: number, nodes?: object[], partitions?: number, profile?: string }} [script] how many Fetches carry the record batch
    * @returns {{ cluster: object, breaker: ReturnType<typeof outages>, events: object }}
    */
   const scenario = (
     options = {},
     kafkaOptions = {},
-    { batches = 1, nodes = NODES, partitions = 1 } = {}
+    { batches = 1, nodes = NODES, partitions = 1, profile } = {}
   ) => {
-    const cluster = groupScript(createScriptedCluster({ nodes }), {
+    const script = profile === 'consumer' ? consumerProtocolScript : groupScript
+    const cluster = script(createScriptedCluster({ nodes, ...(profile && { profile }) }), {
       coordinator: COORDINATOR,
       partitions,
       batches,
@@ -827,6 +828,38 @@ describe('Consumer > broker outages', () => {
       }
     )
   })
+
+  it.each(['classic', 'consumer'])(
+    'a %s member whose fetch loop starts while the client knows no broker, as it starts again from the bootstrap list, waits for the brokers and reads on',
+    async (groupProtocol) => {
+      const profile = groupProtocol === 'consumer' ? 'consumer' : undefined
+      const timing = profile && { sessionTimeout: undefined, heartbeatInterval: undefined }
+      const { cluster, breaker, events } = scenario({ groupProtocol, ...timing }, {}, { profile })
+      endlessRecords(cluster)
+      const known = []
+      const schedule = Runner.prototype.scheduleFetchManager
+      jest.spyOn(Runner.prototype, 'scheduleFetchManager').mockImplementation(function () {
+        const { fetchManager } = this
+        const { brokerPool } = this.consumerGroup.cluster
+        const startFetchers = fetchManager.start
+        fetchManager.start = async () => {
+          fetchManager.start = startFetchers
+          for (const { id } of NODES) breaker.take(id, 'refused')
+          await brokerPool.rebootstrap('no broker answers')
+          known.push(brokerPool.getNodeIds().length)
+          setTimeout(() => NODES.forEach(({ id }) => breaker.restore(id)), OUTAGE_MS)
+          return startFetchers()
+        }
+        return schedule.call(this)
+      })
+      await start(events)
+      await until(() => events.records.length > 5 || events.crashes.length > 0, 'reading on')
+
+      expect(events.crashes).toEqual([])
+      expect(known[0]).toBe(0)
+      expect(events.records.slice(0, 3)).toEqual(['0', '1', '2'])
+    }
+  )
 
   it('a disconnect while the fetch loop rides out a leader outage reports no crash', async () => {
     const { breaker, events } = scenario()

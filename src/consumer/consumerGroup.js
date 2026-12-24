@@ -1098,6 +1098,21 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * Loads metadata when the client knows no broker, as after it started again from the bootstrap
+   * list: with no node there is no fetcher whose Fetch would load it. A cluster someone else
+   * disconnected since this run connected is left as it is, so the run ends and starts again.
+   * @returns {Promise<boolean>} whether it was loaded and names a broker again
+   * @throws {Error} the refresh's failure, or the run fence's close error
+   */
+  async recoverNodes() {
+    if (this.getNodeIds().length > 0) return false
+    if (this.cluster.brokerPool.disconnects !== this.disconnects) return false
+    const { fence } = this.idleWait
+    await fence.wait(this.refreshCluster({ fence }))
+    return this.getNodeIds().length > 0
+  }
+
+  /**
    * Closes this run's positive-ID Fetch sessions, best effort and in parallel, within the close
    * that owns the call. Called after the fetchers stopped.
    * @param {{deadlineAt?: number, guard?: () => Error|null}} [scope] the close's original deadline
@@ -1190,6 +1205,7 @@ module.exports = class ConsumerGroup {
   async connect({ fence } = {}) {
     await this.cluster.connect(...boundTo(fence))
     fence?.check()
+    this.disconnects = this.cluster.brokerPool?.disconnects
     this.instrumentationEmitter.emit(CONNECT)
     // A pattern consumer's first running discovery is the observation that starts continuity, so it
     // must not be skipped because the metadata happens to be fresh.

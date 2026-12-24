@@ -2680,7 +2680,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   cut 36 consumers off from the brokers for 150 seconds, 2 to 8 of them crashed, and 11 to 17 with
   kafkajs 2.2.4. No record is lost. The new run starts from the last committed offsets, so records
   after them can be delivered again. The old member cannot leave the group while no broker answers,
-  so the group can also wait until its `sessionTimeout` has passed. *What to do:* nothing, unless
+  so the group can also wait until its `sessionTimeout` has passed. Fixed in 3.0.1. *What to do:* nothing, unless
   your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
   again.
 - **A consumer sends very many fetch requests while a handler is still busy with a partition whose
