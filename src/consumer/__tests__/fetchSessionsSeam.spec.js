@@ -885,6 +885,28 @@ describe('Fetch sessions through the consumer group', () => {
       expect(harness.offsetManager.peekNextOffset(TOPIC, 0).toString()).toBe('10')
     })
 
+    test('a batch whose partition moved while its round waited for a metadata refresh is not returned, unless the partition is halted', async () => {
+      harness = await open({ partitions: [0, 1, 2], position: '0', fetchSessions: false })
+      const { group, offsetManager } = harness
+      let endRefresh
+      const refresh = harness.cluster.refreshMetadata.mockImplementation(
+        () => new Promise((resolve) => (endRefresh = resolve))
+      )
+      harness.setResponse(reply(0, [0, 1, { partition: 2, errorCode: 6, records: false }]))
+      const round = group.fetch(NODE_ID)
+      await until(() => refresh.mock.calls.length === 1)
+
+      moveTo10()
+      offsetManager.resolveOffset({ topic: TOPIC, partition: 1, offset: '9' })
+      group.haltedPartitions.set(`${TOPIC}|1`, { offset: '12', reason: 'checksum' })
+      endRefresh()
+
+      const batches = await round
+      expect(batches.map(({ partition, fetchedOffset }) => [partition, fetchedOffset])).toEqual([
+        [1, '0'],
+      ])
+    })
+
     test("an answer released after the partition's held offset was cleared is dropped", async () => {
       harness = await open({ position: '0', fetchSessions: false })
       const clear = () => harness.offsetManager.clearOffsets({ topic: TOPIC, partition: 0 })

@@ -837,8 +837,9 @@ says so, `groupProtocol: 'consumer'`.
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
-  skipped because of this, except when an unclean leader election is missed, and in rare cases a
-  batch is delivered twice: see [Known issues](#known-issues). A running `eachMessage` handler
+  skipped because of this, except when an [unclean leader election is
+  missed](Consuming.md#log-truncation-exceptions). In 3.0.0 a batch is in rare cases delivered
+  twice: see [Known issues](#known-issues). A running `eachMessage` handler
   finishes the message it is on; the rest of that batch is not delivered and is fetched again. A
   batch already handed to `eachBatch` runs to its end, and `isStale()` still reports only a seek,
   as in 2.2.4. Previously records fetched from a leader that had since lost the partition were
@@ -2581,7 +2582,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   repeats nothing. The wait comes most often when another subscribed partition has no leader, for
   example because its only replica is on a broker that is down. When we forced both, up to 11 of
   about 16 leader moves repeated a batch. Ordinary restarts of the brokers repeated none. kafkajs
-  2.2.4 repeats batches more often. A fix is planned for 3.0.1. *What to do:* let your handler
+  2.2.4 repeats batches more often. Fixed in 3.0.1. *What to do:* let your handler
   accept a repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics
   with one replica get more replicas, or a consumer of their own, in a group of its own.
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very

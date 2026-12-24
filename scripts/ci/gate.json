@@ -8468,6 +8468,7 @@
         "src/consumer/__tests__/fetchSession.spec.js \u203a withdraw takes back an unwritten build: the next build diffs against what the broker accepted, at the same epoch",
         "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group a rebuilt group builds a fresh registry and never reuses a session",
         "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group a retired idle run failing late keeps the replacement run routing",
+        "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group an answer for a position the partition has left a batch whose partition moved while its round waited for a metadata refresh is not returned, unless the partition is halted",
         "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group an answer for a position the partition has left a partition that did not move is delivered from the same answer",
         "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group an answer for a position the partition has left an answer at the position it asked for is delivered: first fetch, after offsets were resolved, after a seek was applied",
         "src/consumer/__tests__/fetchSessionsSeam.spec.js \u203a Fetch sessions through the consumer group an answer for a position the partition has left an answer released after the partition's held offset was cleared is dropped",

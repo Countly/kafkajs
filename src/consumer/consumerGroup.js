@@ -3539,14 +3539,24 @@ module.exports = class ConsumerGroup {
         authority.check()
       }
 
-      for (const batch of batches) {
+      const current = batches.filter(({ topic, partition, fetchedOffset }) => {
+        const moved =
+          this.hasLeftPosition(topic, partition, fetchedOffset) &&
+          !this.haltedPartitions.has(`${topic}|${partition}`)
+        if (moved) {
+          this.logger.debug('Dropping fetched partition', { topic, partition, reason: 'moved' })
+        }
+        return !moved
+      })
+
+      for (const batch of current) {
         batch.assignmentEpoch = assignmentEpoch
         batch.acquireClock = requestClock
         batch.ownershipKey = `${batch.topic}|${batch.partition}`
         batch.acquisition = this.acquisitionAt(batch.ownershipKey, requestClock)
       }
 
-      return batches
+      return current
     } catch (e) {
       // A closed authority, or a preparation replaced under it, is a local outcome, not a failure.
       if (authority.closed || prepared?.isSuperseded(e)) return []
@@ -4082,10 +4092,7 @@ module.exports = class ConsumerGroup {
     let dropped = null
     if (requested === undefined) {
       dropped = 'unrequested'
-    } else if (
-      typeof this.offsetManager?.positionOf === 'function' &&
-      this.offsetManager.positionOf(topicName, partition) !== String(requested.fetchOffset)
-    ) {
+    } else if (this.hasLeftPosition(topicName, partition, requested.fetchOffset)) {
       dropped = 'moved'
     } else if (!requested.admittedUnder.admitted) {
       dropped = 'validation'
@@ -4215,6 +4222,23 @@ module.exports = class ConsumerGroup {
     )
     if (halted) this.reportHalt(topicName, partition, corruption)
     return false
+  }
+
+  /**
+   * @private
+   * @param {string} topic
+   * @param {number} partition
+   * @param {string|number} fetchOffset the offset a Fetch asked for
+   * @returns {boolean} whether the partition's position is no longer that offset, so the answer
+   *   carries records another fetcher delivered or a reset left behind. Asked when an answer is
+   *   read and again before the round returns, because another node's fetcher can finish the same
+   *   records while the round waits
+   */
+  hasLeftPosition(topic, partition, fetchOffset) {
+    return (
+      typeof this.offsetManager?.positionOf === 'function' &&
+      this.offsetManager.positionOf(topic, partition) !== String(fetchOffset)
+    )
   }
 
   /**
