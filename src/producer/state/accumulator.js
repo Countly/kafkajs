@@ -329,6 +329,13 @@ const ownedObject = (source) => ({ __proto__: OWNED, ...source })
 const MAX_LIST_LENGTH = 0xffffffff
 
 /**
+ * How far apart, in ms, the sends of one batch may have been made, on top of `linger`. A batch
+ * ends at the deadline of its oldest send: sends that waited together through a long outage would
+ * otherwise all fail with the first of them, just when the brokers are back.
+ */
+const MAX_AGE_GAP = 1000
+
+/**
  * Shows a refused list length without coercing it: anything but a number or a string is named by
  * its type only.
  * @param {unknown} length
@@ -1187,6 +1194,8 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
+    /** @type {?Error} what its last attempt to load its topics' metadata failed with */
+    this.lastError = null
   }
 
   /**
@@ -2169,10 +2178,10 @@ class Accumulator {
    * @returns {KafkaJSDeliveryTimeout} the error of a send whose deadline passed before any request
    *   carried its records
    */
-  #timedOut({ deadline }) {
+  #timedOut({ deadline, lastError }) {
     return new KafkaJSDeliveryTimeout(
       `Gave up before the send reached a broker: its ${deadline.budgetMs} ms delivery deadline passed`,
-      { outcome: 'unsent' }
+      { cause: lastError ?? undefined, outcome: 'unsent' }
     )
   }
 
@@ -2365,8 +2374,9 @@ class Accumulator {
 
   /**
    * Chooses each run's batch as publication will leave it, changing none: its partition's pending
-   * batch, or a new shell when there is none or when the pending one has other options or would
-   * pass `batchSize` or the run's capacity (that one is displaced). Makes the shells and settlers,
+   * batch, or a new shell when there is none or when the pending one has other options, is too far
+   * from the send in age (`MAX_AGE_GAP`) or would pass `batchSize` or the run's capacity (that one
+   * is displaced). Makes the shells and settlers,
    * and decides which batches are full: every run's but the last of its partition, one at
    * `batchSize`, every one when `hurried`, and any while `lingers()` is false, which is asked for
    * each last run whose batch is not full otherwise. Each pending batch it reads is kept as the
@@ -2407,6 +2417,7 @@ class Accumulator {
       if (
         batch !== undefined &&
         (batch.options !== shape.options ||
+          Math.abs(shape.createdAt - batch.createdAt) > this.#linger + MAX_AGE_GAP ||
           filled + step.bytes > this.#batchSize ||
           wired + step.wire > step.capacity)
       ) {

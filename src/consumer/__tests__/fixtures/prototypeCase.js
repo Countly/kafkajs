@@ -7,7 +7,7 @@ const {
 } = require('../../../../testHelpers/scriptedCluster')
 const { prepareRecordBatches, TOPIC_ID } = require('./fetchHarness')
 const Encoder = require('../../../protocol/encoder')
-const { plainTextBrokers, waitForTopicPropagation } = require('testHelpers')
+const { plainTextBrokers, waitForTopicPropagation, waitForTopicRemoval } = require('testHelpers')
 const { withDeadline, disconnectAll } = require('./boundedCleanup')
 
 /** The names an ordinary object inherits or treats specially. */
@@ -183,6 +183,11 @@ class PrototypeCase {
     this.admin = admin
     await this.connected(admin, 'admin')
     await this.stage('deleteTopics', () => this.deleteTopic(admin, this.controller.signal))
+    // A broker that has not dropped the last row's topic yet would answer the propagation wait
+    // below for it, and then know neither topic for a moment.
+    await this.stage('topic removal', () =>
+      waitForTopicRemoval(this.name, { signal: this.controller.signal })
+    )
     await this.stage('createTopics/leaders', () =>
       admin.createTopics({
         waitForLeaders: true,

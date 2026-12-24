@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+## 3.0.1 (unreleased)
+
+### Bug fixes
+
+- A producer send that is retried after a lost connection or a leader change now uses metadata requested after its wait. Before, it used metadata from before the wait, so with a limited number of retries the last attempt could still go to a broker that was down although a new leader was already elected.
+- A producer that keeps sending to partitions without a leader, for example of a topic with one replica on a broker that is down, now asks the brokers for metadata at most about once a second, however many such partitions and sends there are. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): the number grew with your sends, up to one request for each send. A send whose leader is back is found by the next request, and waiting for it uses up none of its retries. A leader that moved and a lost connection are still looked up at once.
+- With `idempotent: false`, sends that fail shortly after each other, for example when the brokers are back after an outage, now share their metadata requests. In 3.0.0 each of them asked, up to about 100 times in one second.
+- While no broker can be reached, a send is now retried until its own [delivery deadline](docs/Producing.md#delivery-timeout), or until its own `retry.retries` run out. In 3.0.0 many sends failed much earlier, with `KafkaJSNumberOfRetriesExceeded` after about 9 seconds or `KafkaJSLockTimeout` after 30 seconds, because loading the topic's metadata again used the retries of the client, and because sends to different topics waited for each other. When the deadline passes, the send rejects with `KafkaJSDeliveryTimeout`, with the last error as its `cause`.
+- When a broker dies behind a proxy or load balancer that still accepts connections, a producer that was connected only to that broker now finds the new leaders. Before, a send failed with `KafkaJSNumberOfRetriesExceeded` once the retries of the client were used up, and the producer kept trying the dead broker until it was back.
+- A send made late in a long outage no longer fails together with one made at its start. Sends share a batch only if they were made within `linger` plus one second of each other. Because a batch ends at the deadline of its oldest send, a send can still end up to that much before its own deadline.
+- A producer that keeps sending to a topic that does not exist now asks the brokers for metadata at most about once a second, however often it sends. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): with automatic topic creation off, one send per second reached about 40 to 220 requests per second.
+- `producer.disconnect()` no longer leaves a connection open. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): a send that had failed at its delivery deadline could still have work left, for example while its broker was not reachable, and this work could open a new connection while `disconnect()` closed the others. The connection then stayed open until the broker closed it, and a process that waits for its connections to close did not exit.
+
 ## 3.0.0 — 2026-12-24
 
 This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.
