@@ -147,6 +147,17 @@ describe('Producer > the buffer > admission', () => {
     expect(admission.waitingBytes).toBe(0)
   })
 
+  test('a waiter whose delivery deadline is as long as maxBlockMs reports the full buffer', async () => {
+    const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
+    admission.acquire(1000, noDeadline())
+    const begun = performance.now() - 0.3
+    const waiting = watch(admission.acquire(300, new Deadline(begun, 100)))
+
+    await jest.advanceTimersByTimeAsync(100)
+
+    expect(waiting.value).toBeInstanceOf(KafkaJSBufferExhaustedError)
+  })
+
   test('a waiter that leaves the head of the queue lets the waiters behind it in', async () => {
     const admission = new Admission({ capacity: 1000, maxBlockMs: 100 })
     admission.acquire(900, noDeadline())

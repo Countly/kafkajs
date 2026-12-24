@@ -158,7 +158,8 @@ class Admission {
       return new Reservation(bytes, this.#give)
     }
 
-    const remaining = deadline.remaining()
+    // Whole milliseconds: a deadline as long as maxBlockMs, begun a moment ago, does not come first.
+    const remaining = Math.ceil(deadline.remaining())
     const byDeadline = remaining < this.#maxBlockMs
     const wait = byDeadline ? remaining : this.#maxBlockMs
     if (wait === 0) {
