@@ -329,13 +329,11 @@ const ownedObject = (source) => ({ __proto__: OWNED, ...source })
 const MAX_LIST_LENGTH = 0xffffffff
 
 /**
- * How far apart the sends of one batch may have been made, as a share of the delivery deadline. A
- * batch ends at the deadline of its oldest send: sends that waited together through a long outage
- * would otherwise all fail with the first of them, just when the brokers are back. Sends made
- * within a second of each other always share, and `linger` comes on top.
+ * How far apart, in ms, the sends of one batch may have been made, on top of `linger`. A batch
+ * ends at the deadline of its oldest send: sends that waited together through a long outage would
+ * otherwise all fail with the first of them, just when the brokers are back.
  */
-const MAX_AGE_GAP = 0.1
-const MIN_AGE_GAP_MS = 1000
+const MAX_AGE_GAP = 1000
 
 /**
  * Shows a refused list length without coercing it: anything but a number or a string is named by
@@ -1425,7 +1423,6 @@ class Accumulator {
   #holds
   #leaderOf
   #deadline
-  #ageGap
   #expired
   #admission
   #pinner
@@ -1541,8 +1538,6 @@ class Accumulator {
     this.#holds = holds
     this.#leaderOf = leaderOf
     this.#deadline = deadline == null ? undefined : Number(deadline)
-    this.#ageGap =
-      this.#linger + Math.max(MIN_AGE_GAP_MS, (this.#deadline ?? Infinity) * MAX_AGE_GAP)
     this.#expired = expired
     this.#admission = admission
     this.#pinner = pinner
@@ -2422,7 +2417,7 @@ class Accumulator {
       if (
         batch !== undefined &&
         (batch.options !== shape.options ||
-          Math.abs(shape.createdAt - batch.createdAt) > this.#ageGap ||
+          Math.abs(shape.createdAt - batch.createdAt) > this.#linger + MAX_AGE_GAP ||
           filled + step.bytes > this.#batchSize ||
           wired + step.wire > step.capacity)
       ) {
