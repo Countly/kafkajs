@@ -1,5 +1,4 @@
 const Long = require('../utils/long')
-const { validationPartitionAction } = require('./fetchErrorContract')
 
 /**
  * The wire value for "unknown", used by an OffsetForLeaderEpoch response for both the end offset
@@ -53,7 +52,6 @@ module.exports = class PositionValidator {
     this.logger = logger.namespace('PositionValidator')
     this.entries = new Map()
     this.assignmentGeneration = 0
-    this.disabled = false
     /** @type {number} advances each time an admitting entry stops admitting */
     this.revision = 0
   }
@@ -101,7 +99,7 @@ module.exports = class PositionValidator {
    * The single entry point for both the "cached leader epoch changed" trigger and the transition
    * into `awaiting`: a partition whose `validatedAgainst` differs from `currentLeaderEpoch` — a
    * partition that was never validated counts as different — needs a request, unless either epoch
-   * is unknown or validation is disabled, in which case it is recorded as validated straight away.
+   * is unknown, in which case it is recorded as validated straight away.
    * That recording matters: without it the partition would be re-examined, and re-logged, on every
    * round.
    *
@@ -127,7 +125,7 @@ module.exports = class PositionValidator {
       return { action: 'unchanged', generation }
     }
 
-    if (this.disabled || trackedEpoch === UNKNOWN_EPOCH || currentLeaderEpoch === UNKNOWN_EPOCH) {
+    if (trackedEpoch === UNKNOWN_EPOCH || currentLeaderEpoch === UNKNOWN_EPOCH) {
       this.markValidated(topic, partition, currentLeaderEpoch)
       return { action: 'validated', generation }
     }
@@ -145,9 +143,8 @@ module.exports = class PositionValidator {
    * Records the partition as validated against `currentLeaderEpoch` without a reply, and takes it
    * out of `awaiting`.
    *
-   * This is the exit the caller uses whenever a request was expected but never made or never
-   * answered: a leader that cannot serve the API, a retry budget that ran out, a non-retriable
-   * error, or an unexpected failure inside the validation round.
+   * This is the exit the caller uses when the leader cannot serve the API, and when a verdict's
+   * effect was installed. A check that merely failed never uses it.
    *
    * Generation-guarded like `complete()`: an exit that belongs to a previous assignment writes
    * nothing, so a fetcher finishing its round after a rebalance cannot record another fetcher's
@@ -213,9 +210,8 @@ module.exports = class PositionValidator {
    * cannot resurrect an entry the new assignment may not own, nor undo the validation of a
    * partition the new assignment has since validated itself.
    *
-   * `'retry'` is not an exit from `awaiting`: it says the request should be reissued, and the
-   * partition is left in flight. `'fatal'` likewise leaves the state alone — the caller disables
-   * validation for the rest of the assignment and moves the partition on with `markValidated()`.
+   * `'retry'` is the answer to every error code. It is not an exit from `awaiting`: it says the
+   * request should be reissued, and the partition is left in flight.
    * `'truncated'` and `'reset'` leave the partition awaiting too: the caller marks it validated in
    * the same step that installs the rewind, reset or halt, or releases it when that is refused, so
    * a verdict is never admissible before its effect.
@@ -236,7 +232,7 @@ module.exports = class PositionValidator {
    * @param {boolean} reply.seekQueued whether a user seek is queued for this partition; the one
    *   guard the validator cannot evaluate itself
    * @param {number} reply.generation the generation `request()` returned for this partition
-   * @returns {{ action: 'discarded'|'validated'|'truncated'|'reset'|'retry'|'fatal', divergingOffset: string|null, leaderEpoch: number }}
+   * @returns {{ action: 'discarded'|'validated'|'truncated'|'reset'|'retry', divergingOffset: string|null, leaderEpoch: number }}
    *   `divergingOffset` is the offset to resume from on `'truncated'`, `null` otherwise
    */
   complete(
@@ -266,13 +262,8 @@ module.exports = class PositionValidator {
       return this.discard(topic, partition, seekQueued ? 'seek queued' : 'position moved')
     }
 
-    const action = validationPartitionAction(errorCode)
-    if (action !== 'ok') {
-      return {
-        action: action === 'retry' ? 'retry' : 'fatal',
-        divergingOffset: null,
-        leaderEpoch: UNKNOWN_EPOCH,
-      }
+    if (errorCode !== 0) {
+      return { action: 'retry', divergingOffset: null, leaderEpoch: UNKNOWN_EPOCH }
     }
 
     const end = Long.fromValue(endOffset)
@@ -373,20 +364,6 @@ module.exports = class PositionValidator {
   }
 
   /**
-   * Switches validation off for the rest of this assignment, after a non-retriable error. Every
-   * partition then validates without a request. Re-armed by `clear()`.
-   * @returns {void}
-   */
-  disable() {
-    this.disabled = true
-  }
-
-  /** @returns {boolean} */
-  isDisabled() {
-    return this.disabled
-  }
-
-  /**
    * Drops the state of the given partitions of one topic, so they are validated again from
    * scratch. Used when a topic is recreated: what a partition was validated against belonged to
    * the previous incarnation.
@@ -422,16 +399,15 @@ module.exports = class PositionValidator {
   }
 
   /**
-   * Drops every partition, re-arms validation and stamps the next assignment generation. Called
-   * when the group syncs: a partition that was revoked and reassigned must not keep counting as
-   * validated against an epoch it no longer holds, and a reply to a request the previous
-   * assignment made must no longer be applied.
+   * Drops every partition and stamps the next assignment generation. Called when the group syncs:
+   * a partition that was revoked and reassigned must not keep counting as validated against an
+   * epoch it no longer holds, and a reply to a request the previous assignment made must no longer
+   * be applied.
    * @returns {void}
    */
   clear() {
     for (const entry of this.entries.values()) this.#end(entry)
     this.entries.clear()
-    this.disabled = false
     this.assignmentGeneration++
   }
 

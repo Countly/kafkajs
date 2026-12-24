@@ -796,7 +796,9 @@ says so, `groupProtocol: 'consumer'`.
 
 - **Log truncation is detected and acted on.** After a leader change the consumer now checks that
   its position still exists on the new leader, using the leader epoch of the last record it
-  consumed. [Known issues](#known-issues) lists the cases where it can miss a truncation. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
+  consumed, and reads the partition only once the new leader has answered. The
+  [exceptions](Consuming.md#log-truncation-exceptions) list the cases where it can miss a
+  truncation. Under `offsetReset: 'none'` a diverged partition halts at its position, whether or not
   the divergence point is known, as the Java client raises `LogTruncationException`: one
   `consumer.partition_halted` event with reason `'offset-out-of-range'` whose
   `KafkaJSNoOffsetError` carries `offset` (the position) and `divergingOffset` (the first offset
@@ -831,8 +833,7 @@ says so, `groupProtocol: 'consumer'`.
   as it did before.
 
 - **Fetched records are used only at the leader epoch they were fetched at.** A partition is
-  fetched only after its position was checked against the current leader epoch, or after that check
-  could not be completed, and its records
+  fetched only after its position was checked against the current leader epoch, and its records
   count only while that leader and epoch stand. When a partition's leader or leader epoch changes,
   the consumer drops that partition's records still in flight or queued for a handler, checks the
   position again against the new leader, and fetches the same records again from there. None are
@@ -890,13 +891,13 @@ says so, `groupProtocol: 'consumer'`.
 - **A fetch round can pause briefly after a leader election while positions are checked.** The
   truncation check ("Log truncation is detected and acted on.") is a gate rather than a background
   task: when a partition's leader epoch changes, that partition is held out of the next fetch
-  request until the new leader has answered for it. The check has its own small budget — at most two
-  retries, capped at five seconds of backoff — and is not governed by your `retry` options. If the
-  check fails, the round fetches that partition unvalidated. One failure to connect to the new
-  leader, or one unexpected answer, is enough. After an unclean leader election, that fetch can skip
-  valid replacement records without a `LOG_TRUNCATION` event (see [Known issues](#known-issues)).
-  Other partitions fetched from the same broker wait for the check too; partitions on other brokers
-  are fetched throughout. In practice this is a latency change measured in milliseconds, visible
+  request until the new leader has answered for it. A failed check is repeated, at most a second
+  apart, until it is answered; it is not governed by your `retry` options. Other partitions fetched
+  from the same broker wait at most one second for the check; partitions on other brokers are
+  fetched throughout. A partition that waits longer than five seconds is reported by a warning and
+  by the event `consumer.events.POSITION_CHECK_DELAYED`, and again once a minute. In 3.0.0 a check
+  that failed was given up and the partition was fetched without it (see
+  [Known issues](#known-issues)). In practice this is a latency change measured in milliseconds, visible
   only around leader elections and at the first fetch of a new assignment. Each of its requests
   waits for an answer up to `requestTimeout`, like any other request, and without a limit when
   `enforceRequestTimeout` is false.
@@ -2528,7 +2529,7 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 These issues are known in 3.0.0. Where a fix has a planned version, the entry names it.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
-  replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
+  replacement records without a `LOG_TRUNCATION` event. These cases are fixed in 3.0.1:
   - In `eachBatch`, `resolveOffset` gets a number, a bigint or a string not written exactly like
     `message.offset` (such as `"006"`), and the handler stops or throws partway through the batch,
     or the leader changes while the handler is running. *What to do:* call

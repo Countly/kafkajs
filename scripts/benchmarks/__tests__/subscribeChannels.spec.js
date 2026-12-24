@@ -9,8 +9,8 @@ describe('Benchmarks > subscribeChannels', () => {
     const { channels, unsubscribe } = subscribeChannels(kafka)
 
     try {
-      expect(channels).toHaveLength(45)
-      expect(new Set(channels).size).toBe(45)
+      expect(channels).toHaveLength(46)
+      expect(new Set(channels).size).toBe(46)
       expect(channels).toEqual(
         expect.arrayContaining([
           'kafkajs.producer.connect',

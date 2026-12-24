@@ -59,7 +59,13 @@ const PositionValidator = require('./positionValidator')
 const Outage = require('./outage')
 const RebalanceHooks = require('./rebalanceHooks')
 const {
-  events: { CONNECT, RECEIVED_UNSUBSCRIBED_TOPICS, LOG_TRUNCATION, PARTITION_HALTED },
+  events: {
+    CONNECT,
+    RECEIVED_UNSUBSCRIBED_TOPICS,
+    LOG_TRUNCATION,
+    PARTITION_HALTED,
+    POSITION_CHECK_DELAYED,
+  },
 } = require('./instrumentationEvents')
 const {
   KafkaJSError,
@@ -184,6 +190,33 @@ const MAX_RESOLUTION_PASSES = 3
  * completed preparation is built, so churn can delay a round but never starve it.
  */
 const MAX_PREPARATION_ATTEMPTS = 2
+
+/**
+ * How long a fetch round waits for the position checks it started before it fetches the node's
+ * other partitions without theirs, in milliseconds. A check retried once or twice after a leader
+ * change still ends in time; past this, the partition joins the round after its answer.
+ */
+const POSITION_CHECK_ROUND_WAIT = 1000
+
+/** The delays between two position checks grow from the first to the second, in milliseconds. */
+const POSITION_CHECK_RETRY = { initialRetryTime: 100, maxRetryTime: 1000 }
+
+/** After how many milliseconds a partition held by its position check is first reported. */
+const POSITION_CHECK_REPORT_AFTER = 5000
+
+/** How often it is reported while it stays held, in milliseconds. */
+const POSITION_CHECK_REPORT_EVERY = 60000
+
+/**
+ * @param {Error} error a failed broker lookup
+ * @returns {boolean} whether connecting again cannot help, as after a refused login; a lookup that
+ *   only ran out of retries may succeed later
+ */
+const isIncurable = (error) =>
+  error?.retriable === false && error.name !== 'KafkaJSNumberOfRetriesExceeded'
+
+/** @param {{entries: object[]}[]} topics @returns {number} how many partitions they hold */
+const countEntries = (topics) => topics.reduce((count, { entries }) => count + entries.length, 0)
 
 /**
  * @param {import('../producer/generation')} [fence] a run's terminal fence
@@ -513,11 +546,11 @@ module.exports = class ConsumerGroup {
     this.validationUnusableLogged = new Set()
 
     /**
-     * Position validation gets its own bounded retrier rather than the group's: the group's budget
-     * comes from the user's `retry` options and could block a whole node's fetch loop while a
-     * partition that is merely unvalidated could have been fetched.
+     * A connection failure no retry can cure (a refused login) that ended a position check after
+     * its round had gone on; the next round of the same fetch authority throws it.
+     * @type {{error: Error, fence: Generation}|null}
      */
-    this.validationRetrier = createRetry({ retries: 2, maxRetryTime: 5000 })
+    this.positionCheckFailure = null
 
     this.offsetManager = null
     /**
@@ -5115,14 +5148,17 @@ module.exports = class ConsumerGroup {
    *
    * A partition is examined when the leader epoch it was last validated against has changed - or
    * was never recorded - and both its tracked epoch and the cached leader epoch are known. Java
-   * uses the same two triggers and no others. Validation is a **blocking gate**: a partition still
-   * awaiting a reply is absent from the request built afterwards, which is why this method must
-   * never return leaving one in that state.
+   * uses the same two triggers and no others.
    *
-   * Nothing this method does may reach the caller as an exception. A transport failure, a
-   * coordinator failure or anything unexpected is warned and swallowed, every partition it touched
-   * is marked validated, and the round proceeds - validation is an optimisation over
-   * correctness-on-the-next-round, never a reason to crash a consumer.
+   * A partition is fetched only once its leader has answered: one still awaiting its answer is
+   * absent from the request built afterwards, and its check goes on in the background until it is
+   * answered or its fetch authority closes (`validateOnLeader`). The round itself waits
+   * `POSITION_CHECK_ROUND_WAIT` at most, so the node's other partitions are fetched meanwhile, and
+   * a check that ends later wakes the fetchers.
+   *
+   * A failed check is retried, never raised, except a connection failure no retry can cure: it
+   * fails the round, as it fails a Fetch to that broker. An unexpected failure before any request
+   * is warned, and the next round examines the partitions again.
    *
    * Positions are read without seeding (`peekNextOffset`): validation observes a position and
    * never makes the committed offset count as resolved progress, which a seek being applied has
@@ -5132,16 +5168,22 @@ module.exports = class ConsumerGroup {
    * @param {import("../../types").TopicPartitions[]} topicPartitions the node-filtered assignment,
    *   which is a superset of what the request keeps: it also contains partitions with no committed
    *   offset, which are skipped here - there is no position to check.
-   * @param {FetchPreparation} [preparation] the fetch round's identity. Its refusal is never
-   *   swallowed by the fail-open policy above: it is rethrown, and the entries this call put in
-   *   flight are returned to unvalidated by identity, also at once when its fetch authority closes,
-   *   so a held broker reply is not needed to remove them. Without one, nothing changes.
+   * @param {FetchPreparation} [preparation] the fetch round's identity. The entries this call put
+   *   in flight are returned to unvalidated by identity when it is replaced, and at once when its
+   *   fetch authority closes. Without one, the current fetch authority bounds the checks.
    * @returns {Promise<void>}
-   * @throws {Error} the preparation's refusal
+   * @throws {Error} the preparation's refusal, or a connection failure no retry can cure
    */
   async validatePositions(topicPartitions, preparation) {
+    const fence = preparation?.fence ?? this.authority
+    const failed = this.positionCheckFailure
+    if (failed) {
+      this.positionCheckFailure = null
+      if (failed.fence === fence) throw failed.error
+    }
+
     let awaiting
-    let unregister
+    let perLeader
     const manager = preparation ? preparation.manager : this.offsetManager
 
     try {
@@ -5169,13 +5211,11 @@ module.exports = class ConsumerGroup {
           }
 
           // A retired run's routing subscription has ended: no change would reach what it recorded.
-          if (this.idleWait.fence.closed) return
+          if (this.idleWait.fence.closed) {
+            this.positionValidator.release(awaiting || [])
+            return
+          }
           const trackedEpoch = manager.lastConsumedEpoch(topic, partition)
-          // No early return while validation is disabled: `request()` still answers 'validated'
-          // rather than 'unchanged' for a partition whose leader epoch moved, and the
-          // preferred-read-replica clearing below still has to happen - a replica chosen under the
-          // old leader is not a safe place to keep reading from, whether or not this client is
-          // still asking the leader about its position.
           const { action, generation } = this.positionValidator.request(topic, partition, {
             offset: manager.peekNextOffset(topic, partition).toString(),
             trackedEpoch,
@@ -5207,36 +5247,39 @@ module.exports = class ConsumerGroup {
         }
       }
 
-      if (awaiting) {
-        const cancelled = awaiting
-        unregister = preparation?.fence.register(() => this.positionValidator.release(cancelled))
-        await this.runValidationRequests(awaiting, preparation)
-      }
+      if (!awaiting) return
+      perLeader = this.groupByLeader(awaiting)
     } catch (e) {
+      this.positionValidator.release(awaiting || [])
       const refusal = preparation?.guard()
       if (refusal) throw refusal
-      this.logger.warn('Position validation failed, fetching unvalidated', {
+      this.logger.warn('Position validation failed, checking again next round', {
         groupId: this.groupId,
         memberId: this.memberId,
         error: e.message,
       })
-    } finally {
-      // The invariant: no partition may be left awaiting with no request in flight. Carries the
-      // generation each entry was requested under, so a sweep that runs after a rebalance cannot
-      // record another fetcher's fresh entry as validated against this round's epoch. A refused
-      // preparation cancels its own entries by identity instead of validating anything.
-      unregister?.()
-      if (preparation?.guard()) {
-        this.positionValidator.release(awaiting || [])
-      } else {
-        for (const attempt of awaiting || []) this.settleUnanswered(attempt.topic, attempt)
-      }
+      return
     }
+
+    const round = { over: false }
+    let timer
+    const due = new Promise((resolve) => {
+      timer = setTimeout(resolve, POSITION_CHECK_ROUND_WAIT)
+    })
+    try {
+      const checks = Array.from(perLeader, ([nodeId, topics]) =>
+        this.validateOnLeader(nodeId, topics, { preparation, fence, round })
+      )
+      await Promise.race([Promise.all(checks), due])
+    } finally {
+      round.over = true
+      clearTimeout(timer)
+    }
+    preparation?.check()
   }
 
   /**
-   * Issues the OffsetForLeaderEpoch requests for the partitions `validatePositions()` put into
-   * flight, and applies every partition's outcome.
+   * Groups the partitions `validatePositions()` put into flight by who answers for them.
    *
    * Grouping is by **leader**, not by the node this round fetches from: a partition may be read
    * from a preferred replica while only its leader can answer for its epochs. It is by topic as
@@ -5245,10 +5288,9 @@ module.exports = class ConsumerGroup {
    * @private
    * @param {{topic: string, partition: number, trackedEpoch: number, currentLeaderEpoch: number,
    *   generation: number, entry: object}[]} awaiting
-   * @param {FetchPreparation} [preparation] the fetch round's identity, see `validatePositions`
-   * @returns {Promise<void>}
+   * @returns {Map<number, {topic: string, entries: object[]}[]>}
    */
-  async runValidationRequests(awaiting, preparation) {
+  groupByLeader(awaiting) {
     const entriesByTopic = new Map()
     for (const entry of awaiting) {
       const entries = entriesByTopic.get(entry.topic) || []
@@ -5256,7 +5298,6 @@ module.exports = class ConsumerGroup {
       entriesByTopic.set(entry.topic, entries)
     }
 
-    /** @type {Map<number, {topic: string, entries: object[]}[]>} */
     const perLeader = new Map()
     for (const [topic, entries] of entriesByTopic) {
       const partitionsPerLeader = this.cluster.findLeaderForPartitions(
@@ -5272,114 +5313,212 @@ module.exports = class ConsumerGroup {
         perLeader.set(nodeId, topics)
       }
     }
-
-    for (const [nodeId, topics] of perLeader) {
-      preparation?.check()
-      await this.validateOnLeader(nodeId, topics, preparation)
-      preparation?.check()
-    }
+    return perLeader
   }
 
   /**
-   * Validates one leader's share of this round, retrying only the partitions that asked for it.
+   * Validates one leader's share of a round, for as long as it takes, also after the round went on
+   * without it. Any failure is asked again after a pause that grows to a second, only for the
+   * partitions still held, over a fresh broker lookup and with new metadata on its way: a lost
+   * connection, a per-partition error code, or an answer without the partition. A partition leaves
+   * the check when it is answered, when its entry was replaced (a leader change) or when its
+   * position moved; the next round examines the last two again. Every entry left when the check
+   * ends returns to unvalidated, so none stays awaiting without a request behind it.
+   *
+   * Partitions held for `POSITION_CHECK_REPORT_AFTER` are reported, and again every
+   * `POSITION_CHECK_REPORT_EVERY`, on a timer, so a leader that never answers is reported too.
    *
    * Whether the leader can serve the API at all is decided from its advertised versions, never by
-   * catching `KafkaJSServerDoesNotSupportApiKey`: that error is non-retriable and would reach the
-   * fetch's own recovery, crashing the consumer once per round.
+   * catching `KafkaJSServerDoesNotSupportApiKey`. A leader without it answers for no position, so
+   * its partitions are fetched unvalidated, as the Java consumer does.
    *
    * @private
    * @param {number} nodeId the leader of every partition in `topics`
    * @param {{topic: string, entries: object[]}[]} topics
-   * @param {FetchPreparation} [preparation] the fetch round's identity: checked after the broker
-   *   lookup and every reply, forwarded to the request, and the retry delays are bound to its fence
+   * @param {object} owner
+   * @param {FetchPreparation} [owner.preparation] the round's identity, checked after every wait
+   * @param {Generation} owner.fence the fetch authority: its close ends the check at once
+   * @param {{over: boolean}} owner.round whether the round that started the check went on
    * @returns {Promise<void>}
-   * @throws {Error} the preparation's refusal
+   * @throws {Error} a connection failure no retry can cure, while the round still waits; kept for
+   *   the next round (`positionCheckFailure`) otherwise
    */
-  async validateOnLeader(nodeId, topics, preparation) {
-    // A non-retriable reply from an earlier leader in this same round switched validation off for
-    // the assignment; asking the remaining leaders would buy nothing and cost a round trip each.
-    if (this.positionValidator.isDisabled()) {
-      this.markAllValidated(topics)
-      return
+  async validateOnLeader(nodeId, topics, { preparation, fence, round }) {
+    const attempts = topics.flatMap(({ entries }) => entries)
+    const release = () => this.positionValidator.release(attempts)
+    const unregister = fence.register(release)
+    const since = performance.now()
+    let pending = topics
+    let lastError = null
+    let reported = false
+    const report = () => {
+      timer = setTimeout(report, POSITION_CHECK_REPORT_EVERY)
+      const held = preparation?.guard() ? [] : this.stillAwaiting(pending, preparation)
+      if (held.length === 0) return
+      reported = true
+      this.reportHeldPositions(nodeId, held, performance.now() - since, lastError)
     }
+    let timer = setTimeout(report, POSITION_CHECK_REPORT_AFTER)
 
-    const broker = await this.cluster.findBroker({ nodeId, fence: preparation?.fence })
-    preparation?.check()
-    const version = broker.negotiatedVersion(
-      apiKeys.OffsetForLeaderEpoch,
-      requests.OffsetForLeaderEpoch
-    )
+    try {
+      await createRetry({ ...POSITION_CHECK_RETRY, retries: Infinity, fence })(async (bail) => {
+        let broker = null
+        try {
+          preparation?.check()
+          pending = this.stillAwaiting(pending, preparation)
+          if (pending.length === 0) return
+          broker = await this.cluster.findBroker({ nodeId, fence })
+          preparation?.check()
+          const version = broker.negotiatedVersion(
+            apiKeys.OffsetForLeaderEpoch,
+            requests.OffsetForLeaderEpoch
+          )
 
-    if (version == null) {
-      if (!this.validationUnusableLogged.has(nodeId)) {
-        this.validationUnusableLogged.add(nodeId)
-        this.logger.info('Broker cannot validate positions, fetching unvalidated', {
+          if (version == null) {
+            this.logUnusableValidation(nodeId)
+            this.markAllValidated(pending)
+            return
+          }
+
+          const asked = pending
+          const response = await broker.offsetForLeaderEpoch({
+            topics: asked.map(({ topic, entries }) => ({
+              topic,
+              partitions: entries.map(({ partition, currentLeaderEpoch, trackedEpoch }) => ({
+                partition,
+                currentLeaderEpoch,
+                leaderEpoch: trackedEpoch,
+              })),
+            })),
+            guard: preparation?.guard,
+          })
+          preparation?.check()
+
+          pending = await this.applyValidationResponse(asked, response, preparation)
+          preparation?.check()
+          if (pending.length === 0) return
+          if (round.over && countEntries(pending) < countEntries(asked)) this.routingChanged()
+
+          const { topic, entries } = pending[0]
+          const { partition, errorCode } = entries[0]
+          throw errorCode === undefined
+            ? new KafkaJSError(`The leader answered without ${topic} partition ${partition}`)
+            : createErrorFromCode(errorCode)
+        } catch (error) {
+          const refusal = fence.error || preparation?.guard()
+          if (refusal) return bail(refusal)
+          if (!broker && isIncurable(error)) return bail(error)
+          pending = this.stillAwaiting(pending, preparation)
+          if (pending.length === 0) return
+          lastError = error
+          this.refreshLeaderlessMetadata(fence)
+          // Wrapped, so a failure of any kind is asked again.
+          throw new KafkaJSError(error)
+        }
+      })
+
+      if (reported) {
+        this.logger.info('The delayed position check ended', {
           groupId: this.groupId,
           memberId: this.memberId,
           nodeId,
         })
       }
-
-      this.markAllValidated(topics)
-      return
+    } catch (error) {
+      if (fence.closed || preparation?.guard()) return
+      if (!round.over) throw error
+      this.positionCheckFailure = { error, fence }
+    } finally {
+      clearTimeout(timer)
+      unregister()
+      release()
+      if (round.over && !fence.closed) this.routingChanged()
     }
+  }
 
-    let pending = topics
-    const retrier = preparation
-      ? createRetry({ retries: 2, maxRetryTime: 5000, fence: preparation.fence })
-      : this.validationRetrier
+  /**
+   * Notes once per broker and assignment that a leader does not offer the position check.
+   * @private
+   * @param {number} nodeId
+   * @returns {void}
+   */
+  logUnusableValidation(nodeId) {
+    if (this.validationUnusableLogged.has(nodeId)) return
+    this.validationUnusableLogged.add(nodeId)
+    this.logger.info('Broker cannot validate positions, fetching unvalidated', {
+      groupId: this.groupId,
+      memberId: this.memberId,
+      nodeId,
+    })
+  }
 
+  /**
+   * Reports partitions that are not fetched because their position check has no answer yet: one
+   * warning and one `POSITION_CHECK_DELAYED` event. Runs on a timer, so neither may throw.
+   * @private
+   * @param {number} nodeId the leader that was asked
+   * @param {{topic: string, entries: {partition: number}[]}[]} held
+   * @param {number} elapsed how long the check has run, in milliseconds
+   * @param {Error|null} error the last failure, null while the leader has not answered at all
+   * @returns {void}
+   */
+  reportHeldPositions(nodeId, held, elapsed, error) {
+    const { groupId, memberId } = this
+    const partitions = held.map(({ topic, entries }) => ({
+      topic,
+      partitions: entries.map(({ partition }) => partition),
+    }))
+    const waitedMs = Math.round(elapsed)
     try {
-      await retrier(async () => {
-        preparation?.check()
-        const response = await broker.offsetForLeaderEpoch({
-          topics: pending.map(({ topic, entries }) => ({
-            topic,
-            partitions: entries.map(({ partition, currentLeaderEpoch, trackedEpoch }) => ({
-              partition,
-              currentLeaderEpoch,
-              leaderEpoch: trackedEpoch,
-            })),
-          })),
-          guard: preparation?.guard,
-        })
-        preparation?.check()
-
-        pending = await this.applyValidationResponse(pending, response, preparation)
-        preparation?.check()
-
-        if (pending.length > 0) {
-          // `createRetry` only retries a thrown error, and the response codec deliberately does
-          // not throw on a per-partition code.
-          throw new KafkaJSError('Position validation retriable')
-        }
-      })
-    } catch (e) {
-      preparation?.check()
-      if (e.name !== 'KafkaJSNumberOfRetriesExceeded') {
-        throw e
-      }
-
-      this.logger.warn('Position validation did not complete, fetching unvalidated', {
-        groupId: this.groupId,
-        memberId: this.memberId,
+      this.logger.warn('Partitions are not fetched until their leader has checked their position', {
+        groupId,
+        memberId,
         nodeId,
-        error: e.message,
+        partitions,
+        waitedMs,
+        error: error ? error.message : 'no answer yet',
       })
+    } catch {}
+    try {
+      this.instrumentationEmitter.emit(POSITION_CHECK_DELAYED, {
+        groupId: groupId ?? null,
+        memberId: memberId ?? null,
+        nodeId,
+        partitions,
+        waitedMs,
+        error,
+      })
+    } catch {}
+  }
 
-      for (const { topic, entries } of pending) {
-        for (const attempt of entries) {
-          // The epoch is cleared and the offset left alone: the partition is fetched from where it
-          // is, unvalidated, and validates again once it consumes a record. Both only happen when
-          // the mark applied - on a stale generation, for an attempt a routing change or another
-          // attempt replaced, or for a position that moved, this round's exhaustion says nothing
-          // about the partition.
-          if (this.settleUnanswered(topic, attempt)) {
-            this.offsetManager.forgetConsumedEpoch(topic, attempt.partition)
-          }
+  /**
+   * The entries that still wait for this check at the position it asked about. One whose position
+   * moved returns to unvalidated here, and the next round examines it from where it stands.
+   * @private
+   * @param {{topic: string, entries: object[]}[]} topics
+   * @param {FetchPreparation} [preparation]
+   * @returns {{topic: string, entries: object[]}[]} a new list; a topic left with nothing is absent
+   */
+  stillAwaiting(topics, preparation) {
+    const manager = preparation ? preparation.manager : this.offsetManager
+    const kept = []
+    for (const { topic, entries } of topics) {
+      const waiting = entries.filter((attempt) => {
+        const { partition, entry } = attempt
+        if (!this.positionValidator.isAwaitingWith(topic, partition, entry)) return false
+        if (
+          manager.heldOffsetAt(topic, partition) != null &&
+          manager.peekNextOffset(topic, partition).toString() === entry.pending.offset &&
+          manager.lastConsumedEpoch(topic, partition) === entry.pending.trackedEpoch
+        ) {
+          return true
         }
-      }
+        this.positionValidator.release([attempt])
+        return false
+      })
+      if (waiting.length > 0) kept.push({ topic, entries: waiting })
     }
+    return kept
   }
 
   /**
@@ -5392,8 +5531,8 @@ module.exports = class ConsumerGroup {
    *   partition's outcome is applied; a refusal is rethrown after the partition it interrupted is
    *   returned to unvalidated
    * @returns {Promise<{topic: string, entries: object[]}[]>} the partitions to ask again about,
-   *   empty when the round is done. A partition the reply does not mention is left to the caller's
-   *   awaiting sweep rather than retried: the broker answered without it.
+   *   empty when the check is done: every partition with an error code, set as its `errorCode`, and
+   *   every one the reply does not mention, whose `errorCode` is undefined
    * @throws {Error} the preparation's refusal
    */
   async applyValidationResponse(pending, response, preparation) {
@@ -5406,7 +5545,6 @@ module.exports = class ConsumerGroup {
     }
 
     const retry = []
-    let fatal = false
 
     for (const { topic, entries } of pending) {
       const retriable = []
@@ -5414,10 +5552,6 @@ module.exports = class ConsumerGroup {
       for (const entry of entries) {
         preparation?.check()
         const reply = replies.get(`${topic}|${entry.partition}`)
-
-        if (!reply) {
-          continue
-        }
 
         // An answer belongs to the attempt that asked it: once a routing change dropped the
         // attempt's entry or another attempt replaced it, it applies nothing here.
@@ -5427,8 +5561,15 @@ module.exports = class ConsumerGroup {
 
         // The partition lost its committed offset while the request was in flight - a concurrent
         // OffsetOutOfRange recovery cleared it. There is no position left to compare the reply
-        // with. Left to the caller's awaiting sweep, like a partition the reply never mentioned.
+        // with.
         if (manager.heldOffsetAt(topic, entry.partition) == null) {
+          this.positionValidator.release([entry])
+          continue
+        }
+
+        entry.errorCode = reply?.errorCode
+        if (!reply) {
+          retriable.push(entry)
           continue
         }
 
@@ -5452,8 +5593,6 @@ module.exports = class ConsumerGroup {
 
         if (outcome.action === 'retry') {
           retriable.push(entry)
-        } else if (outcome.action === 'fatal') {
-          fatal = true
         } else if (outcome.action === 'truncated' || outcome.action === 'reset') {
           try {
             this.publishValidationOutcome(topic, entry, offset, outcome, preparation)
@@ -5480,29 +5619,12 @@ module.exports = class ConsumerGroup {
       }
     }
 
-    if (fatal) {
-      // Once per assignment, and only from the call that flips validation off: `disable()` makes
-      // `request()` answer without a reply from here on and `validateOnLeader` returns early for
-      // every remaining leader of this round, but fetchers run one per node and two of them can
-      // reach a non-retriable reply at the same moment.
-      if (!this.positionValidator.isDisabled()) {
-        this.logger.warn('Positions cannot be validated, continuing without validation', {
-          groupId: this.groupId,
-          memberId: this.memberId,
-        })
-        this.positionValidator.disable()
-      }
-
-      this.markAllValidated(pending)
-      return []
-    }
-
     return retry
   }
 
   /**
-   * Moves every partition of these entries on without a reply, leaving their tracked epochs alone
-   * (`settleUnanswered`).
+   * Moves every partition of these entries on without a reply, because their leader does not offer
+   * the check, leaving their tracked epochs alone (`settleUnanswered`).
    *
    * @private
    * @param {{topic: string, entries: object[]}[]} topics
@@ -5515,8 +5637,8 @@ module.exports = class ConsumerGroup {
   }
 
   /**
-   * Records a validation attempt that got no usable answer as validated against the epoch it
-   * asked under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
+   * Records a validation attempt its leader cannot answer as validated against the epoch it was
+   * made under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
    * generation is current. An attempt whose entry a routing change dropped, or another attempt
    * replaced, or whose position moved since it asked, records nothing: the partition is checked
    * again from where it stands.

@@ -131,6 +131,10 @@
       "internalName": "consumer.poll_interval_exceeded"
     },
     {
+      "publicName": "consumer.position_check_delayed",
+      "internalName": "consumer.position_check_delayed"
+    },
+    {
       "publicName": "consumer.rebalancing",
       "internalName": "consumer.rebalancing"
     },
@@ -467,6 +471,15 @@
     },
     "consumer.poll_interval_exceeded": {
       "type": "consumer.poll_interval_exceeded",
+      "keys": [
+        "id",
+        "payload",
+        "timestamp",
+        "type"
+      ]
+    },
+    "consumer.position_check_delayed": {
+      "type": "consumer.position_check_delayed",
       "keys": [
         "id",
         "payload",

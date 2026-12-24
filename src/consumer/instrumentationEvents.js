@@ -23,6 +23,7 @@ const events = {
   PARTITIONS_ASSIGNED: consumerType('partitions_assigned'),
   PARTITIONS_REVOKED: consumerType('partitions_revoked'),
   PARTITIONS_LOST: consumerType('partitions_lost'),
+  POSITION_CHECK_DELAYED: consumerType('position_check_delayed'),
   POLL_INTERVAL_EXCEEDED: consumerType('poll_interval_exceeded'),
   HANDLER_WAIT_EXCEEDED: consumerType('handler_wait_exceeded'),
   RECEIVED_UNSUBSCRIBED_TOPICS: consumerType('received_unsubscribed_topics'),

@@ -2201,6 +2201,7 @@ export type ConsumerEvents = {
   PARTITIONS_ASSIGNED: 'consumer.partitions_assigned'
   PARTITIONS_REVOKED: 'consumer.partitions_revoked'
   PARTITIONS_LOST: 'consumer.partitions_lost'
+  POSITION_CHECK_DELAYED: 'consumer.position_check_delayed'
   POLL_INTERVAL_EXCEEDED: 'consumer.poll_interval_exceeded'
   HANDLER_WAIT_EXCEEDED: 'consumer.handler_wait_exceeded'
   RECEIVED_UNSUBSCRIBED_TOPICS: 'consumer.received_unsubscribed_topics'
@@ -2364,6 +2365,20 @@ export type ConsumerPartitionHaltedEventPayload = ConsumerPartitionHaltedBase &
       }
   )
 export type ConsumerPartitionHaltedEvent = InstrumentationEvent<ConsumerPartitionHaltedEventPayload>
+/**
+ * Partitions are not fetched because their leader has not confirmed the consumer's position yet.
+ * Sent after five seconds of waiting and then once a minute while they wait.
+ */
+export type ConsumerPositionCheckDelayedEvent = InstrumentationEvent<{
+  groupId: string | null
+  memberId: string | null
+  /** The leader that was asked. */
+  nodeId: number
+  partitions: Array<{ topic: string; partitions: number[] }>
+  waitedMs: number
+  /** Why the last attempt failed; `null` while the leader has not answered at all. */
+  error: Error | null
+}>
 export type ConsumerPollIntervalExceededEvent = InstrumentationEvent<{
   groupId: string
   /** `null` while this member has no id: before its first successful join, or after one was lost. */
@@ -2684,6 +2699,10 @@ export type Consumer = ClientTelemetry & {
   on(
     eventName: ConsumerEvents['PARTITION_HALTED'],
     listener: (event: ConsumerPartitionHaltedEvent) => void
+  ): RemoveInstrumentationEventListener<typeof eventName>
+  on(
+    eventName: ConsumerEvents['POSITION_CHECK_DELAYED'],
+    listener: (event: ConsumerPositionCheckDelayedEvent) => void
   ): RemoveInstrumentationEventListener<typeof eventName>
   on(
     eventName: ConsumerEvents['POLL_INTERVAL_EXCEEDED'],

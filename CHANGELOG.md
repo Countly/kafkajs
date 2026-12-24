@@ -1,6 +1,14 @@
 # Changelog
 
-## Unreleased
+## 3.0.1 (unreleased)
+
+### Fixed
+
+- **After an unclean leader election, the consumer no longer skips valid replacement records** in the three cases listed as a known issue of 3.0.0. A partition is now read only once its new leader has confirmed the consumer's position. A check that fails is repeated until it succeeds, for that partition only: the other partitions are read meanwhile, and one unexpected error code no longer ends the checks of all partitions. `resolveOffset` in `eachBatch` now accepts an offset in any spelling, such as `"006"` or a number.
+
+### Added
+
+- The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. *What to do:* if you see it, check the broker it names.
 
 ## 3.0.0 — 2026-12-24
 

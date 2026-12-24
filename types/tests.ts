@@ -530,6 +530,12 @@ consumer.on(consumer.events.PARTITIONS_LOST, e => {
   void memberId
   void generationId
 })
+consumer.on(consumer.events.POSITION_CHECK_DELAYED, e => {
+  const partitions: number[] = e.payload.partitions[0].partitions
+  const waitedMs: number = e.payload.waitedMs
+  const error: Error | null = e.payload.error
+  void [partitions, waitedMs, error]
+})
 consumer.on(consumer.events.PARTITION_HALTED, e => {
   const partition: number = e.payload.partition
   void partition
