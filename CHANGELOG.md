@@ -6,6 +6,7 @@
 
 - **After an unclean leader election, the consumer no longer skips valid replacement records** in the three cases listed as a known issue of 3.0.0. A partition is now read only once its new leader has confirmed the consumer's position. A check that fails is repeated until it succeeds, for that partition only: the other partitions are read meanwhile, and one unexpected error code no longer ends the checks of all partitions. `resolveOffset` in `eachBatch` now accepts an offset in any spelling, such as `"006"` or a number.
 - **A batch is no longer delivered twice when its leader moves** while a handler works on it and the client then waits for new metadata. The group's committed offset no longer goes back because of it either.
+- **A recreated topic is no longer reset a second time when a broker that lags behind answers with the old topic id.** The consumer goes on where it was in the new topic, so it neither skips unread records nor reads records again.
 
 ### Added
 

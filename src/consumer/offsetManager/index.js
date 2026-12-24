@@ -346,6 +346,13 @@ module.exports = class OffsetManager {
      * @type {Map<string, {refusal: object, taken: boolean}>}
      */
     this.resetRefusals = new Map()
+    /**
+     * The positions a topic had under the topic id it left last, because a broker that lags behind
+     * can answer with an old id once more: they are valid again when the topic returns to that id.
+     * `superseded` says that the id was seen before the one that replaced it.
+     * @type {Map<string, {topicId: string, superseded: boolean, positions: Map<number, {offset: string, epoch: number}>}>}
+     */
+    this.leftPositions = new Map()
     this.topics = keys(memberAssignment)
     this.obligations.claimAssignment(this.assignedPartitions, partial)
     this.clearAllOffsets()
@@ -715,12 +722,45 @@ module.exports = class OffsetManager {
   }
 
   /**
+   * The positions this member held when the topic last left this topic id.
+   * @param {string} topic
+   * @param {string} [topicId]
+   * @returns {Map<number, {offset: string, epoch: number}>} by partition, empty for any other id
+   */
+  positionsLeftUnder(topic, topicId) {
+    const left = this.leftPositions.get(topic)
+    return left !== undefined && left.topicId === topicId ? left.positions : new Map()
+  }
+
+  /**
    * Forgets every offset this member holds for one topic, re-seeding rather than deleting: the
    * topic stays assigned, so its local keys stay in place for the fetch loop and `nextOffset`.
+   * Given the ids of a recreation, it keeps the positions under the id the topic leaves and holds
+   * those it left under the new one again. A default commit sends them, unless that id was already
+   * superseded: the group's offsets then belong to its successor.
    * @param {string} topic
+   * @param {{previousTopicId?: string, topicId?: string}} [recreation]
    * @returns {void}
    */
-  resetOffsetsForTopic(topic) {
+  resetOffsetsForTopic(topic, { previousTopicId, topicId } = {}) {
+    const returning = this.positionsLeftUnder(topic, topicId)
+    const wasSuperseded = this.leftPositions.get(topic)?.superseded ?? false
+    if (previousTopicId) {
+      const superseded = !(wasSuperseded && this.leftPositions.get(topic).topicId === topicId)
+      const positions = new Map()
+      for (const partition of this.memberAssignment[topic] || []) {
+        const offset =
+          this.resolvedOffsets[topic]?.[partition] ?? this.heldOffsetAt(topic, partition)
+        if (!isInvalidOffset(offset)) {
+          positions.set(partition, {
+            offset: String(offset),
+            epoch: this.lastConsumedEpoch(topic, partition),
+          })
+        }
+      }
+      this.leftPositions.set(topic, { topicId: previousTopicId, superseded, positions })
+    }
+
     this.committedOffsets()
     this.operations.invalidateTopic(topic)
     this.retireResetRefusals(topic)
@@ -731,6 +771,10 @@ module.exports = class OffsetManager {
     this.resolvedOffsets[topic] = {}
     this.resolvedEpochs[topic] = {}
     this.resolvedCount = null
+    for (const [partition, { offset, epoch }] of returning) {
+      if (wasSuperseded) this.holdResetPosition(topic, partition, offset)
+      else this.installSeekPosition(topic, partition, offset, { local: true, epoch })
+    }
   }
 
   /**
@@ -815,6 +859,7 @@ module.exports = class OffsetManager {
         this.clearOffsets({ topic, partition })
         this.retireResetRefusals(topic, partition)
         this.operations.touch(topic, partition)
+        this.leftPositions.get(topic)?.positions.delete(partition)
       }
     }
 
@@ -822,6 +867,9 @@ module.exports = class OffsetManager {
       for (const topic of keys(table)) {
         if (!this.assignedPartitions.has(topic)) delete table[topic]
       }
+    }
+    for (const topic of this.leftPositions.keys()) {
+      if (!this.assignedPartitions.has(topic)) this.leftPositions.delete(topic)
     }
     this.obligations.retireUnowned()
   }

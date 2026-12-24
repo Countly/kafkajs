@@ -2653,7 +2653,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   subscribed topic was deleted and created again, a broker that has not caught up can still answer a
   metadata request with the old topic id. The consumer then sees another recreation and resets the
   partitions it holds again: with `fromBeginning: false` it can skip records it has not read yet,
-  with `true` it can read records again. A fix is planned for 3.0.1. *What to do:* stop the group's
+  with `true` it can read records again. Fixed in 3.0.1. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
   checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0, with `eachBatch` and a

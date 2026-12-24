@@ -2580,9 +2580,11 @@ module.exports = class ConsumerGroup {
    * (`OffsetOperations#apply`), which a seek makes only with auto-commit on.
    *
    * @param {string} topic
+   * @param {{previousTopicId?: string, topicId?: string}} [recreation] the ids the topic left and
+   *   has now; the positions this member had under the new one are held again
    * @returns {void}
    */
-  invalidateTopic(topic) {
+  invalidateTopic(topic, recreation) {
     this.subscriptionState.retireTopic(topic)
     this.preparationChanged()
     if (!this.offsetManager || !Object.hasOwn(this.offsetManager.memberAssignment, topic)) {
@@ -2592,7 +2594,7 @@ module.exports = class ConsumerGroup {
     this.preferredReadReplicasPerTopicPartition[topic] = {}
     this.seekOffset.deleteTopic(topic)
     this.positionValidator.forgetTopic(topic, this.offsetManager.memberAssignment[topic])
-    this.offsetManager.resetOffsetsForTopic(topic)
+    this.offsetManager.resetOffsetsForTopic(topic, recreation)
     for (const partition of this.offsetManager.memberAssignment[topic]) {
       this.markRecreated(topic, partition)
       this.haltedPartitions.delete(`${topic}|${partition}`)
