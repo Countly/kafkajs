@@ -19,6 +19,7 @@ const {
 const losesCoordinator = require('../../cluster/coordinatorLoss')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const CoordinatorLookup = require('../coordinatorLookup')
+const leaderlessPartitions = require('../leaderlessPartitions')
 const { isCallDeadline } = require('../groupProtocol/interface')
 const { ON_WRITE, ON_DECODED, acceptedIndex } = require('../../broker/privateOptions')
 const {
@@ -1948,6 +1949,9 @@ module.exports = class OffsetManager {
    * only when a concrete new-incarnation commit is confirmed, so local publication, local seek
    * and a failed ListOffsets leave the reset owed.
    *
+   * A partition without a leader is left alone until it has one: ListOffsets has no broker to ask,
+   * and its failure would keep the other partitions without a position.
+   *
    * A cell whose answer was dropped keeps its invalid offset and is resolved again, at once by the
    * caller (`ConsumerGroup#seekOffsets`) and at the latest by the next fetch round.
    *
@@ -1974,8 +1978,14 @@ module.exports = class OffsetManager {
    */
   async resolveOffsets(preparation) {
     this.refuse(preparation)
+    const withoutLeader = new Map(
+      preparation?.leaderless
+        ? this.topics.map((topic) => [topic, leaderlessPartitions(this.cluster, topic)])
+        : []
+    )
     const invalidOffset = (topic) => (partition) => {
       return (
+        !withoutLeader.get(topic)?.has(partition) &&
         !this.resetRefusals.get(topic)?.has(partition) &&
         (this.pendingSeekTimestamp(topic, partition) !== undefined ||
           isInvalidOffset(this.heldOffsetAt(topic, partition))) &&

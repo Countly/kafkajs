@@ -2570,8 +2570,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   take longer to be read again: up to about 13 seconds in our tests. With the default retry settings
   the healthy partitions stopped after about 100 to 130 seconds. With
   `retry: { initialRetryTime: 100, retries: 8 }` we measured no crash in two outages of three
-  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. A fix is planned
-  for 3.0.1. *What to do:* give topics with one replica more than one replica where you can, or
+  minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. Fixed in 3.0.1.
+  *What to do:* give topics with one replica more than one replica where you can, or
   give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
   of a partition moves while a handler works on a batch from it. The client learns the new leader

@@ -149,6 +149,84 @@ describe('routing with an unavailable leader', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
+  it('doubles the pause between refreshes up to two seconds until every leader is back', async () => {
+    harness = await createFetchGroup({
+      partitions: [0],
+      partitionLeaders: { 0: -1 },
+      retry: { initialRetryTime: 300, retries: 0 },
+    })
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
+    const start = performance.now()
+    const asked = []
+    harness.cluster.refreshMetadata.mockImplementation(async () => {
+      asked.push(Math.round(performance.now() - start))
+    })
+    const rounds = async (count) => {
+      for (let round = 0; round < count; round++) {
+        const pending = harness.group.fetch(NODE_ID)
+        await jest.advanceTimersByTimeAsync(100)
+        await pending
+      }
+    }
+
+    await rounds(90)
+    expect(asked).toEqual([0, 300, 900, 2100, 4100, 6100, 8100])
+
+    harness.installRouting({ 0: NODE_ID })
+    harness.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+    await harness.group.fetch(NODE_ID)
+    harness.installRouting({ 0: -1 })
+    asked.length = 0
+    await rounds(10)
+    expect(asked).toEqual([9000, 9300, 9900].map((at) => expect.closeTo(at, -2)))
+  })
+
+  it('reads the healthy partitions while one without a leader has no offset, and resolves it later', async () => {
+    harness = await createFetchGroup({
+      partitions: [0, 1],
+      partitionLeaders: { 0: -1, 1: NODE_ID },
+    })
+    const { offsetManager } = harness.group
+    const read = jest.spyOn(offsetManager, 'fetchCommittedOffsets').mockResolvedValue({
+      responses: [{ topic: TOPIC, partitions: [{ partition: 0, offset: '3', leaderEpoch: -1 }] }],
+    })
+    delete offsetManager.committedOffsets()[TOPIC][0]
+    harness.setResponse(fetchResponse([{ partition: 1, errorCode: 0, records: true }]))
+
+    const batches = await harness.group.fetch(NODE_ID)
+    expect(batches.map(({ partition }) => partition)).toEqual([1])
+    expect(read).not.toHaveBeenCalled()
+    expect(harness.requestRejoin).not.toHaveBeenCalled()
+
+    harness.installRouting({ 0: NODE_ID })
+    harness.setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: false }]))
+    await harness.group.fetch(NODE_ID)
+    expect(offsetManager.positionOf(TOPIC, 0)).toBe('3')
+  })
+
+  it('warns after five seconds, then every minute, that a partition without a leader is not read', async () => {
+    harness = await createFetchGroup({ partitions: [0], partitionLeaders: { 0: -1 } })
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
+    const start = performance.now()
+    const warned = []
+    jest.spyOn(harness.group.logger, 'warn').mockImplementation((message, { partitions }) => {
+      warned.push([Math.round((performance.now() - start) / 1000), message, partitions])
+    })
+
+    for (let round = 0; round < 700; round++) {
+      const pending = harness.group.fetch(NODE_ID)
+      await jest.advanceTimersByTimeAsync(100)
+      await pending
+    }
+
+    const message = 'Partitions are not read while they have no leader'
+    const partitions = [{ topic: TOPIC, partitions: [0] }]
+    expect(warned).toEqual([
+      [5, message, partitions],
+      [65, message, partitions],
+    ])
+  })
+
   it('coalesces a held refresh across nodes even with no spacing', async () => {
     harness = await createFetchGroup({
       partitions: [0],

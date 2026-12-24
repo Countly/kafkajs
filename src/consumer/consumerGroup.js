@@ -108,6 +108,7 @@ const {
   REBALANCE_PATHS,
 } = require('./rebalanceErrorContract')
 const { EAGER, COOPERATIVE } = require('./groupProtocol/interface')
+const leaderlessPartitions = require('./leaderlessPartitions')
 const describeThrown = require('../network/describeThrown')
 const dictionary = require('../utils/dictionary')
 const { ON_WRITE } = require('../broker/privateOptions')
@@ -201,11 +202,14 @@ const POSITION_CHECK_ROUND_WAIT = 1000
 /** The delays between two position checks grow from the first to the second, in milliseconds. */
 const POSITION_CHECK_RETRY = { initialRetryTime: 100, maxRetryTime: 1000 }
 
-/** After how many milliseconds a partition held by its position check is first reported. */
-const POSITION_CHECK_REPORT_AFTER = 5000
+/** After how many milliseconds a partition that is not read is first reported. */
+const HELD_REPORT_AFTER = 5000
 
-/** How often it is reported while it stays held, in milliseconds. */
-const POSITION_CHECK_REPORT_EVERY = 60000
+/** How often it is reported while it stays unread, in milliseconds. */
+const HELD_REPORT_EVERY = 60000
+
+/** The longest pause between two metadata refreshes for a partition without a leader, in ms. */
+const LEADERLESS_REFRESH_MAX = 2000
 
 /**
  * @param {Error} error a failed broker lookup
@@ -585,6 +589,10 @@ module.exports = class ConsumerGroup {
     this.leaderlessRefreshAt = -Infinity
     this.leaderlessRefreshInterval =
       retry?.initialRetryTime ?? createRetry.defaults.initialRetryTime
+    /** The refreshes started since a partition without a leader was first seen. */
+    this.leaderlessRefreshes = 0
+    /** @type {number|null} when a partition that has no leader is reported next */
+    this.leaderlessReportAt = null
     this.subscriptionState = new SubscriptionState({
       onAssignmentChange: () => this.preparationChanged(),
     })
@@ -3780,6 +3788,7 @@ module.exports = class ConsumerGroup {
       // and it is what every batch this round produces is stamped with.
       const snapshot = this.captureFetchPreparation(nodeId, fence, ownershipToken)
       prepared = null
+      this.noteLeaderless(snapshot.leaderless)
       try {
         snapshot.check()
         await fence.wait(this.seekOffsets(snapshot.parts, snapshot))
@@ -5351,8 +5360,8 @@ module.exports = class ConsumerGroup {
    * position moved; the next round examines the last two again. Every entry left when the check
    * ends returns to unvalidated, so none stays awaiting without a request behind it.
    *
-   * Partitions held for `POSITION_CHECK_REPORT_AFTER` are reported, and again every
-   * `POSITION_CHECK_REPORT_EVERY`, on a timer, so a leader that never answers is reported too.
+   * Partitions held for `HELD_REPORT_AFTER` are reported, and again every
+   * `HELD_REPORT_EVERY`, on a timer, so a leader that never answers is reported too.
    *
    * Whether the leader can serve the API at all is decided from its advertised versions, never by
    * catching `KafkaJSServerDoesNotSupportApiKey`. A leader without it answers for no position, so
@@ -5378,13 +5387,13 @@ module.exports = class ConsumerGroup {
     let lastError = null
     let reported = false
     const report = () => {
-      timer = setTimeout(report, POSITION_CHECK_REPORT_EVERY)
+      timer = setTimeout(report, HELD_REPORT_EVERY)
       const held = preparation?.guard() ? [] : this.stillAwaiting(pending, preparation)
       if (held.length === 0) return
       reported = true
       this.reportHeldPositions(nodeId, held, performance.now() - since, lastError)
     }
-    let timer = setTimeout(report, POSITION_CHECK_REPORT_AFTER)
+    let timer = setTimeout(report, HELD_REPORT_AFTER)
 
     try {
       await createRetry({ ...POSITION_CHECK_RETRY, retries: Infinity, fence })(async (bail) => {
@@ -5931,12 +5940,47 @@ module.exports = class ConsumerGroup {
   retireLeaderlessRefresh() {
     this.leaderlessRefresh = null
     this.leaderlessRefreshAt = -Infinity
+    this.noteLeaderless(false)
+  }
+
+  /**
+   * Follows whether an assigned partition has no leader. While one has none, a warning names the
+   * partitions that are not read, after `HELD_REPORT_AFTER` and then every `HELD_REPORT_EVERY`;
+   * once all have one, the next outage starts with short pauses between its refreshes again.
+   * @private
+   * @param {boolean} leaderless
+   * @returns {void}
+   */
+  noteLeaderless(leaderless) {
+    if (!leaderless) {
+      this.leaderlessRefreshes = 0
+      this.leaderlessReportAt = null
+      return
+    }
+
+    const now = performance.now()
+    this.leaderlessReportAt ??= now + HELD_REPORT_AFTER
+    if (now < this.leaderlessReportAt) return
+    this.leaderlessReportAt = now + HELD_REPORT_EVERY
+
+    const partitions = []
+    for (const { topic, partitions: assigned } of this.subscriptionState.assigned()) {
+      const without = leaderlessPartitions(this.cluster, topic)
+      const held = assigned.filter((partition) => without.has(partition))
+      if (held.length > 0) partitions.push({ topic, partitions: held })
+    }
+    this.logger.warn('Partitions are not read while they have no leader', {
+      groupId: this.groupId,
+      memberId: this.memberId,
+      partitions,
+    })
   }
 
   /**
    * Refreshes the metadata because a partition has no leader or a topic has no id, once for all
    * the nodes' fetchers of a run. Callers share the pending refresh, and a new one starts at most
-   * once per initial retry interval, measured start to start; a due caller waits for its own
+   * once per initial retry interval, measured start to start. While a partition has no leader the
+   * interval doubles up to `LEADERLESS_REFRESH_MAX`. A due caller waits for its own
    * refresh, an early one returns at once. There is no retry timer: the next round that finds a
    * leader or an id missing and the interval elapsed asks again.
    *
@@ -5956,8 +6000,14 @@ module.exports = class ConsumerGroup {
     let attempt = this.leaderlessRefresh
     if (attempt?.fence !== fence) {
       const now = performance.now()
-      if (now - this.leaderlessRefreshAt < this.leaderlessRefreshInterval) return
+      const interval = this.leaderlessRefreshInterval
+      const pause = Math.min(
+        interval * 2 ** Math.max(0, this.leaderlessRefreshes - 1),
+        Math.max(interval, LEADERLESS_REFRESH_MAX)
+      )
+      if (now - this.leaderlessRefreshAt < pause) return
       this.leaderlessRefreshAt = now
+      this.leaderlessRefreshes++
       attempt = { promise: null, fence }
       attempt.promise = this.refreshCluster({ fence })
         .catch((error) => {
