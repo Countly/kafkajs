@@ -1388,6 +1388,25 @@ describe('Admin > metadata for every topic without a connected broker', () => {
     expect(scripted.socketsOpenedTo(seed) - dials).toBe(1)
   })
 
+  test('a client that asks only for a group finds the new brokers when every known broker is gone', async () => {
+    for (const { id } of known) scripted.down(id)
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: seed.id,
+        host: seed.host,
+        port: seed.port,
+        errorCode: 0,
+        errorMessage: null,
+      })),
+    }))
+    scripted.answer('OffsetFetch', ({ groupId }) => ({ groupId, topics: [] }))
+
+    await expect(admin.fetchOffsets({ groupId: 'group' })).resolves.toEqual([])
+
+    expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+  })
+
   test('a known broker that can still be reached answers the one request, with no rebootstrap', async () => {
     scripted.down(1).down(2)
 

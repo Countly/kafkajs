@@ -2636,8 +2636,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   of this error.
 - **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not
   recover when every broker address it knows is gone,** for example after all brokers were replaced
-  with new addresses. kafkajs 2.2.4 behaves the same. A fix is planned for 3.0.1. *What to do:* call
-  `disconnect()` and then `connect()`, or any method that names a topic.
+  with new addresses. kafkajs 2.2.4 behaves the same. Fixed in 3.0.1. *What to do:* upgrade to
+  3.0.1. In 3.0.0, call `disconnect()` and then `connect()`, or any method that names a topic.
 - **`deleteTopics({ topics })` deletes whatever topic has that name when the broker handles it.** If
   the topic is deleted and recreated just before, the new topic is deleted. The client never sends a
   deletion by name a second time (after a quota refusal it continues by topic id), but it cannot
@@ -2696,8 +2696,9 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   other connection still looks healthy. That costs a second `requestTimeout` (30 seconds by
   default). With a `requestTimeout` of 20 seconds, 27 of 72 groups had this second wait and stopped
   for about 43 seconds, the others for about 30. No record is lost. kafkajs 2.2.4 stopped for longer
-  in every run. A fix is planned for 3.0.1. *What to do:* a lower `requestTimeout` shortens each
-  wait. Keep it above the slowest normal answer of your brokers.
+  in every run. Fixed in 3.0.1, which asks the brokers that still answer first. *What to do:*
+  upgrade to 3.0.1. In 3.0.0 a lower `requestTimeout` shortens each wait. Keep it above the slowest
+  normal answer of your brokers.
 - **A consumer of a very new topic can rejoin its group many times.** When the broker has not
   created a partition yet, the consumer asks again at once, without a pause, until the partition is
   there. When a partition came 2.8 seconds late, we counted about 500 joins, and about 1,300 with the
