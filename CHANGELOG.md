@@ -7,6 +7,7 @@
 ### Bug fixes
 
 - **After a broker stops answering, a consumer no longer waits for it twice.** The search for the new group coordinator now asks the brokers that still answer first. This was a known issue of 3.0.0.
+- **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` recovers after all brokers were replaced with new addresses.** The other admin calls that look up a coordinator do too. This was a known issue of 3.0.0, and KafkaJS 2.2.4 does not recover either.
 
 ## 3.0.0 — 2026-12-24
 

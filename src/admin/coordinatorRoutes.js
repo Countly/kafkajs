@@ -50,12 +50,17 @@ class CoordinatorRoutes {
 
   /**
    * Finds the key's coordinator. Every call returns the key's current binding, which another owner
-   * of the same key may have moved.
+   * of the same key may have moved. Without a connected broker it connects one before the key's
+   * lookup begins: discovery finds a cluster whose every address changed, and a lookup already
+   * running would end with that rebootstrap.
    * @param {string} key
    * @returns {Promise<CoordinatorRoute>}
    * @throws {Error} discovery failure, the call's deadline or the owning operation's refusal
    */
   async locate(key) {
+    if (!this.#leases.has(key) && !this.#cluster.isConnected()) {
+      await this.#withFence((fence) => this.#cluster.findConnectedBroker({ fence }))
+    }
     let lease = this.#leases.get(key)
     if (!lease) {
       lease = this.#cluster.acquireCoordinatorLease({
