@@ -75,4 +75,14 @@ describe('Cluster > a coordinator that stops answering while its connections sta
 
     expect(nodesAsked('FindCoordinator')).toEqual([SILENT])
   })
+
+  test('is asked again after 30 s, even when no request went to it since', async () => {
+    const states = cluster.brokerPool.setupStates
+    const later = states.now() + 30000
+    jest.spyOn(states, 'now').mockReturnValue(later)
+
+    await cluster.findGroupCoordinator({ groupId: 'another-group' })
+
+    expect(nodesAsked('FindCoordinator')).toEqual([SILENT])
+  })
 })

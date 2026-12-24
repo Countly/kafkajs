@@ -1365,11 +1365,11 @@ module.exports = class BrokerPool {
 
   /**
    * @param {Broker} broker
-   * @returns {boolean} whether the broker left its last request unanswered, on any
-   *   connection of this client; one of its other connections can still look healthy
+   * @returns {boolean} whether the broker recently left its last request unanswered, on
+   *   any connection of this client; one of its other connections can still look healthy
    */
   isSilent(broker) {
-    return this.setupStates?.unanswered.has(broker.connectionPool?.brokerAddress) ?? false
+    return this.setupStates?.isSilent(broker.connectionPool?.brokerAddress) ?? false
   }
 
   /**
