@@ -2648,9 +2648,13 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   classic protocol this can repeat until the clock has caught up, as in 2.2.4. After the clock is
   set forward, a send in progress can fail early with `KafkaJSDeliveryTimeout`, although its records
   may have been written, and other requests can time out early. Fixed in 3.0.1, which measures these
-  times on a clock that only moves forward. That clock may not count the time a host is suspended.
-  *What to do:* upgrade to 3.0.1. In 3.0.0, let your time service correct the clock gradually, and
-  restart the consumers after the clock was set back.
+  times on a clock that only moves forward. On Linux that clock does not count the time a machine is
+  suspended. After it wakes up, queued sends may go out late if their delivery deadline has not
+  passed and a broker is available. Requests and heartbeats may wait longer than in 3.0.0. *What to do:*
+  upgrade to 3.0.1. If your own tests use fake timers, they must then also replace `performance`,
+  or advancing the test time no longer ends a send and hardly sends heartbeats. Jest does this by
+  default. In Vitest 2, add `'performance'` to `fakeTimers.toFake`. In 3.0.0, let your time service
+  correct the clock gradually, and restart the consumers after the clock was set back.
 - **`alterConfigs` can put configuration values into an error text.** If an entry has a name or a
   value that is not a string, the error contains all entries of that resource, passwords included.
   The same happens for a resource with an unknown type or an empty name, also in

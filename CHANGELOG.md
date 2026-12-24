@@ -22,16 +22,13 @@
 - A send made late in a long outage no longer fails together with one made at its start. The first and last send in a batch can start at most `linger` plus five seconds apart. For delivery budgets below 50 seconds, the allowance above `linger` is 10% of the budget, rounded down to whole milliseconds. Because a batch ends at the deadline of its oldest send, a send can still end up to that much before its own deadline.
 - A producer that keeps sending to a topic that does not exist now asks the brokers for metadata at most about once a second, however often it sends. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): with automatic topic creation off, one send per second reached about 40 to 220 requests per second.
 - `producer.disconnect()` no longer leaves a connection open. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): a send that had failed at its delivery deadline could still have work left, for example while its broker was not reachable, and this work could open a new connection while `disconnect()` closed the others. The connection then stayed open until the broker closed it, and a process that waits for its connections to close did not exit.
+- **A change of the system clock no longer affects running clients.** Heartbeats, send deadlines, request timeouts and the age of metadata are now measured on a clock that only moves forward. In 3.0.0 a clock set back stopped a consumer's heartbeats, and a clock set forward could end a send early. This was a known issue of 3.0.0. OAuth token expiry still follows the system clock, because the token itself does.
+  - *Your own tests:* fake timers must now also replace `performance`. Otherwise advancing the test time no longer ends a send and hardly sends heartbeats. Jest does this by default. In Vitest 2, add `'performance'` to `fakeTimers.toFake`.
+  - *Suspended machines:* on Linux this clock does not count the time a machine is suspended. After it wakes up, queued sends may go out late if their delivery deadline has not passed and a broker is available.
 
 ### Added
 
 - The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance keeps the original deadline for a partition the consumer retains at the same position. A partition that leaves and comes back gets a fresh 5 seconds. *What to do:* if you see it, check the broker it names.
-
-## 3.0.1 (unreleased)
-
-### Bug fixes
-
-- **A change of the system clock no longer affects running clients.** Heartbeats, send deadlines, request timeouts and the age of metadata are now measured on a clock that only moves forward. In 3.0.0 a clock set back stopped a consumer's heartbeats, and a clock set forward could end a send early. This was a known issue of 3.0.0. OAuth token expiry still follows the system clock, because the token itself does.
 
 ## 3.0.0 — 2026-12-24
 
