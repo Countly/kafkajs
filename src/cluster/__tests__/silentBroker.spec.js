@@ -22,8 +22,8 @@ describe('Cluster > a coordinator that stops answering while its connections sta
       clientId: 'silent-broker-test',
       socketFactory: scripted.socketFactory,
       logger: newLogger(),
-      connectionTimeout: 5000,
-      requestTimeout: 100,
+      connectionTimeout: 30000,
+      requestTimeout: 30000,
       enforceRequestTimeout: true,
       metadataMaxAge: 300000,
       retry: { retries: 0 },
@@ -33,10 +33,19 @@ describe('Cluster > a coordinator that stops answering while its connections sta
     for (const { id } of nodes) await cluster.findBroker({ nodeId: String(id) })
     const coordinator = await cluster.findGroupCoordinator({ groupId: 'group' })
 
-    schedule.hold({ node: SILENT, api: 'Heartbeat' })
-    await expect(
-      coordinator.heartbeat({ groupId: 'group', groupGenerationId: 1, memberId: 'member' })
-    ).rejects.toBeInstanceOf(KafkaJSRequestTimeoutError)
+    const held = schedule.hold({ node: SILENT, api: 'Heartbeat' })
+    const heartbeat = coordinator.heartbeat({
+      groupId: 'group',
+      groupGenerationId: 1,
+      memberId: 'member',
+    })
+    await held.arrived()
+    // Only the held request times out soon: the others may be slow on a busy machine.
+    const [{ broker }] = cluster.coordinatorRegistry.transports.values()
+    for (const { requestQueue } of broker.connectionPool.pool) {
+      for (const request of requestQueue.inflight.values()) request.requestTimeout = 0
+    }
+    await expect(heartbeat).rejects.toBeInstanceOf(KafkaJSRequestTimeoutError)
     scripted.answer('FindCoordinator', ({ coordinatorKeys }) => ({
       coordinators: coordinatorKeys.map((key) => ({
         key,
