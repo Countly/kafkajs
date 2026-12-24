@@ -1061,12 +1061,14 @@ module.exports = class BrokerPool {
 
   /**
    * @private
-   * @returns {Broker|null} an ordinary broker whose request connection is up, else the bootstrap
-   *   broker when it is connected, else null
+   * @returns {Broker|null} an ordinary broker whose request connection is up, one that answers
+   *   before one that `isSilent`, else the bootstrap broker when it is connected, else null
    */
   connectedBroker() {
-    const ordinary = values(this.brokers).find((broker) => broker.isConnected(METADATA_CONNECTION))
-    if (ordinary) return ordinary
+    const ordinary = values(this.brokers).filter((broker) =>
+      broker.isConnected(METADATA_CONNECTION)
+    )
+    if (ordinary.length > 0) return ordinary.find((broker) => !this.isSilent(broker)) ?? ordinary[0]
     return this.seedBroker?.isConnected() ? this.seedBroker : null
   }
 
@@ -1107,7 +1109,7 @@ module.exports = class BrokerPool {
     throwIfRefused(guard)
     await this.awaitBootstrapReady({ fence, guard })
     const connected = this.connectedBroker()
-    if (connected) return connected
+    if (connected && !this.isSilent(connected)) return connected
 
     fence?.check()
     checked(null)
@@ -1337,11 +1339,12 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, then by
-   * remaining setup backoff, so a broker that can be dialled now comes before one that would first
-   * wait out its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a
-   * node in reconnect backoff while another can connect. A SASL authentication blackout does not
-   * move a broker: dialling it fails at once with the credentials error, which ends the pass.
+   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, those
+   * that left their last request unanswered last (`isSilent`), then by remaining setup backoff, so a
+   * broker that can be dialled now comes before one that would first wait out its backoff. The Java
+   * client's `NetworkClient#leastLoadedNode` likewise never picks a node in reconnect backoff while
+   * another can connect. A SASL authentication blackout does not move a broker: dialling it fails at
+   * once with the credentials error, which ends the pass.
    * @private
    * @returns {string[]}
    */
@@ -1356,7 +1359,17 @@ module.exports = class BrokerPool {
         return [nodeId, address ? states.state(address, now).waitMs : 0]
       })
     )
-    return nodeIds.sort((a, b) => wait.get(a) - wait.get(b))
+    const silent = (nodeId) => Number(this.isSilent(this.brokers[nodeId]))
+    return nodeIds.sort((a, b) => silent(a) - silent(b) || wait.get(a) - wait.get(b))
+  }
+
+  /**
+   * @param {Broker} broker
+   * @returns {boolean} whether the broker left its last request unanswered, on any
+   *   connection of this client; one of its other connections can still look healthy
+   */
+  isSilent(broker) {
+    return this.setupStates?.unanswered.has(broker.connectionPool?.brokerAddress) ?? false
   }
 
   /**
@@ -2582,7 +2595,7 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * An ordinary broker whose request connection is up when there is one, else the broker discovery
+   * An ordinary broker that answers and whose request connection is up, else the broker discovery
    * connects (`connectDiscovery`), under the retry policy; discovery owns the
    * all-brokers-unavailable rebootstrap.
    * @public
@@ -2608,8 +2621,10 @@ module.exports = class BrokerPool {
             ...(preDialCancel ? { preDialCancel } : null),
           }
         : null
-    const connectedBrokerId = shuffle(keys(this.brokers)).find((nodeId) =>
-      this.brokers[nodeId].isConnected(METADATA_CONNECTION)
+    const connectedBrokerId = shuffle(keys(this.brokers)).find(
+      (nodeId) =>
+        this.brokers[nodeId].isConnected(METADATA_CONNECTION) &&
+        !this.isSilent(this.brokers[nodeId])
     )
     if (connectedBrokerId) {
       return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })

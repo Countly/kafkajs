@@ -133,6 +133,8 @@ class NodeSetupStates {
     this.refs = new Map()
     /** @type {Map<string, Set<object>>} live setup tokens per address */
     this.live = new Map()
+    /** @type {Set<string>} addresses that left their last request unanswered, see `silent` */
+    this.unanswered = new Set()
     this.sequence = 0n
     this.timer = null
     this.timerAt = Infinity
@@ -159,6 +161,22 @@ class NodeSetupStates {
   /** @param {string} address endpoint @returns {boolean} whether a pool or token holds it */
   isProtected(address) {
     return this.refs.has(address) || this.live.has(address)
+  }
+
+  /**
+   * Marks an address whose broker let a request time out. A broker that stopped answering keeps
+   * its other connections open, so they alone do not show it. The mark only moves the broker to
+   * the end when any broker will do, and ends with its next answer.
+   * @param {string} address endpoint
+   * @returns {void}
+   */
+  silent(address) {
+    this.unanswered.add(address)
+  }
+
+  /** Ends the `silent` mark: the broker answered. @param {string} address endpoint @returns {void} */
+  answered(address) {
+    if (this.unanswered.size > 0) this.unanswered.delete(address)
   }
 
   /**
@@ -270,6 +288,7 @@ class NodeSetupStates {
   clear() {
     this.entries.clear()
     this.blackouts.clear()
+    this.unanswered.clear()
     this.arm(Infinity)
   }
 
@@ -290,6 +309,9 @@ class NodeSetupStates {
     }
     for (const [address, { until }] of this.blackouts) {
       if (until <= now) this.blackouts.delete(address)
+    }
+    for (const address of this.unanswered) {
+      if (!this.isProtected(address)) this.unanswered.delete(address)
     }
     for (const address of this.entries.keys()) {
       if (unprotected <= UNREFERENCED_CAP) break

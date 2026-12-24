@@ -6027,6 +6027,8 @@
         "src/cluster/__tests__/rebootstrap.spec.js \u203a BrokerPool > rebootstrap trigger (c) - all brokers unavailable fires and emits when every cached broker fails to connect, and returns the post-rebootstrap seed",
         "src/cluster/__tests__/rebootstrap.spec.js \u203a Cluster > a failing best-effort metadata refresh never replaces the original error Cluster#findBroker: a failing refresh does not replace the original KafkaJSBrokerNotFound",
         "src/cluster/__tests__/rebootstrap.spec.js \u203a Cluster > a failing best-effort metadata refresh never replaces the original error Cluster#findGroupCoordinator: a failing best-effort refresh does not replace the original error",
+        "src/cluster/__tests__/silentBroker.spec.js \u203a Cluster > a coordinator that stops answering while its connections stay open is not asked for a coordinator or for metadata while another broker answers",
+        "src/cluster/__tests__/silentBroker.spec.js \u203a Cluster > a coordinator that stops answering while its connections stay open is asked again once it has answered",
         "src/cluster/__tests__/rebootstrapFence.spec.js \u203a rebootstrap and the producer lifecycle that asked for it a caller of another lifecycle does not join the obsolete rebootstrap",
         "src/cluster/__tests__/rebootstrapFence.spec.js \u203a rebootstrap and the producer lifecycle that asked for it a closed lifecycle starts no rebootstrap and clears no state",
         "src/cluster/__tests__/rebootstrapFence.spec.js \u203a rebootstrap and the producer lifecycle that asked for it a lifecycle that closes as the seed is installed publishes no recovery",

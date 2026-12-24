@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+## 3.0.1 (unreleased)
+
+### Bug fixes
+
+- **After a broker stops answering, a consumer no longer waits for it twice.** The search for the new group coordinator now asks the brokers that still answer first. This was a known issue of 3.0.0.
+
 ## 3.0.0 — 2026-12-24
 
 This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.
