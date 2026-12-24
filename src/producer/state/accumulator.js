@@ -331,9 +331,10 @@ const MAX_LIST_LENGTH = 0xffffffff
 /**
  * How far apart, in ms, the sends of one batch may have been made, on top of `linger`. A batch
  * ends at the deadline of its oldest send: sends that waited together through a long outage would
- * otherwise all fail with the first of them, just when the brokers are back.
+ * otherwise all fail with the first of them, just when the brokers are back. A smaller gap means
+ * more batches for one partition, which go out one after the other once the brokers are back.
  */
-const MAX_AGE_GAP = 1000
+const MAX_AGE_GAP = 5000
 
 /**
  * Shows a refused list length without coercing it: anything but a number or a string is named by

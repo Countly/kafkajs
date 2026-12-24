@@ -77,11 +77,11 @@ describe.each([
     await start({ deliveryTimeout: 60000 })
     failure = spent(unreachable)
     const older = send()
-    await jest.advanceTimersByTimeAsync(58000)
+    await jest.advanceTimersByTimeAsync(54000)
     const younger = send()
     cluster.broker.produce.mockImplementation(() => new Promise(() => {}))
     failure = null
-    await jest.advanceTimersByTimeAsync(2000)
+    await jest.advanceTimersByTimeAsync(6000)
 
     expect(older.result).toMatchObject({ name: 'KafkaJSDeliveryTimeout' })
     expect(younger.result).toBe(null)
