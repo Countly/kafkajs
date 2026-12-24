@@ -70,6 +70,20 @@ describe.each([
     })
   })
 
+  test('does not end with an older send that waited for the same load', async () => {
+    await start({ deliveryTimeout: 60000 })
+    failure = spent(unreachable)
+    const older = send()
+    await jest.advanceTimersByTimeAsync(55000)
+    const younger = send()
+    cluster.broker.produce.mockImplementation(() => new Promise(() => {}))
+    failure = null
+    await jest.advanceTimersByTimeAsync(5000)
+
+    expect(older.result).toMatchObject({ name: 'KafkaJSDeliveryTimeout' })
+    expect(younger.result).toBe(null)
+  })
+
   test("ends after the producer's own retries when they are set", async () => {
     await start({ retry: { retries: 2, initialRetryTime: 1000, maxRetryTime: 1000 } })
     failure = spent(unreachable)

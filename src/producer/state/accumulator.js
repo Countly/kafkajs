@@ -329,6 +329,15 @@ const ownedObject = (source) => ({ __proto__: OWNED, ...source })
 const MAX_LIST_LENGTH = 0xffffffff
 
 /**
+ * How far apart the sends of one batch may have been made, as a share of the delivery deadline. A
+ * batch ends at the deadline of its oldest send: sends that waited together through a long outage
+ * would otherwise all fail with the first of them, just when the brokers are back. Sends made
+ * within a second of each other always share, and `linger` comes on top.
+ */
+const MAX_AGE_GAP = 0.1
+const MIN_AGE_GAP_MS = 1000
+
+/**
  * Shows a refused list length without coercing it: anything but a number or a string is named by
  * its type only.
  * @param {unknown} length
@@ -1416,6 +1425,7 @@ class Accumulator {
   #holds
   #leaderOf
   #deadline
+  #ageGap
   #expired
   #admission
   #pinner
@@ -1531,6 +1541,8 @@ class Accumulator {
     this.#holds = holds
     this.#leaderOf = leaderOf
     this.#deadline = deadline == null ? undefined : Number(deadline)
+    this.#ageGap =
+      this.#linger + Math.max(MIN_AGE_GAP_MS, (this.#deadline ?? Infinity) * MAX_AGE_GAP)
     this.#expired = expired
     this.#admission = admission
     this.#pinner = pinner
@@ -2367,8 +2379,9 @@ class Accumulator {
 
   /**
    * Chooses each run's batch as publication will leave it, changing none: its partition's pending
-   * batch, or a new shell when there is none or when the pending one has other options or would
-   * pass `batchSize` or the run's capacity (that one is displaced). Makes the shells and settlers,
+   * batch, or a new shell when there is none or when the pending one has other options, is too far
+   * from the send in age (`MAX_AGE_GAP`) or would pass `batchSize` or the run's capacity (that one
+   * is displaced). Makes the shells and settlers,
    * and decides which batches are full: every run's but the last of its partition, one at
    * `batchSize`, every one when `hurried`, and any while `lingers()` is false, which is asked for
    * each last run whose batch is not full otherwise. Each pending batch it reads is kept as the
@@ -2409,6 +2422,7 @@ class Accumulator {
       if (
         batch !== undefined &&
         (batch.options !== shape.options ||
+          Math.abs(shape.createdAt - batch.createdAt) > this.#ageGap ||
           filled + step.bytes > this.#batchSize ||
           wired + step.wire > step.capacity)
       ) {
