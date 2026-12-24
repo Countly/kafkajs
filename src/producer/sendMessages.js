@@ -35,8 +35,10 @@ const Accumulator = require('./state/accumulator')
 const { RequestBudget, recordsBytes, ownedBuffer } = require('./state/recordSize')
 const { captureEntries, OWNED_RECORDS } = require('../protocol/recordBatch/entries')
 const { seeAnswers, answerOccurrence, unresolvedIndices } = require('./state/recordErrors')
+const MetadataRequests = require('./metadataRequests')
 
 const { keys } = Object
+const { RETRY_METADATA_AGE } = MetadataRequests
 
 // v11 is the retained ceiling for a request that carries no topic ids (safe for transaction
 // version 1); v12 is still name-keyed, v13+ uses TopicId.
@@ -146,6 +148,14 @@ const publishAnswerHints = (cluster, results, request, fence, logger) => {
     logger.debug(`Best-effort leader hint publication failed: ${describeThrown(error)}`)
   }
 }
+
+/**
+ * Whether a lookup failed because the metadata has no leader for the partition.
+ * @param {Error} error
+ * @returns {boolean}
+ */
+const lacksLeader = ({ name, type }) =>
+  type === 'LEADER_NOT_AVAILABLE' || name === 'KafkaJSMetadataNotLoaded'
 
 /**
  * The leaders of a topic's partitions: one cluster lookup answers for them all. That lookup
@@ -808,6 +818,11 @@ class Delivery {
     /** @type {number|undefined} the last backoff, in ms */
     this.retryTime = undefined
     this.routingFailures = 0
+    /**
+     * @type {number|undefined} while this attempt waits for the leader of its partition:
+     *   `MetadataRequests#ended` when its lookup failed
+     */
+    this.leaderAfter = undefined
   }
 
   /** @returns {Error|undefined} the error of the last failure, the cause of a delivery timeout */
@@ -951,6 +966,9 @@ class DrainLoop {
   #running = false
   #dirty = false
   #refresh = false
+  #metadata
+  /** @type {Set<'leader'|'renew'>} the metadata requests a pass follows */
+  #awaiting = new Set()
   #wakeAt = Infinity
   #wake = null
   #timer = null
@@ -978,11 +996,13 @@ class DrainLoop {
    * @param {import('./generation')} [options.generation] this loop's captured lifecycle
    * @param {import('./deliveryCallbacks')} [options.callbacks]
    * @param {PartitionOrder} options.partitionOrder shared per-partition unwritten order gate
+   * @param {MetadataRequests} options.metadata the lifecycle's metadata requests
    */
   constructor({
     logger,
     cluster,
     eosManager,
+    metadata,
     retry,
     deliveryTimeout,
     compressionLevels,
@@ -1006,6 +1026,7 @@ class DrainLoop {
     this.#generation = generation
     this.#callbacks = callbacks
     this.#partitionOrder = partitionOrder
+    this.#metadata = metadata
     this.#expiry = new ExpiryTimer(this.#expireDue)
   }
 
@@ -1304,7 +1325,8 @@ class DrainLoop {
    * refresh it awaits, so a `disconnect()` begun meanwhile neither reconnects
    * the cluster nor sends anything new. Otherwise it settles the queued batches
    * whose deadline passed, then drains every broker that leads a partition whose first queued
-   * batch is out of its backoff, a request per drain, until the manager has nothing left for it or
+   * batch is out of its backoff and needs no newer metadata (`#awaitsMetadata`), a request per
+   * drain, until the manager has nothing left for it or
    * the broker holds `MAX_REQUESTS_PER_BROKER` requests. Arming an error state rejects the queued
    * batches itself, and the manager drains nothing while one is armed. When no producer id is
    * held after the drains - none yet, or a sequence reclaim gave it up at the epoch ceiling - it
@@ -1321,7 +1343,7 @@ class DrainLoop {
 
     if (this.#refresh) {
       this.#refresh = false
-      await this.#refreshMetadata()
+      await this.#metadata.request()
     }
     if (this.#abandonIfNotConnected(manager)) {
       return
@@ -1346,6 +1368,14 @@ class DrainLoop {
         this.#wakeAt = Math.min(this.#wakeAt, head.deadline)
         if (head.batch.backoffUntil > now) {
           this.#wakeAt = Math.min(this.#wakeAt, head.batch.backoffUntil)
+          continue
+        }
+        if (head.leaderAfter !== undefined && this.#metadata.ended <= head.leaderAfter) {
+          this.#passAfter('leader', head.leaderAfter)
+          continue
+        }
+        if (this.#awaitsMetadata(head)) {
+          this.#passAfter('renew')
           continue
         }
         if (!ready.has(topic)) {
@@ -1394,6 +1424,37 @@ class DrainLoop {
       if (!delivery.settled && !delivery.dispatched) return delivery
     }
     return undefined
+  }
+
+  /**
+   * Whether a batch out of its backoff must wait for newer metadata before it is sent again. The
+   * refresh its failure asked for ran before the backoff, and an election takes seconds: with
+   * that answer the attempt would go to the broker that just failed, and could be the last one.
+   * @param {Delivery} head
+   * @returns {boolean}
+   */
+  #awaitsMetadata({ batch: { backoffUntil }, lastError }) {
+    if (backoffUntil === 0 || lastError === undefined || !refreshesMetadata(lastError)) return false
+    // A partition without a leader looks it up first.
+    if (lacksLeader(lastError)) return false
+    return this.#metadata.age() > Date.now() - backoffUntil + RETRY_METADATA_AGE
+  }
+
+  /**
+   * Passes again once a metadata request has ended. The passes meanwhile go on for the other
+   * partitions, and the pass after it asks for the batches that need another one. The two kinds
+   * wait apart: a retry never waits for the pace of missing leaders.
+   * @param {'leader'|'renew'} kind the `MetadataRequests` method
+   * @param {number} [after] see `MetadataRequests#leader`
+   * @returns {void}
+   */
+  #passAfter(kind, after) {
+    if (this.#awaiting.has(kind)) return
+    this.#awaiting.add(kind)
+    this.#metadata[kind](after).then(() => {
+      this.#awaiting.delete(kind)
+      this.#kick()
+    })
   }
 
   /**
@@ -1496,9 +1557,8 @@ class DrainLoop {
   }
 
   /**
-   * The leader of every ready partition, from the cluster's metadata. A partition with no leader
-   * waits out its first batch's backoff with a metadata refresh, and its queued batches are
-   * rejected once that batch has waited `retry.retries` times.
+   * The leader of every ready partition, from the cluster's metadata; see `#unrouted` for a
+   * partition without one.
    * @param {import('./state')} manager
    * @param {Map<string, Map<number, Delivery>>} ready
    * @param {number} now
@@ -1521,9 +1581,8 @@ class DrainLoop {
         routed[nodeId].forEach((id) => found.add(Number(id)))
       }
       for (const [partition, head] of heads) {
-        if (!found.has(partition)) {
-          this.#unrouted(manager, this.#queues.get(topic).get(partition), head, now)
-        }
+        if (found.has(partition)) head.leaderAfter = undefined
+        else this.#unrouted(manager, this.#queues.get(topic).get(partition), head, now)
       }
     }
 
@@ -1531,8 +1590,10 @@ class DrainLoop {
   }
 
   /**
-   * A ready partition with no leader: refresh the metadata and let its first batch wait a backoff;
-   * once that batch has waited `retry.retries` times, reject every batch the partition has queued.
+   * A ready partition with no leader. Its first batch waits for the next shared metadata request
+   * and looks again; that wait is part of the attempt. When the newer metadata has no leader
+   * either, the attempt has failed: the batch waits a backoff, and once it has done so
+   * `retry.retries` times, every batch the partition has queued is rejected.
    * @param {import('./state')} manager
    * @param {Fifo<Delivery>} queue the partition's live batches
    * @param {Delivery} head its first queued batch
@@ -1544,6 +1605,14 @@ class DrainLoop {
     const error = new KafkaJSMetadataNotLoaded(
       `No leader for ${batch.topic} partition ${batch.partition}`
     )
+    if (head.leaderAfter === undefined) {
+      head.recordFailure(error)
+      head.leaderAfter = this.#metadata.ended
+      this.#passAfter('leader', head.leaderAfter)
+      return
+    }
+
+    head.leaderAfter = undefined
     if (head.routingFailures >= this.#retries) {
       const exhausted = this.#inTransaction(
         manager,
@@ -1560,7 +1629,6 @@ class DrainLoop {
       return
     }
 
-    this.#refresh = true
     head.routingFailures += 1
     head.recordFailure(error)
     batch.backoffUntil = now + this.#nextRetryTime(head)
@@ -2019,7 +2087,7 @@ class DrainLoop {
     }
 
     if (refreshesMetadata(e)) {
-      if (this.#sends.size === 0) this.#refreshMetadata().catch(ignore)
+      if (this.#sends.size === 0) this.#metadata.request()
       else this.#refresh = true
     }
   }
@@ -2196,30 +2264,6 @@ class DrainLoop {
     }
     return statusError !== null
   }
-
-  /**
-   * Refreshes the cluster's metadata - reconnecting first if the cluster lost its connection -
-   * without failing the pass on an error. Does nothing once the producer is not connected, so a
-   * `disconnect()` is never undone.
-   * @returns {Promise<void>}
-   */
-  async #refreshMetadata() {
-    const connected = () =>
-      !this.#generation?.closed && connectionStatusError(this.#getConnectionStatus()) === null
-    try {
-      if (!connected()) {
-        return
-      }
-      if (!this.#cluster.isConnected()) {
-        await this.#cluster.connect(...fenceArgs(this.#generation))
-      }
-      if (connected()) {
-        await this.#cluster.refreshMetadata(...fenceArgs(this.#generation))
-      }
-    } catch (e) {
-      this.#logger.debug(`Best-effort metadata refresh failed: ${e.message}`)
-    }
-  }
 }
 
 /**
@@ -2303,6 +2347,26 @@ const createSendMessages = ({
     return surfaced
   }
 
+  let metadata = null
+  let metadataGeneration
+  /**
+   * @param {import('./generation')} [generation]
+   * @returns {MetadataRequests} the metadata requests of that lifecycle, for all its sends
+   */
+  const sharedMetadata = (generation) => {
+    if (metadata === null || metadataGeneration !== generation) {
+      metadataGeneration = generation
+      metadata = new MetadataRequests({
+        cluster,
+        logger,
+        generation,
+        isOpen: () =>
+          !generation?.closed && connectionStatusError(getConnectionStatus?.()) === null,
+      })
+    }
+    return metadata
+  }
+
   /**
    * Gets the cluster ready for the next attempt after a failed produce, as the non-idempotent send
    * always has: a closed connection's broker is dropped, a disconnected cluster reconnects and
@@ -2329,24 +2393,9 @@ const createSendMessages = ({
         retryCount,
         retryTime,
       })
-      // Best-effort reconnect/refresh: this is here to put the cluster back in a usable
-      // state before the retrier's next attempt, not to replace `e` - a failure of either
-      // step (e.g. still unreachable) must not turn `e` into a different error class and
-      // strip its `retryCount`/`retryTime` on its way to the `throw` below. `Promise.resolve`
-      // tolerates a test double that returns `undefined` instead of a promise.
-      await Promise.resolve(cluster.connect(...fenceArgs(generation))).catch((connectError) => {
-        logger.debug(
-          `Best-effort reconnect failed, continuing with the original error: ${connectError.message}`
-        )
-      })
-      generation?.check()
-      await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(
-        (refreshError) => {
-          logger.debug(
-            `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
-          )
-        }
-      )
+      // Best effort: this puts the cluster back in a usable state before the retrier's next
+      // attempt and must not replace `e`, which would lose its class and retry details.
+      await sharedMetadata(generation).request()
       generation?.check()
       throw e
     }
@@ -2355,17 +2404,7 @@ const createSendMessages = ({
     // for this topic has increased in the meantime
     if (refreshesMetadata(e)) {
       logger.error(`Failed to send messages: ${e.message}`, { retryCount, retryTime })
-      // Best-effort, same reasoning as above: a stale-metadata refresh that itself fails
-      // must not replace the retriable send error (e.g. NOT_LEADER_FOR_PARTITION) with a
-      // non-retriable one and short-circuit the retry a leader election would otherwise let
-      // through.
-      await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(
-        (refreshError) => {
-          logger.debug(
-            `Best-effort metadata refresh failed, continuing with the original error: ${refreshError.message}`
-          )
-        }
-      )
+      await sharedMetadata(generation).request()
       generation?.check()
       throw e
     }
@@ -2519,11 +2558,7 @@ const createSendMessages = ({
         if (send.settled) return bail(e)
         fence?.check()
         if (!send.refused && refreshesMetadata(e)) {
-          await Promise.resolve(cluster.refreshMetadata(...fenceArgs(fence))).catch(
-            (refreshError) => {
-              logger.debug(`Best-effort metadata refresh failed: ${refreshError.message}`)
-            }
-          )
+          await sharedMetadata(fence).request()
         }
         if (send.settled) return bail(e)
         fence?.check()
@@ -2608,6 +2643,7 @@ const createSendMessages = ({
         generation,
         callbacks,
         partitionOrder,
+        metadata: sharedMetadata(generation),
       })
     }
     return loop.send({ acks, timeout, compression, codec, batches, transfer })
@@ -2782,6 +2818,9 @@ const createSendMessages = ({
         currentAttempt: null,
         carried: false,
         lastError: undefined,
+        /** the last lookup found no leader; see `Delivery#leaderAfter` for the count */
+        leaderless: false,
+        leaderAfter: undefined,
         order: null,
         waitsForHead: false,
       }
@@ -2790,7 +2829,7 @@ const createSendMessages = ({
     }
     plainForces.add(force)
     const forgetForce = () => plainForces.delete(force)
-    done.then(forgetForce, forgetForce)
+    const allSettled = done.then(forgetForce, forgetForce)
     for (const delivery of deliveries.values()) {
       if (now >= delivery.deadline) expire(delivery)
       else timer.arm(delivery.deadline)
@@ -2804,8 +2843,7 @@ const createSendMessages = ({
       if (generation?.closed) return
       if (error.name === 'KafkaJSConnectionClosedError')
         cluster.removeBroker({ host: error.host, port: error.port, source: failureSourceOf(error) })
-      if (refreshesMetadata(error))
-        await Promise.resolve(cluster.refreshMetadata(...fenceArgs(generation))).catch(() => {})
+      if (refreshesMetadata(error)) await sharedMetadata(generation).request()
     }
 
     /**
@@ -3085,7 +3123,10 @@ const createSendMessages = ({
           )
         }
         if (refused) return error
-        for (const delivery of carried) delivery.lastError = error
+        for (const delivery of carried) {
+          delivery.lastError = error
+          delivery.leaderless = false
+        }
         if (acks === 0 && error.retriable) settleWritten(sent, error)
         if (sent.every((batch) => !unsettled.has(batch))) {
           await sideChannels(error)
@@ -3118,7 +3159,9 @@ const createSendMessages = ({
         }
         if (error === null) settle(batch, metadataOf(result))
         else {
-          deliveries.get(batch).lastError = error
+          const delivery = deliveries.get(batch)
+          delivery.lastError = error
+          delivery.leaderless = false
           if (error.retriable) retriable = retriable || error
           if (result !== undefined) {
             seen ||= seeAnswers(results)
@@ -3160,6 +3203,20 @@ const createSendMessages = ({
       try {
         const run = async (bail, retryCount, retryTime) => {
           generation?.check()
+          const shared = sharedMetadata(generation)
+          // Every attempt waits for metadata of its own when a leader is missing.
+          for (const batch of unsettled) deliveries.get(batch).leaderAfter = undefined
+          // `recover` asked before the backoff (see `DrainLoop#awaitsMetadata`).
+          const needsMetadata = ({ lastError, leaderless }) =>
+            lastError !== undefined && !leaderless && refreshesMetadata(lastError)
+          if (
+            retryCount > 0 &&
+            shared.age() > RETRY_METADATA_AGE &&
+            [...unsettled].some((batch) => needsMetadata(deliveries.get(batch)))
+          ) {
+            await shared.renew()
+            generation?.check()
+          }
           while (unsettled.size > 0) {
             const topics = [...new Set([...unsettled].map(({ topic }) => topic))]
             generation?.check()
@@ -3184,10 +3241,17 @@ const createSendMessages = ({
               const leave = (lost, error) => {
                 const live = lost.filter((batch) => unsettled.has(batch))
                 if (live.length === 0) return
-                live.forEach((batch) => {
-                  deliveries.get(batch).lastError = error
-                })
-                if (error.retriable) left.push({ error, batches: live })
+                const leaderless = lacksLeader(error)
+                let waits = false
+                for (const batch of live) {
+                  const delivery = deliveries.get(batch)
+                  delivery.lastError = error
+                  delivery.leaderless = leaderless
+                  if (!leaderless) continue
+                  delivery.leaderAfter ??= shared.ended
+                  if (shared.ended <= delivery.leaderAfter) waits = true
+                }
+                if (error.retriable) left.push({ error, batches: live, leaderless, waits })
                 else live.forEach((batch) => settle(batch, undefined, error))
               }
               /**
@@ -3217,12 +3281,27 @@ const createSendMessages = ({
                     eligible.filter((batch) => Number(batch.partition) === Number(partition)),
                     error
                   )
+                let answered = lookup.failed.length
+                for (const nodeId of keys(lookup.leaders)) answered += lookup.leaders[nodeId].length
+                if (answered < eligible.length) {
+                  const known = new Set(
+                    [
+                      ...Object.values(lookup.leaders).flat(),
+                      ...lookup.failed.map(({ partition }) => partition),
+                    ].map(Number)
+                  )
+                  leave(
+                    eligible.filter(({ partition }) => !known.has(Number(partition))),
+                    new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA)
+                  )
+                }
                 for (const nodeId of keys(lookup.leaders)) {
                   const candidates = eligible.filter((batch) =>
                     lookup.leaders[nodeId].some(
                       (partition) => Number(partition) === Number(batch.partition)
                     )
                   )
+                  for (const batch of candidates) deliveries.get(batch).leaderAfter = undefined
                   let broker
                   try {
                     broker = await cluster.findBroker({
@@ -3343,7 +3422,8 @@ const createSendMessages = ({
             }
             const nextLookupFailure = () =>
               liveLeft().find(
-                ({ error }) => error !== null && !(error instanceof ProduceAttemptRefused)
+                ({ error, leaderless }) =>
+                  !leaderless && error !== null && !(error instanceof ProduceAttemptRefused)
               )
             let lookupFailure = nextLookupFailure()
             while (lookupFailure !== undefined) {
@@ -3375,6 +3455,21 @@ const createSendMessages = ({
             }
             if (errors.some((error) => error instanceof ProduceAttemptRefused)) continue
             if (unsettled.size < waiting) continue
+            const leaderless = liveLeft()
+            if (leaderless.length > 0) {
+              generation?.check()
+              if (leaderless.some(({ waits }) => waits)) {
+                // Part of this attempt: it neither counts as a retry nor starts a backoff.
+                const lacking = leaderless.flatMap(({ batches }) => batches)
+                const after = Math.max(...lacking.map((b) => deliveries.get(b).leaderAfter))
+                await Promise.race([shared.leader(after), allSettled])
+                generation?.check()
+                continue
+              }
+              const [{ error }] = leaderless
+              logger.error(`Failed to send messages: ${error.message}`, { retryCount, retryTime })
+              throw error
+            }
             if (unsettled.size > 0) {
               generation?.check()
               await recover(

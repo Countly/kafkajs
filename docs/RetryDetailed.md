@@ -12,4 +12,4 @@ The retry mechanism uses a randomization function that grows exponentially. This
 - Third retry: the same recurrence gives 616–2074 ms. The ceilings are applied before multiplication, so the lower bound is 616 ms, rather than 614.4 ms.
 - Later delays use the same recurrence and the shared `maxRetryTime = 30000` ms cap. These are ranges across all random draws, not a promise that every run visits each endpoint.
 
-These values describe the shared retry defaults. Explicit retry options override them. The sends of a producer have their own defaults: `initialRetryTime = 100`, `maxRetryTime = 1000` and no limit on `retries` other than the [delivery deadline](Producing.md#delivery-timeout).
+These values describe the shared retry defaults. Explicit retry options override them. The sends of a producer have their own defaults: `initialRetryTime = 100`, `maxRetryTime = 1000` and no limit on `retries` other than the [delivery deadline](Producing.md#delivery-timeout). When you set `retries`, they use the shared defaults above.

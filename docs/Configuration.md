@@ -632,7 +632,8 @@ __Available options:__
 
 The defaults below apply to the general retrier, including transaction control requests,
 admin and consumer calls. Producer delivery retries instead default to 2147483647 retries,
-with a 100 ms initial backoff and a 1000 ms cap, bounded by the delivery deadline.
+with a 100 ms initial backoff and a 1000 ms cap, bounded by the delivery deadline. When you set
+`retries`, they use the backoff below.
 Explicit retry settings override these defaults key by key; see [Producer retry](Producing.md#retry).
 
 | option              | description                                                                                                             | default             |
@@ -661,7 +662,7 @@ new Kafka({
 })
 ```
 
-When you set `retries`, also set `maxRetryTime`. Without it, a producer waits at most 1 second between the retries of a send, so 8 retries end after about 5.5 seconds. When a broker fails, Kafka can need longer than that to choose new leaders, and the sends in flight then fail. A producer needs no `retries`: without it, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
+A producer needs no `retries`, and leaving it unset is the safe choice. With the default waits, 5 retries end after about 9 seconds. When a broker fails, Kafka can need longer than that to choose new leaders, and the sends in flight then fail. Without `retries`, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
 
 ### `restartOnFailure`
 
