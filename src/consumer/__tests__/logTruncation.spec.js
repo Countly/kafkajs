@@ -885,6 +885,67 @@ describe('Consumer > a partition whose position check fails', () => {
     expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
   })
 
+  test('a login the leader refuses after the round went on fails the next round', async () => {
+    const { group, cluster } = await createGroup()
+    const refused = new KafkaJSSASLAuthenticationError('refused')
+    const { findBroker } = cluster
+    let failure = new Error('connection lost')
+    cluster.findBroker = async () => {
+      throw failure
+    }
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(true)
+
+    failure = refused
+    while (group.positionValidator.isAwaiting(TOPIC, 0)) await sleep(10)
+    cluster.findBroker = findBroker
+
+    await expect(group.fetch(NODE_ID)).rejects.toBe(refused)
+    await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
+  })
+
+  test('a partition answered after the round went on is read while its sibling still waits', async () => {
+    const { group, setValidationResponse, setResponse, fetchRequestPartitions } = await createGroup(
+      { partitions: [0, 1] }
+    )
+    let failing = [0, 1]
+    setValidationResponse((partitions) =>
+      offsetForLeaderEpochResponse(
+        partitions.map((partition) => ({
+          partition,
+          errorCode: failing.includes(partition) ? 6 : 0,
+        }))
+      )
+    )
+    const routingChanged = jest.spyOn(group, 'routingChanged')
+    await group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
+
+    failing = [1]
+    while (group.positionValidator.isAwaiting(TOPIC, 0)) await sleep(10)
+    expect(routingChanged).toHaveBeenCalled()
+    setResponse(fetchResponse([{ partition: 0, errorCode: 0, records: true }]))
+
+    await expect(group.fetch(NODE_ID)).resolves.toHaveLength(1)
+    expect(fetchRequestPartitions()).toEqual([0])
+    expect(group.positionValidator.isAwaiting(TOPIC, 1)).toBe(true)
+  })
+
+  test('a position that moved while a leader without the check was looked up is examined again', async () => {
+    const { group, cluster, offsetManager } = await createGroup({
+      validationScenario: 'unsupported-api',
+    })
+    const { findBroker } = cluster
+    cluster.findBroker = async (options) => {
+      offsetManager.resolveOffset({ topic: TOPIC, partition: 0, offset: '10' })
+      return findBroker(options)
+    }
+
+    await group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
+  })
+
   describe('reports', () => {
     beforeEach(() => {
       jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick', 'queueMicrotask'] })

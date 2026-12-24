@@ -650,6 +650,27 @@ describe('Consumer > OffsetManager > reset schedules', () => {
     })
   })
 
+  test('positions remembered under an older topic id go with the revoked partition', async () => {
+    const ctx = createScheduledOffsetManager()
+    const { manager } = ctx
+    await manager.resolveOffsets()
+    const { generationId, memberId, memberAssignment } = manager
+    const member = { generationId, memberId }
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: OLD_ID, topicId: NEW_ID })
+    expect(manager.positionsLeftUnder(TOPIC, OLD_ID).size).toBe(1)
+
+    manager.updateAssignment({
+      ...member,
+      revoked: [{ topic: TOPIC, partitions: [0] }],
+      memberAssignment: {},
+    })
+    expect(manager.leftPositions.size).toBe(0)
+
+    manager.updateAssignment({ ...member, revoked: [], memberAssignment })
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: NEW_ID, topicId: OLD_ID })
+    expect(manager.positionOf(TOPIC, 0)).toBeNull()
+  })
+
   describe('commits, seeks and barriers ordered by when they began', () => {
     /** A manager whose cell is already resolved to the coordinator's 99. */
     const resolved = async (options) => {
