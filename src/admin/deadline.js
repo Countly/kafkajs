@@ -744,29 +744,22 @@ const withConsumerOperation = (operation, work) =>
 
 /**
  * Keeps the legacy polling interval and local wait cap, with all timers owned by the call.
- * @param {Function} fn existing predicate; first invocation follows the first delay, or is made at
- *   once with `immediate`
- * @param {object} [options] legacy delay/maxWait/ignoreTimeout/timeoutMessage, and `immediate`
+ * @param {Function} fn existing predicate; first invocation follows the first delay
+ * @param {object} [options] legacy delay/maxWait/ignoreTimeout/timeoutMessage
  * @returns {Promise<any>} first truthy result
  * @throws {Error} predicate failure, local cap, or original invocation refusal
  */
 const waitForOf = (fn, options = {}) => {
   const deadline = currentDeadline()
   if (!deadline) return plainWaitFor(fn, options)
-  const {
-    delay = 50,
-    maxWait = 10000,
-    timeoutMessage = 'Timeout',
-    ignoreTimeout = false,
-    immediate = false,
-  } = options
+  const { delay = 50, maxWait = 10000, timeoutMessage = 'Timeout', ignoreTimeout = false } = options
   return deadline.wait(
     () =>
       new Promise((resolve, reject) => {
         let timer
         let cap
         let done = false
-        let totalWait = immediate ? -delay : 0
+        let totalWait = 0
         const until = ignoreTimeout ? Infinity : performance.now() + maxWait
         let unown = () => {}
         const finish = (error, value, failed = true) => {
@@ -801,10 +794,9 @@ const waitForOf = (fn, options = {}) => {
         }
         try {
           deadline.check()
+          timer = setTimeout(tick, delay)
           if (!ignoreTimeout)
             cap = setTimeout(() => finish(new KafkaJSTimeout(timeoutMessage)), maxWait)
-          if (immediate) tick()
-          else timer = setTimeout(tick, delay)
         } catch (error) {
           finish(error)
         }

@@ -9,7 +9,6 @@
 - **After a broker stops answering, a consumer no longer waits for it twice.** The search for the new group coordinator now asks the brokers that still answer first. This was a known issue of 3.0.0.
 - **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` recovers after all brokers were replaced with new addresses.** The other admin calls that look up a coordinator do too. This was a known issue of 3.0.0, and KafkaJS 2.2.4 does not recover either.
 - `connect()` ends when `disconnect()` is called while a `brokers` function has not answered. For a producer or a consumer it stayed pending for as long as the function did not answer.
-- `admin.fetchTopicMetadata({ topics })` sends its request at once. In 3.0.0 it waited 50 ms first; KafkaJS 2.2.4 did not.
 
 ## 3.0.0 — 2026-12-24
 

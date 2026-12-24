@@ -117,7 +117,6 @@ const eventKeys = keys(events)
  * @param {Object} [opts]
  * @param {boolean} [opts.allowAutoTopicCreation=false]
  * @param {boolean} [opts.waitForTopicPropagation=false] the topics were created by this call
- * @param {boolean} [opts.immediate=false] makes the first try at once instead of after `delay`
  * @param {number} [opts.delay]
  * @param {number} [opts.maxWait]
  * @param {string} [opts.timeoutMessage]
@@ -1957,7 +1956,6 @@ module.exports = ({
           () => cluster.metadata({ topics, includeTopicAuthorizedOperations }),
           {
             allowAutoTopicCreation: cluster.allowAutoTopicCreation,
-            immediate: true,
           }
         )
       )

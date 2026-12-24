@@ -3,25 +3,19 @@ const { KafkaJSTimeout } = require('../errors')
 
 module.exports = (
   fn,
-  {
-    delay = 50,
-    maxWait = 10000,
-    timeoutMessage = 'Timeout',
-    ignoreTimeout = false,
-    immediate = false,
-  } = {}
+  { delay = 50, maxWait = 10000, timeoutMessage = 'Timeout', ignoreTimeout = false } = {}
 ) => {
   let timeoutId
   let totalWait = 0
   let fulfilled = false
 
-  const checkCondition = async (resolve, reject, atOnce = false) => {
-    if (!atOnce) totalWait += delay
+  const checkCondition = async (resolve, reject) => {
+    totalWait += delay
     if (fulfilled) {
       return
     }
 
-    if (!atOnce) await sleep(delay)
+    await sleep(delay)
 
     try {
       const result = await fn(totalWait)
@@ -40,7 +34,7 @@ module.exports = (
   }
 
   return new Promise((resolve, reject) => {
-    checkCondition(resolve, reject, immediate)
+    checkCondition(resolve, reject)
 
     if (ignoreTimeout) {
       return
