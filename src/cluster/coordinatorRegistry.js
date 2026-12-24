@@ -216,6 +216,8 @@ module.exports = class CoordinatorRegistry {
       coordinatorType,
       key,
       active: true,
+      /** Whether a rebootstrap ended the lease: its owner may acquire a new one. */
+      reset: false,
       waiters: new Set(),
       get binding() {
         if (
@@ -603,6 +605,7 @@ module.exports = class CoordinatorRegistry {
     const reservations = transports.map((transport) => this.reserveDrain(transport))
     try {
       for (const slot of slots) {
+        for (const lease of slot.leases) lease.reset = true
         this.closeSlot(slot, reason, { deferRetire: true })
       }
       for (const transport of transports) {

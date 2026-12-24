@@ -50,31 +50,51 @@ class CoordinatorRoutes {
 
   /**
    * Finds the key's coordinator. Every call returns the key's current binding, which another owner
-   * of the same key may have moved. Without a connected broker it connects one before the key's
-   * lookup begins: discovery finds a cluster whose every address changed, and a lookup already
-   * running would end with that rebootstrap.
+   * of the same key may have moved. When every known broker is disconnected it connects one before
+   * the key's lookup begins: discovery finds a cluster whose every address changed. A client that
+   * knows no broker yet leaves that to the lookup, which asks the configured addresses itself and
+   * waits an outage out. A rebootstrap ends every running lookup and every lease, so a key that
+   * lost its lease to one is looked up again.
    * @param {string} key
    * @returns {Promise<CoordinatorRoute>}
    * @throws {Error} discovery failure, the call's deadline or the owning operation's refusal
    */
   async locate(key) {
-    if (!this.#leases.has(key) && !this.#cluster.isConnected()) {
+    if (
+      !this.#leases.has(key) &&
+      !this.#cluster.isConnected() &&
+      this.#cluster.brokerPool.getNodeIds().length > 0
+    ) {
       await this.#withFence((fence) => this.#cluster.findConnectedBroker({ fence }))
     }
-    let lease = this.#leases.get(key)
-    if (!lease) {
-      lease = this.#cluster.acquireCoordinatorLease({
-        coordinatorType: this.#coordinatorType,
-        key,
-      })
-      this.#leases.set(key, lease)
+    for (;;) {
+      const lease = this.#leaseOf(key)
+      const force = this.#stale.delete(key)
+      try {
+        const binding = await this.#withFence((fence) =>
+          this.#cluster.resolveCoordinator(lease, { force, fence })
+        )
+        this.#bound.set(key, binding)
+        return { key, binding, broker: binding.transport.broker, target: binding.transport }
+      } catch (error) {
+        if (!lease.reset || this.#leases.get(key) !== lease) throw error
+      }
     }
-    const force = this.#stale.delete(key)
-    const binding = await this.#withFence((fence) =>
-      this.#cluster.resolveCoordinator(lease, { force, fence })
-    )
-    this.#bound.set(key, binding)
-    return { key, binding, broker: binding.transport.broker, target: binding.transport }
+  }
+
+  /**
+   * @param {string} key
+   * @returns {object} the lease the call holds for the key, a new one after a rebootstrap ended it
+   */
+  #leaseOf(key) {
+    const held = this.#leases.get(key)
+    if (held && !held.reset) return held
+    const lease = this.#cluster.acquireCoordinatorLease({
+      coordinatorType: this.#coordinatorType,
+      key,
+    })
+    this.#leases.set(key, lease)
+    return lease
   }
 
   /**
