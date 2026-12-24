@@ -85,10 +85,16 @@ const memberEpochRefusal = (membershipProtocol, { groupGenerationId }) =>
 
 /**
  * @param {{topic: string, partitions: object[]}[]} topics the cells of an OffsetCommit
- * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell
+ * @returns {{topic: string, partitions: object[]}[]} a copy down to each cell and its `Long`
  */
 const copyCells = (topics) =>
-  topics.map((entry) => ({ ...entry, partitions: entry.partitions.map((cell) => ({ ...cell })) }))
+  topics.map((entry) => ({
+    ...entry,
+    partitions: entry.partitions.map((cell) => ({
+      ...cell,
+      offset: typeof cell.offset === 'object' ? Long.fromValue(cell.offset) : cell.offset,
+    })),
+  }))
 
 /**
  * The cells of an OffsetCommit that its decoded reply accepted (`acceptedIndex`), in one pass over
@@ -366,7 +372,7 @@ module.exports = class OffsetManager {
       return Long.fromValue(isInvalidOffset(committedOffset) ? '0' : committedOffset)
     }
 
-    if (!resolved[partition] && committedOffset != null) {
+    if (resolved[partition] == null && committedOffset != null) {
       resolved[partition] = committedOffset
       this.resolvedCount = null
     }
@@ -389,7 +395,7 @@ module.exports = class OffsetManager {
    * @returns {Long} the resolved offset, else the committed one, else 0 when neither is valid
    */
   peekNextOffset(topic, partition) {
-    let offset = this.resolvedOffsets[topic][partition] || this.heldOffsetAt(topic, partition)
+    let offset = this.resolvedOffsets[topic][partition] ?? this.heldOffsetAt(topic, partition)
     if (isInvalidOffset(offset)) {
       offset = '0'
     }
@@ -408,7 +414,7 @@ module.exports = class OffsetManager {
    *   and `null` when the partition holds neither
    */
   positionOf(topic, partition) {
-    const offset = this.resolvedOffsets[topic]?.[partition] || this.heldOffsetAt(topic, partition)
+    const offset = this.resolvedOffsets[topic]?.[partition] ?? this.heldOffsetAt(topic, partition)
     if (offset == null) return null
     return isInvalidOffset(offset) ? '0' : String(offset)
   }
@@ -1757,7 +1763,7 @@ module.exports = class OffsetManager {
    * (`GroupOwnership#publishes`: the run ended for good, or the token's assignment was withheld,
    * also when a loss followed); a loss alone still reports the commit. It records after the emit,
    * so a listener that replaces or edits the reported cells changes nothing recorded. The copy is
-   * made only when something listens: one object per topic and per cell.
+   * made only when something listens: one object per topic, per cell and per `Long` offset.
    *
    * A default selection (`since`) is sent once, under this one ticket, with only its cells that
    * are still authorized at the write: a cell sought or acquired again since the selection is
@@ -1814,11 +1820,14 @@ module.exports = class OffsetManager {
         })
       }
     } finally {
-      const refusal = accepted !== null && options?.guard?.()
-      if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
-        this.recordCommitted(ticket, accepted, requestedIds)
+      try {
+        const refusal = accepted !== null && options?.guard?.()
+        if (accepted !== null && (!refusal || isStaleBatch(refusal))) {
+          this.recordCommitted(ticket, accepted, requestedIds)
+        }
+      } finally {
+        this.operations.end(ticket)
       }
-      this.operations.end(ticket)
     }
     const refusal = options?.guard?.()
     if (refusal) throw refusal
@@ -2393,8 +2402,8 @@ module.exports = class OffsetManager {
       }
 
       const position = this.resolvedOffsets[topic] && this.resolvedOffsets[topic][partition]
-      const held = this.heldOffsetAt(topic, partition)
-      if (position != null ? position !== offset : held !== offset) {
+      const current = position ?? this.heldOffsetAt(topic, partition)
+      if (current == null || !Long.fromValue(current).equals(Long.fromValue(offset))) {
         continue
       }
 

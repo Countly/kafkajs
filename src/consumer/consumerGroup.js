@@ -5371,8 +5371,9 @@ module.exports = class ConsumerGroup {
         for (const attempt of entries) {
           // The epoch is cleared and the offset left alone: the partition is fetched from where it
           // is, unvalidated, and validates again once it consumes a record. Both only happen when
-          // the mark applied - on a stale generation, or for an attempt a routing change or
-          // another attempt replaced, this round's exhaustion says nothing about the partition.
+          // the mark applied - on a stale generation, for an attempt a routing change or another
+          // attempt replaced, or for a position that moved, this round's exhaustion says nothing
+          // about the partition.
           if (this.settleUnanswered(topic, attempt)) {
             this.offsetManager.forgetConsumedEpoch(topic, attempt.partition)
           }
@@ -5517,7 +5518,8 @@ module.exports = class ConsumerGroup {
    * Records a validation attempt that got no usable answer as validated against the epoch it
    * asked under, while its own entry still awaits it (`PositionValidator#isAwaitingWith`) and its
    * generation is current. An attempt whose entry a routing change dropped, or another attempt
-   * replaced, records nothing: the partition is checked again from where it stands.
+   * replaced, or whose position moved since it asked, records nothing: the partition is checked
+   * again from where it stands.
    * @private
    * @param {string} topic
    * @param {{partition: number, currentLeaderEpoch: number, generation: number, entry: object}}
@@ -5526,6 +5528,14 @@ module.exports = class ConsumerGroup {
    */
   settleUnanswered(topic, { partition, currentLeaderEpoch, generation, entry }) {
     if (!this.positionValidator.isAwaitingWith(topic, partition, entry)) return false
+    const { offset, trackedEpoch } = entry.pending
+    if (
+      this.offsetManager.peekNextOffset(topic, partition).toString() !== offset ||
+      this.offsetManager.lastConsumedEpoch(topic, partition) !== trackedEpoch
+    ) {
+      this.positionValidator.release([{ topic, partition, entry }])
+      return false
+    }
     return this.positionValidator.markValidated(topic, partition, currentLeaderEpoch, generation)
   }
 

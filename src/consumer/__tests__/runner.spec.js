@@ -2359,6 +2359,33 @@ describe('Consumer > Runner', () => {
       expect(handlers.eachMessage || handlers.eachBatch).not.toHaveBeenCalled()
     })
 
+    it.each([
+      ['string', '100'],
+      ['number', 100],
+      ['bigint', 100n],
+      ['zero-padded string', '00100'],
+    ])(
+      'keeps the leader epoch of a record resolved mid-batch by a %s offset',
+      async (_type, offset) => {
+        await start({
+          eachBatch: async ({ resolveOffset }) => resolveOffset(offset),
+          eachBatchAutoResolve: false,
+        })
+        const retained = batchBytes({
+          baseOffset: 100n,
+          partitionLeaderEpoch: EPOCH,
+          lastOffsetDelta: 1,
+          records: [recordBytes({ key: 'k', value: 'v' }), recordBytes({ offsetDelta: 1 })],
+        })
+
+        await runner.handleBatch(await decoded(100, retained))
+
+        expect(consumerGroup.resolveOffset.mock.calls).toEqual([
+          [{ topic: topicName, partition, offset, leaderEpoch: EPOCH }],
+        ])
+      }
+    )
+
     it('leaves a handler that resolves explicitly with its own resolution', async () => {
       const handler = jest.fn(async ({ resolveOffset }) => resolveOffset('100'))
       await start({ eachBatch: handler, eachBatchAutoResolve: false })

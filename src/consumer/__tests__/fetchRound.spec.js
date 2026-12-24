@@ -1009,6 +1009,28 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
     expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
   })
 
+  it('a check that ends without an answer after its position moved settles nothing, and the new position is checked before it is fetched', async () => {
+    const h = await createFetchGroup({ committedEpoch: 4, position: '10' })
+    let checks = 0
+    h.setValidationResponse((partitions) => {
+      checks += 1
+      if (checks > 1) {
+        return offsetForLeaderEpochResponse(
+          partitions.map((partition) => ({ partition, leaderEpoch: 4, endOffset: '20' }))
+        )
+      }
+      h.offsetManager.resolveOffset({ topic: TOPIC, partition: 0, offset: '10', leaderEpoch: 4 })
+      return offsetForLeaderEpochResponse([])
+    })
+
+    await h.group.fetch(NODE_ID)
+    await h.group.fetch(NODE_ID)
+
+    expect(askedEpochs(h)).toEqual([5, 5])
+    expect(h.fetchFrames()[0].topics[0].partitions[0]).toMatchObject({ fetchOffset: '11' })
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+  })
+
   it('a row the request did not carry is dropped before any of its effects', async () => {
     const h = await createFetchGroup({ partitions: [0, 1] })
     const debug = jest.spyOn(h.logger, 'debug')
