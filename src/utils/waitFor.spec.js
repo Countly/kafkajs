@@ -12,6 +12,17 @@ describe('Utils > waitFor', () => {
     await expect(waitFor(() => conditionValid, { delay: 5 })).resolves.toBe(true)
   })
 
+  it('makes the first try at once with `immediate`, and waits before the next one', async () => {
+    const startedAt = performance.now()
+    const calls = []
+    const condition = () => calls.push(performance.now() - startedAt) === 2
+
+    await expect(waitFor(condition, { delay: 50, immediate: true })).resolves.toBe(true)
+
+    expect(calls[0]).toBeLessThan(40)
+    expect(calls[1] - calls[0]).toBeGreaterThan(40)
+  })
+
   it('rejects the promise if the callback fail', async () => {
     await expect(
       waitFor(

@@ -65,6 +65,25 @@ describe('Admin > createTopics > waiting for the new topics to have leaders', ()
     expect(metadata.mock.calls.length).toBeLessThan(10)
   })
 
+  it('asks for the leaders only after the first wait', async () => {
+    const metadata = failing()
+    const { admin, broker } = adminWith(metadata)
+    let createdAt
+    broker.createTopics.mockImplementation(async () => {
+      createdAt = performance.now()
+      return true
+    })
+    let askedAt
+    metadata.mockImplementation(async () => {
+      askedAt = performance.now()
+      return { topicMetadata: [] }
+    })
+
+    await admin.createTopics({ topics, timeout: 5000 })
+
+    expect(askedAt - createdAt).toBeGreaterThan(90)
+  })
+
   it('still waits through LEADER_NOT_AVAILABLE', async () => {
     const metadata = failing(LEADER_NOT_AVAILABLE)
     const { admin } = adminWith(metadata)
