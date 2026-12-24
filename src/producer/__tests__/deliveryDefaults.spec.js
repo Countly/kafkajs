@@ -419,35 +419,6 @@ describe('Producer > delivery defaults', () => {
       }
     )
 
-    test.each([
-      ['the producer', { producerOptions: { retry: { retries: 8 } } }],
-      ['the client', { kafkaOptions: { retry: { retries: 8 } } }],
-    ])(
-      'the waits start at 300 ms and grow past 1 000 ms when %s sets only retries',
-      async (_, options) => {
-        const { attempts, sent } = await failing(options)
-
-        await jest.advanceTimersByTimeAsync(60000)
-        await sent
-
-        expect(attempts).toHaveLength(9)
-        expect(gaps(attempts)[0]).toBeGreaterThanOrEqual(240)
-        expect(gaps(attempts)[0]).toBeLessThanOrEqual(360)
-        expect(gaps(attempts).at(-1)).toBeGreaterThan(1000)
-      }
-    )
-
-    test('explicit wait times are kept next to an explicit retries', async () => {
-      const retry = { retries: 8, initialRetryTime: 50, maxRetryTime: 400 }
-      const { attempts, sent } = await failing({ producerOptions: { retry } })
-
-      await jest.advanceTimersByTimeAsync(60000)
-      await sent
-
-      expect(gaps(attempts)[0]).toBeLessThanOrEqual(60)
-      expect(Math.max(...gaps(attempts))).toBe(400)
-    })
-
     test('an explicit retry.retries stops the send after that many, whatever the deadline', async () => {
       const { attempts, sent } = await failing({ producerOptions: { retry: { retries: 3 } } })
 

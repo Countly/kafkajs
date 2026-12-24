@@ -13,10 +13,6 @@
 - A producer that keeps sending to a topic that does not exist now asks the brokers for metadata at most about once a second, however often it sends. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): with automatic topic creation off, one send per second reached about 40 to 220 requests per second.
 - `producer.disconnect()` no longer leaves a connection open. This fixes a [known issue of 3.0.0](docs/MigrationGuide-3-0-0.md#known-issues): a send that had failed at its delivery deadline could still have work left, for example while its broker was not reachable, and this work could open a new connection while `disconnect()` closed the others. The connection then stayed open until the broker closed it, and a process that waits for its connections to close did not exit.
 
-### Changes
-
-- If you set only `retry.retries` on `new Kafka()` or `producer()`, the waits between the retries of a send are now those of 2.2.4: they start at 300 ms and grow up to 30 seconds. In 3.0.0 they started at 100 ms and stopped growing at 1 second, so 8 retries were over after about 5.5 seconds, before Kafka may have chosen a new leader for a failed broker. They now last about 68 seconds, unless the [delivery deadline](docs/Producing.md#delivery-timeout) ends the send first. 5 retries last about 9 seconds, which is still too short for many broker failures. The safe choice is to leave `retries` unset: a send is then retried until its delivery deadline. An `initialRetryTime` or `maxRetryTime` that you set still applies, and a producer without `retries` is unchanged.
-
 ## 3.0.0 — 2026-12-24
 
 This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.

@@ -650,15 +650,7 @@ export type Assigner = {
 }
 
 export interface RetryOptions {
-  /**
-   * Longest wait between two attempts, in ms. Default 30000; 1000 for the sends of a producer
-   * when `retries` is not set.
-   */
   maxRetryTime?: number
-  /**
-   * First wait between two attempts, in ms, before the jitter. Default 300; 100 for the sends of
-   * a producer when `retries` is not set.
-   */
   initialRetryTime?: number
   factor?: number
   multiplier?: number
