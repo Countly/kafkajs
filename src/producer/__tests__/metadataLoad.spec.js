@@ -3,8 +3,11 @@ const { createFakeCluster } = require('./fixtures/fakeCluster')
 const {
   KafkaJSConnectionClosedError,
   KafkaJSConnectionError,
+  KafkaJSLockTimeout,
+  KafkaJSNonRetriableError,
   KafkaJSNumberOfRetriesExceeded,
 } = require('../../errors')
+const Lock = require('../../utils/lock')
 const { createErrorFromCode } = require('../../protocol/error')
 const { newLogger } = require('testHelpers')
 
@@ -33,9 +36,9 @@ describe.each([
     await producer.connect()
     jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] })
   }
-  const send = () => {
+  const send = (topic = TOPIC) => {
     const sent = { result: null }
-    producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).then(
+    producer.send({ topic, messages: [{ value: 'a' }] }).then(
       () => (sent.result = 'sent'),
       (error) => (sent.result = error)
     )
@@ -82,6 +85,60 @@ describe.each([
 
     expect(older.result).toMatchObject({ name: 'KafkaJSDeliveryTimeout' })
     expect(younger.result).toBe(null)
+  })
+
+  test('does not end while sends to other topics hold the lock of the cluster', async () => {
+    await start({ deliveryTimeout: 120000 })
+    const lock = new Lock({ timeout: 30000 })
+    let away = true
+    let calls = 0
+    let most = 0
+    cluster.brokerPool = { metadata: null }
+    cluster.addMultipleTargetTopics.mockImplementation(async () => {
+      most = Math.max(most, ++calls)
+      try {
+        await lock.acquire()
+        try {
+          if (!away) return
+          await new Promise((resolve) => setTimeout(resolve, 20000))
+          if (away) throw spent(unreachable)
+        } finally {
+          await lock.release()
+        }
+      } finally {
+        calls--
+      }
+    })
+    const sent = []
+    for (let second = 0; second < 100; second++) {
+      sent.push(send(`topic-${second % 4}`))
+      await jest.advanceTimersByTimeAsync(1000)
+    }
+    expect(sent.filter(({ result }) => result !== null)).toEqual([])
+    expect(most).toBe(1)
+
+    away = false
+    cluster.brokerPool.metadata = {}
+    await jest.advanceTimersByTimeAsync(20000)
+    expect(new Set(sent.map(({ result }) => result))).toEqual(new Set(['sent']))
+  })
+
+  const lockTimeout = new KafkaJSLockTimeout('Timeout while acquiring lock')
+  test.each([
+    ['bare', lockTimeout],
+    ['wrapped', new KafkaJSNonRetriableError(lockTimeout, { cause: lockTimeout })],
+  ])('is delivered after a lock timeout, %s', async (_name, error) => {
+    await start({ deliveryTimeout: 60000 })
+    failure = error
+    cluster.findBroker.mockRejectedValueOnce(error)
+    const sent = send()
+    await jest.advanceTimersByTimeAsync(5000)
+    expect(sent.result).toBe(null)
+    failure = null
+    await jest.advanceTimersByTimeAsync(5000)
+
+    expect(sent.result).toBe('sent')
+    expect(cluster.findBroker.mock.calls.length).toBeGreaterThan(1)
   })
 
   test("ends after the producer's own retries when they are set", async () => {

@@ -1,4 +1,9 @@
-const { KafkaJSDeliveryTimeout, KafkaJSNumberOfRetriesExceeded } = require('../errors')
+const {
+  KafkaJSConnectionError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSLockTimeout,
+  KafkaJSNumberOfRetriesExceeded,
+} = require('../errors')
 
 /**
  * How much older than the end of a backoff, in ms, the metadata of the retry after it may be. All
@@ -17,6 +22,19 @@ const RETRY_METADATA_AGE = 100
 const MAX_LEADER_PAUSE = 1000
 
 /**
+ * A wait for a lock that took too long says how long others held it, not that a send cannot go: it
+ * passes, like a connection that could not be made in time.
+ * @param {Error} error
+ * @returns {Error} a retriable error for a lock timeout, bare or wrapped; `error` for any other
+ */
+const lockFailure = (error) => {
+  const timeout = [error, error?.retriable === false ? error.cause : undefined].find(
+    (link) => link instanceof KafkaJSLockTimeout
+  )
+  return timeout ? new KafkaJSConnectionError(timeout.message, { cause: timeout }) : error
+}
+
+/**
  * What a failed metadata load means for a send. The client's own retries around one load are not
  * the send's: when they ended on an error that can still pass, such as brokers that cannot be
  * reached, that error is the answer, and the send's retries and delivery deadline decide. A topic
@@ -29,7 +47,7 @@ const loadFailure = (error) =>
   error.cause?.retriable &&
   error.type !== 'UNKNOWN_TOPIC_OR_PARTITION'
     ? error.cause
-    : error
+    : lockFailure(error)
 
 /**
  * When one producer lifecycle asks the brokers for metadata because of its sends. One answer covers
@@ -39,7 +57,8 @@ const loadFailure = (error) =>
  * - a partition without a leader waits for the next shared request (`leader`). The first is sent at
  *   once, later ones after a pause that doubles up to `MAX_LEADER_PAUSE`;
  * - sends to a topic whose metadata is not loaded share its load (`load`), and after a failure the
- *   next one, on the same pace.
+ *   next one, on the same pace. Loads of different topics run one after another, and one that
+ *   reached no broker answers for all that wait behind it.
  * Every request but a load is best effort: its promise never rejects, and a request that failed
  * ends the wait for it like an answer.
  */
@@ -55,6 +74,9 @@ class MetadataRequests {
   #leaderEndedAt = -Infinity
   /** @type {Map<string, { running: ?Promise<void>, pause: number, endedAt: number }>} by topics */
   #loads = new Map()
+  #loading = false
+  /** @type {{ resolve: () => void, reject: (error: Error) => void }[]} the loads that wait */
+  #waiting = []
 
   /**
    * @param {object} options
@@ -131,11 +153,18 @@ class MetadataRequests {
     const since = performance.now() - load.endedAt
     if (since > 2 * MAX_LEADER_PAUSE) load.pause = 0
     if (load.pause > since) await this.#sleep(load.pause - since)
+    let queued = false
+    let unreachable
     try {
+      if (this.#loading || !this.#isLoaded(topics)) {
+        await this.#turn()
+        queued = true
+      }
       await this.#cluster.addMultipleTargetTopics(topics, ...this.#fenced())
       this.#loads.delete(key)
     } catch (e) {
       const error = loadFailure(e)
+      if (error?.retriable && error.type === undefined) unreachable = error
       load.pause = Math.min(MAX_LEADER_PAUSE, Math.max(RETRY_METADATA_AGE, 2 * load.pause))
       load.endedAt = performance.now()
       load.running = null
@@ -145,7 +174,40 @@ class MetadataRequests {
           this.#loads.delete(other)
       }
       throw error
+    } finally {
+      if (queued) this.#endTurn(unreachable)
     }
+  }
+
+  /**
+   * @param {string[]} topics
+   * @returns {boolean} whether the cluster has the topics already, so that it asks for nothing
+   */
+  #isLoaded(topics) {
+    const { brokerPool, targetTopics } = this.#cluster
+    if (brokerPool && !brokerPool.metadata) return false
+    return !targetTopics || topics.every((topic) => targetTopics.has(topic))
+  }
+
+  /**
+   * The cluster loads one set of topics at a time, under a lock that gives up on a caller after
+   * `requestTimeout`. Waiting here instead has no time limit but the send's own.
+   * @returns {Promise<void>} resolved when it is this load's turn
+   * @throws {Error} the failure of the load before it, when that one reached no broker
+   */
+  async #turn() {
+    if (this.#loading) {
+      await new Promise((resolve, reject) => this.#waiting.push({ resolve, reject }))
+    }
+    this.#loading = true
+  }
+
+  /** @param {Error} [unreachable] fails every waiting load */
+  #endTurn(unreachable) {
+    if (unreachable) this.#waiting.splice(0).forEach(({ reject }) => reject(unreachable))
+    const next = this.#waiting.shift()
+    if (next) next.resolve()
+    else this.#loading = false
   }
 
   /**
@@ -200,6 +262,7 @@ class MetadataRequests {
 }
 
 MetadataRequests.loadFailure = loadFailure
+MetadataRequests.lockFailure = lockFailure
 MetadataRequests.RETRY_METADATA_AGE = RETRY_METADATA_AGE
 
 module.exports = MetadataRequests

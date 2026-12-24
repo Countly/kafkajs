@@ -38,7 +38,7 @@ const { seeAnswers, answerOccurrence, unresolvedIndices } = require('./state/rec
 const MetadataRequests = require('./metadataRequests')
 
 const { keys } = Object
-const { RETRY_METADATA_AGE, loadFailure } = MetadataRequests
+const { RETRY_METADATA_AGE, loadFailure, lockFailure } = MetadataRequests
 
 // v11 is the retained ceiling for a request that carries no topic ids (safe for transaction
 // version 1); v12 is still name-keyed, v13+ uses TopicId.
@@ -1746,10 +1746,15 @@ class DrainLoop {
   async #handOff(nodeId, batches, attempt, owned) {
     const refusal = attempt.guard()
     if (refusal) throw refusal
-    const broker = await this.#cluster.findBroker({
-      nodeId,
-      ...(this.#generation ? { fence: this.#generation } : {}),
-    })
+    let broker
+    try {
+      broker = await this.#cluster.findBroker({
+        nodeId,
+        ...(this.#generation ? { fence: this.#generation } : {}),
+      })
+    } catch (error) {
+      throw lockFailure(error)
+    }
     const refused = attempt.guard()
     if (refused) throw refused
     const [{ acks, timeout, compression, codec, producerId, producerEpoch }] = batches
@@ -3318,7 +3323,7 @@ const createSendMessages = ({
                     })
                     generation?.check()
                   } catch (error) {
-                    leave(candidates, error)
+                    leave(candidates, lockFailure(error))
                     continue
                   }
                   const live = []
