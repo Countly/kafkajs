@@ -15330,6 +15330,7 @@
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of a retry does not hold back the other partitions while it is on its way",
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of a retry is requested after its backoff, once for all partitions that retry, idempotent",
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of a retry is requested after its backoff, once for all partitions that retry, not idempotent",
+        "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of a retry is shared by sends that fail shortly after each other, not idempotent",
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of partitions without a leader, idempotent a leader that is back is used by a batch whose send also retries another failure",
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of partitions without a leader, idempotent a long backoff is not started again when the leader is back",
         "src/producer/__tests__/retryMetadata.spec.js \u203a Producer > metadata of partitions without a leader, idempotent a retry after a lost connection does not wait for that pace",

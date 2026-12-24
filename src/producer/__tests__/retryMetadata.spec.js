@@ -73,6 +73,21 @@ describe('Producer > metadata of a retry', () => {
     }
   )
 
+  test('is shared by sends that fail shortly after each other, not idempotent', async () => {
+    await start(false)
+    const before = cluster.refreshMetadata.mock.calls.length
+    const sends = []
+    for (let partition = 0; partition < PARTITIONS - 1; partition++) {
+      sends.push(send(partition))
+      await jest.advanceTimersByTimeAsync(5)
+    }
+    leaders.fill(2)
+    await jest.advanceTimersByTimeAsync(BACKOFF)
+
+    expect(new Set(await Promise.all(sends))).toEqual(new Set(['sent']))
+    expect(cluster.refreshMetadata.mock.calls.length - before).toBeLessThanOrEqual(4)
+  })
+
   test('does not hold back the other partitions while it is on its way', async () => {
     await start(true)
     const retried = send(0)

@@ -2414,7 +2414,8 @@ const createSendMessages = ({
     // for this topic has increased in the meantime
     if (refreshesMetadata(e)) {
       logger.error(`Failed to send messages: ${e.message}`, { retryCount, retryTime })
-      await sharedMetadata(generation).request()
+      const shared = sharedMetadata(generation)
+      if (shared.age() > RETRY_METADATA_AGE) await shared.renew()
       generation?.check()
       throw e
     }
@@ -3214,6 +3215,11 @@ const createSendMessages = ({
               ...(generation ? { fence: generation } : {}),
             })
       try {
+        let failedAt = -Infinity
+        const recoverFrom = (...args) => {
+          failedAt = performance.now()
+          return recover(...args)
+        }
         const run = async (bail, retryCount, retryTime) => {
           generation?.check()
           const shared = sharedMetadata(generation)
@@ -3224,11 +3230,13 @@ const createSendMessages = ({
             lastError !== undefined && !leaderless && refreshesMetadata(lastError)
           if (
             retryCount > 0 &&
-            shared.age() > RETRY_METADATA_AGE &&
             [...unsettled].some((batch) => needsMetadata(deliveries.get(batch)))
           ) {
-            await shared.renew()
-            generation?.check()
+            // A request that was on its way when the attempt failed is not enough.
+            while (shared.isStale(failedAt)) {
+              await shared.renew()
+              generation?.check()
+            }
           }
           while (unsettled.size > 0) {
             const topics = [...new Set([...unsettled].map(({ topic }) => topic))]
@@ -3429,7 +3437,7 @@ const createSendMessages = ({
                 return
               }
               generation?.check()
-              await recover(error, bail, retryCount, retryTime, generation)
+              await recoverFrom(error, bail, retryCount, retryTime, generation)
               generation?.check()
               return
             }
@@ -3442,7 +3450,7 @@ const createSendMessages = ({
             while (lookupFailure !== undefined) {
               generation?.check()
               try {
-                await recover(lookupFailure.error, bail, retryCount, retryTime, generation)
+                await recoverFrom(lookupFailure.error, bail, retryCount, retryTime, generation)
               } catch (recovered) {
                 generation?.check()
                 if (unsettled.size === 0) return
@@ -3462,7 +3470,7 @@ const createSendMessages = ({
                 return
               }
               generation?.check()
-              await recover(genuine, bail, retryCount, retryTime, generation)
+              await recoverFrom(genuine, bail, retryCount, retryTime, generation)
               generation?.check()
               return
             }
@@ -3485,7 +3493,7 @@ const createSendMessages = ({
             }
             if (unsettled.size > 0) {
               generation?.check()
-              await recover(
+              await recoverFrom(
                 new KafkaJSMetadataNotLoaded(NO_PARTITION_METADATA),
                 bail,
                 retryCount,

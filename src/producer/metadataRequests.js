@@ -53,7 +53,9 @@ const loadFailure = (error) =>
  * When one producer lifecycle asks the brokers for metadata because of its sends. One answer covers
  * all topics of the producer, so its partitions and sends share the requests:
  * - a failed attempt asks at once (`request`), and its retry again after the backoff, unless an
- *   answer at most `RETRY_METADATA_AGE` old is there (`age`, `renew`);
+ *   answer at most `RETRY_METADATA_AGE` old is there (`age`, `renew`). Without idempotence each
+ *   send retries by itself, so many can fail shortly after each other: the first request answers
+ *   for all, and a retry needs one that began after its attempt failed (`isStale`);
  * - a partition without a leader waits for the next shared request (`leader`). The first is sent at
  *   once, later ones after a pause that doubles up to `MAX_LEADER_PAUSE`;
  * - sends to a topic whose metadata is not loaded share its load (`load`), and after a failure the
@@ -67,6 +69,7 @@ class MetadataRequests {
   #logger
   #generation
   #isOpen
+  #startedAt = -Infinity
   #endedAt = -Infinity
   #running = null
   #leader = null
@@ -106,6 +109,7 @@ class MetadataRequests {
    * @returns {Promise<void>}
    */
   request() {
+    this.#startedAt = performance.now()
     const running = this.#ask().then(() => {
       this.ended += 1
       this.#endedAt = performance.now()
@@ -113,6 +117,14 @@ class MetadataRequests {
     })
     this.#running = running
     return running
+  }
+
+  /**
+   * @param {number} failedAt when an attempt failed, on the monotonic clock
+   * @returns {boolean} whether its retry needs another answer
+   */
+  isStale(failedAt) {
+    return this.#startedAt < failedAt || this.age() > RETRY_METADATA_AGE
   }
 
   /** @returns {Promise<void>} the request on its way, or a new one */
