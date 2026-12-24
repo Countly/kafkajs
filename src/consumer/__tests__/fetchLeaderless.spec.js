@@ -5,6 +5,7 @@ const {
   prepareRecordBatches,
   fetchResponse,
   trackFixtures,
+  withheldAnswer,
 } = require('./fixtures/fetchHarness')
 
 let harness
@@ -98,7 +99,11 @@ describe('routing with an unavailable leader', () => {
       partitions: [0, 1, 2],
       partitionLeaders: { 0: -1, 1: NODE_ID, 2: NODE_ID },
     })
-    harness.setResponse(
+    const answer = withheldAnswer()
+    harness.setResponse(() => answer.promise)
+    setTimeout(
+      answer.resolve,
+      50,
       fetchResponse([
         { partition: 1, errorCode: 6 },
         { partition: 2, errorCode: 0, records: true },
