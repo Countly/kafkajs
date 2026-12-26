@@ -205,7 +205,7 @@
     "js-yaml": "^5.5.1",
     "mockdate": "^3.0.5",
     "prettier": "^3.10.3",
-    "typescript": "^5"
+    "typescript": "^7"
   },
   "overrides": {
     "@typescript-eslint/typescript-estree": {
