@@ -9,6 +9,7 @@ const {
   createListRuns,
   createListJobs,
   createReadAttempt,
+  createTagExists,
   createRegistry,
   verifyOtelManifest,
   verifyMemoryEvidence,
@@ -1251,12 +1252,26 @@ describe('main', () => {
     evidence = (sha) => measurement({ commit: sha }),
     fullGate = (sha) => [fullGateRun({ head_sha: sha })],
     attempts = () => 'success',
+    tags = [],
+    npmStatus = 404,
   } = {}) => {
     let tagged
     return async (url) => {
       const parsed = new URL(String(url))
       const respond = (body) => new Response(JSON.stringify(body), { status: 200 })
-      if (parsed.origin === 'https://registry.npmjs.org') return new Response('', { status: 404 })
+      if (parsed.origin === 'https://registry.npmjs.org') {
+        return new Response('', { status: npmStatus })
+      }
+      const tagMatch = /\/git\/ref\/tags\/(.+)$/.exec(parsed.pathname)
+      if (tagMatch) {
+        const requested = decodeURIComponent(tagMatch[1])
+        const exact = tags.find((name) => name === requested)
+        if (exact) return respond({ ref: `refs/tags/${exact}` })
+        const prefixed = tags.filter((name) => name.startsWith(requested))
+        if (prefixed.length > 0)
+          return respond(prefixed.map((name) => ({ ref: `refs/tags/${name}` })))
+        return new Response('{}', { status: 404 })
+      }
       const attempt = /\/runs\/(\d+)\/attempts\/(\d+)$/.exec(parsed.pathname)
       if (attempt) return respond({ conclusion: attempts(Number(attempt[1]), Number(attempt[2])) })
       if (parsed.pathname.endsWith('/jobs')) return respond({ jobs })
@@ -1458,6 +1473,84 @@ describe('main', () => {
     const env = environment(repo)
     await expectRule(main(env), 3)
     expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+  })
+
+  describe('workflow_dispatch on master', () => {
+    const dispatchEnv = (repo, overrides = {}) =>
+      environment(repo, {
+        GITHUB_EVENT_NAME: 'workflow_dispatch',
+        GITHUB_REF: 'refs/heads/master',
+        GITHUB_REF_NAME: 'master',
+        ...overrides,
+      })
+
+    test('verifies master and derives version and dist-tag from package.json', async () => {
+      const repo = makeRepo({
+        version: '3.1.0',
+        changelog: '# Changelog\n\n## 3.1.0 — 2027-01-10\n',
+      })
+      globalThis.fetch.mockImplementation(fakeGitHub({ tags: ['v3.1.0-rc.1'] }))
+      const env = dispatchEnv(repo)
+      await main(env)
+      expect(fs.readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(
+        `version=3.1.0\ndist-tag=latest\nsha=${repo.sha}\notel-version=${OTEL_VERSION}\n`
+      )
+    })
+
+    test.each(['refs/heads/release/3.1', 'refs/tags/v3.1.0', ''])(
+      'rejects workflow_dispatch from non-master ref %p immediately',
+      async (ref) => {
+        const repo = makeRepo()
+        const env = dispatchEnv(repo, { GITHUB_REF: ref })
+        await expectRule(main(env), 1, /workflow_dispatch is only allowed on refs\/heads\/master/)
+        expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+      }
+    )
+
+    test('rejects workflow_dispatch when tag v<version> already exists on GitHub', async () => {
+      const repo = makeRepo({
+        version: '3.1.0',
+        changelog: '# Changelog\n\n## 3.1.0 — 2027-01-10\n',
+      })
+      globalThis.fetch.mockImplementation(fakeGitHub({ tags: ['v3.1.0'] }))
+      const env = dispatchEnv(repo)
+      await expectRule(main(env), 1, /tag v3\.1\.0 already exists on GitHub/)
+      expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+    })
+
+    test('rejects workflow_dispatch when version already exists on npm', async () => {
+      const repo = makeRepo({
+        version: '3.1.0',
+        changelog: '# Changelog\n\n## 3.1.0 — 2027-01-10\n',
+      })
+      globalThis.fetch.mockImplementation(fakeGitHub({ npmStatus: 200 }))
+      const env = dispatchEnv(repo)
+      await expectRule(main(env), 8, /@countly\/kafkajs@3\.1\.0 is already on the registry/)
+      expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+    })
+
+    test('rejects workflow_dispatch when full gate evidence is missing', async () => {
+      const repo = makeRepo({
+        version: '3.1.0',
+        changelog: '# Changelog\n\n## 3.1.0 — 2027-01-10\n',
+      })
+      globalThis.fetch.mockImplementation(fakeGitHub({ fullGate: () => [] }))
+      const env = dispatchEnv(repo)
+      await expectRule(main(env), 13, /no full gate\.yml dispatch/)
+      expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
+    })
+  })
+
+  test('createTagExists checks exact tag matches and rejects bad statuses', async () => {
+    const exact = async () => Response.json({ ref: 'refs/tags/v3.1.0' })
+    const prefixOnly = async () => Response.json([{ ref: 'refs/tags/v3.1.0-rc.1' }])
+    const missing = async () => new Response('{}', { status: 404 })
+    const error = async () => new Response('{}', { status: 500 })
+    const opts = (fetch) => ({ repository: REPOSITORY, token: TOKEN, fetch })
+    await expect(createTagExists(opts(exact))('v3.1.0')).resolves.toBe(true)
+    await expect(createTagExists(opts(prefixOnly))('v3.1.0')).resolves.toBe(false)
+    await expect(createTagExists(opts(missing))('v3.1.0')).resolves.toBe(false)
+    await expect(createTagExists(opts(error))('v3.1.0')).rejects.toThrow(/500 checking tag/)
   })
 
   describe('post-pack mode', () => {

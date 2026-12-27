@@ -17,7 +17,9 @@ This repository publishes two packages to npm.
 | `@countly/kafkajs` | repository root | on every `v*` tag (`next` for a release candidate, `latest` for a final version) |
 | `@countly/opentelemetry-instrumentation-kafkajs` | `otel/` (its own `package.json` and lockfile) | only with the final release, on the `v3.0.0` tag; never inside the main tarball |
 
-Pushing a `v*` tag on a commit of `master` starts `.github/workflows/release.yml`. The workflow checks the tag, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
+Pushing a `v*` tag on a commit of `master` or dispatching `.github/workflows/release.yml` on `master` starts the release workflow. The workflow checks the ref (rejecting `workflow_dispatch` on any branch other than `master`), verifies the CI and gate evidence for that exact commit, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
+
+Under `workflow_dispatch` on `master`, `verify` derives the target version (`v<package.json version>`) from `master`, checks that tag `v<version>` does not already exist on GitHub and `<version>` does not already exist on npm, and enforces the exact same Rules 1–13 as a `v*` tag push. After `publish` succeeds and the registry read-back passes, the release owner creates the GitHub Release (and its `v<version>` tag on the verified commit) in the GitHub UI: `GITHUB_TOKEN` is intentionally kept read-only (`contents: read`) and is not on the `release tags` ruleset bypass list.
 
 Supported brokers: Apache Kafka 4.0–4.4.
 
@@ -26,7 +28,7 @@ Each step below is an action, its expected result, and what to do when it fails.
 ## The release workflow
 
 ```
-git push origin v3.0.0
+git push origin v3.0.0   OR   workflow_dispatch on master
         |
         v
   +----------+     +------------+     +-------------------------------+
@@ -87,10 +89,10 @@ It has existed since 2026-12-22 with the values below. It must exist **before an
 | Name | `npm-release` |
 | Required reviewers | The release owner |
 | Prevent self-reviews | Off |
-| Deployment branches and tags | Selected, tag pattern `v*` |
+| Deployment branches and tags | Selected: tag pattern `v*` and branch `master` (branch `master` is required for `workflow_dispatch` releases) |
 | Allow administrators to bypass configured protection rules | **Off** |
 
-Read the settings back before the first tag, before each trusted-publisher step and before every release tag. Expected: the first command shows the reviewer, administrator bypass off and custom branch and tag policies on; the second lists exactly one tag policy, `v*`. A mismatch stops the step until it is corrected.
+Read the settings back before the first tag, before each trusted-publisher step and before every release. Expected: the first command shows the reviewer, administrator bypass off and custom branch and tag policies on; the second lists the tag policy `v*` (and branch policy `master` once enabled for `workflow_dispatch` releases). A mismatch stops the step until it is corrected.
 
 ```sh
 gh api repos/Countly/kafkajs/environments/npm-release
@@ -239,16 +241,17 @@ Take the `sha512-…` value from that run's `publish` job summary ("Release tarb
 
 ```sh
 NAME=@countly/kafkajs          # or @countly/opentelemetry-instrumentation-kafkajs
-VERSION=3.0.0                  # or F
-TAG=v3.0.0                     # the tag that published it
+VERSION=3.1.0                  # or F
+REF=refs/heads/master          # or refs/tags/v3.0.0 for a tag-triggered release
+SHA='<verified commit SHA>'    # e.g. git rev-parse "v$VERSION^{commit}"
 EXPECTED='sha512-<value from the job summary>'
 
 # 1. The registry's integrity equals the job summary.
 test "$(npm view "$NAME@$VERSION" dist.integrity)" = "$EXPECTED" && echo "integrity OK"
 
-# 2. The provenance names this repository's release.yml, the tag and its commit, and its subject is the archive.
-npm view "$NAME@$VERSION" dist.attestations.url | xargs curl -fsS | EXPECTED="$EXPECTED" TAG="$TAG" \
-  SHA="$(git rev-parse "$TAG^{commit}")" node -e '
+# 2. The provenance names this repository's release.yml, the ref and its commit, and its subject is the archive.
+npm view "$NAME@$VERSION" dist.attestations.url | xargs curl -fsS | EXPECTED="$EXPECTED" REF="$REF" \
+  SHA="$SHA" node -e '
 const { attestations } = JSON.parse(require("fs").readFileSync(0, "utf8"))
 const provenance = attestations.find((a) => a.predicateType === "https://slsa.dev/provenance/v1")
 if (!provenance) { console.error("no provenance attestation"); process.exit(1) }
@@ -258,7 +261,7 @@ if (subject.length !== 1 || subject[0].digest.sha512 !== hex) { console.error("p
 const { workflow } = predicate.buildDefinition.externalParameters
 const commit = predicate.buildDefinition.resolvedDependencies[0].digest.gitCommit
 if (workflow.repository !== "https://github.com/Countly/kafkajs" || workflow.path !== ".github/workflows/release.yml" ||
-    workflow.ref !== `refs/tags/${process.env.TAG}` || commit !== process.env.SHA) {
+    workflow.ref !== process.env.REF || commit !== process.env.SHA) {
   console.error("provenance names another build:", JSON.stringify({ workflow, commit })); process.exit(1)
 }
 console.log("provenance OK")
