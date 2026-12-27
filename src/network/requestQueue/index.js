@@ -970,7 +970,7 @@ module.exports = class RequestQueue extends EventEmitter {
     const shouldEnqueue =
       this.drainWait !== null ||
       (this.maxInFlightRequests != null && this.inflight.size >= this.maxInFlightRequests) ||
-      this.throttledUntil > performance.now()
+      (this.throttledUntil > 0 && this.throttledUntil > performance.now())
 
     return !shouldEnqueue
   }
@@ -1061,7 +1061,8 @@ module.exports = class RequestQueue extends EventEmitter {
       return
     }
 
-    const timeUntilUnthrottled = Math.ceil(this.throttledUntil - performance.now())
+    const timeUntilUnthrottled =
+      this.throttledUntil > 0 ? Math.ceil(this.throttledUntil - performance.now()) : 0
     const isThrottled = timeUntilUnthrottled > 0
 
     // Nothing is waiting and no throttle to wait out: there is nothing for a future check to do.
