@@ -414,6 +414,7 @@ describe('offset queue deadline isolation', () => {
         expect(sent).not.toHaveBeenCalled()
         expect(queue.pending.map((entry) => entry.correlationId)).toEqual([2])
         expect(scope.cleanups.size).toBe(0)
+        now.mockRestore()
         await jest.advanceTimersByTimeAsync(100)
         expect(peerSent).toHaveBeenCalledTimes(1)
         queue.fulfillRequest({ correlationId: 2, payload: Buffer.alloc(0), size: 0 })

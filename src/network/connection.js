@@ -852,7 +852,7 @@ module.exports = class Connection {
   markReady() {
     if (!this.isConnected() || this.idleReadyAttempt === this.connectAttempt) return
     this.idleReadyAttempt = this.connectAttempt
-    this.requestQueue.lastActivityAt = Date.now()
+    this.requestQueue.lastActivityAt = performance.now()
     if (this.connectionsMaxIdle > 0) this.armIdle(this.connectionsMaxIdle)
   }
 
@@ -890,7 +890,7 @@ module.exports = class Connection {
       this.armIdle(this.connectionsMaxIdle)
       return
     }
-    const idleFor = Date.now() - this.requestQueue.lastActivityAt
+    const idleFor = performance.now() - this.requestQueue.lastActivityAt
     if (idleFor < this.connectionsMaxIdle) {
       this.armIdle(this.connectionsMaxIdle - idleFor)
       return

@@ -236,7 +236,7 @@ describe('Producer > the accumulator joins sends to their batches in call order'
 
     /** Holds all of the buffer but `free` bytes, too few for any one-record send. */
     const fill = (admission, free = 1000) =>
-      admission.acquire(CAPACITY - free, new Deadline(Date.now(), 30000))
+      admission.acquire(CAPACITY - free, new Deadline(performance.now(), 30000))
 
     test('keeps its call order against a later send admitted at once when room comes back', async () => {
       const admission = new Admission({ capacity: CAPACITY, maxBlockMs: 10000 })

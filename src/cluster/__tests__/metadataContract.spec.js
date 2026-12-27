@@ -87,7 +87,7 @@ const build = ({ fresh = true, allowAutoTopicCreation = false, retry = RETRY } =
   cluster.brokerPool.brokers = Object.fromEntries(brokers.map((broker) => [broker.nodeId, broker]))
   if (fresh) {
     cluster.brokerPool.metadata = answer()
-    cluster.brokerPool.metadataExpireAt = Date.now() + 300000
+    cluster.brokerPool.metadataExpireAt = performance.now() + 300000
     cluster.metadataCache.update(cluster.brokerPool.metadata, { full: false })
   }
 

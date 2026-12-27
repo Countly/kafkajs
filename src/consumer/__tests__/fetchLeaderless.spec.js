@@ -344,7 +344,7 @@ describe('routing with an unavailable leader', () => {
 
   it('expires a preference and omits a partition that has no metadata', async () => {
     harness = await createFetchGroup({ preferredReadReplica: 1, knownNodes: [0, 1] })
-    harness.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = Date.now() - 1
+    harness.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = performance.now() - 1
 
     expect(harness.group.findReadReplicaForPartitions(TOPIC, [0])).toEqual({ 0: [0] })
     expect(harness.group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()

@@ -2770,7 +2770,7 @@ describe('Consumer > groupProtocol > ConsumerGroupProtocol', () => {
       await await startStep(h)
       h.protocol.setOwned([{ topic: 'topic-a', partitions: [0] }])
       expect(h.protocol.state).not.toEqual(JOINING)
-      h.protocol.backoff.onFailedAttempt(Date.now(), 100)
+      h.protocol.backoff.onFailedAttempt(performance.now(), 100)
 
       // An established member reconciles without joining.
       expect(h.protocol.joinBudget(100)).toEqual(100)

@@ -180,7 +180,7 @@ const createHintCluster = ({
   // refreshMetadata() from the staleMetadata branch still runs, which is the point - the refresh
   // feeds the same response back through MetadataCache#update, exercising the stale-refresh
   // guard end to end rather than working around it.
-  cluster.brokerPool.metadataExpireAt = Date.now() + 60000
+  cluster.brokerPool.metadataExpireAt = performance.now() + 60000
   cluster.brokerPool.connectionPoolBuilder.buildAddressed = jest.fn(createPool)
   cluster.brokerPool.createBroker = jest.fn(({ nodeId, connectionPool, versions }) => ({
     nodeId,

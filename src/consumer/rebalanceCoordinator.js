@@ -386,7 +386,7 @@ module.exports = class RebalanceCoordinator {
           this.consumerGroup.forgetOwnedPartitions()
         }
 
-        const roundStartedAt = Date.now()
+        const roundStartedAt = performance.now()
         // From here only the round's own requests go to the coordinator until it knows its
         // assignment, and no loop request until it applied it; the JoinGroup waits for the
         // requests already admitted (`JoinWindow`).
@@ -485,7 +485,7 @@ module.exports = class RebalanceCoordinator {
             ),
             groupProtocol: this.consumerGroup.groupProtocol,
             membershipProtocol: this.consumerGroup.kind || 'classic',
-            duration: Date.now() - roundStartedAt,
+            duration: Math.floor(performance.now() - roundStartedAt),
             rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
           }
           this.instrumentationEmitter.emit(GROUP_JOIN, payload)

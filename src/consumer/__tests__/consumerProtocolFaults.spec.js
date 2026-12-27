@@ -160,9 +160,9 @@ describe('Consumer > heartbeat fault matrix', () => {
       if (outcome === 'retry-now') {
         expect(h.p.coordinator).toBeNull()
         expect(h.manager.requestTick).toHaveBeenCalledTimes(1)
-        expect(h.p.backoff.isDue(Date.now())).toBe(true)
+        expect(h.p.backoff.isDue(performance.now())).toBe(true)
       }
-      if (outcome === 'backoff') expect(h.p.backoff.remaining(Date.now())).toBe(300)
+      if (outcome === 'backoff') expect(h.p.backoff.remaining(performance.now())).toBe(300)
       if (outcome === 'stay') expect(h.log.error).toHaveBeenCalledTimes(1)
       if (outcome === 'FATAL') {
         await expect(h.p.rebalance({ beforeSync() {} })).rejects.toBe(h.p.fatalError)
@@ -221,7 +221,7 @@ describe('Consumer > heartbeat fault matrix', () => {
       expect(h.p.fatalError ?? null).toBeNull()
       expect(h.ownership.refusal(token)).toBeNull()
       expect(h.manager.requestTick).not.toHaveBeenCalled()
-      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+      expect(h.p.backoff.remaining(performance.now())).toBe(300)
     }
   )
 
@@ -239,7 +239,7 @@ describe('Consumer > heartbeat fault matrix', () => {
       expect(h.p.fatalError ?? null).toBeNull()
       expect(h.ownership.refusal(token)).toBeNull()
       expect(h.manager.requestTick).not.toHaveBeenCalled()
-      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+      expect(h.p.backoff.remaining(performance.now())).toBe(300)
     }
   )
 
@@ -390,7 +390,7 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
     expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
     expect(h.p.coordinator).toBe(h.current)
     expect(h.manager.requestTick).toHaveBeenCalledTimes(1)
-    expect(h.p.backoff.isDue(Date.now())).toBe(true)
+    expect(h.p.backoff.isDue(performance.now())).toBe(true)
   })
 
   it('asks for no new lookup and arms no backoff when a heartbeat on a replaced binding loses its coordinator', async () => {
@@ -402,8 +402,8 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
     expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
     expect(h.p.coordinator).toBe(h.current)
     expect(h.manager.requestTick).not.toHaveBeenCalled()
-    expect(h.p.backoff.isDue(Date.now())).toBe(false)
-    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+    expect(h.p.backoff.isDue(performance.now())).toBe(false)
+    expect(h.p.backoff.remaining(performance.now())).toBe(0)
   })
 
   it('arms no backoff when a heartbeat on a replaced binding fails with an error of no known kind', async () => {
@@ -414,7 +414,7 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
     expect(h.outcome).toBe(error)
     expect(h.lookup.invalidate).toHaveBeenCalledWith(h.oldBinding, error)
     expect(h.p.coordinator).toBe(h.current)
-    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+    expect(h.p.backoff.remaining(performance.now())).toBe(0)
   })
 
   it('keeps the coordinator known when a heartbeat fails unwritten while a binding is current', async () => {
@@ -430,7 +430,7 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
 
     expect(h.lookup.invalidate).not.toHaveBeenCalled()
     expect(h.p.coordinator).toBe(current)
-    expect(h.p.backoff.remaining(Date.now())).toBe(0)
+    expect(h.p.backoff.remaining(performance.now())).toBe(0)
     expect(current.consumerGroupHeartbeat).not.toHaveBeenCalled()
   })
 
@@ -450,7 +450,7 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
 
     expect(h.lookup.invalidate).not.toHaveBeenCalled()
     expect(h.p.coordinator).toBeNull()
-    expect(h.p.backoff.remaining(Date.now())).toBe(300)
+    expect(h.p.backoff.remaining(performance.now())).toBe(300)
   })
 
   test.each(ENDED_LOOKUPS)(
@@ -469,7 +469,7 @@ describe('Consumer > a failed heartbeat and the current coordinator binding', ()
       expect(h.p.coordinator).toBe(current)
       expect(h.p.state).toBe('RECONCILING')
       expect(h.p.memberEpoch).toBe(7)
-      expect(h.p.backoff.remaining(Date.now())).toBe(300)
+      expect(h.p.backoff.remaining(performance.now())).toBe(300)
     }
   )
 })
@@ -670,9 +670,9 @@ const EPISODE_EVENTS = [
  * @throws {Error} when the condition does not hold within the wait budget
  */
 const until = async (predicate, label, ms = WAIT_MS) => {
-  const deadline = Date.now() + ms
+  const deadline = performance.now() + ms
   while (!predicate()) {
-    if (Date.now() > deadline) throw new Error(`Episode wait expired: ${label}`)
+    if (performance.now() > deadline) throw new Error(`Episode wait expired: ${label}`)
     await sleep(5)
   }
 }
@@ -1057,7 +1057,7 @@ class FaultEpisode {
   record(name, key, payload) {
     const owned = this.ownedBy[name]
     const partitions = (payload.partitions ?? []).flatMap((entry) => entry.partitions)
-    this.timeline.push({ name, key, partitions, at: Date.now() })
+    this.timeline.push({ name, key, partitions, at: performance.now() })
     if (key === 'GROUP_JOIN' && name === 'A') this.joins += 1
     if (key === 'CRASH' && name === 'A') this.crashes.push(payload)
     if (key === 'PARTITIONS_LOST' && name === 'A') this.entriesAtLoss ??= this.entries.length
@@ -1849,7 +1849,7 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
     expect(h.p.memberEpoch).toBe(7)
     expect(h.p.state).toBe('RECONCILING')
     expect(h.p.coordinator).toBeNull()
-    expect(h.p.backoff.pending(Date.now())).toBe(true)
+    expect(h.p.backoff.pending(performance.now())).toBe(true)
 
     await h.p.sendHeartbeat({})
     expect(harness.requests).toHaveLength(2)
@@ -1861,7 +1861,7 @@ describe('Consumer > malformed heartbeat answers through the real decoder', () =
 
     await expect(h.p.sendHeartbeat({})).rejects.toBeInstanceOf(KafkaJSPartialMessageError)
     expect(h.p.target.byTopicId.get(ID)).toEqual([0])
-    expect(h.p.backoff.pending(Date.now())).toBe(true)
+    expect(h.p.backoff.pending(performance.now())).toBe(true)
   })
 
   test.each([
@@ -2007,14 +2007,14 @@ describe('Consumer > heartbeat idle probe', () => {
 
   test.each([
     ['a state that sends none', true, (p) => (p.state = 'UNSUBSCRIBED')],
-    ['the interval not yet passed', true, (p) => (p.lastRequestAt = Date.now())],
-    ['a pending backoff', true, (p) => p.backoff.onFailedAttempt(Date.now(), 60000)],
+    ['the interval not yet passed', true, (p) => (p.lastRequestAt = performance.now())],
+    ['a pending backoff', true, (p) => p.backoff.onFailedAttempt(performance.now(), 60000)],
     [
       'an immediate heartbeat owed',
       false,
       (p) => {
         p.state = 'ACKNOWLEDGING'
-        p.lastRequestAt = Date.now()
+        p.lastRequestAt = performance.now()
         p.immediatePending = true
       },
     ],
@@ -2022,11 +2022,11 @@ describe('Consumer > heartbeat idle probe', () => {
       'a backoff come due',
       false,
       (p) => {
-        p.lastRequestAt = Date.now()
+        p.lastRequestAt = performance.now()
         p.backoff.retryNow()
       },
     ],
-    ['the interval passed', false, (p) => (p.lastRequestAt = 0)],
+    ['the interval passed', false, (p) => (p.lastRequestAt = -Infinity)],
   ])('is idle exactly when the gate sends nothing: %s', async (_name, idle, arrange) => {
     const h = build('STABLE', failure(16))
     arrange(h.p)
@@ -2039,13 +2039,13 @@ describe('Consumer > heartbeat idle probe', () => {
 
   test('is not idle while an exchange is in flight', async () => {
     const h = build('STABLE', failure(16))
-    h.p.lastRequestAt = 0
+    h.p.lastRequestAt = -Infinity
     let answer
     jest
       .spyOn(h.p, 'sendHeartbeat')
       .mockImplementation(() => new Promise((resolve) => (answer = resolve)))
     const call = h.p.heartbeat({ interval: 5000 })
-    h.p.lastRequestAt = Date.now()
+    h.p.lastRequestAt = performance.now()
 
     expect(h.p.heartbeatIdle(5000)).toBe(false)
     answer(true)

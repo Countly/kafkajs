@@ -129,7 +129,7 @@ class ProducerStateManager {
    * @param {() => (import('../generation')|undefined)} [options.getGeneration] the producer's
    *   current lifecycle. Each operation reads it once when it starts - never after an await - and
    *   its retries stop, and its answer changes nothing, once that lifecycle is closed.
-   * @param {() => number} [options.now] the wall clock, in ms: what the drain compares backoffs
+   * @param {() => number} [options.now] the monotonic clock, in ms: what the drain compares backoffs
    *   with and the sequence-state reclaim measures idleness by
    */
   constructor({
@@ -142,7 +142,7 @@ class ProducerStateManager {
     findBroker,
     addPartitionsToTxn,
     getGeneration = () => undefined,
-    now = () => Date.now(),
+    now = () => performance.now(),
   }) {
     this.#logger = logger
     this.#transactional = transactional

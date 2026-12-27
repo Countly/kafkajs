@@ -139,9 +139,9 @@ describe('BrokerPool > rebootstrap', () => {
       })
 
       await pool.refreshMetadata([]) // success, clock null
-      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 600000) // idle 10 minutes
+      jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 600000) // idle 10 minutes
       await pool.refreshMetadata([]).catch(() => {}) // one failure: starts the clock, does not fire
-      Date.now.mockRestore()
+      performance.now.mockRestore()
       await pool.refreshMetadata([]) // success: clears the clock
 
       expect(events).toEqual([])
@@ -154,14 +154,14 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
       await pool.refreshMetadata([]).catch(() => {})
-      jest.spyOn(Date, 'now').mockReturnValue(start + 2000)
+      jest.spyOn(performance, 'now').mockReturnValue(start + 2000)
       await pool.refreshMetadata([]).catch(() => {})
-      Date.now.mockRestore()
+      performance.now.mockRestore()
 
       expect(events).toEqual([{ reason: 'timeout' }])
     })
@@ -178,12 +178,12 @@ describe('BrokerPool > rebootstrap', () => {
       const pool = cluster.brokerPool
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([])
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 2500, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -198,12 +198,12 @@ describe('BrokerPool > rebootstrap', () => {
       // all fail is not stuck: the clock starts at its first failure like any other.
       const { cluster, events } = createCluster({ metadataRecoveryRebootstrapTriggerMs: 1000 })
       const pool = cluster.brokerPool
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -242,7 +242,7 @@ describe('BrokerPool > rebootstrap', () => {
           retriable: true,
         })
       })
-      const before = Date.now()
+      const before = performance.now()
       await pool.refreshMetadata([]).catch(() => {})
 
       expect(pool.metadataUnavailableSince).toBeGreaterThanOrEqual(before)
@@ -274,7 +274,7 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('bad credentials'), {
           name: 'KafkaJSSASLAuthenticationError',
@@ -282,7 +282,7 @@ describe('BrokerPool > rebootstrap', () => {
         })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -302,13 +302,13 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         const saslError = new KafkaJSSASLAuthenticationError('bad credentials')
         throw new KafkaJSNonRetriableError(saslError, { cause: saslError })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -431,11 +431,11 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([])
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -921,7 +921,7 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         await new Promise((resolve) => setTimeout(resolve, 5))
         throw Object.assign(new Error('down'), { retriable: false })

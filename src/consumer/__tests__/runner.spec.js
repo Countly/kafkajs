@@ -2678,7 +2678,7 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
 
   beforeEach(() => {
     now = 1_000_000
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
   })
 
   afterEach(() => jest.restoreAllMocks())

@@ -1,6 +1,7 @@
 const Connection = require('../connection')
 const Encoder = require('../../protocol/encoder')
 const { newLogger, createFakeSocketFactory } = require('testHelpers')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 /** A manually released encoder gate; no work starts before the caller awaits it.
  * @returns {{promise: Promise<void>, release: () => void}} */
@@ -59,7 +60,7 @@ const open = async (options = {}) => {
 
 beforeEach(() => {
   jest.useFakeTimers({ doNotFake: ['setImmediate', 'queueMicrotask', 'hrtime'] })
-  jest.setSystemTime(10000)
+  skipMonotonicTo(10000)
 })
 afterEach(async () => {
   for (const connection of connections.splice(0)) await connection.disconnect({ drainTimeout: 0 })

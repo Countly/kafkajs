@@ -3189,7 +3189,7 @@ module.exports = class ConsumerGroup {
     }
 
     const scope = round ?? this.closeScope(operation)
-    const deadline = scope ? scope.roundDeadlineAt : Date.now() + this.rebalanceTimeout
+    const deadline = scope ? scope.roundDeadlineAt : performance.now() + this.rebalanceTimeout
     const capturedManager = this.offsetManager
     const retired = () => this.rebalanceCoordinator?.runner?.retirement ?? null
     const refusal = () => scope?.guard() || retired()
@@ -3263,7 +3263,7 @@ module.exports = class ConsumerGroup {
    * member a newer one - re-sending the same epoch would draw the same answer forever.
    * @private
    * @param {Error} error
-   * @param {number} deadline monotonic round deadline, or Date.now() without a round
+   * @param {number} deadline monotonic deadline
    * @param {object} [round] captured round; cancels polling on expiry, stop or replacement
    * @returns {Promise<boolean>} false after retirement; standalone leave behavior is unchanged
    */
@@ -3274,7 +3274,7 @@ module.exports = class ConsumerGroup {
 
     const sentUnder = sentGeneration(error)
 
-    while ((round ? performance.now() : Date.now()) < deadline && !this.isStopping()) {
+    while (performance.now() < deadline && !this.isStopping()) {
       if (round?.guard()) return false
       if (this.generationId > 0 && this.generationId !== sentUnder) {
         return true
@@ -3924,7 +3924,7 @@ module.exports = class ConsumerGroup {
       cached &&
       !fence.closed &&
       cached.routingVersion === this.routingVersion &&
-      (cached.expiresAt === Infinity || Date.now() < cached.expiresAt) &&
+      (cached.expiresAt === Infinity || performance.now() < cached.expiresAt) &&
       cached.rows.every(({ topic, rows }) => {
         const current = this.cluster.findTopicPartitionMetadata(topic)
         return current === rows || (current.length === 0 && rows.length === 0)
@@ -4262,7 +4262,7 @@ module.exports = class ConsumerGroup {
       }
       preferredReadReplicas[partition] = {
         nodeId: preferredReadReplica,
-        expireAt: Date.now() + this.metadataMaxAge,
+        expireAt: performance.now() + this.metadataMaxAge,
       }
       if (currentPreferredReadReplica !== preferredReadReplica) this.routingChanged()
     }
@@ -5962,7 +5962,7 @@ module.exports = class ConsumerGroup {
       let nodeId = metadata.leader
       if (preferredReadReplicas) {
         const { nodeId: preferredReadReplica, expireAt } = preferredReadReplicas[partitionId] || {}
-        if (Date.now() >= expireAt) {
+        if (performance.now() >= expireAt) {
           this.logger.debug('Preferred read replica information has expired, using leader', {
             topic,
             partitionId,

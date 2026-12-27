@@ -594,7 +594,7 @@ class ProduceAttempt {
     const statusError = connectionStatusError(this.getConnectionStatus())
     if (statusError) return statusError
     if (frameLength === undefined) return null
-    const now = Date.now()
+    const now = performance.now()
     for (const delivery of this.deliveries) {
       if (!delivery.settled && now >= delivery.deadline) this.expire(delivery)
     }
@@ -1101,7 +1101,7 @@ class DrainLoop {
     if (transfer && !transfer.register()) {
       return RESOLVED
     }
-    const now = Date.now()
+    const now = performance.now()
     const queued = batches.map(
       ({
         topic,
@@ -1303,7 +1303,7 @@ class DrainLoop {
     if (this.#wakeAt !== Infinity) {
       this.#timer = setTimeout(
         this.#kick,
-        Math.min(MAX_DELAY, Math.max(0, this.#wakeAt - Date.now()))
+        Math.min(MAX_DELAY, Math.max(0, this.#wakeAt - performance.now()))
       )
     }
     return new Promise((resolve) => {
@@ -1341,7 +1341,7 @@ class DrainLoop {
       return
     }
 
-    const now = Date.now()
+    const now = performance.now()
     this.#settleDue(now)
     /** @type {Map<string, Map<number, Delivery>>} the first queued batch of each ready partition */
     const ready = new Map()
@@ -1429,7 +1429,7 @@ class DrainLoop {
     if (backoffUntil === 0 || lastError === undefined || !refreshesMetadata(lastError)) return false
     // A partition without a leader looks it up first.
     if (lacksLeader(lastError)) return false
-    return this.#metadata.age() > Date.now() - backoffUntil + RETRY_METADATA_AGE
+    return this.#metadata.age() > performance.now() - backoffUntil + RETRY_METADATA_AGE
   }
 
   /**
@@ -1487,7 +1487,7 @@ class DrainLoop {
   /**
    * Settles all due deliveries even while the drain pass awaits work, and runs a pass. The owner
    * timer's callback, and the entry a send and the write-boundary guard take.
-   * @param {number} now epoch milliseconds
+   * @param {number} now monotonic milliseconds
    * @returns {number} the next deadline, or Infinity
    */
   #expireDue = (now) => {
@@ -1501,7 +1501,7 @@ class DrainLoop {
    * consequences of all of them: the one path every synchronous expiry takes. Arming a transaction
    * rejects the other queued batches, so no consequence may run while a due delivery still waits
    * for its own timeout.
-   * @param {number} now epoch milliseconds
+   * @param {number} now monotonic milliseconds
    * @returns {void}
    */
   #settleDue(now) {
@@ -1692,7 +1692,7 @@ class DrainLoop {
     const attempt = new ProduceAttempt(
       batches.map(deliveryOf),
       this.#getConnectionStatus,
-      () => this.#expireDue(Date.now()),
+      () => this.#expireDue(performance.now()),
       this.#budget.maxRequestSize,
       this.#generation,
       this.#getArmedError,
@@ -2116,7 +2116,7 @@ class DrainLoop {
       case 'RETRY_IN_ORDER':
       case 'BUMP_EPOCH':
         delivery.recordFailure(error, occurrence)
-        manager.sequencer.requeue(batch, Date.now() + this.#nextRetryTime(delivery))
+        manager.sequencer.requeue(batch, performance.now() + this.#nextRetryTime(delivery))
         return
       default: {
         const delivered = this.#inTransaction(
@@ -2472,7 +2472,7 @@ const createSendMessages = ({
 
     return createRetry({
       ...retry,
-      maxTotalTime: remaining > MAX_DELAY ? null : remaining,
+      maxTotalTime: remaining > MAX_DELAY ? null : Math.ceil(remaining),
       ...(fence ? { fence } : {}),
     })
   }
@@ -2821,7 +2821,7 @@ const createSendMessages = ({
     if (transfer && !transfer.register()) {
       return RESOLVED
     }
-    const now = Date.now()
+    const now = performance.now()
     for (const batch of batches) {
       const delivery = {
         batch,
@@ -3197,7 +3197,7 @@ const createSendMessages = ({
     const work = async () => {
       let latest = -Infinity
       for (const batch of unsettled) latest = Math.max(latest, deliveries.get(batch).deadline)
-      const remaining = latest - Date.now()
+      const remaining = latest - performance.now()
       if (remaining <= 0) {
         for (const batch of [...unsettled]) expire(deliveries.get(batch))
         return
@@ -3211,7 +3211,7 @@ const createSendMessages = ({
             : retrier
           : createRetry({
               ...retry,
-              maxTotalTime: remaining > MAX_DELAY ? null : Math.max(1, remaining),
+              maxTotalTime: remaining > MAX_DELAY ? null : Math.ceil(remaining),
               ...(generation ? { fence: generation } : {}),
             })
       try {

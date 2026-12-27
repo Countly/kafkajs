@@ -80,7 +80,7 @@ describe('Consumer > static membership (KIP-345)', () => {
       expect.objectContaining({ guard: expect.any(Function) })
     )
 
-    group.lastRequest = 0
+    group.lastRequest = -Infinity
     await group.heartbeat({ interval: 0 })
     expect(coordinator.heartbeat).toHaveBeenCalledWith(
       expect.objectContaining({ groupInstanceId: GROUP_INSTANCE_ID })

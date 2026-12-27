@@ -2448,7 +2448,7 @@ module.exports = class Runner extends EventEmitter {
     }
 
     this.admitWork()
-    const startFetch = Date.now()
+    const startFetch = performance.now()
 
     this.instrumentationEmitter.emit(FETCH_START, { nodeId })
 
@@ -2470,7 +2470,7 @@ module.exports = class Runner extends EventEmitter {
        * @since 2019-11-29
        */
       numberOfBatches: 0,
-      duration: Date.now() - startFetch,
+      duration: Math.floor(performance.now() - startFetch),
       nodeId,
     })
 
@@ -2764,7 +2764,7 @@ module.exports = class Runner extends EventEmitter {
 
     /** @param {import('./batch')} batch */
     const onBatch = async (batch) => {
-      const startBatchProcess = Date.now()
+      const startBatchProcess = performance.now()
       const payload = {
         topic: batch.topic,
         partition: batch.partition,
@@ -2821,7 +2821,7 @@ module.exports = class Runner extends EventEmitter {
         if (this.#paused(batch) || !admission.admitted) {
           this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
             ...payload,
-            duration: Date.now() - startBatchProcess,
+            duration: Math.floor(performance.now() - startBatchProcess),
           })
           return
         }
@@ -2832,7 +2832,7 @@ module.exports = class Runner extends EventEmitter {
 
         this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
           ...payload,
-          duration: Date.now() - startBatchProcess,
+          duration: Math.floor(performance.now() - startBatchProcess),
         })
 
         await this.heartbeat(true)
@@ -2884,7 +2884,7 @@ module.exports = class Runner extends EventEmitter {
 
       this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
         ...payload,
-        duration: Date.now() - startBatchProcess,
+        duration: Math.floor(performance.now() - startBatchProcess),
       })
 
       // A rebalance can land while the handler runs - a poll-interval overrun drops the

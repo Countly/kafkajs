@@ -527,7 +527,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       })
       protocol.memberId = 'member-1'
       protocol.generationId = 7
-      protocol.lastRequest = 0
+      protocol.lastRequest = -Infinity
 
       const error = await protocol.heartbeat({ interval: 3000 }).catch((e) => e)
 

@@ -818,7 +818,7 @@ describe('a Fetch that crosses a withhold', () => {
   test('a withhold from the follower-fallback log sink stops routing publication until a usable install', async () => {
     h = await opened({ partitions: [0], knownNodes: [0, 1] })
     h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
-      0: { nodeId: 1, expireAt: Date.now() + 60000 },
+      0: { nodeId: 1, expireAt: performance.now() + 60000 },
     }
     const routingChanged = jest.spyOn(h.group, 'routingChanged')
     let versionAfterWithhold
@@ -844,7 +844,7 @@ describe('a Fetch that crosses a withhold', () => {
     info.mockRestore()
     await heal(h, [0])
     h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
-      0: { nodeId: 1, expireAt: Date.now() + 60000 },
+      0: { nodeId: 1, expireAt: performance.now() + 60000 },
     }
     const beforeFallback = h.group.routingVersion
     await h.group.recoverFromOffsetOutOfRange(
@@ -857,7 +857,7 @@ describe('a Fetch that crosses a withhold', () => {
 
   test('a withhold from the preferred-replica expiry debug sink stops routing publication and wire Fetch until a usable install', async () => {
     h = await opened({ partitions: [0], knownNodes: [0, 1] })
-    const expired = { 0: { nodeId: 1, expireAt: Date.now() - 1 } }
+    const expired = { 0: { nodeId: 1, expireAt: performance.now() - 1 } }
     h.group.preferredReadReplicasPerTopicPartition[TOPIC] = expired
     const routingChanged = jest.spyOn(h.group, 'routingChanged')
     let versionAfterWithhold
@@ -881,7 +881,7 @@ describe('a Fetch that crosses a withhold', () => {
     routingChanged.mockRestore()
     await heal(h, [0])
     h.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
-      0: { nodeId: 1, expireAt: Date.now() - 1 },
+      0: { nodeId: 1, expireAt: performance.now() - 1 },
     }
     const beforeExpiry = h.group.routingVersion
     h.setResponse(reply(42, [0]))
@@ -1172,7 +1172,7 @@ describe('fetching while withheld', () => {
     h.group.maxWaitTime = 5000
     h.group.pause([{ topic: TOPIC }])
     const settledAt = []
-    const idle = h.group.fetch(NODE_ID).then(() => settledAt.push(Date.now()))
+    const idle = h.group.fetch(NODE_ID).then(() => settledAt.push(performance.now()))
     await drain()
     expect(jest.getTimerCount()).toBe(1)
     await jest.advanceTimersByTimeAsync(100)

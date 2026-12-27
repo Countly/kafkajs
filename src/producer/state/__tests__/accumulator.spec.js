@@ -26,6 +26,7 @@ const {
 } = require('../../../errors')
 const { newLogger } = require('testHelpers')
 const Generation = require('../../generation')
+const { skipMonotonicTo } = require('../../../../testHelpers/monotonicSkip')
 
 const TOPIC = 'topic-a'
 const OTHER_TOPIC = 'topic-b'
@@ -516,11 +517,11 @@ describe('Producer > the accumulator', () => {
 
     test('the batches one send creates fall due together, though the clock moves while it joins them', async () => {
       const { accumulator, calls } = createAccumulator()
-      const now = Date.now
+      const now = performance.now.bind(performance)
       let drift = 0
       let drifting = true
       const clock = jest
-        .spyOn(Date, 'now')
+        .spyOn(performance, 'now')
         .mockImplementation(() => now() + (drifting ? drift++ : 0))
 
       append(accumulator, [...records(0, 'a'), ...records(1, 'b'), ...records(2, 'c')])
@@ -2609,7 +2610,7 @@ describe('Producer > the accumulator', () => {
         })
         const { findTopicPartitionMetadata } = cluster
         cluster.findTopicPartitionMetadata = (topic) =>
-          Date.now() < 250 ? [] : findTopicPartitionMetadata(topic)
+          performance.now() < 250 ? [] : findTopicPartitionMetadata(topic)
         await producer.connect()
 
         const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e)
@@ -2632,7 +2633,7 @@ describe('Producer > the accumulator', () => {
         })
         const { findTopicPartitionMetadata } = cluster
         cluster.findTopicPartitionMetadata = (topic) =>
-          Date.now() < 296 ? [] : findTopicPartitionMetadata(topic)
+          performance.now() < 296 ? [] : findTopicPartitionMetadata(topic)
         await producer.connect()
 
         const sent = producer.send({ topic: TOPIC, messages: [{ value: 'a' }] }).catch((e) => e)
@@ -2650,13 +2651,13 @@ describe('Producer > the accumulator', () => {
         const DEADLINE = 150
 
         /**
-         * Puts `Date.now()` `ms` ahead of the fake timers' clock from now on, as an event loop that
-         * stalled for `ms` does: the timers armed before the stall fire late.
+         * Puts `performance.now()` `ms` ahead of the fake timers' clock from now on, as an event
+         * loop that stalled for `ms` does: the timers armed before the stall fire late.
          * @param {number} ms
          */
         const stallFor = (ms) => {
-          const fakeNow = Date.now
-          jest.spyOn(Date, 'now').mockImplementation(() => fakeNow() + ms)
+          const fakeNow = performance.now.bind(performance)
+          jest.spyOn(performance, 'now').mockImplementation(() => fakeNow() + ms)
         }
 
         /** A producer whose partitions are the ones the records name, led by `cachedLeader`. */
@@ -3080,7 +3081,7 @@ describe('Producer > the accumulator', () => {
           expect(firstSettled()).toBe(true)
           expect(await first).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unknown' })
           await jest.advanceTimersByTimeAsync(10)
-          expect(Date.now()).toBeLessThan(320)
+          expect(performance.now()).toBeLessThan(320)
           expect(await settledWithin(held)).toEqual([expect.objectContaining({ partition: 0 })])
           expect((await produced()).map(({ partitions }) => partitions[0].values)).toEqual([
             ['a'],
@@ -4594,7 +4595,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
    */
   const olderSendJoins = async (atTimer) => {
     clock()
-    jest.setSystemTime(100)
+    skipMonotonicTo(100)
     let armed = false
     const fixture = joining({
       deadline: 1000,
@@ -5040,14 +5041,14 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
       linger: 100,
       deadline: 10,
       leaderOf: () => {
-        jest.setSystemTime(Date.now() + 4)
+        skipMonotonicTo(performance.now() + 4)
         return 1
       },
     })
 
     const sent = watch(append(accumulator, records(0, 'a'), { startedAt: 0 }))
     await flushAll()
-    expect(Date.now()).toBe(4)
+    expect(performance.now()).toBe(4)
     await jest.advanceTimersByTimeAsync(5)
     expect(requests).toEqual([])
 
@@ -5060,12 +5061,12 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
 
   test("a timer an older send moves is set from the clock when it is set, so time a leaderOf() takes does not move it past that send's delivery deadline", async () => {
     clock()
-    jest.setSystemTime(100)
+    skipMonotonicTo(100)
     const { accumulator, admission, requests } = joining({
       linger: 1000,
       deadline: 50,
       leaderOf: (topic, partition) => {
-        if (partition === 1) jest.setSystemTime(Date.now() + 4)
+        if (partition === 1) skipMonotonicTo(performance.now() + 4)
         return 1
       },
     })
@@ -5076,7 +5077,7 @@ describe('Producer > the accumulator > a join publishes all of a send or nothing
       append(accumulator, [...records(0, 'x'), ...records(1, 'z')], { startedAt: 80 })
     )
     await flushAll()
-    expect(Date.now()).toBe(104)
+    expect(performance.now()).toBe(104)
     await jest.advanceTimersByTimeAsync(25)
     expect(requests).toEqual([])
 

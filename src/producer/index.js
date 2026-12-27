@@ -1108,14 +1108,14 @@ const createProducer = ({
    * the wire are ended locally, the staged offsets are forfeited, and the connections close
    * without draining. Nothing it settles claims a remote outcome. The episode ends when the
    * connections have closed, whatever failed on the way.
-   * @param {number} startedAt epoch ms of the call that began it
+   * @param {number} startedAt monotonic ms of the call that began it
    * @param {number|undefined} timeout ms from `startedAt`; undefined waits for natural completion
    * @returns {Promise<void>} never rejects
    */
   const close = async (startedAt, timeout) => {
     const lifecycle = generation
     const remaining = () =>
-      timeout === undefined ? Infinity : Math.max(0, startedAt + timeout - Date.now())
+      timeout === undefined ? Infinity : Math.max(0, startedAt + timeout - performance.now())
     // Runs concurrently with the core close and never shortens or extends its budget.
     const finalTelemetry =
       telemetry?.close({
@@ -1291,7 +1291,7 @@ const createProducer = ({
      *   options object whose `timeout` is not valid
      */
     disconnect: guardCallback((options) => {
-      const startedAt = Date.now()
+      const startedAt = performance.now()
       let timeout
       try {
         timeout = timeoutOf(options, true)

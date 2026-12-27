@@ -465,7 +465,7 @@ module.exports = class BrokerPool {
           if (broker !== seed && broker !== installed) this.closeObsolete(broker)
         }
         this.topology.clear()
-        this.lastRebootstrapAt = Date.now()
+        this.lastRebootstrapAt = performance.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
         this.metadataCache.clear()
@@ -1832,7 +1832,7 @@ module.exports = class BrokerPool {
               if (!isLatest()) return
               onMetadata?.(metadata)
               if (!isLatest()) return
-              this.metadataExpireAt = Date.now() + this.metadataMaxAge
+              this.metadataExpireAt = performance.now() + this.metadataMaxAge
             },
           }
           try {
@@ -2266,7 +2266,7 @@ module.exports = class BrokerPool {
     checkPartitions(healthy, { allowLeaderless: true })
     if (!allowLeaderless) checkPartitions(healthy.filter(({ topic }) => !isEstablished(topic)))
     establish(healthy.map(({ topic }) => topic))
-    this.isolatedRecheckAt = Date.now() + Math.min(this.metadataMaxAge, ISOLATED_RECHECK_MS)
+    this.isolatedRecheckAt = performance.now() + Math.min(this.metadataMaxAge, ISOLATED_RECHECK_MS)
 
     for (const { topic } of failed) {
       if (this.unavailableTopics.has(topic)) continue
@@ -2361,7 +2361,7 @@ module.exports = class BrokerPool {
     // and a client that keeps failing rebootstraps once per window, for as long as it keeps
     // failing - which is KIP-1102's behaviour. Gating it on `rebootstrapArmed` as well would cap
     // an unreachable cluster at exactly one rebootstrap, ever.
-    const now = Date.now()
+    const now = performance.now()
 
     if (this.metadataUnavailableSince == null) {
       this.metadataUnavailableSince = now
@@ -2426,7 +2426,7 @@ module.exports = class BrokerPool {
    */
   metadataState(topics, metadataScope = this.consumerMetadataScope) {
     if (this.metadata == null || this.metadataExpireAt == null) return 'missing'
-    const now = Date.now()
+    const now = performance.now()
     const known = (topic) =>
       (this.unavailableTopics?.has(topic) && now <= this.isolatedRecheckAt) ||
       BrokerPool.topicRowsByName(this.metadata).has(topic)

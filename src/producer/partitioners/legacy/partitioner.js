@@ -41,7 +41,7 @@ module.exports = (murmur2) => () => {
    * @returns {number} the counter's new value, made positive
    */
   const next = (topic) => {
-    const now = Date.now()
+    const now = performance.now()
     const counter =
       counters.get(topic) ??
       counters.add(topic, { value: randomBytes(32).readUInt32BE(0), usedAt: now }, now)

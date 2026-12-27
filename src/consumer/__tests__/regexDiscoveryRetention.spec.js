@@ -188,7 +188,7 @@ describe('discovery through a consumer group', () => {
     group.resume([{ topic: 'audit', partitions: [1] }])
     group.seek({ topic: 'orders-0', partition: 1, offset: '5' })
     group.preferredReadReplicasPerTopicPartition['orders-0'] = {
-      0: { nodeId: 2, expireAt: Date.now() + 60000 },
+      0: { nodeId: 2, expireAt: performance.now() + 60000 },
     }
 
     harness.drop('orders-0')

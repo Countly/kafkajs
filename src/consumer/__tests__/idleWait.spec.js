@@ -470,7 +470,7 @@ describe('idle wait on a real fetch round', () => {
       fakeTimers()
       h.group.maxWaitTime = 5000
       h.group.positionValidator.markValidated(TOPIC, 0, 5)
-      h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = Date.now() + 1000
+      h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = performance.now() + 1000
       h.group.pause([{ topic: TOPIC }])
       const { settled, done } = startFetch(1)
       await settle()
@@ -724,7 +724,7 @@ describe('idle wait on a real fetch round', () => {
 
   it('disconnect ends an idle five second fetch within fifty milliseconds', async () => {
     await pausedGroup()
-    const start = Date.now()
+    const start = performance.now()
     h.group.maxWaitTime = 5000
     h.cluster.getNodeIds = () => [NODE_ID]
     h.group.leave = async () => {}
@@ -764,7 +764,7 @@ describe('idle wait on a real fetch round', () => {
     await settle()
     await Promise.all([stopped, fetching])
     expect(order).toEqual(['onStopRequested', 'fetchManager.stop'])
-    expect(Date.now() - start).toBe(50)
+    expect(performance.now() - start).toBe(50)
     expect(jest.getTimerCount()).toBe(0)
   })
 })
@@ -1184,7 +1184,7 @@ describe('stop during an unresolved preparation', () => {
       runner.heartbeat = async () => {}
       h.group.startIdleWait()
       runner.running = true
-      const start = Date.now()
+      const start = performance.now()
       const fetching = runner.fetchManager.start()
       await drain()
       const stopped = jest.fn()
@@ -1193,7 +1193,7 @@ describe('stop during an unresolved preparation', () => {
       await drain(3)
       expect(stopped).toHaveBeenCalledTimes(1)
       await Promise.all([stopping, fetching])
-      expect(Date.now() - start).toBe(50)
+      expect(performance.now() - start).toBe(50)
       expect(h.group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
       held.gates[0].release(held.late)
       await drain()
@@ -1416,7 +1416,7 @@ describe('run fence and preparation snapshot', () => {
     const open = new FetchPreparation(group, fence, [], Infinity, token)
     expect(open.isCurrent()).toBe(true)
     expect(open.idleDuration(5000)).toBe(5000)
-    const leased = new FetchPreparation(group, fence, [], Date.now() + 1000, token)
+    const leased = new FetchPreparation(group, fence, [], performance.now() + 1000, token)
     expect(leased.idleDuration(5000)).toBe(1000)
     expect(leased.idleDuration(400)).toBe(400)
     group.routingChanged()

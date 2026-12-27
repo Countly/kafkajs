@@ -93,7 +93,7 @@ class FetchPreparation {
   isCurrent() {
     return (
       this.group.routingVersion === this.routingVersion &&
-      (this.expiresAt === Infinity || Date.now() < this.expiresAt)
+      (this.expiresAt === Infinity || performance.now() < this.expiresAt)
     )
   }
 
@@ -104,7 +104,7 @@ class FetchPreparation {
   idleDuration(maxWaitTime) {
     return this.expiresAt === Infinity
       ? maxWaitTime
-      : Math.max(0, Math.min(maxWaitTime, this.expiresAt - Date.now()))
+      : Math.max(0, Math.min(maxWaitTime, this.expiresAt - performance.now()))
   }
 }
 
