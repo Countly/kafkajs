@@ -53,7 +53,7 @@ API_VERSION="$(locked "$ROOT/otel/package-lock.json" @opentelemetry/api)"
 SDK_VERSION="$(locked "$ROOT/otel/package-lock.json" @opentelemetry/sdk-trace)"
 # TypeScript at the version the root lockfile pins, so this runs where only otel/ has its
 # dependencies installed.
-TS_VERSION="$(locked "$ROOT/package-lock.json" typescript)"
+TS_VERSION="$(locked "$ROOT/package-lock.json" @typescript/native)"
 NODE_MAJOR="$(node -p 'process.versions.node.split(".")[0]')"
 
 WORK="$(mktemp -d)"
