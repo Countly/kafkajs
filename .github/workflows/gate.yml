@@ -395,6 +395,13 @@ jobs:
         env:
           RUN_OUTCOME: ${{ steps.run.outcome }}
         run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --base-note "${COVERAGE_BASE_NOTE:-}"
+      - uses: actions/upload-artifact@v7
+        if: matrix.id == 'coverage-frozen' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          name: line-coverage-${{ github.run_attempt }}
+          path: coverage/coverage-summary.json
+          if-no-files-found: error
+          retention-days: 14
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
@@ -554,3 +561,50 @@ jobs:
     uses: ./.github/workflows/telemetry.yml
     with:
       full: true
+
+  coverage-badge:
+    needs: verdict
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      github.repository == 'Countly/kafkajs' && !cancelled() && needs.verdict.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: line-coverage-*
+          path: evidence
+      - name: Read line coverage
+        shell: node {0}
+        run: |
+          const fs = require('node:fs')
+          const reports = fs.globSync('evidence/**/coverage-summary.json')
+          reports.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+          const { pct, total } = JSON.parse(fs.readFileSync(reports.at(-1))).total.lines
+          if (!(total > 0 && Number.isFinite(pct) && pct >= 0 && pct <= 100)) throw new Error('Invalid line coverage')
+          const badge = { schemaVersion: 1, label: 'line coverage', message: pct.toFixed(1) + '%', color: 'blue' }
+          fs.writeFileSync('coverage.json', JSON.stringify(badge) + '\n')
+      - name: Publish coverage to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git init -b badges public
+          cd public
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          if git ls-remote --exit-code origin refs/heads/badges; then
+            git fetch --depth=1 origin refs/heads/badges
+            git reset --mixed FETCH_HEAD
+          fi
+          master=$(git ls-remote --exit-code origin refs/heads/master)
+          test "${master%%[[:space:]]*}" = "$GITHUB_SHA" || exit 0
+          cp ../coverage.json .
+          git add coverage.json
+          git diff --cached --quiet && exit 0
+          git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Update line coverage for $GITHUB_SHA"
+          git push origin HEAD:refs/heads/badges

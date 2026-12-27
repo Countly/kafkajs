@@ -59,3 +59,48 @@ describe('workflow permissions', () => {
     expect(writers).toEqual(PUBLISH_JOBS)
   })
 })
+
+describe('line coverage badge', () => {
+  const { jobs } = loadWorkflows()['gate.yml']
+  const job = jobs['coverage-badge']
+
+  test('only a successful master push can publish the frozen measurement', () => {
+    expect(job.needs).toBe('verdict')
+    expect(job.permissions).toEqual({ contents: 'write' })
+    expect(job.if).toBe(
+      "github.event_name == 'push' && github.ref == 'refs/heads/master' && " +
+        "github.repository == 'Countly/kafkajs' && !cancelled() && needs.verdict.result == 'success'"
+    )
+    const upload = jobs.check.steps.find((step) => step.with?.name?.startsWith('line-coverage-'))
+    expect(upload.if).toContain("matrix.id == 'coverage-frozen'")
+    expect(upload.with.path).toBe('coverage/coverage-summary.json')
+    const download = job.steps.find((step) => step.uses?.startsWith('actions/download-artifact'))
+    expect(download.with).toEqual({
+      pattern: 'line-coverage-*',
+      path: 'evidence',
+    })
+  })
+
+  test('renders total line coverage and rejects missing or invalid measurements', () => {
+    const script = job.steps.find((step) => step.shell === 'node {0}').run
+    const render = (pct, files = ['evidence/coverage-summary.json']) => {
+      const writeFileSync = jest.fn()
+      const report = JSON.stringify({ total: { lines: { total: 1000, pct } } })
+      const readFileSync = jest.fn(() => report)
+      const mockFs = { globSync: () => [...files], readFileSync, writeFileSync }
+      require('node:vm').runInNewContext(script, { require: () => mockFs })
+      expect(readFileSync).toHaveBeenCalledWith(files[0])
+      expect(writeFileSync).toHaveBeenCalledWith('coverage.json', expect.any(String))
+      return JSON.parse(writeFileSync.mock.calls[0][1])
+    }
+    expect(render(92.37)).toMatchObject({
+      schemaVersion: 1,
+      label: 'line coverage',
+      message: '92.4%',
+    })
+    const attempts = [10, 2].map((n) => `evidence/line-coverage-${n}/coverage-summary.json`)
+    expect(render(100, attempts).message).toBe('100.0%')
+    expect(() => render()).toThrow('Invalid line coverage')
+    expect(() => render(101)).toThrow('Invalid line coverage')
+  })
+})
