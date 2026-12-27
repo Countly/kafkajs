@@ -650,6 +650,26 @@ describe('Consumer > OffsetManager > reset schedules', () => {
     })
   })
 
+  test('a stale topic id does not make an empty partition reset committable', async () => {
+    const { manager, next, stored } = createScheduledOffsetManager({
+      partitions: [0, 1],
+      topicId: NEW_ID,
+      committed: '-1',
+      autoCommit: true,
+    })
+    const fresh = { previousTopicId: OLD_ID, topicId: NEW_ID }
+    manager.resetOffsetsForTopic(TOPIC, fresh)
+    await manager.resolveOffsets()
+    expect(next(1)).toBe('0')
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '0', leaderEpoch: 3 })
+
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: NEW_ID, topicId: OLD_ID })
+    manager.resetOffsetsForTopic(TOPIC, fresh)
+    expect(next(1)).toBe('0')
+    await manager.commitOffsets({}, { auto: true })
+    expect(stored).toEqual({ 0: '1', 1: '-1' })
+  })
+
   test('positions remembered under an older topic id go with the revoked partition', async () => {
     const ctx = createScheduledOffsetManager()
     const { manager } = ctx
