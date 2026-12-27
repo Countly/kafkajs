@@ -1,5 +1,5 @@
 const Fifo = require('./fifo')
-const { exposedGc } = require('../../testHelpers/exposedGc')
+const { exposedGc, reachable } = require('../../testHelpers/exposedGc')
 
 const fromArray = (items) => {
   const fifo = new Fifo()
@@ -194,10 +194,7 @@ describe('Fifo', () => {
       fifo.shift()
     }
 
-    await new Promise((resolve) => setImmediate(resolve))
-    gc()
-
-    expect(refs.slice(0, 8).map((ref) => ref.deref())).toEqual(new Array(8).fill(undefined))
+    expect(await reachable(gc, refs.slice(0, 8))).toBe(0)
     expect(refs.slice(8).every((ref) => ref.deref() !== undefined)).toBe(true)
   })
 })

@@ -2525,7 +2525,7 @@ Broker client telemetry (KIP-714) is opt-in on every client. The table gives eac
 
 ### Known issues
 
-These issues are known in 3.0.0. Where a fix has a planned version, the entry names it.
+These issues are known in 3.0.0. Where a fix has a planned version, the entry names it. A fixed entry says so.
 
 - **The consumer can miss a log truncation after an unclean leader election.** It then skips valid
   replacement records without a `LOG_TRUNCATION` event. A fix for these cases is planned for 3.0.1:
@@ -2586,10 +2586,24 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
 - **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
-  per second, sends of the same producer to other topics can also time out, as in 2.2.4. A fix is
-  planned for 3.0.1. *What to do:* create the topic before you send to it, and stop sending to it
-  when a send rejects with a `KafkaJSDeliveryTimeout` whose `cause` has the type
-  `UNKNOWN_TOPIC_OR_PARTITION`.
+  per second, sends of the same producer to other topics can also time out, as in 2.2.4. Fixed in
+  3.0.1, which asks about once a second however often you send. *What to do:* upgrade to 3.0.1. On
+  3.0.0, create the topic before you send to it, and stop sending to it when a send rejects with a
+  `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
+- **With only `retry.retries` set, a send can give up before Kafka has chosen a new leader.** Its
+  waits start at 100 ms and stop growing at 1 second, so 8 retries end after about 5.5 seconds;
+  kafkajs 2.2.4 waited up to 30 seconds. A change is planned for 3.1. *What to do:* leave `retries`
+  unset, so that the [delivery deadline](Producing.md#delivery-timeout) decides, or also set
+  `initialRetryTime: 300` and `maxRetryTime: 30000`.
+- **While no broker can be reached, a send can fail long before its delivery deadline.** After a
+  short time without any broker the client drops its metadata and loads it again. In 3.0.0 a send
+  that needs this load fails with `KafkaJSNumberOfRetriesExceeded` after the retries of the client,
+  about 9 seconds, or with `KafkaJSLockTimeout` after 30 seconds, although `deliveryTimeout` is 120
+  seconds. In a test with an outage of 60 seconds about half of the sends failed this way, and none of
+  them was written. Fixed in 3.0.1: the send is tried again until its own deadline or its own
+  `retry.retries`. *What to do:* upgrade to 3.0.1. On 3.0.0, send the records again when a send
+  rejects with one of these two errors during an outage; if an earlier attempt of the send reached a
+  broker, this can write them twice.
 - **A producer asks the brokers for metadata often while partitions have no leader.** This happens
   while it keeps sending to such partitions, for example of topics with one replica on a broker that
   is down. At first it asks about once a second for each such partition. After the first delivery
@@ -2600,13 +2614,14 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   and one for each send when the records were larger than `batchSize` and the `deliveryTimeout` was
   5 seconds. kafkajs 2.2.4 makes fewer than 1 per second after a burst in the first 20 seconds. No
   record is lost, sends to other partitions go on, and the requests end when the partitions have a
-  leader again. 3.0.1 will limit them. *What to do:* give these topics more than one replica, or
-  stop sending to a partition whose sends reject with `KafkaJSDeliveryTimeout`.
+  leader again. Fixed in 3.0.1. *What to do:* upgrade to 3.0.1. On 3.0.0, give these topics more
+  than one replica, or stop sending to a partition whose sends reject with
+  `KafkaJSDeliveryTimeout`.
 - **`producer.disconnect()` can leave one connection open.** This can happen when a send has failed
   with its delivery timeout because brokers were unreachable or slow. `disconnect()` resolves
   normally and no record is lost, but a process that waits for its connections to close then does
-  not exit until the broker closes the connection. A fix is planned for 3.0.1. *What to do:* call
-  `process.exit()` after `disconnect()`.
+  not exit until the broker closes the connection. Fixed in 3.0.1. *What to do:* upgrade to 3.0.1.
+  On 3.0.0, call `process.exit()` after `disconnect()`.
 - **A member that joins an eager group can crash once and restart.** This happens with the default
   (eager) protocol when the handler of another member runs longer than the rebalance timeout
   (`maxPollInterval`, 5 minutes by default). The joining member reports one `CRASH` event with

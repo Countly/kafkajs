@@ -748,7 +748,7 @@ describe('producer metadata idle expiry over the wire', () => {
    * @returns {Promise<void>}
    */
   const until = async (predicate) => {
-    for (let i = 0; i < 200 && !predicate(); i += 1) {
+    for (let i = 0; i < 3000 && !predicate(); i += 1) {
       await jest.advanceTimersByTimeAsync(1)
       await new Promise((resolve) => setImmediate(resolve))
     }

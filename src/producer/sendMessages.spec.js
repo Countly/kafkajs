@@ -482,10 +482,10 @@ describe('Producer > sendMessages', () => {
     })
   })
 
-  test('a failing reconnect/refresh after a disconnect does not replace the original send error', async () => {
+  test('a failing reconnect after a disconnect does not replace the original send error', async () => {
     // retries: 0 so the retrier's own wrap (KafkaJSNumberOfRetriesExceeded) happens on the first
     // failure, whose `cause` is what the catch block actually threw - exactly what the (buggy)
-    // unguarded `await cluster.connect(); await cluster.refreshMetadata()` would have replaced
+    // unguarded `await cluster.connect()` would have replaced
     // with "connect boom" instead of the original KafkaJSConnectionClosedError.
     const send = sendThrough(
       createSendMessages({
@@ -504,13 +504,11 @@ describe('Producer > sendMessages', () => {
     cluster.removeBroker = jest.fn()
     cluster.isConnected.mockReturnValue(false)
     cluster.connect = jest.fn(() => Promise.reject(new Error('connect boom')))
-    cluster.refreshMetadata.mockImplementation(() => Promise.reject(new Error('refresh boom')))
 
     await expect(send({ topicMessages: [{ topic, messages }] })).rejects.toMatchObject({
       cause: expect.objectContaining({ name: 'KafkaJSConnectionClosedError' }),
     })
     expect(cluster.connect).toHaveBeenCalled()
-    expect(cluster.refreshMetadata).toHaveBeenCalled()
   })
 
   test.each([

@@ -329,6 +329,14 @@ const ownedObject = (source) => ({ __proto__: OWNED, ...source })
 const MAX_LIST_LENGTH = 0xffffffff
 
 /**
+ * The gap above `linger` is at most this many ms or a tenth of the budget, whichever is less. A batch
+ * ends at the deadline of its oldest send: sends that waited together through a long outage would
+ * otherwise all fail with the first of them, just when the brokers are back. A smaller gap means
+ * more batches for one partition, which go out one after the other once the brokers are back.
+ */
+const MAX_AGE_GAP = 5000
+
+/**
  * Shows a refused list length without coercing it: anything but a number or a string is named by
  * its type only.
  * @param {unknown} length
@@ -1187,6 +1195,8 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
+    /** @type {?Error} what its last attempt to load its topics' metadata failed with */
+    this.lastError = null
   }
 
   /**
@@ -1344,6 +1354,7 @@ class PendingSend {
  * @property {number} wire its records' wire bytes, which `maxRequestSize` plans on
  * @property {number} createdAt when the earliest of those appends began: its delivery deadline
  *   counts from there
+ * @property {number} latestStartedAt when the newest append began, even if it arrived first
  * @property {number} dueAt when its `linger` runs out
  * @property {string|null} mergeKey the node that led its partition when its `linger` timer was
  *   armed, with its `options`, as one key; null when the node was not known. It only decides which
@@ -1414,6 +1425,7 @@ class Accumulator {
   #holds
   #leaderOf
   #deadline
+  #ageGap
   #expired
   #admission
   #pinner
@@ -1529,6 +1541,8 @@ class Accumulator {
     this.#holds = holds
     this.#leaderOf = leaderOf
     this.#deadline = deadline == null ? undefined : Number(deadline)
+    this.#ageGap =
+      this.#linger + Math.min(MAX_AGE_GAP, Math.floor((this.#deadline ?? Infinity) / 10))
     this.#expired = expired
     this.#admission = admission
     this.#pinner = pinner
@@ -2169,10 +2183,10 @@ class Accumulator {
    * @returns {KafkaJSDeliveryTimeout} the error of a send whose deadline passed before any request
    *   carried its records
    */
-  #timedOut({ deadline }) {
+  #timedOut({ deadline, lastError }) {
     return new KafkaJSDeliveryTimeout(
       `Gave up before the send reached a broker: its ${deadline.budgetMs} ms delivery deadline passed`,
-      { outcome: 'unsent' }
+      { cause: lastError ?? undefined, outcome: 'unsent' }
     )
   }
 
@@ -2365,8 +2379,9 @@ class Accumulator {
 
   /**
    * Chooses each run's batch as publication will leave it, changing none: its partition's pending
-   * batch, or a new shell when there is none or when the pending one has other options or would
-   * pass `batchSize` or the run's capacity (that one is displaced). Makes the shells and settlers,
+   * batch, or a new shell when there is none or when the pending one has other options, is too far
+   * from the send in age (`#ageGap`) or would pass `batchSize` or the run's capacity (that one
+   * is displaced). Makes the shells and settlers,
    * and decides which batches are full: every run's but the last of its partition, one at
    * `batchSize`, every one when `hurried`, and any while `lingers()` is false, which is asked for
    * each last run whose batch is not full otherwise. Each pending batch it reads is kept as the
@@ -2407,6 +2422,9 @@ class Accumulator {
       if (
         batch !== undefined &&
         (batch.options !== shape.options ||
+          Math.max(shape.createdAt, batch.latestStartedAt) -
+            Math.min(shape.createdAt, batch.createdAt) >
+            this.#ageGap ||
           filled + step.bytes > this.#batchSize ||
           wired + step.wire > step.capacity)
       ) {
@@ -2502,6 +2520,7 @@ class Accumulator {
       bytes: 0,
       wire: 0,
       createdAt,
+      latestStartedAt: createdAt,
       dueAt,
       mergeKey: null,
       timer: null,
@@ -2548,6 +2567,8 @@ class Accumulator {
       }
       if (createdAt < batch.createdAt) {
         batch.createdAt = createdAt
+      } else if (createdAt > batch.latestStartedAt) {
+        batch.latestStartedAt = createdAt
       }
       step.settler.register()
       batch.settlers.push(step.settler)
