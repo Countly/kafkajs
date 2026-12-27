@@ -44,6 +44,9 @@ const parseBroker = (text, index) => {
   return { host, port }
 }
 
+/** What a wait for the user's `brokers` function ends with when it was stopped. */
+const STOPPED = Symbol('stopped')
+
 /**
  * @typedef {Object} ConnectionPoolBuilder
  * @property {(destination?: { host?: string, port?: number, rack?: string, role?: string }, options?: { guard?: () => Error|null }) => Promise<ConnectionPool>} build
@@ -51,6 +54,8 @@ const parseBroker = (text, index) => {
  *   one, builds that fixed address
  * @property {(destination: object) => ConnectionPool} buildAddressed synchronous fixed-address
  *   build that never reads the seed list
+ * @property {() => void} stopWaiting ends every wait for the user's `brokers` function with a
+ *   retriable `KafkaJSConnectionError`; a later build calls the function again
  */
 
 /**
@@ -103,6 +108,7 @@ module.exports = ({
   /** The list `bootstrapHosts()` read, held for the first bootstrap `build()`; cleared when used. */
   let gatedList = null
   let gatedReads = 0
+  const waits = new Set()
 
   const isValidBroker = (broker) => {
     return broker && typeof broker === 'string' && broker.length > 0
@@ -133,8 +139,10 @@ module.exports = ({
     let list
 
     if (typeof brokers === 'function') {
+      const wait = Promise.withResolvers()
+      waits.add(wait)
       try {
-        list = await brokers()
+        list = await Promise.race([brokers(), wait.promise])
       } catch (e) {
         const refusal = evaluateGuard(guard)
         if (refusal) throw refusal
@@ -143,6 +151,12 @@ module.exports = ({
         )
         wrappedError.stack = `${wrappedError.name}\n  Caused by: ${e.stack}`
         throw wrappedError
+      } finally {
+        waits.delete(wait)
+      }
+      if (list === STOPPED) {
+        throwIfRefused(guard)
+        throw new KafkaJSConnectionError('Disconnected while waiting for the "brokers" function')
       }
     } else {
       list = brokers
@@ -283,6 +297,9 @@ module.exports = ({
       return pool
     },
     buildAddressed,
+    stopWaiting: () => {
+      for (const wait of waits) wait.resolve(STOPPED)
+    },
     /** @returns {Set<string>} copy of the complete latest validated bootstrap endpoints */
     get bootstrapEndpoints() {
       return new Set(bootstrapEndpoints)

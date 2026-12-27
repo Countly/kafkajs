@@ -104,6 +104,8 @@ module.exports = class ConnectionPool {
           setupPolicy: this.setupPolicy,
           beginSetup: () => this.beginSetup(),
           onAuthenticationFailure: (errorMessage) => this.recordAuthenticationFailure(errorMessage),
+          onUnanswered: () => this.setupStates.silent(this.brokerAddress),
+          onAnswered: () => this.#setupStates?.answered(this.brokerAddress),
         })
     )
   }
