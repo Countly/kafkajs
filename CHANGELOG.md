@@ -2,6 +2,10 @@
 
 ## 3.1.0 (unreleased)
 
+### Added
+
+- `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
+
 ### Performance
 
 - The protocol encoder reuses the 16 bytes of each UUID string across clients and requests, including topic IDs in Produce and Fetch. It caches up to 4,096 distinct strings. The next new valid UUID string clears the entire cache and becomes its first entry. A separate shared buffer holds the 16 zero bytes for a null UUID.

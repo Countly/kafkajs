@@ -1,12 +1,14 @@
-# Publishes a pushed v* tag to npm. verify checks the tag, the CI evidence for its exact commit and the
-# OTel manifest, pack builds the main tarball, publish waits for approval of the npm-release environment
-# and publishes that tarball. pack-otel packs, guards and smokes the OTel tarball against the exact main
-# tarball on every tag; publish-otel publishes it only on the final v3.0.0 tag.
+# Publishes a pushed v* tag or a workflow_dispatch on master to npm. verify checks the ref, the CI
+# evidence for its exact commit and the OTel manifest, pack builds the main tarball, publish waits for
+# approval of the npm-release environment and publishes that tarball. pack-otel packs, guards and smokes
+# the OTel tarball against the exact main tarball on every release run; publish-otel publishes it only on
+# the final v3.0.0 tag.
 # npm registers this file name as the trusted publisher: do not rename it.
 name: Release
 on:
   push:
     tags: ['v*']
+  workflow_dispatch:
 jobs:
   verify:
     runs-on: ubuntu-latest
