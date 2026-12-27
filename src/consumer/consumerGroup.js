@@ -1712,7 +1712,7 @@ module.exports = class ConsumerGroup {
       this.assignmentEpoch += 1
 
       this.consecutiveFetchErrors.clear()
-      this.positionValidator.clear(revoked)
+      this.positionValidator.clear(this.offsetManager.assignedPartitions)
     } else {
       this.offsetManager.updateAssignment({
         revoked,

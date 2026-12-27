@@ -134,7 +134,7 @@ module.exports = class PositionValidator {
 
     let wait = this.waits.get(key)
     if (!wait || wait.offset !== offset || wait.trackedEpoch !== trackedEpoch) {
-      wait = { offset, trackedEpoch }
+      wait = { topic, partition, offset, trackedEpoch }
       this.waits.set(key, wait)
     }
     this.#put(key, {
@@ -415,12 +415,14 @@ module.exports = class PositionValidator {
    * a partition that was revoked and reassigned must not keep counting as validated against an
    * epoch it no longer holds, and a reply to a request the previous assignment made must no longer
    * be applied. Only the reporting deadlines of retained positions survive.
-   * @param {Array<{topic: string, partitions: number[]}>} [revoked] partitions that left
+   * An eager join may already have cleared the old ownership before revocations are computed.
+   * @param {Map<string, Set<number>>} [assigned] new assignment, omitted on a full clear
    * @returns {void}
    */
-  clear(revoked) {
-    if (revoked) this.forgetPartitions(revoked)
-    else this.waits.clear()
+  clear(assigned) {
+    for (const [key, { topic, partition }] of this.waits) {
+      if (!assigned?.get(topic)?.has(partition)) this.waits.delete(key)
+    }
     for (const entry of this.entries.values()) this.#end(entry)
     this.entries.clear()
     this.assignmentGeneration++

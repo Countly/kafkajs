@@ -1071,6 +1071,38 @@ describe('Consumer > a partition whose position check fails', () => {
       expect(events).toEqual([])
     })
 
+    test('a fresh five seconds after an eager handoff and reacquisition', async () => {
+      const { group, answer, events } = await silent()
+      group.partitionsPerSubscribedTopic = group.generatePartitionsPerSubscribedTopic()
+      const assign = async (partitions) => {
+        group.forgetOwnedPartitions()
+        await group.applyRebalanceResult({ assignment: { [TOPIC]: partitions } })
+        for (const partition of partitions) {
+          group.offsetManager.committedOffsets()[TOPIC][partition] = '10'
+          group.offsetManager.resolvedEpochs[TOPIC][partition] = 4
+        }
+        const round = group.validatePositions([{ topic: TOPIC, partitions }])
+        await jest.advanceTimersByTimeAsync(1000)
+        await round
+      }
+      await assign([0])
+      await jest.advanceTimersByTimeAsync(4000)
+      await assign([0, 1])
+      await jest.advanceTimersByTimeAsync(3999)
+      expect(events.map(({ partitions }) => partitions[0].partitions)).toEqual([[0]])
+      await jest.advanceTimersByTimeAsync(1)
+      expect(events.map(({ partitions }) => partitions[0].partitions)).toEqual([[0], [1]])
+      expect(events.map(({ waitedMs }) => waitedMs)).toEqual([5000, 5000])
+      answer.resolve(
+        offsetForLeaderEpochResponse([
+          { partition: 0, endOffset: '20' },
+          { partition: 1, endOffset: '20' },
+        ])
+      )
+      await immediate()
+      expect(group.positionValidator.waits.size).toBe(0)
+    })
+
     test('nothing after a stop, which ends the check at once', async () => {
       const { group, teardown, events, validationRequests } = await silent()
 
