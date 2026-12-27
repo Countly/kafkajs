@@ -16,6 +16,14 @@
 
 - The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance no longer restarts the clock for a partition the consumer keeps at the same position. *What to do:* if you see it, check the broker it names.
 
+## 3.0.1 (unreleased)
+
+### Bug fixes
+
+- **A consumer now tries a silent broker last when looking for a new group coordinator.** This lasts for 30 seconds after a request times out or until the broker answers, whichever comes first. After 30 seconds the consumer can try the same silent broker first again. This was a known issue of 3.0.0.
+- **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` recovers after all brokers were replaced with new addresses.** The other admin calls that look up a coordinator do too. This was a known issue of 3.0.0, and KafkaJS 2.2.4 does not recover either.
+- `connect()` of a producer or a consumer ends when you call `disconnect()` while the `brokers` function has not answered. It stayed pending for as long as the function did not answer. For an admin client only `disconnect({ timeout })` ends it, as in 3.0.0. A plain `admin.disconnect()` still waits for the function.
+
 ## 3.0.0 — 2026-12-24
 
 This is the first stable release of `@countly/kafkajs`, a fork of KafkaJS 2.2.4 for current Kafka and Node.js versions.

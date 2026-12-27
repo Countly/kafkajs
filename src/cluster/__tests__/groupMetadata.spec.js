@@ -23,6 +23,7 @@ const fixture = (overrides = {}) => {
     metadata: { sentinel: true },
     metadataCache: { sentinel: true },
     seedBroker: other,
+    isSilent: () => false,
   }
   cluster.targetTopics = new Set(['A'])
   return { cluster, broker, other }

@@ -89,13 +89,15 @@ class BootstrapTransport {
   }
 
   /**
-   * Empties the slot and fences builds in progress. The caller retires the returned broker.
+   * Empties the slot and fences builds in progress, ending their wait for the user's `brokers`
+   * function, which may never answer. The caller retires the returned broker.
    * @returns {import('../broker')|null} the broker the slot held
    */
   take() {
     const broker = this.broker
     this.broker = null
     this.epoch += 1
+    this.owner.connectionPoolBuilder.stopWaiting?.()
     return broker
   }
 

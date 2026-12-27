@@ -206,6 +206,8 @@ module.exports = class Connection {
    *                                            when the broker rejects SaslAuthenticate (code 58),
    *                                            after the NETWORK_AUTHENTICATION_FAILURE event is
    *                                            emitted. Used by ConnectionPool to blackout the broker.
+   * @param {() => void} [options.onUnanswered=null] Called when a request timed out
+   * @param {() => void} [options.onAnswered=null] Called for every response
    */
   constructor({
     host,
@@ -232,6 +234,8 @@ module.exports = class Connection {
     maxInFlightRequests = 5,
     instrumentationEmitter = null,
     onAuthenticationFailure = null,
+    onUnanswered = null,
+    onAnswered = null,
     telemetrySink = null,
     telemetrySlot = null,
   }) {
@@ -276,6 +280,7 @@ module.exports = class Connection {
     this.reauthenticationThreshold = reauthenticationThreshold
     this.instrumentationEmitter = instrumentationEmitter
     this.onAuthenticationFailure = onAuthenticationFailure
+    this.onAnswered = onAnswered
     this.telemetrySink = telemetrySink
     this.telemetrySlot = telemetrySlot
     this.telemetryPool = null
@@ -328,6 +333,7 @@ module.exports = class Connection {
       logger: logger.namespace('RequestQueue'),
       isConnected: () => this.isConnected(),
       onRequestTimeout: () => {
+        onUnanswered?.()
         const error = new KafkaJSConnectionClosedError('Closed connection', {
           host: this.host,
           port: this.port,
@@ -1830,6 +1836,7 @@ module.exports = class Connection {
    * @param {Buffer} body
    */
   fulfillFrame(body) {
+    this.onAnswered?.()
     this.requestQueue.fulfillRequest({
       size: body.length,
       correlationId: body.readInt32BE(0),

@@ -219,7 +219,11 @@ describe('BrokerPool > discoveryOrder', () => {
         return { waitMs: waits[address] ?? 0 }
       },
     }
-    return BrokerPool.prototype.discoveryOrder.call({ brokers, setupStates })
+    return BrokerPool.prototype.discoveryOrder.call({
+      brokers,
+      setupStates,
+      isSilent: () => false,
+    })
   }
 
   test('without setup states the order is the shuffle', () => {
