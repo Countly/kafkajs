@@ -1,5 +1,11 @@
 # Changelog
 
+## 3.1.0 (unreleased)
+
+### Added
+
+- `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
+
 ## 3.0.1 — 2026-12-27
 
 ### Fixed

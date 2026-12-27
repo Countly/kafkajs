@@ -1,9 +1,9 @@
 /**
- * Release verifier. Pre-pack (no argument): the first job of `release.yml` runs it on a pushed tag and
- * the release goes on only when it exits 0; it reads the tagged checkout, GitHub's run and job lists and,
- * on the final tag, the npm registry. Post-pack (`--post-pack <main tgz> <otel tgz>`): the OTel pack job
- * checks both tarballs against their manifests and the main tarball against the pack job's SRI. It never
- * writes outside `$GITHUB_OUTPUT` and never prints the token.
+ * Release verifier. Pre-pack (no argument): the first job of `release.yml` runs it on a pushed v* tag
+ * or a workflow_dispatch on master and the release goes on only when it exits 0; it reads the checkout,
+ * GitHub's run, job and tag lists and the npm registry. Post-pack (`--post-pack <main tgz> <otel tgz>`):
+ * the OTel pack job checks both tarballs against their manifests and the main tarball against the pack
+ * job's SRI. It never writes outside `$GITHUB_OUTPUT` and never prints the token.
  */
 const { spawnSync } = require('node:child_process')
 const crypto = require('node:crypto')
@@ -704,6 +704,30 @@ const measureFromArchive = (archive) => {
 }
 
 /**
+ * Builds a tag lookup over the GitHub REST API. Handles both single-ref objects and prefix-match
+ * arrays that `/git/ref/tags/<tag>` returns when another tag shares `<tag>` as a prefix.
+ * @param {{ repository: string, token: string, fetch?: typeof fetch }} options `fetch` is the test seam
+ * @returns {(tag: string) => Promise<boolean>} resolves false on 404 or no exact match, true on exact match
+ * @throws {ReleaseVerificationError} for a repository that is not `owner/name` or any non-2xx/404 status
+ */
+const createTagExists = ({ repository, token, fetch: request = globalThis.fetch }) => {
+  checkRepository(repository)
+  const headers = apiHeaders(token)
+  return async (tag) => {
+    const response = await request(
+      `${API}/repos/${repository}/git/ref/tags/${encodeURIComponent(tag)}`,
+      { headers }
+    )
+    if (response.status === 404) return false
+    if (!response.ok) fail(undefined, `GitHub answered ${response.status} checking tag ${tag}`)
+    const body = await response.json()
+    const expected = `refs/tags/${tag}`
+    if (Array.isArray(body)) return body.some((entry) => entry?.ref === expected)
+    return body?.ref === expected
+  }
+}
+
+/**
  * Builds a `ReadCoverageEvidence` over the GitHub REST API: it lists the run's artifacts, downloads
  * the newest unexpired `gate-evidence-coverage-frozen` and reads its measurement.
  * @param {{ repository: string, token: string, fetch?: typeof fetch }} options `fetch` is the test seam
@@ -833,8 +857,22 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
   const workspace = env.GITHUB_WORKSPACE || process.cwd()
   if (args[0] === '--post-pack') return postPack(need, workspace, args.slice(1))
 
-  const [tag, eventSha, repository, token, output] = [
-    'GITHUB_REF_NAME',
+  const eventName = env.GITHUB_EVENT_NAME || 'push'
+  if (eventName !== 'push' && eventName !== 'workflow_dispatch') {
+    fail(1, `unsupported event ${JSON.stringify(eventName)}; expected push or workflow_dispatch`)
+  }
+  if (eventName === 'workflow_dispatch' && env.GITHUB_REF !== 'refs/heads/master') {
+    fail(
+      1,
+      `workflow_dispatch is only allowed on refs/heads/master, got ${JSON.stringify(env.GITHUB_REF || '')}`
+    )
+  }
+  if (eventName === 'push' && env.GITHUB_REF && !env.GITHUB_REF.startsWith('refs/tags/')) {
+    fail(1, `push event ref ${JSON.stringify(env.GITHUB_REF)} is not a tag`)
+  }
+
+  const refTag = eventName === 'push' ? need('GITHUB_REF_NAME') : undefined
+  const [eventSha, repository, token, output] = [
     'GITHUB_SHA',
     'GITHUB_REPOSITORY',
     'GITHUB_TOKEN',
@@ -848,11 +886,27 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
   if (head !== sha) fail(undefined, `the checkout is at ${head}, not at the tagged commit ${sha}`)
 
   const readJson = (file) => JSON.parse(fs.readFileSync(path.join(workspace, file), 'utf8'))
+  const packageJson = readJson('package.json')
+  const tag = eventName === 'workflow_dispatch' ? `v${packageJson.version}` : refTag
+  const lookup = createRegistry()
+  if (eventName === 'workflow_dispatch') {
+    if (typeof packageJson.version !== 'string' || !VERSION_PATTERN.test(packageJson.version)) {
+      fail(1, `version ${JSON.stringify(packageJson.version)} is not X.Y.Z or X.Y.Z-pre`)
+    }
+    const tagExists = createTagExists({ repository, token })
+    if (await tagExists(tag)) {
+      fail(1, `tag ${tag} already exists on GitHub`)
+    }
+    if (await lookup(MAIN_NAME, packageJson.version)) {
+      fail(8, `${MAIN_NAME}@${packageJson.version} is already on the registry`)
+    }
+  }
+
   const listRuns = createListRuns({ repository, token })
   const { version, distTag } = await verifyRelease({
     tag,
     sha,
-    packageJson: readJson('package.json'),
+    packageJson,
     changelog: fs.readFileSync(path.join(workspace, 'CHANGELOG.md'), 'utf8'),
     isOnMaster: ancestorOfMaster(workspace),
     listRuns,
@@ -869,7 +923,7 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
     tag,
     mainVersion: version,
     otelPackageJson: readJson('otel/package.json'),
-    lookup: createRegistry(),
+    lookup,
   })
   fs.appendFileSync(
     output,
@@ -897,6 +951,7 @@ module.exports = {
   createListRuns,
   createListJobs,
   createReadAttempt,
+  createTagExists,
   createRegistry,
   verifyMemoryEvidence,
   verifyCoverageEvidence,

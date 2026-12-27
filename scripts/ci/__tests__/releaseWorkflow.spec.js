@@ -127,8 +127,8 @@ const fakeNpm = (version) => {
 }
 
 describe('release.yml', () => {
-  test('triggers only on pushed v* tags', () => {
-    expect(workflow.on).toEqual({ push: { tags: ['v*'] } })
+  test('triggers only on pushed v* tags and workflow_dispatch', () => {
+    expect(workflow.on).toEqual({ push: { tags: ['v*'] }, workflow_dispatch: null })
   })
 
   test('declares nothing at the top level but its name, trigger and jobs', () => {
@@ -284,7 +284,12 @@ describe('release.yml', () => {
     )
     expect(jobs['pack-otel'].if).toBeUndefined()
     expect(publishCommands(jobRunScripts('pack-otel'))).toEqual([])
-    for (const ref of ['refs/tags/v3.0.0-rc.1', 'refs/tags/v3.0.0-rc.0', 'refs/tags/v3.0.1']) {
+    for (const ref of [
+      'refs/tags/v3.0.0-rc.1',
+      'refs/tags/v3.0.0-rc.0',
+      'refs/tags/v3.0.1',
+      'refs/heads/master',
+    ]) {
       expect({ ref, runs: runsFor('publish-otel', ref) }).toEqual({ ref, runs: false })
     }
   })
