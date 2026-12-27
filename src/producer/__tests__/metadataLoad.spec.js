@@ -77,14 +77,53 @@ describe.each([
     await start({ deliveryTimeout: 60000 })
     failure = spent(unreachable)
     const older = send()
-    await jest.advanceTimersByTimeAsync(54000)
+    await jest.advanceTimersByTimeAsync(5001)
     const younger = send()
     cluster.broker.produce.mockImplementation(() => new Promise(() => {}))
     failure = null
-    await jest.advanceTimersByTimeAsync(6000)
+    await jest.advanceTimersByTimeAsync(54999)
 
     expect(older.result).toMatchObject({ name: 'KafkaJSDeliveryTimeout' })
     expect(younger.result).toBe(null)
+  })
+
+  test.each([
+    [{ deliveryTimeout: 60000 }, 5000, 1],
+    [{ deliveryTimeout: 60000 }, 5001, 2],
+    [{ deliveryTimeout: 4000, linger: 500 }, 900, 1],
+    [{ deliveryTimeout: 4000, linger: 500 }, 901, 2],
+    [{ retry: { maxTotalTime: 4000 } }, 401, 2],
+  ])('with %j and a gap of %i ms, the batch count is %i', async (options, gap, batches) => {
+    await start(options)
+    const older = send()
+    jest.setSystemTime(Date.now() + gap)
+    const younger = send()
+    await jest.advanceTimersByTimeAsync(500)
+
+    expect([older.result, younger.result]).toEqual(['sent', 'sent'])
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(batches)
+  })
+
+  test('checks the full span when nested sends enter newest first', async () => {
+    await start({ deliveryTimeout: 60000 })
+    const sends = []
+    const nested = (depth) => {
+      const message = {
+        get value() {
+          if (depth > 0) {
+            jest.setSystemTime(Date.now() + 3000)
+            nested(depth - 1)
+          }
+          return 'a'
+        },
+      }
+      sends.push(producer.send({ topic: TOPIC, messages: [message] }))
+    }
+    nested(2)
+    await jest.advanceTimersByTimeAsync(0)
+    await Promise.all(sends)
+
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
   })
 
   test('does not end while sends to other topics hold the lock of the cluster', async () => {
