@@ -1429,7 +1429,7 @@ class DrainLoop {
     if (backoffUntil === 0 || lastError === undefined || !refreshesMetadata(lastError)) return false
     // A partition without a leader looks it up first.
     if (lacksLeader(lastError)) return false
-    return this.#metadata.age() > Date.now() - backoffUntil + RETRY_METADATA_AGE
+    return this.#metadata.age() > performance.now() - backoffUntil + RETRY_METADATA_AGE
   }
 
   /**
