@@ -2696,7 +2696,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   other connection still looks healthy. That costs a second `requestTimeout` (30 seconds by
   default). With a `requestTimeout` of 20 seconds, 27 of 72 groups had this second wait and stopped
   for about 43 seconds, the others for about 30. No record is lost. kafkajs 2.2.4 stopped for longer
-  in every run. Fixed in 3.0.1, which asks the brokers that still answer first. *What to do:*
+  in every run. In 3.0.1 the client tries the silent broker last for 30 seconds after the timeout
+  or until it answers, whichever comes first. *What to do:*
   upgrade to 3.0.1. In 3.0.0 a lower `requestTimeout` shortens each wait. Keep it above the slowest
   normal answer of your brokers.
 - **A consumer of a very new topic can rejoin its group many times.** When the broker has not
