@@ -2593,7 +2593,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   often.** This happens when automatic topic creation is off. At one send per second it reaches about
   220 metadata requests per second after two minutes, where kafkajs 2.2.4 makes about 6. At 50 sends
   per second, sends of the same producer to other topics can also time out, as in 2.2.4. Fixed in
-  3.0.1, which asks about once a second however often you send. *What to do:* upgrade to 3.0.1. On
+  3.0.1, which backs off to about one request a second. *What to do:* upgrade to 3.0.1. On
   3.0.0, create the topic before you send to it, and stop sending to it when a send rejects with a
   `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
 - **With only `retry.retries` set, a send can give up before Kafka has chosen a new leader.** Its

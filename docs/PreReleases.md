@@ -3,8 +3,8 @@ id: pre-releases
 title: Pre-releases
 ---
 
-The current release is `3.0.0`. Install it with `npm install @countly/kafkajs`. The release candidates
-below came before it and stay available for comparison.
+Install the latest stable release with `npm install @countly/kafkajs`. The earlier release
+candidates below remain available for comparison.
 
 ## 3.0.0-rc.1
 
