@@ -20,8 +20,10 @@ const REQUEST_STATE = {
  * request durations and to have individual timeouts per request.
  *
  * @typedef {Object} SocketRequest
- * @property {number} createdAt
- * @property {number} sentAt
+ * @property {number} createdAt epoch ms, for events and errors only
+ * @property {number} sentAt epoch ms, for events and errors only
+ * @property {number} queuedAt monotonic ms at creation
+ * @property {number} writtenAt monotonic ms at the write; the request timeout counts from it
  * @property {number} pendingDuration
  * @property {number} duration
  * @property {number} requestTimeout
@@ -85,6 +87,7 @@ module.exports = class SocketRequest {
     logger = null,
   }) {
     this.createdAt = Date.now()
+    this.queuedAt = performance.now()
     this.requestTimeout = requestTimeout
     this.broker = broker
     this.clientId = clientId
@@ -103,6 +106,7 @@ module.exports = class SocketRequest {
     this.onWrite = onWrite
 
     this.sentAt = null
+    this.writtenAt = null
     this.duration = null
     this.pendingDuration = null
 
@@ -158,7 +162,8 @@ module.exports = class SocketRequest {
     // The send closure holds the encoded frame: let it go once the socket has the bytes.
     this.sendRequest = null
     this.sentAt = Date.now()
-    this.pendingDuration = this.sentAt - this.createdAt
+    this.writtenAt = performance.now()
+    this.pendingDuration = Math.floor(this.writtenAt - this.queuedAt)
     this[PRIVATE.STATE] = REQUEST_STATE.SENT
     return written
   }
@@ -220,7 +225,7 @@ module.exports = class SocketRequest {
     const { entry, correlationId, broker, clientId, createdAt, sentAt, pendingDuration } = this
 
     this[PRIVATE.STATE] = REQUEST_STATE.COMPLETED
-    this.duration = Date.now() - this.sentAt
+    this.duration = Math.floor(performance.now() - this.writtenAt)
     this.owner = null
     entry.resolve({ correlationId, entry, size, payload })
 
@@ -259,7 +264,7 @@ module.exports = class SocketRequest {
     })
 
     this[PRIVATE.STATE] = REQUEST_STATE.REJECTED
-    this.duration = Date.now() - this.sentAt
+    this.duration = Math.floor(performance.now() - this.writtenAt)
     this.owner = null
     this.sendRequest = null // an unsent request's closure still holds its frame
     this.entry.reject(error)

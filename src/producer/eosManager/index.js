@@ -322,7 +322,7 @@ const captureOffsets = (request) => {
  *   fenced (47 or 90) or its transactional id refused (53), called with the armed error this
  *   manager is about to reject with, so the
  *   producer can make its other identity and its lifecycle fatal too
- * @param {() => number} [options.now] the state manager's wall clock, in ms; `Date.now()` when
+ * @param {() => number} [options.now] the state manager's monotonic clock, in ms; `performance.now()` when
  *   absent
  * @returns {EosManager}
  */

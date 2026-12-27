@@ -233,7 +233,7 @@ describe('normal transport metric observation', () => {
 
   test('existing completion RTT excludes pending time and rejects do not observe', () => {
     let time = 0
-    const now = jest.spyOn(Date, 'now').mockImplementation(() => time)
+    const now = jest.spyOn(performance, 'now').mockImplementation(() => time)
     const sink = { observeRequest: jest.fn() }
     const value = {}
     const entry = { correlationId: 1, resolve: jest.fn(), reject: jest.fn() }

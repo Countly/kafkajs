@@ -544,7 +544,7 @@ describe('Consumer > the consumer protocol reconciliation', () => {
       const recordJoin = coordinator.onJoinComplete
       coordinator.onJoinComplete = () => {
         recordJoin()
-        joinedAt.push(Date.now())
+        joinedAt.push(performance.now())
         joinedLogAt.push(log.length)
         if (joinedAt.length <= 60)
           discover({ [CONTROL]: [0], [churnName(joinedAt.length + 1)]: [0] })
@@ -555,7 +555,7 @@ describe('Consumer > the consumer protocol reconciliation', () => {
       await group.heartbeat({ interval: 0 })
       await jest.advanceTimersByTimeAsync(INTERVAL)
       expect(group.heartbeatInterval()).toEqual(INTERVAL)
-      const startedAt = Date.now()
+      const startedAt = performance.now()
       const controlFetches = []
 
       await discover({ [CONTROL]: [0], [churnName(1)]: [0] })
@@ -605,7 +605,7 @@ describe('Consumer > the consumer protocol reconciliation', () => {
       expect(joinedAt.slice(1).map((at, i) => at - joinedAt[i])).toEqual(
         Array(joinedAt.length - 1).fill(INTERVAL)
       )
-      expect(Date.now() - startedAt).toBeGreaterThanOrEqual(60 * INTERVAL)
+      expect(performance.now() - startedAt).toBeGreaterThanOrEqual(60 * INTERVAL)
       const perWait = joinedLogAt.slice(1).map((end, i) => {
         const sent = log.slice(joinedLogAt[i], end).filter(({ kind }) => kind === 'heartbeat')
         const acks = sent.filter(({ request }) => request.topicPartitions).length
@@ -1048,8 +1048,8 @@ describe('Consumer > the consumer protocol reconciliation', () => {
   })
 
   it('does not adopt a code-0 answer with a lower epoch than the member holds: the epoch, the assignment and the next request keep the current epoch', async () => {
-    let now = Date.now()
-    const clock = jest.spyOn(Date, 'now').mockImplementation(() => now)
+    let now = performance.now()
+    const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
     try {
       const { group, log, trip } = build({
         script: [assignment(5, [0, 1]), assignment(2, [0]), idle(5)],
@@ -1083,8 +1083,8 @@ describe('Consumer > the consumer protocol reconciliation', () => {
   ])(
     'a code-0 answer at %s that the member ignores neither cancels a held lookup refusal nor ends its log episode; the next answer it takes does',
     async (_, ignoredEpoch) => {
-      let now = Date.now()
-      const clock = jest.spyOn(Date, 'now').mockImplementation(() => now)
+      let now = performance.now()
+      const clock = jest.spyOn(performance, 'now').mockImplementation(() => now)
       try {
         const { runner, group, log, trip } = build({
           script: [assignment(5, [0, 1]), idle(ignoredEpoch), idle(5)],
@@ -1221,7 +1221,7 @@ const buildConsumer = (options = {}) => {
     consumerGroupHeartbeat: jest.fn(async (request) => {
       request.prepareAtWrite?.()
       request.onSent?.()
-      const entry = { kind: 'heartbeat', at: Date.now(), epoch: request.memberEpoch }
+      const entry = { kind: 'heartbeat', at: performance.now(), epoch: request.memberEpoch }
       log.push(entry)
       try {
         return state.answer(request)
@@ -1236,7 +1236,7 @@ const buildConsumer = (options = {}) => {
           committed[`${topic}|${partition}`] = String(offset)
           log.push({
             kind: 'commit',
-            at: Date.now(),
+            at: performance.now(),
             tp: `${topic}|${partition}`,
             offset: String(offset),
             generationId: groupGenerationId,
@@ -1286,7 +1286,7 @@ const buildConsumer = (options = {}) => {
         topicName: topic,
         partitions: partitions.map(({ partition, fetchOffset }) => {
           const tp = `${topic}|${partition}`
-          fetches.push({ tp, fetchOffset: String(fetchOffset), at: Date.now() })
+          fetches.push({ tp, fetchOffset: String(fetchOffset), at: performance.now() })
           const messages = (state.queue[tp] || [])
             .filter((offset) => offset >= Number(fetchOffset))
             .slice(0, 1)
@@ -1370,7 +1370,7 @@ const buildConsumer = (options = {}) => {
   })
   for (const key of ['PARTITIONS_LOST', 'PARTITIONS_REVOKED', 'PARTITIONS_ASSIGNED']) {
     consumer.on(consumer.events[key], ({ payload }) =>
-      log.push({ kind: key, at: Date.now(), partitions: payload.partitions })
+      log.push({ kind: key, at: performance.now(), partitions: payload.partitions })
     )
   }
   consumer.on(consumer.events.CRASH, ({ payload }) => crashes.push(payload))
@@ -1474,7 +1474,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
       .mockImplementation(function () {
         if (++s.waits === 1) {
           s.fenced = true
-          s.fencedAt = Date.now()
+          s.fencedAt = performance.now()
           s.fencedIndex = built.log.length
           // The heartbeat manager's own call when a tick finds the poll timer expired.
           if (trigger === 'poll') this.onPollExpired({ elapsedMs: 1, isStatic: false })
@@ -1494,7 +1494,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
         Object.entries(rebalanceListener).map(([name, call]) => [
           name,
           async (payload) => {
-            built.log.push({ kind: name, at: Date.now() })
+            built.log.push({ kind: name, at: performance.now() })
             return call(payload)
           },
         ])
@@ -1503,7 +1503,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
       autoCommitInterval: 30000,
       ...(logged && { rebalanceListener: logged }),
       eachMessage: async ({ topic, partition, message }) => {
-        handled.push({ at: Date.now(), tp: `${topic}|${partition}`, offset: message.offset })
+        handled.push({ at: performance.now(), tp: `${topic}|${partition}`, offset: message.offset })
         if (s.slow && topic === 'topic-a' && message.offset === '42') {
           s.slow = false
           await new Promise((resolve) => setTimeout(resolve, 2000))
@@ -1672,7 +1672,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     consumer.run({
       autoCommitInterval: 30000,
       eachMessage: async ({ topic, partition, message }) => {
-        handled.push({ at: Date.now(), tp: `${topic}|${partition}`, offset: message.offset })
+        handled.push({ at: performance.now(), tp: `${topic}|${partition}`, offset: message.offset })
         if (!s.fenced) await new Promise((resolve) => (releaseHandler = resolve))
       },
     })
@@ -1685,7 +1685,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
 
     s.fenced = true
     const fencedIndex = built.log.length
-    const fencedAt = Date.now()
+    const fencedAt = performance.now()
     await expect(
       consumer.commitOffsets([{ topic: 'topic-a', partition: 0, offset: '41' }])
     ).rejects.toThrow()
@@ -1735,7 +1735,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     const [runner] = starts.mock.contexts
 
     fenced = true
-    const fencedAt = Date.now()
+    const fencedAt = performance.now()
     runner.heartbeatManager.requestTick()
     await jest.advanceTimersByTimeAsync(10000)
     const rejoins = built.log
@@ -1786,7 +1786,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
       const [runner] = starts.mock.contexts
 
       s.fenced = true
-      const fencedAt = Date.now()
+      const fencedAt = performance.now()
       runner.heartbeatManager.requestTick()
       await advanceUntil(() => runner.consumerGroup.groupMembership.memberEpoch === 2, 3000)
       const rejoins = built.log
@@ -1821,7 +1821,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     const [runner] = starts.mock.contexts
 
     fenced = true
-    const fencedAt = Date.now()
+    const fencedAt = performance.now()
     runner.heartbeatManager.requestTick()
     await jest.advanceTimersByTimeAsync(110000)
     const rejoins = built.log
@@ -1951,7 +1951,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
             .filter(({ kind }) => kind === 'PARTITIONS_REVOKED')
             .map(({ partitions }) => partitions)
         ).toEqual(revocations)
-        const fetchedSince = Date.now() - 1000
+        const fetchedSince = performance.now() - 1000
         expect(
           new Set(built.fetches.filter(({ at }) => at > fetchedSince).map(({ tp }) => tp))
         ).toEqual(
@@ -1980,7 +1980,11 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     const s = { phase: 'steady' }
     let refuse
     consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
-      built.log.push({ kind: 'GROUP_JOIN', at: Date.now(), assignment: payload.memberAssignment })
+      built.log.push({
+        kind: 'GROUP_JOIN',
+        at: performance.now(),
+        assignment: payload.memberAssignment,
+      })
     )
     built.state.answer = (request) => {
       if (request.memberEpoch < 0) return fullTarget(request.memberEpoch, null)
@@ -2097,7 +2101,11 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     const s = { phase: 'steady' }
     let refuse
     consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
-      built.log.push({ kind: 'GROUP_JOIN', at: Date.now(), assignment: payload.memberAssignment })
+      built.log.push({
+        kind: 'GROUP_JOIN',
+        at: performance.now(),
+        assignment: payload.memberAssignment,
+      })
     )
     built.state.answer = (request) => {
       if (request.memberEpoch < 0) return fullTarget(request.memberEpoch, null)
@@ -2245,7 +2253,11 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
     const s = { phase: 'steady' }
     let refuse
     consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
-      built.log.push({ kind: 'GROUP_JOIN', at: Date.now(), assignment: payload.memberAssignment })
+      built.log.push({
+        kind: 'GROUP_JOIN',
+        at: performance.now(),
+        assignment: payload.memberAssignment,
+      })
     )
     built.state.answer = (request) => {
       const epoch = request.memberEpoch
@@ -2362,7 +2374,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
         runner.consumerGroup.assigned().map(({ topic, partitions }) => [topic, partitions])
       )
     ).toEqual(newer)
-    const fetchedSince = Date.now() - 500
+    const fetchedSince = performance.now() - 500
     expect(
       new Set(built.fetches.filter(({ at }) => at > fetchedSince).map(({ tp }) => tp))
     ).toEqual(new Set(['topic-a|0', 'topic-a|1', 'topic-c|0', 'topic-d|0']))
@@ -2477,7 +2489,7 @@ describe('Consumer > a whole consumer-protocol consumer during reconciliation', 
 
   it("calls the listener's onPartitionsLost once, before any rejoin, when a fence reaches the slot during the wait while a handler keeps the fetch loop busy", async () => {
     const calls = []
-    const record = (name) => async (payload) => calls.push({ name, at: Date.now(), payload })
+    const record = (name) => async (payload) => calls.push({ name, at: performance.now(), payload })
     const run = await fenceWhileHandlerRuns({
       rebalanceListener: {
         onPartitionsAssigned: record('assigned'),
@@ -2577,7 +2589,11 @@ describe('Consumer > a whole consumer-protocol consumer > a refusal held across 
     const s = { armed: script.armed, refused: false, running: 0 }
     let refuse
     consumer.on(consumer.events.GROUP_JOIN, ({ payload }) =>
-      built.log.push({ kind: 'GROUP_JOIN', at: Date.now(), assignment: payload.memberAssignment })
+      built.log.push({
+        kind: 'GROUP_JOIN',
+        at: performance.now(),
+        assignment: payload.memberAssignment,
+      })
     )
     built.state.answer = (request) => {
       const epoch = request.memberEpoch
@@ -3052,7 +3068,7 @@ describe('Consumer > a whole consumer-protocol consumer > observers and fetch ad
     })
     try {
       fenced = true
-      membership.lastRequestAt = Date.now() - membership.heartbeatIntervalMs - 1
+      membership.lastRequestAt = performance.now() - membership.heartbeatIntervalMs - 1
       await expect(runner.heartbeat()).rejects.toMatchObject({ type: 'FENCED_MEMBER_EPOCH' })
       expect(group.ownership.refusal(fencedToken)?.cause.type).toBe('FENCED_MEMBER_EPOCH')
     } finally {

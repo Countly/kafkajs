@@ -590,6 +590,20 @@ describe('OAuth token cache', () => {
     expect((await provider()).value).toBe(first)
   })
 
+  test('a wall clock set back does not delay the retry of a failed background fetch', async () => {
+    const source = jest.fn(async () => {
+      if (source.mock.calls.length === 1) return { value: jwt(3600) }
+      throw new Error(MARKER)
+    })
+    const provider = make(source, { refreshBuffer: 0, maxRetryTime: 100 })
+    await provider()
+    await jest.advanceTimersByTimeAsync(2880000)
+    expect(source).toHaveBeenCalledTimes(2)
+    jest.setSystemTime(Date.now() - 3600000)
+    await jest.advanceTimersByTimeAsync(100)
+    expect(source).toHaveBeenCalledTimes(3)
+  })
+
   test('background retry stops at usable expiry', async () => {
     const replacement = jwt(120, { sub: 'replacement' })
     const starts = []

@@ -389,10 +389,10 @@ describe('Consumer > topic recreation', () => {
     test('clears preferredReadReplicas and pending seeks for the topic only', () => {
       const consumerGroup = group({ [TOPIC]: [0] })
       consumerGroup.preferredReadReplicasPerTopicPartition[TOPIC] = {
-        0: { nodeId: 2, expireAt: Date.now() + 1000 },
+        0: { nodeId: 2, expireAt: performance.now() + 1000 },
       }
       consumerGroup.preferredReadReplicasPerTopicPartition.other = {
-        0: { nodeId: 3, expireAt: Date.now() + 1000 },
+        0: { nodeId: 3, expireAt: performance.now() + 1000 },
       }
       consumerGroup.seekOffset.set(TOPIC, 0, '5')
       consumerGroup.seekOffset.set('other', 0, '5')

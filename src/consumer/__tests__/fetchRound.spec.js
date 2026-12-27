@@ -160,7 +160,7 @@ describe('node selection', () => {
         const preference = preferences[id]
         const node =
           preference &&
-          preference.expireAt > Date.now() &&
+          preference.expireAt > performance.now() &&
           !row.offlineReplicas.includes(preference.nodeId)
             ? preference.nodeId
             : row.leader
@@ -320,7 +320,7 @@ function oracleReadReplicas(topic, partitions, routing) {
     let nodeId = metadata.leader
     if (preferredReadReplicas) {
       const { nodeId: preferredReadReplica, expireAt } = preferredReadReplicas[partitionId] || {}
-      if (Date.now() >= expireAt) {
+      if (performance.now() >= expireAt) {
         this.logger.debug('Preferred read replica information has expired, using leader', {
           topic,
           partitionId,

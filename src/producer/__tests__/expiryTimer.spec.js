@@ -1,9 +1,13 @@
 const { Deadline, ExpiryTimer } = require('../deadline')
 const { KafkaJSDeliveryTimeout } = require('../../errors')
 const { createErrorFromCode } = require('../../protocol/error')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 describe('delivery deadlines and their owner timer', () => {
-  beforeEach(() => jest.useFakeTimers({ now: 100 }))
+  beforeEach(() => {
+    jest.useFakeTimers({ now: 100 })
+    skipMonotonicTo(100)
+  })
   afterEach(() => {
     jest.restoreAllMocks()
     jest.useRealTimers()
@@ -44,7 +48,7 @@ describe('delivery deadlines and their owner timer', () => {
   })
 
   it('steps a delay longer than one timer interval without expiring early', () => {
-    const deadline = new Deadline(Date.now(), 2147483647 + 1000)
+    const deadline = new Deadline(performance.now(), 2147483647 + 1000)
     const expired = jest.fn()
     const timer = new ExpiryTimer((now) => {
       if (deadline.remaining(now) > 0) return deadline.dueAt
@@ -64,7 +68,7 @@ describe('delivery deadlines and their owner timer', () => {
     expect(jest.getTimerCount()).toBe(0)
   })
 
-  it('rechecks the wall clock at the scheduled wake after backward and forward steps', () => {
+  it('rechecks the clock at the scheduled wake after backward and forward steps', () => {
     const dueAt = 1100
     const settled = jest.fn()
     const timer = new ExpiryTimer((now) => {
@@ -73,10 +77,10 @@ describe('delivery deadlines and their owner timer', () => {
       return Infinity
     })
     timer.arm(dueAt)
-    jest.setSystemTime(-900)
+    skipMonotonicTo(-900)
     jest.advanceTimersByTime(1000)
     expect(settled).not.toHaveBeenCalled()
-    jest.setSystemTime(2100)
+    skipMonotonicTo(2100)
     expect(settled).not.toHaveBeenCalled()
     jest.advanceTimersByTime(1000)
     expect(settled).toHaveBeenCalledTimes(1)

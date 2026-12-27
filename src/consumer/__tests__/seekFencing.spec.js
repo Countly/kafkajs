@@ -1905,7 +1905,7 @@ describe.each(['classic', 'consumer'])('a seek, %s protocol', (protocol) => {
         queues.add(this)
         if (armed && request.entry.apiName === 'OffsetCommit') {
           armed = false
-          this.throttledUntil = Date.now() + 60000
+          this.throttledUntil = performance.now() + 60000
           const result = push.call(this, request)
           queued.resolve(this)
           return result

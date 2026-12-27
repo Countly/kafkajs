@@ -331,7 +331,7 @@ test('none retries an out-of-range follower once before halting the leader resul
   const ctx = noneGroup({ committed: '3' })
   const context = ctx.group.captureResetContext(TOPIC, ctx.manager)
   ctx.group.preferredReadReplicasPerTopicPartition[TOPIC] = {
-    0: { nodeId: 1, expireAt: Date.now() + 60000 },
+    0: { nodeId: 1, expireAt: performance.now() + 60000 },
   }
   const asked = { topic: TOPIC, partition: 0, offset: '5' }
   await ctx.group.recoverFromOffsetOutOfRange(asked, undefined, context)

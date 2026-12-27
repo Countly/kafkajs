@@ -283,7 +283,7 @@ describe('Consumer > an assigned topic the member subscribed to before it existe
   const clock = { now: 1_000_000 }
   beforeEach(() => {
     clock.now = 1_000_000
-    jest.spyOn(Date, 'now').mockImplementation(() => clock.now)
+    jest.spyOn(performance, 'now').mockImplementation(() => clock.now)
   })
   afterEach(async () => {
     jest.restoreAllMocks()

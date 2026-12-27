@@ -205,7 +205,7 @@ describe('Cluster > BrokerPool', () => {
     })
 
     it('erases metadataExpireAt to force a metadata refresh', () => {
-      brokerPool.metadataExpireAt = Date.now() + 25
+      brokerPool.metadataExpireAt = performance.now() + 25
       brokerPool.removeBroker({ host, port })
       expect(brokerPool.metadataExpireAt).toEqual(null)
     })
@@ -432,26 +432,26 @@ describe('Cluster > BrokerPool', () => {
     })
 
     it('calls refreshMetadata if metadata is not initialized', async () => {
-      brokerPool.metadataExpireAt = Date.now() + 1000
+      brokerPool.metadataExpireAt = performance.now() + 1000
       brokerPool.metadata = null
       await brokerPool.refreshMetadataIfNecessary([topicName])
       expect(brokerPool.refreshMetadata).toHaveBeenCalledWith([topicName])
     })
 
     it('calls refreshMetadata if metadata is expired', async () => {
-      brokerPool.metadataExpireAt = Date.now() - 1000
+      brokerPool.metadataExpireAt = performance.now() - 1000
       await brokerPool.refreshMetadataIfNecessary([topicName])
       expect(brokerPool.refreshMetadata).toHaveBeenCalledWith([topicName])
     })
 
     it('calls refreshMetadata if metadata is not present', async () => {
-      brokerPool.metadataExpireAt = Date.now() + 1000
+      brokerPool.metadataExpireAt = performance.now() + 1000
       await brokerPool.refreshMetadataIfNecessary([topicName])
       expect(brokerPool.refreshMetadata).toHaveBeenCalledWith([topicName])
     })
 
     it('does not call refreshMetadata if metadata is valid and up to date', async () => {
-      brokerPool.metadataExpireAt = Date.now() + 1000
+      brokerPool.metadataExpireAt = performance.now() + 1000
       brokerPool.metadata = {
         topicMetadata: [
           {

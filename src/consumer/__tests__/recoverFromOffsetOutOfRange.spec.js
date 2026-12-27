@@ -33,7 +33,7 @@ describe('Consumer > ConsumerGroup > recoverFromOffsetOutOfRange', () => {
 
   it('retries from the leader when a preferred read replica is active (KIP-392)', async () => {
     consumerGroup.preferredReadReplicasPerTopicPartition = {
-      'topic-a': { 0: { nodeId: 3, expireAt: Date.now() + 60000 } },
+      'topic-a': { 0: { nodeId: 3, expireAt: performance.now() + 60000 } },
     }
 
     await consumerGroup.recoverFromOffsetOutOfRange({ topic: 'topic-a', partition: 0 })

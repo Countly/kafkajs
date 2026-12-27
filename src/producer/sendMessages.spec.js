@@ -21,6 +21,7 @@ const createEosManager = require('./eosManager')
 const { ABORTABLE_ERROR } = require('./eosManager/transactionStates')
 const { createFakeCluster } = require('./__tests__/fixtures/fakeCluster')
 const { deferred, watch } = require('./__tests__/fixtures/bufferHarness')
+const { skipMonotonicTo } = require('../../testHelpers/monotonicSkip')
 
 /**
  * A broker's answer to a non-idempotent Produce request: every partition it carried succeeds, at
@@ -911,6 +912,7 @@ describe('Producer > sendMessages > transactional batches', () => {
 
   beforeEach(async () => {
     jest.useFakeTimers({ now: 1000, doNotFake: ['nextTick', 'setImmediate'] })
+    skipMonotonicTo(1000)
     const logger = newLogger()
     const options = { retries: 1, initialRetryTime: 10, maxRetryTime: 10, factor: 0 }
     cluster = createFakeCluster()

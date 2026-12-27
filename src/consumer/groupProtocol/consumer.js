@@ -327,13 +327,13 @@ module.exports = class ConsumerGroupProtocol {
 
     this.sentFields = new SentFields()
     /** When the last heartbeat was admitted; 0 owes the next tick one at once (`withdrawOwned`). */
-    this.lastRequestAt = 0
+    this.lastRequestAt = -Infinity
     this.immediatePending = false
     this.backoff = new HeartbeatBackoff(retry)
     // Seeded to now, not to 0: zero reads as "refreshed at the epoch", which makes the very first
     // heartbeat's staleness check fire a metadata request the reconciliation step is about to make
     // anyway. The heartbeat-path refresh is the slow retry for ids that stay unresolved.
-    this.lastMetadataRefreshAt = Date.now()
+    this.lastMetadataRefreshAt = performance.now()
     this.unauthorizedMessage = null
 
     /** @type {Object|null} set by `attach` */
@@ -358,7 +358,7 @@ module.exports = class ConsumerGroupProtocol {
           return false
         }
 
-        const now = Date.now()
+        const now = performance.now()
 
         if (this.backoff.pending(now)) {
           return false
@@ -568,7 +568,7 @@ module.exports = class ConsumerGroupProtocol {
    * @returns {number}
    */
   heartbeatInterval() {
-    const remaining = this.backoff.remaining(Date.now())
+    const remaining = this.backoff.remaining(performance.now())
     return remaining > 0 ? remaining : this.heartbeatIntervalMs
   }
 
@@ -581,7 +581,7 @@ module.exports = class ConsumerGroupProtocol {
    */
   joinBudget(timeoutMs) {
     const joins = this.memberEpoch <= 0 || isNotInGroup(this.state) || this.state === JOINING
-    const delay = joins ? this.backoff.remaining(Date.now()) : 0
+    const delay = joins ? this.backoff.remaining(performance.now()) : 0
     return Math.min(MAX_TIMER_MS, timeoutMs + delay)
   }
 
@@ -1035,7 +1035,7 @@ module.exports = class ConsumerGroupProtocol {
       (topicId) => periodic || (this.unresolvedAttempts.get(topicId) || 0) < MAX_UNRESOLVED_ATTEMPTS
     )
     if (!askable.length) return
-    this.lastMetadataRefreshAt = Date.now()
+    this.lastMetadataRefreshAt = performance.now()
     const record = { revision, promise: null }
     this.resolutionInFlight = record
     record.promise = Promise.resolve().then(async () => {
@@ -1185,7 +1185,7 @@ module.exports = class ConsumerGroupProtocol {
     this.targetRevision = Symbol('target')
     this.immediateResolutionRevision = null
     this.resolutionInFlight = null
-    this.lastMetadataRefreshAt = Date.now()
+    this.lastMetadataRefreshAt = performance.now()
     this.#membershipAccepted = false
     this.target = null
     this.pendingResolved = null
@@ -1277,7 +1277,7 @@ module.exports = class ConsumerGroupProtocol {
   heartbeatIdle(interval) {
     if (this.sharedHeartbeat.isRunning()) return false
     if (shouldSkipHeartbeat(this.state)) return true
-    const now = Date.now()
+    const now = performance.now()
     if (this.backoff.pending(now)) return true
     if (this.immediatePending && shouldHeartbeatNow(this.state)) return false
     if (this.backoff.isDue(now)) return false
@@ -1378,7 +1378,7 @@ module.exports = class ConsumerGroupProtocol {
         if (!current()) return false
         stampOwnership(error, ownershipToken)
         if (!obsoleteOwnership(this.ownership, error)) {
-          this.backoff.onFailedAttempt(Date.now())
+          this.backoff.onFailedAttempt(performance.now())
           this.reportRefusal(error, authority, onRefused)
         }
         throw error
@@ -1419,7 +1419,7 @@ module.exports = class ConsumerGroupProtocol {
       provisional = null
     }
 
-    this.lastRequestAt = Date.now()
+    this.lastRequestAt = performance.now()
     this.immediatePending = false
     this.backoff.takeDue()
 
@@ -1476,7 +1476,7 @@ module.exports = class ConsumerGroupProtocol {
         const fencing = error.code === UNKNOWN_MEMBER_ID || error.code === FENCED_MEMBER_EPOCH
         // A fenced join is retried by the next LOST round at once; the backoff paces those joins.
         if (fencing && written.request.MemberEpoch === 0) {
-          this.backoff.onFailedAttempt(Date.now(), MIN_FENCED_JOIN_BACKOFF_MS)
+          this.backoff.onFailedAttempt(performance.now(), MIN_FENCED_JOIN_BACKOFF_MS)
         }
 
         const failure = this.classifyHeartbeatError(
@@ -1758,7 +1758,7 @@ module.exports = class ConsumerGroupProtocol {
   refreshUnresolvedTopicIds({ immediate }) {
     if (!this.target || !this.unresolvedTopicIds.size) return
     if (this.resolutionInFlight?.revision === this.targetRevision) return
-    const periodic = Date.now() - this.lastMetadataRefreshAt >= this.metadataMaxAge
+    const periodic = performance.now() - this.lastMetadataRefreshAt >= this.metadataMaxAge
     if (!immediate && !periodic) return
     const topicIds = [...this.unresolvedTopicIds]
     const isCurrent = this.targetGuard()
@@ -1845,7 +1845,7 @@ module.exports = class ConsumerGroupProtocol {
     // (`reportRefusal` hands a refusal to the runner's crash path; Java reports it from poll()).
     if (lookupOutcomeOf(error) !== null) {
       this.invalidateCoordinatorBinding(usedBinding, error)
-      this.backoff.onFailedAttempt(Date.now())
+      this.backoff.onFailedAttempt(performance.now())
       return error
     }
 
@@ -1860,7 +1860,7 @@ module.exports = class ConsumerGroupProtocol {
           this.backoff.retryNow()
           this.requestTick()
         } else {
-          this.backoff.onFailedAttempt(Date.now())
+          this.backoff.onFailedAttempt(performance.now())
         }
       }
       return error
@@ -1870,7 +1870,7 @@ module.exports = class ConsumerGroupProtocol {
       this.logger.info('The group coordinator is still loading; retrying the heartbeat', {
         groupId: this.groupId,
       })
-      this.backoff.onFailedAttempt(Date.now())
+      this.backoff.onFailedAttempt(performance.now())
       return error
     }
 
@@ -1925,7 +1925,7 @@ module.exports = class ConsumerGroupProtocol {
     if (typeof code !== 'number') {
       // Not an answer and of no known kind: handled like a transport failure.
       if (this.invalidateCoordinatorBinding(usedBinding, error)) {
-        this.backoff.onFailedAttempt(Date.now())
+        this.backoff.onFailedAttempt(performance.now())
       }
       return error
     }
@@ -2425,7 +2425,7 @@ module.exports = class ConsumerGroupProtocol {
     if (this.state !== STABLE && this.state !== RECONCILING && this.state !== ACKNOWLEDGING) return
     if (this.needsReconciliation()) this.transitionTo(RECONCILING)
     if (!advertised) return
-    this.lastRequestAt = 0
+    this.lastRequestAt = -Infinity
     this.requestTick()
   }
 

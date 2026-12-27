@@ -235,17 +235,22 @@ describe('OAuth authentication outcome', () => {
   test('reauthentication reuses a fresh cached token without a token request', async () => {
     const token = unsecured('cached')
     const { url, requests } = await startIssuer(answerWith(token))
-    await connect(
-      oauthBearer.clientCredentials({
-        tokenEndpointUrl: url,
-        clientId: 'client',
-        clientSecret: SECRET,
-        allowInsecure: true,
-      }),
-      { reauthenticationThreshold: 14900 }
-    )
-    await delay(150)
-    await admin.listTopics()
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'queueMicrotask', 'setImmediate'] })
+    try {
+      await connect(
+        oauthBearer.clientCredentials({
+          tokenEndpointUrl: url,
+          clientId: 'client',
+          clientSecret: SECRET,
+          allowInsecure: true,
+        }),
+        { reauthenticationThreshold: 14900 }
+      )
+      jest.advanceTimersByTime(150)
+      await admin.listTopics()
+    } finally {
+      jest.useRealTimers()
+    }
     expect(sent('SaslAuthenticate').map((request) => request.fields.authBytes)).toEqual([
       saslBytes(token),
       saslBytes(token),

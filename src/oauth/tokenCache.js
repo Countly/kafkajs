@@ -531,15 +531,17 @@ class TokenCache {
 
   /**
    * After a failed background retrieval, arms the next one after its backoff while the token
-   * stays usable; otherwise the chain stops and the next call fetches on demand.
+   * stays usable; otherwise the chain stops and the next call fetches on demand. The backoff is a
+   * plain wait, so a change of the system clock does not move it.
    * @param {number} delay ms the failed retrieval would have waited next
    * @returns {void}
    */
   retryLater(delay) {
-    const due = Date.now() + delay
-    if (this.usable() && due < this.token.exp - this.options.clockSkew) {
+    if (this.usable() && Date.now() + delay < this.token.exp - this.options.clockSkew) {
       this.delay = Math.min(delay * 2, this.options.retry.max)
-      this.arm(due)
+      clearTimeout(this.timer)
+      this.timer = setTimeout(() => this.wake(-Infinity), delay)
+      this.timer.unref()
     }
   }
 
@@ -556,7 +558,7 @@ class TokenCache {
   }
 
   /**
-   * @param {number} due the wall-clock ms the timer was armed for
+   * @param {number} due the wall-clock ms the timer was armed for, -Infinity for a plain wait
    * @returns {void}
    */
   wake(due) {

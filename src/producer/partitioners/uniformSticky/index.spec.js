@@ -369,7 +369,7 @@ describe('Producer > Partitioner > UniformSticky', () => {
 
   test('the state of topics idle for longer than 300000 ms is dropped when another topic’s is made while 64 are held', () => {
     let now = 0
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
     const random = jest.spyOn(Math, 'random').mockReturnValue(0)
     const partitioner = UniformStickyPartitioner()()
     const partitionMetadata = metadata(0, 1, 2)
@@ -389,7 +389,7 @@ describe('Producer > Partitioner > UniformSticky', () => {
 
   test('after a sweep, the next one waits until the topics with state double', () => {
     let now = 0
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
     const random = jest.spyOn(Math, 'random').mockReturnValue(0)
     const partitioner = UniformStickyPartitioner()()
     const partitionMetadata = metadata(0, 1, 2)
@@ -410,7 +410,7 @@ describe('Producer > Partitioner > UniformSticky', () => {
 
   test('after a burst, the first new topic more than 300000 ms after the last sweep drops the idle state', () => {
     let now = 0
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
     const random = jest.spyOn(Math, 'random').mockReturnValue(0)
     const partitioner = UniformStickyPartitioner()()
     const partitionMetadata = metadata(0, 1, 2)

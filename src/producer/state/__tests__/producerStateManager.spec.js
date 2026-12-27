@@ -987,7 +987,7 @@ describe('Producer > state > ProducerStateManager', () => {
   describe('the drain clock', () => {
     test('a re-send is drained once the clock reaches its backoff, and not before', async () => {
       const manager = await idempotentManager()
-      const now = jest.spyOn(Date, 'now').mockReturnValue(1000)
+      const now = jest.spyOn(performance, 'now').mockReturnValue(1000)
       try {
         const [batch] = send(manager, createBatch())
         expect(manager.fail(batch, failure(REQUEST_TIMED_OUT))).toEqual('RETRY_IN_ORDER')
@@ -1560,7 +1560,7 @@ describe('a written retry waiting after restart', () => {
     send(manager, batch)
     const incarnation = batch.incarnation
     expect(manager.fail(batch, failure(45))).toBe('BUMP_EPOCH')
-    manager.sequencer.requeue(batch, Date.now() + 2000)
+    manager.sequencer.requeue(batch, performance.now() + 2000)
     expect(batch).toMatchObject({ producerEpoch: null, incarnation, firstSequence: 0, attempt: 1 })
     expect(batch.entry.incarnation).toBeGreaterThan(incarnation)
     expect(

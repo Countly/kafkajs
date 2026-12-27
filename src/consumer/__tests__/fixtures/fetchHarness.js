@@ -1829,7 +1829,7 @@ const createFetchGroup = async ({
     group.preferredReadReplicasPerTopicPartition[TOPIC] = Object.fromEntries(
       partitions.map((partition) => [
         partition,
-        { nodeId: preferredReadReplica, expireAt: Date.now() + 60000 },
+        { nodeId: preferredReadReplica, expireAt: performance.now() + 60000 },
       ])
     )
   }

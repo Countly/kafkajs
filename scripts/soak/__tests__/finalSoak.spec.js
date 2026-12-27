@@ -1041,6 +1041,8 @@ describe('final soak driver', () => {
     }
     fs.mkdirSync(bin)
     const bodies = {
+      sleep:
+        'if [ -f "$CALLS.uptime" ]; then read -r up < "$CALLS.uptime"; echo "$((up + $1))" > "$CALLS.uptime"; fi',
       docker: [
         'echo "$COMPOSE_PROJECT_NAME $COMPOSE_FILE" >> "$CALLS.env"',
         'case "$*" in',
@@ -1091,6 +1093,17 @@ describe('final soak driver', () => {
       fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 })
     }
     return {
+      /** Advances the watchdog clock only when the stubbed sleep runs. */
+      withClock() {
+        const script = path.join(bin, 'soak', 'finalSoakNode.sh')
+        fs.mkdirSync(path.dirname(script))
+        fs.writeFileSync(`${log}.uptime`, '0\n')
+        fs.writeFileSync(
+          script,
+          fs.readFileSync(RUNBOOK, 'utf8').replace('/proc/uptime', '"$CALLS.uptime"')
+        )
+        return script
+      },
       run(args, extra = {}, runbook = RUNBOOK) {
         return spawnSync('bash', [runbook, ...args], { env: this.reset(extra), encoding: 'utf8' })
       },
@@ -1492,7 +1505,11 @@ describe('final soak driver', () => {
     const harness = runbookHarness()
     try {
       const began = Date.now()
-      const result = harness.run([TREE, 'smoke'], { HANG: '1', DRIVER_LIMIT_S: '1' })
+      const result = harness.run(
+        [TREE, 'smoke'],
+        { HANG: '1', DRIVER_LIMIT_S: '1' },
+        harness.withClock()
+      )
       expect(Date.now() - began).toBeLessThan(30000)
       const { out, receipt } = harness.evidence()
       expect(result.status).toBe(143)

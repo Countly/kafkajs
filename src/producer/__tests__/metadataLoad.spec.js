@@ -96,7 +96,7 @@ describe.each([
   ])('with %j and a gap of %i ms, the batch count is %i', async (options, gap, batches) => {
     await start(options)
     const older = send()
-    jest.setSystemTime(Date.now() + gap)
+    jest.advanceTimersByTime(gap)
     const younger = send()
     await jest.advanceTimersByTimeAsync(500)
 
@@ -111,7 +111,7 @@ describe.each([
       const message = {
         get value() {
           if (depth > 0) {
-            jest.setSystemTime(Date.now() + 3000)
+            jest.advanceTimersByTime(3000)
             nested(depth - 1)
           }
           return 'a'

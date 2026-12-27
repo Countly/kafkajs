@@ -34,7 +34,7 @@ describe('Network > RequestQueue > scheduleCheckPendingRequests', () => {
   })
 
   it('schedules nothing for an idle queue whose throttle ends at this very millisecond', () => {
-    requestQueue.throttledUntil = Date.now()
+    requestQueue.throttledUntil = performance.now()
     requestQueue.scheduleCheckPendingRequests()
 
     expect(requestQueue.throttleCheckTimeoutId).toBeNull()
@@ -53,7 +53,7 @@ describe('Network > RequestQueue > scheduleCheckPendingRequests', () => {
     const setTimeoutSpy = jest.spyOn(global, 'setTimeout')
 
     requestQueue.pending.push({ correlationId: 3 })
-    requestQueue.throttledUntil = Date.now() - 5000 // throttle already expired
+    requestQueue.throttledUntil = performance.now() - 5000 // throttle already expired
     requestQueue.scheduleCheckPendingRequests()
 
     expect(setTimeoutSpy).toHaveBeenCalledTimes(1)

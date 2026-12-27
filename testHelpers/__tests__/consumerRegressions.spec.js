@@ -271,7 +271,7 @@ describe('consumer regression fixtures', () => {
       protocol.localAssignment = { localEpoch: 1, byTopicId: new Map([[TOPIC_ID, [0]]]) }
       protocol.ownedPartitions = [{ topic: TOPIC, partitions: [0] }]
       protocol.assignedTopicNames.set(TOPIC_ID, TOPIC)
-      protocol.lastMetadataRefreshAt = Date.now()
+      protocol.lastMetadataRefreshAt = performance.now()
       expect(protocol.recordResolution(protocol.resolveFromCache(protocol.target))).toBe(false)
       expect(protocol.matchesOwned(protocol.resolveFromCache(protocol.target))).toBe(true)
       const refresh = jest.spyOn(cluster, 'refreshMetadataForTopicIds')

@@ -398,7 +398,7 @@ describe('Consumer > v11 behaviour is unchanged at v18', () => {
     expect(group.findReadReplicaForPartitions(TOPIC, [0])).toEqual({ 2: [0] })
 
     // ...until the entry expires, after which it routes to the leader again and the entry is gone.
-    group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = Date.now() - 1
+    group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = performance.now() - 1
     expect(group.findReadReplicaForPartitions(TOPIC, [0])).toEqual({ [NODE_ID]: [0] })
     expect(group.preferredReadReplicasPerTopicPartition[TOPIC][0]).toBeUndefined()
   })
@@ -495,14 +495,14 @@ describe('Consumer > a moved leader reaches its new node within the idle and bus
           const frame = { nodeId, partitions, held: holds.has(key) }
           frames.push(frame)
           if (frame.held) await holds.get(key).promise
-          frame.at = Date.now()
+          frame.at = performance.now()
           h.setResponse(
             key === '0|0'
               ? errorBody
               : fetchResponse(partitions.map((partition) => ({ partition, errorCode: 0 })))
           )
           const answer = await real(request)
-          frame.doneAt = Date.now()
+          frame.doneAt = performance.now()
           return answer
         },
       })

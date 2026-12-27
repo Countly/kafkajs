@@ -1060,7 +1060,7 @@ describe.each([false, true])('public classic commits with static membership %s',
 
   /** @returns {Promise<Error>} the exact broker heartbeat error, learned by the runner */
   const lose = async () => {
-    runner.consumerGroup.groupMembership.lastRequest = 0
+    runner.consumerGroup.groupMembership.lastRequest = -Infinity
     cluster.schedule.once({ api: 'Heartbeat' }, { errorCode: 25 })
     let loss
     try {
@@ -1352,7 +1352,7 @@ describe('a consumer heartbeat answered after its membership was replaced', () =
 
   it('a heartbeat the backoff holds back ends no outage either', async () => {
     const { runner, protocol, schedule } = setup()
-    protocol.backoff.onFailedAttempt(Date.now())
+    protocol.backoff.onFailedAttempt(performance.now())
     const sent = jest.spyOn(schedule, 'run')
     await expect(runner.heartbeat()).resolves.toBeUndefined()
     expect(sent).not.toHaveBeenCalled()
@@ -1494,7 +1494,7 @@ describe('a consumer heartbeat and the runner that sent it', () => {
     await expect(call).resolves.toBeUndefined()
     expect(written).toEqual([])
     expect(end).not.toHaveBeenCalled()
-    expect(protocol.backoff.pending(Date.now())).toBe(false)
+    expect(protocol.backoff.pending(performance.now())).toBe(false)
   })
 
   it('a heartbeat whose coordinator lookup outlives its membership publishes no coordinator and sends nothing', async () => {
@@ -2149,8 +2149,8 @@ class TransportMember {
       send: async (work) => work(otherBroker, null),
       invalidate: () => false,
     }
-    protocol.lastRequest = 0
-    protocol.lastRequestAt = 0
+    protocol.lastRequest = -Infinity
+    protocol.lastRequestAt = -Infinity
     this.cluster.schedule.once(
       { api: this.kind === 'consumer' ? 'ConsumerGroupHeartbeat' : 'Heartbeat', node: 0 },
       { errorCode: 25 }
@@ -2466,8 +2466,8 @@ describe.each([
         api: kind === 'consumer' ? 'ConsumerGroupHeartbeat' : 'Heartbeat',
         node: 1,
       })
-      protocol.lastRequest = 0
-      protocol.lastRequestAt = 0
+      protocol.lastRequest = -Infinity
+      protocol.lastRequestAt = -Infinity
       const token = group.ownership.token()
       const old = member.observe(
         kind === 'consumer' ? protocol.sendHeartbeat({}) : protocol.heartbeat({ interval: 0 })
@@ -2759,7 +2759,7 @@ describe('a heartbeat coordinator lookup held across a replacement', () => {
     expect(await heartbeat).toBeNull()
     expect(coordinator.consumerGroupHeartbeat).not.toHaveBeenCalled()
     expect(protocol.coordinator).toBeNull()
-    expect(protocol.lastRequestAt).toBe(0)
+    expect(protocol.lastRequestAt).toBe(-Infinity)
     expect(takeDue).not.toHaveBeenCalled()
     expect(failed).not.toHaveBeenCalled()
     expect(protocol.state).toBe('ACKNOWLEDGING')
@@ -2775,7 +2775,7 @@ describe('a heartbeat coordinator lookup held across a replacement', () => {
     gate.fail(lookupError)
     expect(await heartbeat).toBe(lookupError)
     expect(failed).not.toHaveBeenCalled()
-    expect(protocol.backoff.pending(Date.now())).toBe(false)
+    expect(protocol.backoff.pending(performance.now())).toBe(false)
     expect(sentOwnership(lookupError)).toBe(token)
     expect(obsoleteOwnership(ownership, lookupError)).toBe(true)
     expect(protocol.coordinator).toBeNull()

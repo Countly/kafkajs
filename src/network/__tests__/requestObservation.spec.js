@@ -156,7 +156,7 @@ describe('Network > request observation', () => {
       logger.debug.mockImplementation(() => {
         throw new Error('log failed')
       })
-      const before = Date.now()
+      const before = performance.now()
 
       expect(() => queue.maybeThrottle(500)).not.toThrow()
       expect(queue.throttledUntil).toBeGreaterThanOrEqual(before + 500)

@@ -4,6 +4,7 @@ const { Schedule } = require('../../../testHelpers/schedule')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
 const { WireOrder } = require('../../../testHelpers/wireOrder')
 const { TOPIC } = require('../../consumer/__tests__/fixtures/fetchHarness')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 describe('Idempotent producer delivery expiry', () => {
   let producer, cluster, gate, pending, observation
@@ -261,7 +262,7 @@ describe('Produce write-boundary expiry', () => {
       CompressionCodecs[CompressionTypes.GZIP] = () => ({
         ...codec,
         compress: async (...args) => {
-          jest.setSystemTime(2000)
+          skipMonotonicTo(2000)
           return require('zlib').gzipSync(args[0].buffer)
         },
       })
@@ -655,7 +656,7 @@ describe('Produce write-boundary expiry', () => {
         if (request.request.apiKey === 0 && ++count === (writtenBefore ? 2 : 1)) {
           held = this
           guard = request.guard
-          this.requestQueue.throttledUntil = Date.now() + 2000
+          this.requestQueue.throttledUntil = performance.now() + 2000
         }
         return originalSend.call(this, request)
       })
@@ -861,7 +862,7 @@ describe('deadline owners during held recovery and expired hand-off', () => {
       jest.dontMock('../../retry')
       factories.plain = mode === 'plain'
       const harness = await owner(transactional, async (request) => response(request), factories)
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       retryFactory.mockClear()
       const scheduled = jest.spyOn(global, 'setTimeout')
       const delivery = harness.send(0)
