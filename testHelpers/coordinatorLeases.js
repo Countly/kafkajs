@@ -39,6 +39,7 @@ const { KafkaJSConnectionError, KafkaJSNonRetriableError } = require('../src/err
  * written when its work starts: `onWrite` and the commit it returns run just before the work.
  * A double without `onPartitionRouted`, which a `ConsumerGroup` requires, gets one that never
  * publishes: it has no metadata cache, so no partition's routing ever changes.
+ * A double without `isConnected` gets one that answers true, so no lookup first connects a broker.
  * @param {object} cluster a fake cluster with `findGroupCoordinator`
  * @returns {object} `cluster`, with the lease API added
  */
@@ -47,6 +48,13 @@ const withCoordinatorLeases = (cluster) => {
     // Non-enumerable, so equality assertions on the double do not see it.
     Object.defineProperty(cluster, 'onPartitionRouted', {
       value: () => () => {},
+      writable: true,
+      configurable: true,
+    })
+  }
+  if (cluster.isConnected === undefined) {
+    Object.defineProperty(cluster, 'isConnected', {
+      value: () => true,
       writable: true,
       configurable: true,
     })
