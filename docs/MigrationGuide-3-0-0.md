@@ -2639,7 +2639,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   time, for example when many sends fail during an outage. The errors are freed, but the table does
   not shrink. It stays at 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 4 MiB after
   100,000 and 32 MiB after a million. More errors make it larger only when more of them are in
-  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 will remove it. *What to
+  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 still has it. *What to
   do:* nothing in most cases. To keep it small, wait for earlier sends before you start more, so
   that fewer can fail at once.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
@@ -2738,13 +2738,13 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   new consumer protocol. With the new protocol these joins stay inside the client: the broker gets
   more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
   consumer reads as soon as the partition exists. kafkajs 2.2.4 does the same, with 1,305 to 1,873
-  joins in the same test. A pause between the attempts is planned for 3.0.1. *What to do:* nothing;
+  joins in the same test. In 3.0.1 the consumer still retries immediately. *What to do:* nothing;
   or start the consumer a few seconds after the topic is created.
 - **`consumer.pause()` and `consumer.resume()` ignore a partition given as text.** They accept
   `partitions: ['0']` without an error, but compare it with the number `0`, so nothing is paused or
   resumed. kafkajs 2.2.4 does the same. The types allow only numbers, but plain JavaScript code can
-  pass text by accident, for example with a `partition` from `uncommittedOffsets()`, which is text. A
-  fix is planned for 3.0.1. *What to do:* pass numbers, for example `Number(partition)`.
+  pass text by accident, for example with a `partition` from `uncommittedOffsets()`, which is text.
+  This also affects 3.0.1. *What to do:* pass numbers, for example `Number(partition)`.
 - **A custom login that throws an error can leave its connection open.** This concerns only your own
   `sasl.authenticationProvider`. When its `authenticate()` throws an error, the call fails, but the
   connection can stay open without a login. The next login attempt uses it again, so such
