@@ -395,6 +395,18 @@ jobs:
         env:
           RUN_OUTCOME: ${{ steps.run.outcome }}
         run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --base-note "${COVERAGE_BASE_NOTE:-}"
+      - id: badge_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        if: matrix.id == 'coverage-frozen' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          name: line-coverage-${{ github.run_attempt }}
+          path: coverage/coverage-summary.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Warn if the badge summary was not uploaded
+        if: steps.badge_upload.outcome == 'failure'
+        run: echo "::warning::Could not upload the line coverage summary for the README badge."
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
@@ -554,3 +566,64 @@ jobs:
     uses: ./.github/workflows/telemetry.yml
     with:
       full: true
+
+  coverage-badge:
+    needs: verdict
+    continue-on-error: true
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      github.repository == 'Countly/kafkajs' && !cancelled() && needs.verdict.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: line-coverage-*
+          path: evidence
+      - name: Read line coverage
+        shell: node {0}
+        run: |
+          const fs = require('node:fs')
+          const reports = fs.globSync('evidence/**/coverage-summary.json')
+          reports.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+          const { pct, total } = JSON.parse(fs.readFileSync(reports.at(-1))).total.lines
+          if (!(total > 0 && Number.isFinite(pct) && pct >= 0 && pct <= 100)) throw new Error('Invalid line coverage')
+          const badge = { schemaVersion: 1, label: 'line coverage', message: pct.toFixed(1) + '%', color: 'blue' }
+          fs.writeFileSync('coverage.json', JSON.stringify(badge) + '\n')
+      - name: Publish coverage to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git init -b badges public
+          cd public
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2; do
+            if git ls-remote --exit-code origin refs/heads/badges; then
+              git fetch --depth=1 origin refs/heads/badges
+              git reset --mixed FETCH_HEAD
+              parent=$(git rev-parse HEAD)
+            else
+              status=$?
+              if [ "$status" != 2 ] || [ "$attempt" != 1 ]; then exit "$status"; fi
+              parent=
+            fi
+            if [ "$attempt" = 2 ] && [ "$parent" = "$previous" ]; then exit 1; fi
+            cp ../coverage.json .
+            git add coverage.json
+            git diff --cached --quiet && exit 0
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Update line coverage for $GITHUB_SHA"
+            master=$(git ls-remote --exit-code origin refs/heads/master)
+            test "${master%%[[:space:]]*}" = "$GITHUB_SHA" || exit 0
+            if git push origin HEAD:refs/heads/badges; then exit 0; fi
+            previous=$parent
+          done
+          exit 1
+      - name: Warn if coverage publication failed
+        if: failure()
+        run: echo "::warning::Could not publish the README line coverage badge. The last published value may be stale."

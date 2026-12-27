@@ -2,10 +2,16 @@
 
 An [Apache Kafka](https://kafka.apache.org/) client for Node.js, written in JavaScript: [KafkaJS](https://github.com/tulios/kafkajs) 2.2.4, continued by [Countly](https://countly.com) for Kafka 4 and current Node.js.
 
-[![CI](https://github.com/Countly/kafkajs/actions/workflows/ci.yml/badge.svg?branch=master)](https://github.com/Countly/kafkajs/actions/workflows/ci.yml?query=branch%3Amaster)
 [![npm version](https://img.shields.io/npm/v/%40countly%2Fkafkajs)](https://www.npmjs.com/package/@countly/kafkajs)
+[![Monthly npm downloads](https://img.shields.io/npm/dm/%40countly%2Fkafkajs)](https://www.npmjs.com/package/@countly/kafkajs)
 [![Node.js versions](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.engines.node&label=node&color=5fa04e)](#requirements)
 [![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.license&label=license&color=blue)](#license-and-credits)
+
+[![Apache Kafka 4.0–4.4](https://img.shields.io/badge/Kafka-4.0%E2%80%934.4-231f20)](./docs/KafkaCompatibility.md)
+[![TypeScript declarations included](https://img.shields.io/npm/types/%40countly%2Fkafkajs)](./types/index.d.ts)
+[![CI](https://github.com/Countly/kafkajs/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/Countly/kafkajs/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush)
+[![Exit gate](https://github.com/Countly/kafkajs/actions/workflows/gate.yml/badge.svg?branch=master&event=push)](https://github.com/Countly/kafkajs/actions/workflows/gate.yml?query=branch%3Amaster+event%3Apush)
+[![Line coverage](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fbadges%2Fcoverage.json)](https://github.com/Countly/kafkajs/actions/workflows/gate.yml?query=branch%3Amaster+event%3Apush)
 
 ## Why this package
 
