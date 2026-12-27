@@ -2689,9 +2689,12 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   again.
 - **A consumer sends very many fetch requests while a handler is still busy with a partition whose
   leader has moved.** The client learns the new leader and fetches the partition from it. It drops
-  the answer, because the handler still works on that partition, and asks again at once. We measured
-  about 430 to 730 fetch requests per second, in 3.0.0 and in kafkajs 2.2.4, and about 10 per second
-  once the handler had returned. No record is lost, but it costs CPU time and work on the broker.
+  the answer because the handler still works on that partition, and asks again at once. In one test
+  we measured about 430 to 730 fetch requests per second in 3.0.0 and kafkajs 2.2.4, and about 10
+  per second once the handler returned. Rates depend on the workload and broker latency. On loopback
+  we also saw about 1,000 requests per second per consumer in both 3.0.0 and 3.0.1, even with a
+  broker down. These measurements are examples, not limits. The repeated fetches cost bandwidth,
+  CPU time and broker work. They do not lose records.
   Each dropped answer logs `Filtering out batch due to partition already being processed by another
   fetcher` at level `INFO`. *What to do:* keep handlers short. Around long work, call the handler's
   `pause()` and then the function it returns: a paused partition is not fetched. See [Pause &
