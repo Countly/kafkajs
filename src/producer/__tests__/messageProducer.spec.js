@@ -7,7 +7,12 @@ const { RequestBudget } = require('../state/recordSize')
 const createRetry = require('../../retry')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const { CONNECTION_STATUS } = require('../../network/connectionStatus')
-const { KafkaJSError, KafkaJSNonRetriableError } = require('../../errors')
+const {
+  KafkaJSError,
+  KafkaJSNonRetriableError,
+  KafkaJSDeliveryTimeout,
+  KafkaJSProducerClosedError,
+} = require('../../errors')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { newLogger } = require('testHelpers')
 
@@ -16,23 +21,24 @@ const MESSAGES = [{ key: 'key-0', value: 'value-0' }]
 const LINGER = 20
 
 /**
- * A message producer of a producer that is not idempotent and has no lifecycle getter, over the
+ * A message producer with no lifecycle getter, over the
  * fake cluster; the case moves its connection status through `state`.
  * @returns {{ messageProducer: ReturnType<typeof createMessageProducer>, cluster: object,
- *   admission: Admission, state: { status: string } }}
+ *   admission: Admission, state: { status: string }, instrumentationEmitter: InstrumentationEventEmitter }}
  */
-const createWiring = () => {
+const createWiring = ({ enabled = false, produce } = {}) => {
   const logger = newLogger()
-  const cluster = createFakeCluster()
+  const cluster = createFakeCluster({ produce })
   const admission = new Admission({ capacity: 1048576, maxBlockMs: 1000 })
   const state = { status: CONNECTION_STATUS.CONNECTED }
   const retry = { retries: 1, initialRetryTime: 1, maxRetryTime: 2 }
+  const instrumentationEmitter = new InstrumentationEventEmitter()
   const messageProducer = createMessageProducer({
     logger,
     cluster,
     partitioner: DefaultPartitioner(),
     eosManager: createEosManager({ logger, cluster, transactional: false, retry }),
-    idempotence: new Idempotence({ enabled: false, explicit: true, logger }),
+    idempotence: new Idempotence({ enabled, explicit: !enabled, logger }),
     retrier: createRetry(retry),
     retry,
     linger: LINGER,
@@ -41,10 +47,11 @@ const createWiring = () => {
     budget: new RequestBudget(),
     getConnectionStatus: () => state.status,
     isClosing: () => false,
-    instrumentationEmitter: new InstrumentationEventEmitter(),
+    instrumentationEmitter,
+    deliveryTimeout: 1000,
     INITIALIZED: 'producer.initialized',
   })
-  return { messageProducer, cluster, admission, state }
+  return { messageProducer, cluster, admission, state, instrumentationEmitter }
 }
 
 describe('Producer > message producer > batches that reach the send path', () => {
@@ -59,6 +66,51 @@ describe('Producer > message producer > batches that reach the send path', () =>
     expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
     expect(cluster.broker.initProducerId).not.toHaveBeenCalled()
   })
+
+  test('rejects a missing value in the first record before sending', async () => {
+    const { messageProducer, cluster } = createWiring()
+    await expect(messageProducer.send({ topic: TOPIC, messages: [{}] })).rejects.toThrow(
+      'Invalid message without value for topic "topic-a" at index 0'
+    )
+    expect(cluster.broker.produce).not.toHaveBeenCalled()
+  })
+
+  test.each([
+    [KafkaJSProducerClosedError, -1, '1000'],
+    [KafkaJSProducerClosedError, 1, -1],
+    [KafkaJSDeliveryTimeout, -1, '1000'],
+  ])(
+    'a written send rejects with %p and unknown outcome for acks %i',
+    async (errorType, acks, producerId) => {
+      jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+      try {
+        const { messageProducer, cluster, instrumentationEmitter } = createWiring({
+          enabled: true,
+          produce: () => new Promise(() => {}),
+        })
+        const initialized = jest.fn()
+        instrumentationEmitter.addListener('producer.initialized', initialized)
+        await messageProducer.ensureInitialized()
+        const rejected = jest.fn()
+        messageProducer.send({ topic: TOPIC, messages: MESSAGES, acks }).catch(rejected)
+        await jest.advanceTimersByTimeAsync(LINGER)
+        expect(initialized).toHaveBeenCalledTimes(1)
+        const [[request]] = cluster.broker.produce.mock.calls
+        expect(request.producerId).toBe(producerId)
+        expect(request.guard(100)).toBeNull()
+        expect(rejected).not.toHaveBeenCalled()
+
+        if (errorType === KafkaJSProducerClosedError) messageProducer.forceClose()
+        else await jest.advanceTimersByTimeAsync(1000 - LINGER - 1)
+        if (errorType === KafkaJSDeliveryTimeout) expect(rejected).not.toHaveBeenCalled()
+        await jest.advanceTimersByTimeAsync(1)
+        expect(rejected).toHaveBeenCalledWith(expect.any(errorType))
+        expect(rejected).toHaveBeenCalledWith(expect.objectContaining({ outcome: 'unknown' }))
+      } finally {
+        jest.useRealTimers()
+      }
+    }
+  )
 
   test.each([
     [

@@ -78,7 +78,14 @@ const { peakReadingDecreases } = require('../../testHelpers/processMemory')
 const fs = require('node:fs')
 const { AsyncLocalStorage } = require('node:async_hooks')
 const path = require('node:path')
-const { Kafka, KafkaJSBufferExhaustedError, logLevel, PartitionAssigners } = require('../../index')
+const {
+  Kafka,
+  KafkaJSBufferExhaustedError,
+  KafkaJSError,
+  logLevel,
+  PartitionAssigners,
+} = require('../../index')
+require('../../testHelpers/shareConsumerAccess')
 const Broker = require('../../src/broker')
 const ConnectionPool = require('../../src/network/connectionPool')
 const defaultSocketFactory = require('../../src/network/socketFactory')
@@ -829,7 +836,7 @@ const offsetStateReader = (kafka) => {
     const claimed = new Set(ledger.topics.keys())
     for (const table of ledger.attached) {
       for (const topic of table.subscribed) subscribed.add(topic)
-      for (const topic of [...table.subscribed, ...table.assigned, ...table.entries.keys()])
+      for (const topic of [...table.subscribed, ...table.assigned.keys(), ...table.entries.keys()])
         claimed.add(topic)
     }
     return {
@@ -2326,6 +2333,11 @@ class ProducerChurn {
       await this.admin.connect()
     }
     if (!this.captured) {
+      // The client keeps a table of its errors that never shrinks. As many errors as the run can
+      // cause between two readings give the table its size before the first one (see
+      // `RETAINED_BYTES`).
+      const errors = (this.settings.rate * SAMPLE_MS) / 1000
+      Array.from({ length: errors }, () => new KafkaJSError('burst'))
       const status = await this.admissionProbe.capture(() => this.#offer(this.settings.steadyBytes))
       if (status !== STATUS.ACK) throw new Error('The first send of the run was not acknowledged')
       this.captured = true
@@ -3607,6 +3619,12 @@ class ShareStateObserver {
     return owners
   }
 
+  /** @returns {object|null} The only live run for this group, if one exists. */
+  uniqueRun(groupId) {
+    const runs = this.live(this.runs).filter((run) => run.options?.groupId === groupId)
+    return runs.length === 1 ? runs[0] : null
+  }
+
   /**
    * Counts the state the original runs retain right now: their node-session map entries and, from
    * each node's acquisitions, the delivered-record and compact-range entries of their ledgers.
@@ -3722,6 +3740,7 @@ const instrumentShare = (options, { gc = globalThis.gc, pause, ...readings } = {
     const heap = createResourceProbe({ heap: typeof gc === 'function', gc, pause })
     const shareResources = {
       track: (client) => observer.track(client),
+      uniqueRun: (groupId) => observer.uniqueRun(groupId),
       snapshot: async () => {
         // Prune without dereferencing weak owners; all owner readings belong after collection.
         instrumented.pruneSockets()
@@ -6781,6 +6800,7 @@ class ShareSoak {
     try {
       this.priming = await prime.execute(scope, this.startedAt, due - SHARE_SOAK_PRIMING.boundaryMs)
     } finally {
+      // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
       prime = null
     }
     await bounded(
@@ -7914,7 +7934,10 @@ const main = async (
     try {
       await owner.close()
     } catch (error) {
-      if (!outcome.ok) throw new AggregateError([outcome.error, error], 'Telemetry cleanup failed')
+      if (!outcome.ok)
+        throw new AggregateError([outcome.error, error], 'Telemetry cleanup failed', {
+          cause: error,
+        })
       throw error
     }
     if (!outcome.ok) throw outcome.error

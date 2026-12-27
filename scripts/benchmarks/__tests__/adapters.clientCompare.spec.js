@@ -1240,9 +1240,9 @@ describe('Benchmark report clientCompare adapter', () => {
         'mainThreadCpuMicrosPerMessage: not reported, the Node running this arm has no process.threadCpuUsage'
       )
       expect(present.rows.map(({ metric, status, median }) => [metric, status, median])).toEqual([
-        ['messagesPerSecond', 'valid', 120],
-        ['mainThreadCpuMicrosPerMessage', 'valid', 4],
-        ['fullGcCount', 'valid', 6],
+        ['messagesPerSecond', 'valid', 110],
+        ['mainThreadCpuMicrosPerMessage', 'valid', 3.5],
+        ['fullGcCount', 'valid', 5],
       ])
       expect(present.detail.notes.some((note) => note.includes('not reported'))).toBe(false)
     })

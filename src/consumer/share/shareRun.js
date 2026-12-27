@@ -601,6 +601,7 @@ class ShareRun {
       minBytes: options.minBytes,
       maxBytes: options.maxBytes,
       maxRecords: options.maxRecords,
+      maxDecompressedBatchBytes: options.maxDecompressedBatchBytes,
       acquireMode: options.acquireMode,
       broker,
       cluster: options.cluster,
@@ -938,14 +939,15 @@ class ShareRun {
 
   /**
    * Flushes the decided entries of an acquisition once less than half of a lock remains, without
-   * waiting for it: the request takes its turn in the node's FIFO and its failure is observed.
+   * waiting for it: the request takes its turn in the node's FIFO and its failure is observed. A
+   * flush of the acquisition still waiting in the FIFO already carries them: it prepares on start.
    * @private
    * @param {object} node The node record.
    * @param {object} cohort The acquisition.
    * @returns {void}
    */
   flushIfDue(node, cohort) {
-    if (!cohort.ledger.needsFlush(performance.now())) return
+    if (node.loop.queuedFlushes.has(cohort) || !cohort.ledger.needsFlush(performance.now())) return
     outsideHandler(() =>
       node.loop.acknowledge({ cohorts: [cohort] }).catch((error) => {
         this.options.logger.debug('Share boundary flush failed', { error: error.message })
@@ -973,7 +975,7 @@ class ShareRun {
     this.handlers.set(call, node.issued)
     let failed = false
     let thrown
-    let verdict = null
+    let verdict
     try {
       try {
         if (pollCall === null) throw new KafkaJSNonRetriableError('Share run is no longer polling')

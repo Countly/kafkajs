@@ -251,6 +251,23 @@ const fence = { register: () => () => {} }
 const PLAIN = ['plain', (options) => createRetry(options)]
 const FENCED = ['fenced', (options) => createRetry({ ...options, fence })]
 
+test.each([PLAIN, FENCED])(
+  '%s settles exhausted unusual rejections',
+  async (_, retry) => {
+    const error = Object.defineProperty(new Error('failure'), 'cause', {
+      get() {
+        throw new Error('unreadable')
+      },
+    })
+    for (const reason of [null, error]) {
+      await expect(retry({ retries: 0 })(() => Promise.reject(reason))).rejects.toBeInstanceOf(
+        KafkaJSNumberOfRetriesExceeded
+      )
+    }
+  },
+  1500
+)
+
 describe('Retry > the budget on a late or stepped clock', () => {
   beforeEach(() => {
     jest.useFakeTimers({ now: 0 })

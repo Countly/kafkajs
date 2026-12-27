@@ -3,6 +3,7 @@ const { exposedGc } = require('../../../testHelpers/exposedGc')
 const Accumulator = require('../state/accumulator')
 const createProducer = require('../index')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
+const { flushAll, succeeded } = require('./fixtures/bufferHarness')
 const { createErrorFromCode } = require('../../protocol/error')
 const { createLogger, LEVELS } = require('../../loggers')
 const { KafkaJSDeliveryTimeout, KafkaJSTransactionAbortableError } = require('../../errors')
@@ -638,6 +639,54 @@ describe('Producer > the delivery deadline where the cluster itself is held', ()
 
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBeInstanceOf(KafkaJSDeliveryTimeout)
+  })
+
+  /** Begin closing with one accepted write still waiting for its acknowledgement. */
+  const closeDuringProduce = async (transactionalId) => {
+    const cluster = createFakeCluster()
+    const reply = deferred()
+    cluster.broker.produce.mockImplementationOnce(async (request) => {
+      const refusal = request.guard(100)
+      if (refusal) throw refusal
+      await reply.promise
+      return succeeded(request)
+    })
+    const producer = producerOver(cluster, { idempotent: true, transactionalId })
+    await producer.connect()
+    const transaction = transactionalId ? await producer.transaction() : null
+    const sent = watch((transaction ?? producer).send({ topic: TOPIC, messages: MESSAGES }))
+    await flushAll()
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(1)
+
+    const closed = watch(producer.disconnect({ timeout: 10 }))
+    await jest.advanceTimersByTimeAsync(9)
+    expect(closed.state).toBe('pending')
+    expect(sent.state).toBe('pending')
+    return { cluster, reply, transaction, sent, closed }
+  }
+
+  test('a shorter disconnect deadline ends a written send with an unknown outcome', async () => {
+    const { sent, closed } = await closeDuringProduce()
+    await jest.advanceTimersByTimeAsync(1)
+    expect(closed.state).toBe('fulfilled')
+    expect(sent).toMatchObject({
+      state: 'rejected',
+      value: { name: 'KafkaJSProducerClosedError', outcome: 'unknown' },
+    })
+  })
+
+  test('a reply before the disconnect deadline lets close abort the open transaction', async () => {
+    const { cluster, reply, transaction, sent, closed } = await closeDuringProduce('tx-a')
+    expect(cluster.broker.endTxn).not.toHaveBeenCalled()
+    reply.resolve()
+    await flushAll()
+    expect(sent.state).toBe('fulfilled')
+    expect(closed.state).toBe('fulfilled')
+    expect(cluster.broker.endTxn).toHaveBeenCalledTimes(1)
+    expect(cluster.broker.endTxn).toHaveBeenCalledWith(
+      expect.objectContaining({ transactionResult: false })
+    )
+    expect(transaction.isActive()).toBe(false)
   })
 
   test('a transaction whose send expires before it reaches a batch can only be aborted', async () => {

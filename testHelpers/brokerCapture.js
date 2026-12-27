@@ -96,7 +96,9 @@ const readBrokerCapture = (version, capturesDir = CAPTURES_DIR) => {
 
     return capture
   } catch (error) {
-    throw new Error(`Incomplete broker recording for ${version}: ${error.message}`)
+    throw new Error(`Incomplete broker recording for ${version}: ${error.message}`, {
+      cause: error,
+    })
   }
 }
 

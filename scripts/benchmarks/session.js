@@ -59,9 +59,13 @@ const rotate = (arms, round) => arms.map((_, i) => arms[(i + round) % arms.lengt
 
 /**
  * @param {number[]} values
- * @returns {number} the middle value; the upper middle of an even count
+ * @returns {number} the middle value or the mean of the two middle values
  */
-const median = (values) => [...values].sort((a, b) => a - b)[Math.floor(values.length / 2)]
+const median = (values) => {
+  const sorted = [...values].sort((a, b) => a - b)
+  const mid = Math.floor(sorted.length / 2)
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2
+}
 
 /**
  * Decides on the absolute difference, not on a percent: `(103 / 100 - 1) * 100` is
@@ -155,7 +159,7 @@ const assertBalanced = (measured, labels) => {
  * @param {string[]} [options.controlOn] the keys the A/A rule and the pair limits judge; defaults
  *   to `metrics`
  * @param {number} [options.voidOver] percent of the reference's median; the session is void when
- *   the control's median is further than that from it (percentages stay unrounded in the report)
+ *   the median difference or either A/A arm's half-range exceeds that limit
  * @returns {Summary}
  * @throws {Error} when a run lacks a metric, the arms have different numbers of measured runs or
  *   did not take every position equally often (a raw file is checked as a live session is), or the
@@ -236,9 +240,15 @@ const summarize = (
     control,
     void:
       control !== null &&
-      Object.keys(control.percent).some((key) =>
-        beyond(arms[control.label][key].median, arms[reference][key].median, voidOver)
-      ),
+      Object.keys(control.percent).some((key) => {
+        const base = arms[reference][key]
+        const duplicate = arms[control.label][key]
+        const spread = Math.max(base.max - base.min, duplicate.max - duplicate.min) / 2
+        return (
+          beyond(duplicate.median, base.median, voidOver) ||
+          spread > Math.abs(base.median) * (voidOver / 100 + VOID_TOLERANCE)
+        )
+      }),
     over: comparisons.some(({ over }) => over === true),
   }
 }
@@ -275,7 +285,7 @@ const format = (summary, metrics, voidOver = DEFAULT_VOID_OVER) => {
   if (summary.control) {
     lines.push(
       summary.void
-        ? `SESSION VOID: the A/A control differs from its reference by more than ${voidOver} %`
+        ? `SESSION VOID: A/A medians differ or either half-range spans more than ${voidOver} %`
         : `A/A within ${voidOver} %`
     )
   }

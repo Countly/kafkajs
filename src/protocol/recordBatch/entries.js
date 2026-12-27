@@ -236,7 +236,8 @@ const addHeader = (slots, name, value, index) => {
 
 /**
  * Appends a record's headers as its count and pairs: each own enumerable key in `Object.keys`
- * order, an array value as one header per element, holes skipped. A string container gives one
+ * order, an array value as one header per own element, holes skipped even when a prototype
+ * fills them. A string container gives one
  * header per UTF-16 code unit, a number, boolean, `bigint` or symbol none, as the record encoder
  * read them.
  * @param {Array} slots
@@ -266,7 +267,7 @@ const addHeaders = (slots, headers, index) => {
       continue
     }
     for (let i = 0, length = header.length; i < length; i++) {
-      if (i in header) {
+      if (Object.hasOwn(header, i)) {
         added += addHeader(slots, name, header[i], index)
         count += 1
       }

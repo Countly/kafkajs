@@ -1,5 +1,6 @@
 jest.mock('../../../cluster')
 const { Kafka } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const Cluster = require('../../../cluster')
 const { validateShareConsumerOptions } = require('..')
 const { KafkaJSInvalidConfigurationError, KafkaJSNonRetriableError } = require('../../../errors')
@@ -7,6 +8,7 @@ const { events } = require('../instrumentationEvents')
 
 const numeric = [
   ['maxRecords', 1, 500],
+  ['maxDecompressedBatchBytes', 1, 67108864],
   ['minBytes', 0, 1],
   ['maxBytes', 1, 10485760],
   ['maxWaitTimeInMs', 0, 500],
@@ -35,6 +37,7 @@ describe('Share consumer option validation', () => {
       acknowledgementMode: 'implicit',
       acquireMode: 'record_limit',
       maxRecords: 500,
+      maxDecompressedBatchBytes: 67108864,
       minBytes: 1,
       maxBytes: 10485760,
       maxWaitTimeInMs: 500,
@@ -114,6 +117,9 @@ describe('Share consumer option validation', () => {
     expect(Cluster).not.toHaveBeenCalled()
     expect(() => kafka.shareConsumer({ groupId: 'g', retry: { maxTotalTime: 1000 } })).not.toThrow()
   })
+  test('preserves zero client retries when share retry is omitted', () => {
+    expect(validateShareConsumerOptions({ groupId: 'g' }, { retries: 0 }).retry.retries).toBe(0)
+  })
   test('reads a known getter once and contains a thrown getter before constructing state', () => {
     const kafka = new Kafka({ brokers: [] })
     const cause = new Error('getter')
@@ -182,7 +188,7 @@ describe('public share option contract', () => {
     const root = require('../../../../index')
     for (const internal of ['ShareRunner', 'ShareRun', 'ShareHandlerCall', 'ShareCloseEpisode'])
       expect(root[internal]).toBeUndefined()
-    expect(typeof root.Kafka.prototype.shareConsumer).toBe('function')
+    expect(root.KafkaJSShareAcknowledgementError).toBeUndefined()
   })
 
   test('returns an idempotent remover for every public event name', () => {

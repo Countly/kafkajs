@@ -750,7 +750,7 @@ describe('Consumer > ConsumerGroup > guards and fallbacks', () => {
 
   test('discovery keeps a recreation debt that is already owed for the same incarnation', () => {
     const group = createGroup()
-    group.obligations.owe(TOPIC_A, 'id-1')
+    group.obligations.owe(TOPIC_A, 'id-1', [0])
     group.subscription = {
       evaluate: () => ({ revision: 1 }),
       observe: () => [{ topic: TOPIC_A, topicId: 'id-1' }],

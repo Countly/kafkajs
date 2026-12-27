@@ -19,7 +19,7 @@ class IdleTopics {
     this.entries = new Map()
     /** The size at which creating an entry sweeps, whatever the time. */
     this.sweepAt = SWEEP_AT
-    /** When the last sweep ran, in `Date.now()` ms. */
+    /** When the last sweep ran, in `performance.now()` ms. */
     this.sweptAt = 0
   }
 
@@ -36,7 +36,7 @@ class IdleTopics {
    * holds at least `SWEEP_AT` and the last sweep is more than `IDLE_MS` old.
    * @param {string} topic
    * @param {T} entry its `usedAt` is the caller's to keep current
-   * @param {number} now `Date.now()`
+   * @param {number} now `performance.now()`
    * @returns {T} `entry`
    */
   add(topic, entry, now) {

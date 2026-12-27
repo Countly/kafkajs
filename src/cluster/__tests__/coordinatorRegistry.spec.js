@@ -4039,7 +4039,7 @@ describe('Cluster > CoordinatorRegistry', () => {
     // Pre-populate stale metadata/cache entries while keeping the broker table empty so discovery
     // hits the cold-seed refusal path and owns the resulting Metadata recovery as sole caller.
     cluster.brokerPool.metadata = { brokers: [], topicMetadata: [] }
-    cluster.brokerPool.metadataExpireAt = Date.now() + 60000
+    cluster.brokerPool.metadataExpireAt = performance.now() + 60000
     cluster.metadataCache.update({
       brokers: [{ nodeId: 1 }],
       topicMetadata: [

@@ -226,6 +226,7 @@ class SubscriptionCases {
     expect(cluster.brokers.map((b) => [b.nodeId, b.host, b.port]).sort()).toEqual(
       PORTS.map((port, index) => [index + 1, 'localhost', port])
     )
+    this.brokers = cluster.brokers
   }
 
   /**
@@ -234,7 +235,8 @@ class SubscriptionCases {
    * joined to the captured public-close boundary.
    * @param {object} [options] producer options beyond `enableMetricsPush`
    * @param {string} [suffix] client-id and owner suffix
-   * @returns {{observer:object,client:object,clientId:string,owner:string}} the observed client
+   * @returns {{observer:object,client:object,clientId:string,owner:string,close:function():Promise<void>}}
+   *   the observed client; `close` disconnects it once, and cleanup calls it too
    */
   producer(options = {}, suffix = '') {
     const owner = `producer${suffix}`
@@ -257,8 +259,10 @@ class SubscriptionCases {
     const client = kafka.producer({ enableMetricsPush: true, idempotent: false, ...options })
     this.defer(() => observer.assertClean({ allowUnanswered: observer.cancellationKeys() }))
     this.defer(() => observer.dispose())
-    this.defer(() => observer.closeClient(client))
-    return { observer, client, clientId, owner }
+    let closing
+    const close = () => (closing ??= observer.closeClient(client))
+    this.defer(close)
+    return { observer, client, clientId, owner, close }
   }
 
   /**
@@ -319,14 +323,16 @@ class SubscriptionCases {
   }
 
   /**
-   * @param {object} options resource entries and the scenario to run
-   * @param {Object<string,string>} options.entries initial resource entries
-   * @param {function():Promise<void>} work scenario body run after verified creation
+   * @param {Object<string,string>} entries initial resource entries
+   * @param {string} clientId a client id the entries match, to ask every broker with
+   * @param {function():Promise<void>} work scenario body run once every broker serves the entries
    * @returns {Promise<void>} after the resource is deleted and absence is read back
    */
-  async withResource(entries, work) {
+  async withResource(entries, clientId, work) {
+    const observations = (this.attempt.record.results.subscriptionReadiness = [])
     const receipt = await withTelemetryResource(this.aux, { name: this.stem, entries }, work, {
       signal: this.signal,
+      readiness: { brokers: this.brokers, clientId, observations },
     })
     const [owner] = Object.keys(this.attempt.observers)
     this.attempt.record.results.subscriptionDeletions = { [owner]: receipt }
@@ -360,7 +366,7 @@ class SubscriptionCases {
       match: `client_id=^${clientId}$`,
     }
     const results = (this.attempt.record.results = {})
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       await this.within(10000, 'The producer connect', () => client.connect())
       const uuid = await client.clientInstanceId({ timeout: 10000 })
       results.uuid = uuid
@@ -493,7 +499,7 @@ class SubscriptionCases {
    * @returns {Promise<void>} when the sequence is complete
    */
   async custom() {
-    const { observer, client, clientId } = this.producer()
+    const { observer, client, clientId, close } = this.producer()
     const attrs = { series: 'live' }
     const metric = (name, type, value) => ({ name, type, value, unit: '1', attributes: attrs })
     const N = (suffix) => `com.example.${suffix}`
@@ -525,7 +531,7 @@ class SubscriptionCases {
       }
       return out
     }
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       await this.within(10000, 'The producer connect', () => client.connect())
       const uuid = (results.uuid = await client.clientInstanceId({ timeout: 10000 }))
 
@@ -639,6 +645,8 @@ class SubscriptionCases {
       results.unregisterFence = observer.checkpoint()
       for (const name of ['anchor', 'negative', 'total'])
         client.unregisterMetricFromSubscription({ name: N(name), attributes: attrs })
+      // Before the resource is deleted: a Push after that is refused.
+      await this.within(10000, 'The producer close', close)
     })
     this.finishRecord(clientId, { allowedErrors: {} })
   }
@@ -654,7 +662,10 @@ class SubscriptionCases {
     expect(fileSha(PROBE_FILE)).toBe(PROBE_SHA256)
     const scratch = fs.mkdtempSync(path.join(os.tmpdir(), 'telemetry-payload-'))
     this.defer(() => fs.rmSync(scratch, { recursive: true, force: true }))
-    const { observer, client, clientId } = this.producer({ telemetryMaxBytes: CAP }, '-candidate')
+    const { observer, client, clientId, close } = this.producer(
+      { telemetryMaxBytes: CAP },
+      '-candidate'
+    )
     const rawId = `${this.stem}-raw`
     for (let i = 0; i < SERIES; i++)
       client.registerMetricForSubscription({
@@ -670,7 +681,7 @@ class SubscriptionCases {
       match: `client_id=^(${clientId}|${rawId})$`,
     }
     const results = (this.attempt.record.results = { strictSeams: this.seamLinks() })
-    await this.withResource(entries, async () => {
+    await this.withResource(entries, clientId, async () => {
       const probe = async (args) => {
         const child = new Child(['node', PROBE_FILE, ...args])
         const done = await this.within(25000, 'The wire probe', () => child.done)
@@ -787,13 +798,17 @@ class SubscriptionCases {
           i > 0 && r.writeAt - (stream[i - 1].response?.responseAt ?? stream[i - 1].writeAt) < 1000
       )
       expect(extraIntervalPushes).toEqual([])
-      expect(stream.every((r) => r.response?.errorCode === 0)).toBe(true)
+      // The client keeps pushing: only the last Push may still wait for its answer.
+      expect(
+        stream.every((r, i) => (r.response ? r.response.errorCode === 0 : i === stream.length - 1))
+      ).toBe(true)
       expect(this.reader.readExports({ uuid: rawControl.uuid })).toEqual([])
       results.candidate = {
         offered: get.response.acceptedCompressionTypes,
         expectedCodec: expectedCodec ?? 0,
         samples: candidateSamples,
       }
+      await this.within(10000, 'The candidate close', close)
     })
     this.finishRecord(clientId, { allowedErrors: {} })
   }

@@ -144,8 +144,10 @@ describe('Transactional offset staging', () => {
     const { offsets, ledger, cluster, call } = build()
     const tables = [new ResetObligations(), new ResetObligations()]
     for (const table of tables) {
+      table.claimAssignment(new Map([['topic', new Set([0])]]))
       table.owe('topic', 'incarnation')
       table.attachTo(ledger)
+      expect(table.isOwed('topic', 0)).toBe(true)
     }
     offsets.stage(call(topics('2')))
     offsets.publish(cluster)

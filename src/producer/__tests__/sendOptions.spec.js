@@ -868,9 +868,9 @@ describe('Producer > send options', () => {
 
     test('startedAt is taken before the first option is read: a getter that spends the delivery deadline makes the send time out unsent', async () => {
       rig = await Rig.start({ deliveryTimeout: 5000 })
-      const now = Date.now
+      const now = performance.now.bind(performance)
       let shift = 0
-      jest.spyOn(Date, 'now').mockImplementation(() => now() + shift)
+      jest.spyOn(performance, 'now').mockImplementation(() => now() + shift)
 
       const error = await rig.producer
         .send({
@@ -4881,6 +4881,36 @@ describe('Producer > send options', () => {
           await tick()
           expect(rig.produced()).toHaveLength(1)
           expect(jest.getTimerCount()).toBe(connected)
+        } finally {
+          held.release()
+        }
+      }
+    )
+
+    test.each(PATHS)(
+      'on %s compresses partitions concurrently and expiry cancels every held codec',
+      async (_, options) => {
+        jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate', 'queueMicrotask'] })
+        const held = holdCodec()
+        rig = await Rig.start({ ...options, deliveryTimeout: 5000, linger: 0 }, { partitions: 2 })
+        const send = (extra) =>
+          rig.producer.send({
+            topic: TOPIC,
+            messages: [
+              { value: VALUE, partition: 0 },
+              { value: VALUE, partition: 1 },
+            ],
+            ...extra,
+          })
+        const expired = send(compressed).catch((error) => error)
+        try {
+          // Both partitions' compressors run before either resolves
+          await waitFor(() => held.compress.mock.calls.length === 2)
+          await jest.advanceTimersByTimeAsync(5000)
+          expect(await expired).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+          await expectReleased()
+          await expect(send()).resolves.toHaveLength(2)
+          expect(rig.produced()).toHaveLength(1)
         } finally {
           held.release()
         }

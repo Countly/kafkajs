@@ -2,6 +2,7 @@ const {
   ENDPOINT_BYTES,
   MIN_PHASE_SAMPLES,
   PHASE_WARMUP_MS,
+  RETAINED_BYTES,
   SAMPLE_MS,
   SLOPE_BYTES_PER_MINUTE,
   WARMUP_MS,
@@ -504,11 +505,12 @@ describe('Soak > bounds for the producer churn', () => {
   })
 
   test('growth that survives into the quiet points fails, at each one, though every phase is flat', () => {
-    const end = { steady: 50 * MIB, outage: 51 * MIB, pressure: 53 * MIB, teardown: 53 * MIB }
+    const allowed = 50 * MIB + RETAINED_BYTES
+    const end = { outage: allowed, pressure: allowed + 1, teardown: 53 * MIB }
 
     expect(violations(churnRun({ end }))).toEqual([
-      `after pressure: ${3 * MIB} bytes retained above after steady, more than ${2 * MIB}`,
-      `after disconnect: ${3 * MIB} bytes retained above after steady, more than ${2 * MIB}`,
+      `after pressure: ${RETAINED_BYTES + 1} bytes retained above after steady, more than ${RETAINED_BYTES}`,
+      `after disconnect: ${3 * MIB} bytes retained above after steady, more than ${RETAINED_BYTES}`,
     ])
   })
 

@@ -308,12 +308,77 @@ class BatchTracker {
   }
 }
 
-/** The fields of a record the producer reads, beside its own enumerable ones. */
-const RECORD_FIELDS = ['key', 'value', 'headers', 'timestamp', 'partition']
-
 /** @returns {boolean} whether the value can supply record or batch entry properties */
 const hasProperties = (value) =>
   value !== null && (typeof value === 'object' || typeof value === 'function')
+
+/**
+ * The prototype of the producer's records and header containers. It has no prototype itself, so a
+ * field a copy lacks reads as `undefined` whatever is added to `Object.prototype` later. A shared
+ * prototype, not `Object.create(null)` per copy, keeps each copy in V8's fast property mode.
+ */
+const OWNED = Object.freeze(Object.create(null))
+
+/**
+ * @param {*} source
+ * @returns {object} a copy of the source's own enumerable fields, on `OWNED`
+ */
+const ownedObject = (source) => ({ __proto__: OWNED, ...source })
+
+/** The largest length a list in a send may have: the largest array length. */
+const MAX_LIST_LENGTH = 0xffffffff
+
+/**
+ * The gap above `linger` is at most this many ms or a tenth of the budget, whichever is less. A batch
+ * ends at the deadline of its oldest send: sends that waited together through a long outage would
+ * otherwise all fail with the first of them, just when the brokers are back. A smaller gap means
+ * more batches for one partition, which go out one after the other once the brokers are back.
+ */
+const MAX_AGE_GAP = 5000
+
+/**
+ * Shows a refused list length without coercing it: anything but a number or a string is named by
+ * its type only.
+ * @param {unknown} length
+ * @returns {string}
+ */
+const shownLength = (length) =>
+  typeof length === 'number'
+    ? String(length)
+    : typeof length === 'string'
+      ? JSON.stringify(length)
+      : typeof length
+
+/**
+ * Copies a record's own enumerable fields and, for each field the producer reads that is not one
+ * of them, the value the record gives for it, inherited ones included. Each is read once.
+ * @param {object} message
+ * @returns {object} on `OWNED`
+ */
+const ownedFields = (message) => {
+  const record = ownedObject(message)
+  if (!('key' in record)) {
+    const value = message.key
+    if (value !== undefined) record.key = value
+  }
+  if (!('value' in record)) {
+    const value = message.value
+    if (value !== undefined) record.value = value
+  }
+  if (!('headers' in record)) {
+    const value = message.headers
+    if (value !== undefined) record.headers = value
+  }
+  if (!('timestamp' in record)) {
+    const value = message.timestamp
+    if (value !== undefined) record.timestamp = value
+  }
+  if (!('partition' in record)) {
+    const value = message.partition
+    if (value !== undefined) record.partition = value
+  }
+  return record
+}
 
 /**
  * Captures a record's object timestamp as an exact decimal string, so object zero stays the
@@ -357,52 +422,80 @@ const ownTimestamp = (record) => {
 }
 
 /**
- * A copy of a record's headers, each own key read once: an array value is copied too, element by
- * element up to its length read once, with its holes, without calling its methods. Each Buffer is
- * put in the copy as it is and noted in `copies`.
- * @param {*} headers
- * @param {SendCopy} copies
- * @returns {object}
+ * An array of `own(element, index)` for each own element of `list`, holes kept even where a
+ * prototype fills them. Its length is read
+ * once and must be an integer from 0 to 2^32 - 1. Built by index, so the result is the producer's
+ * own array whatever class, iterator or `map` the caller's list has.
+ * @template T, U
+ * @param {T[]} list
+ * @param {(element: T, index: number) => U} own
+ * @param {(length: string) => string} refusal the refusal's message for a length shown as given
+ * @param {ArrayConstructor} [Type] the class of the result
+ * @returns {U[]}
+ * @throws {KafkaJSNonRetriableError} for any other length, before any element is read
  */
-const ownedHeaders = (headers, copies) => {
-  const copy = { ...headers }
+const ownedList = (list, own, refusal, Type = Array) => {
+  const { length } = list
+  if (!Number.isInteger(length) || length < 0 || length > MAX_LIST_LENGTH) {
+    throw new KafkaJSNonRetriableError(refusal(shownLength(length)))
+  }
+  const copy = new Type(length)
+  for (let i = 0; i < length; i++) {
+    if (Object.hasOwn(list, i)) {
+      copy[i] = own(list[i], i)
+    }
+  }
+  return copy
+}
+
+/** @returns {*} its argument */
+const same = (value) => value
+
+/**
+ * A copy of a record's headers, each own key read once: an array value is copied too, as
+ * `ownedList` copies it, without calling its methods. Each Buffer is put in the copy as it is.
+ * @param {*} headers
+ * @param {string} topic
+ * @param {number} index the record's index in its list
+ * @returns {object} on `OWNED`
+ * @throws {KafkaJSNonRetriableError} for a header-value array whose length is not a list length
+ */
+const ownedHeaders = (headers, topic, index) => {
+  const copy = ownedObject(headers)
   for (const name of Object.keys(copy)) {
     const header = copy[name]
-    if (!Array.isArray(header)) {
-      copies.note(copy, name)
-      continue
+    if (Array.isArray(header)) {
+      copy[name] = ownedList(
+        header,
+        same,
+        (length) =>
+          `Invalid header array length [${length}] for header ${JSON.stringify(name)} of the ` +
+          `message at index ${index} for topic "${topic}"`
+      )
     }
-    const { length } = header
-    const list = new Array(length)
-    for (let i = 0; i < length; i++) {
-      if (i in header) {
-        list[i] = header[i]
-        copies.note(list, i)
-      }
-    }
-    copy[name] = list
   }
   return copy
 }
 
 /**
- * An array of `own(element)` for each element of `list`, holes kept. Built by index, so the
- * result is the producer's own array whatever class, iterator or `map` the caller's list has.
- * @template T, U
- * @param {T[]} list
- * @param {(element: T) => U} own
- * @param {ArrayConstructor} [Type] the class of the result
- * @returns {U[]}
+ * Notes each Buffer of a header copy made by `ownedHeaders` in `buffers`.
+ * @param {object} headers
+ * @param {{ note(container: object, key: string|number): void }} buffers
+ * @returns {void}
  */
-const ownedList = (list, own, Type = Array) => {
-  const { length } = list
-  const copy = new Type(length)
-  for (let i = 0; i < length; i++) {
-    if (i in list) {
-      copy[i] = own(list[i])
+const noteHeaders = (headers, buffers) => {
+  for (const name of Object.keys(headers)) {
+    const header = headers[name]
+    if (!Array.isArray(header)) {
+      buffers.note(headers, name)
+      continue
+    }
+    for (let i = 0; i < header.length; i++) {
+      if (Object.hasOwn(header, i)) {
+        buffers.note(header, i)
+      }
     }
   }
-  return copy
 }
 
 /**
@@ -435,32 +528,26 @@ class CapturedSend extends Array {
 /**
  * The producer's own copy of a record, each field read once: its own enumerable fields, so a
  * custom partitioner still sees them, and the fields the producer reads, also when they come from
- * a prototype. A header container, a header-value array, a `Date` and a `Long` are copied, so
- * changing them after the call changes nothing; each Buffer is put in the copy as it is and noted
- * in `copies`, which copies those that pin a large store. Primitive values keep their existing
- * validation behavior.
+ * a prototype. The copy and its header container are on `OWNED`, so a field it lacks never reads
+ * a prototype later. A header container, a header-value array, a `Date` and a `Long` are copied,
+ * so changing them after the call changes nothing; each Buffer is put in the copy as it is, and its
+ * place is noted in `copies` only after the record's conversions have run. Primitive values keep
+ * their existing validation behavior.
  * @param {*} message
  * @param {SendCopy} copies
+ * @param {string} topic
+ * @param {number} index the record's index in its list
  * @returns {*}
+ * @throws {KafkaJSNonRetriableError} for a header-value array whose length is not a list length
  */
-const ownedRecord = (message, copies) => {
+const ownedRecord = (message, copies, topic, index) => {
   if (!hasProperties(message)) {
     return message
   }
 
-  const record = { ...message }
-  for (const field of RECORD_FIELDS) {
-    if (record[field] === undefined && !Object.hasOwn(record, field)) {
-      const value = message[field]
-      if (value !== undefined) {
-        record[field] = value
-      }
-    }
-  }
-  copies.note(record, 'key')
-  copies.note(record, 'value')
+  const record = ownedFields(message)
   if (record.headers != null) {
-    record.headers = ownedHeaders(record.headers, copies)
+    record.headers = ownedHeaders(record.headers, topic, index)
   }
   if (record.timestamp != null) {
     ownTimestamp(record)
@@ -468,6 +555,11 @@ const ownedRecord = (message, copies) => {
   const { partition } = record
   if (partition != null && (typeof partition === 'object' || typeof partition === 'function')) {
     record.partition = String(partition)
+  }
+  copies.note(record, 'key')
+  copies.note(record, 'value')
+  if (record.headers != null) {
+    noteHeaders(record.headers, copies)
   }
   return record
 }
@@ -506,36 +598,35 @@ const KEEP_BUFFERS = {
  * Buffers wrapped in producer-owned views over the same bytes (`OWN_BUFFERS`). A `BigInt`
  * timestamp other than `0n` becomes a `Long`: the record encoder subtracts a batch's timestamps
  * from each other, and a `BigInt` cannot be mixed with the numbers of the other sends' records;
- * like `0`, `0n` means the send time, which a `Long` of 0 would not. The copy is what `#measure`
- * validates, sizes and charges, and what the batch carries.
+ * like `0`, `0n` means the send time, which a `Long` of 0 would not. The copy, on `OWNED` as
+ * `ownedFields` makes it, is what `#measure` validates, sizes and charges, and what the batch
+ * carries. Its Buffers go through `buffers` only after its timestamp is converted.
  * @param {object} message
  * @param {{ note(container: object, key: string|number): void }} buffers `KEEP_BUFFERS` or
  *   `OWN_BUFFERS`
+ * @param {string} topic
+ * @param {number} index the record's index in its list
  * @returns {object}
  * @throws {*} whatever reading one of its fields or converting its timestamp throws
  */
-const batchRecord = (message, buffers) => {
-  const { key, value, headers, timestamp, ...record } = message
-  if (key !== undefined) {
-    record.key = key
-    buffers.note(record, 'key')
+const batchRecord = (message, buffers, topic, index) => {
+  const record = ownedFields(message)
+  if (record.headers != null) {
+    record.headers = ownedHeaders(record.headers, topic, index)
   }
-  if (value !== undefined) {
-    record.value = value
-    buffers.note(record, 'value')
-  }
-  if (headers !== undefined) {
-    record.headers = headers === null ? null : ownedHeaders(headers, buffers)
-  }
-  if (timestamp !== undefined) {
-    record.timestamp = timestamp
+  if (record.timestamp !== undefined) {
     copyCustomTimestamp(message, record)
-    if (timestamp !== null) {
+    if (record.timestamp !== null) {
       ownTimestamp(record)
       if (typeof record.timestamp === 'bigint' && record.timestamp !== 0n) {
         record.timestamp = Long.fromValue(record.timestamp)
       }
     }
+  }
+  buffers.note(record, 'key')
+  buffers.note(record, 'value')
+  if (record.headers != null) {
+    noteHeaders(record.headers, buffers)
   }
   return record
 }
@@ -603,7 +694,7 @@ class JoinStep {
   armed = false
   /** at most how many ms that timer waits from when it is set: the linger of a new batch */
   cap = Infinity
-  /** the epoch ms that timer fires by at the latest: its delivery deadline or original linger */
+  /** the monotonic ms that timer fires by at the latest: its delivery deadline or original linger */
   expiresAt = Infinity
   /** @type {?PendingBatch} the pending batch placement read for it, which must still be pending */
   found = null
@@ -859,7 +950,8 @@ class AppendedSend {
       ? `Some records of this send may have been written: ${detail}`
       : 'Some records of this send may have been written'
     try {
-      const rebuilt = new error.constructor(message, { cause: error, outcome: 'unknown' })
+      const ErrorClass = error.constructor
+      const rebuilt = new ErrorClass(message, { cause: error, outcome: 'unknown' })
       if (outcomeOf(rebuilt) === 'unknown' && causeOf(rebuilt) === error) {
         return rebuilt
       }
@@ -1103,6 +1195,8 @@ class PendingSend {
      * nothing; set at that call, cleared when an attempt starts
      */
     this.refused = false
+    /** @type {?Error} what its last attempt to load its topics' metadata failed with */
+    this.lastError = null
   }
 
   /**
@@ -1260,6 +1354,7 @@ class PendingSend {
  * @property {number} wire its records' wire bytes, which `maxRequestSize` plans on
  * @property {number} createdAt when the earliest of those appends began: its delivery deadline
  *   counts from there
+ * @property {number} latestStartedAt when the newest append began, even if it arrived first
  * @property {number} dueAt when its `linger` runs out
  * @property {string|null} mergeKey the node that led its partition when its `linger` timer was
  *   armed, with its `options`, as one key; null when the node was not known. It only decides which
@@ -1311,8 +1406,8 @@ class PendingSend {
  * Only a firing timer pulls batches that are not yet due: a full batch leaves with the batches
  * already due, `linger: 0` sends in the same tick, and `flush()` hands every batch on. The Java
  * client readies a node on more triggers (a full batch, a flush, a transaction that is completing)
- * and stops draining a node at `max.request.size`, 1 MB by default; this client has no such cap,
- * so one hand-off can carry every batch a node leads. `linger` is when a batch becomes due, not a
+ * and stops draining a node at `max.request.size`; here one hand-off can carry every batch a node
+ * leads, and the send path divides it by `maxRequestSize`. `linger` is when a batch becomes due, not a
  * bound on when its send settles. A held batch neither goes out that way nor makes its node ready:
  * holding a partition behind its batch in flight is this client's rule (one unacknowledged batch
  * per partition), stricter than the Java default. Each pending batch holds at most one timer,
@@ -1330,6 +1425,7 @@ class Accumulator {
   #holds
   #leaderOf
   #deadline
+  #ageGap
   #expired
   #admission
   #pinner
@@ -1445,6 +1541,8 @@ class Accumulator {
     this.#holds = holds
     this.#leaderOf = leaderOf
     this.#deadline = deadline == null ? undefined : Number(deadline)
+    this.#ageGap =
+      this.#linger + Math.min(MAX_AGE_GAP, Math.floor((this.#deadline ?? Infinity) / 10))
     this.#expired = expired
     this.#admission = admission
     this.#pinner = pinner
@@ -1459,12 +1557,15 @@ class Accumulator {
    * changes nothing. A record's own enumerable fields are kept beside the fields the producer
    * reads; the bytes of its Buffers are shared, as in 2.2.4, except a small view of a large backing
    * store and a view of a resizable or growable store: all of those in the send are copied into one
-   * store of their own (`SendCopy`). Entries and records that are primitives are kept as they are,
-   * and so is a `messages` that is not an array, so validation refuses them as before.
+   * store of their own (`SendCopy`). Those copies are made only after every field of the send has
+   * been read and converted. Entries and records that are primitives are kept as they are, and so
+   * is a `messages` that is not an array, so validation refuses them as before.
    * @param {{ topic: string, messages: object[] }[]} topicMessages
    * @param {(topic: string, field: keyof ENCODABLE) => void} [captureError] optional callback
    *   invoked for each unencodable record field encountered during capture
    * @returns {CapturedSend}
+   * @throws {KafkaJSNonRetriableError} for a list (`topicMessages`, a `messages` array or a
+   *   header-value array) whose length is not an integer from 0 to 2^32 - 1, naming its topic
    * @throws {KafkaJSInvalidConfigurationError} for a Buffer already detached or out of bounds, or
    *   made so during the capture, before its copy
    */
@@ -1481,19 +1582,24 @@ class Accumulator {
         return {
           topic: name,
           messages: Array.isArray(messages)
-            ? ownedList(messages, (message) => {
-                const record = ownedRecord(message, copies)
-                if (captureError && record != null) {
-                  const field = unencodableField(record)
-                  if (field !== null) captureError(name, field)
-                }
-                return record
-              })
+            ? ownedList(
+                messages,
+                (message, index) => {
+                  const record = ownedRecord(message, copies, name, index)
+                  if (captureError && record != null) {
+                    const field = unencodableField(record)
+                    if (field !== null) captureError(name, field)
+                  }
+                  return record
+                },
+                (length) => `Invalid messages array length [${length}] for topic "${name}"`
+              )
             : captureError && messages
               ? true
               : messages,
         }
       },
+      (length) => `Invalid topicMessages array length [${length}]`,
       CapturedSend
     )
     copies.copy()
@@ -1605,7 +1711,7 @@ class Accumulator {
    * @param {{ topic: string, messages: object[] }[]} request.topicMessages the producer's own
    *   copy, which nothing changes afterwards; a `CapturedSend` keeps the Buffer views it holds,
    *   any other list has each Buffer captured where its records join batches
-   * @param {number} [request.startedAt] when the public call began, in epoch ms; now when absent
+   * @param {number} [request.startedAt] when the public call began, in monotonic ms; now when absent
    * @param {import('../generation')} [request.generation] the lifecycle that accepted the call
    * @param {boolean} [request.prepared] whether input validation and eligibility ran at capture
    * @param {() => void} [request.onAdmitted] commits a send option once a reservation is granted
@@ -1626,7 +1732,7 @@ class Accumulator {
     compression,
     codec,
     topicMessages,
-    startedAt = Date.now(),
+    startedAt = performance.now(),
     generation = this.#getGeneration(),
     prepared = false,
     onAdmitted,
@@ -2036,7 +2142,7 @@ class Accumulator {
 
   /**
    * The timer of the deadline registry: every send due now is rejected and dropped.
-   * @param {number} now epoch ms
+   * @param {number} now monotonic ms
    * @returns {number} the deadline of the next send still waiting, or Infinity
    */
   #expireHolders(now) {
@@ -2077,10 +2183,10 @@ class Accumulator {
    * @returns {KafkaJSDeliveryTimeout} the error of a send whose deadline passed before any request
    *   carried its records
    */
-  #timedOut({ deadline }) {
+  #timedOut({ deadline, lastError }) {
     return new KafkaJSDeliveryTimeout(
       `Gave up before the send reached a broker: its ${deadline.budgetMs} ms delivery deadline passed`,
-      { outcome: 'unsent' }
+      { cause: lastError ?? undefined, outcome: 'unsent' }
     )
   }
 
@@ -2146,7 +2252,7 @@ class Accumulator {
       compression,
       codec,
       createdAt,
-      dueAt: Date.now() + this.#linger,
+      dueAt: performance.now() + this.#linger,
     }
     let measured
     try {
@@ -2244,7 +2350,7 @@ class Accumulator {
       let step = new JoinStep(topic, partition, 0, capacity)
       steps.push(step)
       for (let index = 0; index < assigned.length; index++) {
-        const record = batchRecord(assigned[index], buffers)
+        const record = batchRecord(assigned[index], buffers, topic, index)
         assertEncodable(topic, record)
         charge.add(record)
         const size = charge.wire
@@ -2273,8 +2379,9 @@ class Accumulator {
 
   /**
    * Chooses each run's batch as publication will leave it, changing none: its partition's pending
-   * batch, or a new shell when there is none or when the pending one has other options or would
-   * pass `batchSize` or the run's capacity (that one is displaced). Makes the shells and settlers,
+   * batch, or a new shell when there is none or when the pending one has other options, is too far
+   * from the send in age (`#ageGap`) or would pass `batchSize` or the run's capacity (that one
+   * is displaced). Makes the shells and settlers,
    * and decides which batches are full: every run's but the last of its partition, one at
    * `batchSize`, every one when `hurried`, and any while `lingers()` is false, which is asked for
    * each last run whose batch is not full otherwise. Each pending batch it reads is kept as the
@@ -2315,6 +2422,9 @@ class Accumulator {
       if (
         batch !== undefined &&
         (batch.options !== shape.options ||
+          Math.max(shape.createdAt, batch.latestStartedAt) -
+            Math.min(shape.createdAt, batch.createdAt) >
+            this.#ageGap ||
           filled + step.bytes > this.#batchSize ||
           wired + step.wire > step.capacity)
       ) {
@@ -2410,6 +2520,7 @@ class Accumulator {
       bytes: 0,
       wire: 0,
       createdAt,
+      latestStartedAt: createdAt,
       dueAt,
       mergeKey: null,
       timer: null,
@@ -2456,6 +2567,8 @@ class Accumulator {
       }
       if (createdAt < batch.createdAt) {
         batch.createdAt = createdAt
+      } else if (createdAt > batch.latestStartedAt) {
+        batch.latestStartedAt = createdAt
       }
       step.settler.register()
       batch.settlers.push(step.settler)
@@ -2521,14 +2634,14 @@ class Accumulator {
    * creation let that happen is cleared at once.
    * @param {PendingBatch} batch
    * @param {number} cap ms
-   * @param {number} expiresAt epoch ms, or Infinity
+   * @param {number} expiresAt monotonic ms, or Infinity
    * @returns {void}
    */
   #setTimer(batch, cap, expiresAt) {
     if (this.#pending.get(batch.key) !== batch || batch.timer !== null) {
       return
     }
-    const bound = expiresAt === Infinity ? cap : Math.min(cap, expiresAt - Date.now())
+    const bound = expiresAt === Infinity ? cap : Math.min(cap, expiresAt - performance.now())
     const delay = Math.min(MAX_DELAY, Math.max(0, bound))
     const timer = batch.due
       ? setTimeout(() => this.#flushBatch(batch), delay)
@@ -2619,8 +2732,8 @@ class Accumulator {
    * @returns {void}
    */
   #expire(expired) {
-    // Timers run on the event loop's cached clock, which can lag `Date.now()`.
-    const now = Math.max(Date.now(), expired.dueAt)
+    // Timers run on the event loop's cached clock, which can lag `performance.now()`.
+    const now = Math.max(performance.now(), expired.dueAt)
     /** @type {Set<string>} */
     const ready = new Set()
     for (const batch of this.#pending.values()) {

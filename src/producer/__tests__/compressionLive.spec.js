@@ -4,6 +4,7 @@ const { Kafka, CompressionTypes, logLevel } = require('../../../index')
 const Broker = require('../../broker')
 const compression = require('../../protocol/message/compression')
 const lz4 = require('../../protocol/message/compression/lz4')
+const { createErrorFromCode } = require('../../protocol/error')
 const { compressedBatch } = require('../../protocol/message/compression/fixtures/compressedBatch')
 const {
   assertBaselineArtifact,
@@ -25,6 +26,7 @@ const {
   createTopic,
   newLogger,
   plainTextBrokers,
+  retryNotLeader,
   secureRandom,
   wireVersionsOf,
   writeEvidence,
@@ -588,17 +590,20 @@ describeCompression('Producer > every codec across clients (live)', () => {
               })
               await broker.connect()
               cleanup.add(`raw producer of ${target}`, () => broker.disconnect())
-              const protocolRequest = rawProduceRequest(broker, bytes, target, 0)
-              const connection = await broker.connectionPool.getConnectionByRequest(protocolRequest)
-              const response = await broker.connectionPool.send(
-                protocolRequest,
-                connection,
-                null,
-                true
-              )
-              const [{ errorCode, baseOffset }] = response.topics[0].partitions
-              expect(errorCode).toBe(0)
-              return BigInt(baseOffset)
+              return retryNotLeader(async () => {
+                const protocolRequest = rawProduceRequest(broker, bytes, target, 0)
+                const connection =
+                  await broker.connectionPool.getConnectionByRequest(protocolRequest)
+                const response = await broker.connectionPool.send(
+                  protocolRequest,
+                  connection,
+                  null,
+                  true
+                )
+                const [{ errorCode, baseOffset }] = response.topics[0].partitions
+                if (errorCode !== 0) throw createErrorFromCode(errorCode)
+                return BigInt(baseOffset)
+              })
             }
 
             const { bytes, delta } = restamp(capture.batch)

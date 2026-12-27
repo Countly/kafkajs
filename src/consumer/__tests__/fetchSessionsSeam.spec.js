@@ -432,7 +432,7 @@ describe('Fetch sessions through the consumer group', () => {
     const late = harness.group.fetch(NODE_ID)
     await until(() => held.pending() === 1)
     harness.group.startIdleWait()
-    const hint = { nodeId: NODE_ID, expireAt: Date.now() + 60000 }
+    const hint = { nodeId: NODE_ID, expireAt: performance.now() + 60000 }
     harness.group.preferredReadReplicasPerTopicPartition[TOPIC] = { 0: hint }
 
     held.release()
@@ -564,7 +564,7 @@ describe('Fetch sessions through the consumer group', () => {
 
   test('clears preferred replicas only for a current failed session send', async () => {
     const { KafkaJSConnectionClosedError } = require('../../errors')
-    const hint = () => ({ 0: { nodeId: NODE_ID, expireAt: Date.now() + 60000 } })
+    const hint = () => ({ 0: { nodeId: NODE_ID, expireAt: performance.now() + 60000 } })
     const families = [
       new KafkaJSRequestTimeoutError('Request timed out', {}),
       new Error('socket reset'),
@@ -761,6 +761,7 @@ describe('Fetch sessions through the consumer group', () => {
 
   test('preserves reset obligations until a confirmed concrete commit', async () => {
     harness = await open()
+    harness.group.obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
     harness.group.obligations.owe(TOPIC, TOPIC_ID)
 
     await nextRound(harness.group, reply(42, [0]))
@@ -882,6 +883,28 @@ describe('Fetch sessions through the consumer group', () => {
       expect(batches).toEqual([])
       expect(reset).not.toHaveBeenCalled()
       expect(harness.offsetManager.peekNextOffset(TOPIC, 0).toString()).toBe('10')
+    })
+
+    test('a batch whose partition moved while its round waited for a metadata refresh is not returned, unless the partition is halted', async () => {
+      harness = await open({ partitions: [0, 1, 2], position: '0', fetchSessions: false })
+      const { group, offsetManager } = harness
+      let endRefresh
+      const refresh = harness.cluster.refreshMetadata.mockImplementation(
+        () => new Promise((resolve) => (endRefresh = resolve))
+      )
+      harness.setResponse(reply(0, [0, 1, { partition: 2, errorCode: 6, records: false }]))
+      const round = group.fetch(NODE_ID)
+      await until(() => refresh.mock.calls.length === 1)
+
+      moveTo10()
+      offsetManager.resolveOffset({ topic: TOPIC, partition: 1, offset: '9' })
+      group.haltedPartitions.set(`${TOPIC}|1`, { offset: '12', reason: 'checksum' })
+      endRefresh()
+
+      const batches = await round
+      expect(batches.map(({ partition, fetchedOffset }) => [partition, fetchedOffset])).toEqual([
+        [1, '0'],
+      ])
     })
 
     test("an answer released after the partition's held offset was cleared is dropped", async () => {

@@ -59,9 +59,9 @@ describe('Benchmarks > session', () => {
     })
   })
 
-  test('the median is the middle value, or the upper middle of an even count', () => {
+  test('the median is the middle value, or the mean of the middle two for an even count', () => {
     expect(median([3, 1, 2])).toBe(2)
-    expect(median([4, 1, 3, 2])).toBe(3)
+    expect(median([4, 1, 3, 2])).toBe(2.5)
   })
 
   describe('runSession', () => {
@@ -194,6 +194,8 @@ describe('Benchmarks > session', () => {
     })
 
     test.each([
+      [[10, 100, 190], true],
+      [[97, 100, 103], false],
       [[102.9, 102.9, 102.9], false],
       [[103, 103, 103], false],
       [[103.00001, 103.00001, 103.00001], true],
@@ -298,7 +300,7 @@ describe('Benchmarks > session', () => {
     })
 
     test('a zero is no obstacle when the reference median is not 0, even for a sample or a control that reads 0', () => {
-      const upperMiddle = summarize(sessionOf({ a: [0, 0, 9, 9], b: [9, 9, 9, 9] }), {
+      const evenSample = summarize(sessionOf({ a: [0, 0, 9, 9], b: [9, 9, 9, 9] }), {
         metrics: ['v'],
         pairs: [['b', 'a']],
       })
@@ -311,7 +313,7 @@ describe('Benchmarks > session', () => {
         reference: 'a',
       })
 
-      expect(upperMiddle.comparisons[0].percent.v).toBe(0)
+      expect(evenSample.comparisons[0].percent.v).toBe(100)
       expect(collapsed.control.percent.v).toBe(-100)
       expect([collapsed.void, tiny.void]).toEqual([true, false])
     })

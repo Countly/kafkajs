@@ -98,7 +98,7 @@ describe('Consumer > target discovery', () => {
   })
   it('limits fast misses but retries forever at metadata age, with one request in flight', async () => {
     let now = 10000
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
     const pending = gate()
     const h = build(async () => pending.promise)
     h.p.evaluateTarget({ targetChanged: false })

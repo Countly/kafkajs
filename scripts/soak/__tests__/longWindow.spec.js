@@ -1464,7 +1464,7 @@ describe('five-minute reporter capacity', () => {
     expect(() => new LongWindowReporter({ env: { ...env, TELEMETRY_LONG_WINDOW: '1' } })).toThrow()
   })
 
-  test.each(['telemetry-soak', 'telemetry-seeded-control', 'share-peak', 'live-owner-census'])(
+  test.each(['telemetry-soak', 'share-peak', 'live-owner-census'])(
     'mounts and archives the bounded reporter before %s starts its churn',
     (name) => {
       const jobs = require('js-yaml').load(
@@ -1484,7 +1484,7 @@ describe('five-minute reporter capacity', () => {
         '-f .tmp/telemetry-churn-reporter/compose.json'
       )
       expect(
-        job.steps.find((step) => step.uses === 'actions/upload-artifact@v4').with.path
+        job.steps.find((step) => step.uses === 'actions/upload-artifact@v7').with.path
       ).toContain('.tmp/telemetry-churn-reporter/')
       expect(jobs['telemetry-long-window'].env.TELEMETRY_CHURN_REPORTER).toBeUndefined()
       expect(

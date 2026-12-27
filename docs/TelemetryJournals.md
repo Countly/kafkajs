@@ -77,19 +77,19 @@ These are bounds on the fixed workload, not averages measured from an archive:
 | Native compression journal | 1,024 × 2,048 | 2,097,152 |
 | Pending native windows | 1,024 × 256 | 262,144 |
 | Memory samples | (11 + 4) × 65,536 | 983,040 |
-| Engine code readings (shadow) | 64 × 64 | 4,096 |
+| Engine code readings (shadow) | 64 × 80 | 5,120 |
 | Share exchanges | 54,532 × 176 + 98,796 × 80 + 11,000 × 64 + 16,384 label bytes | 18,221,696 |
 | Share public acknowledgements | 11,000 × 80 + 16,384 label bytes | 896,384 |
-| **Producer / consumer / admin total before c0** | Ordinary + native + windows + samples + engine code | **4,074,480** |
-| **ShareConsumer total before c0** | All owners | **23,192,560** |
+| **Producer / consumer / admin total before c0** | Ordinary + native + windows + samples + engine code | **4,075,504** |
+| **ShareConsumer total before c0** | All owners | **23,193,584** |
 
 Before packing the share reserve was 25,416,640 bytes (23,288,256 exchanges, 2,128,384
 acknowledgements) and the share worker declared 29,487,024 bytes; the ordinary reserve is 728,048
 bytes. The packed layout lowers the share reserve to 19,118,080 bytes and the share worker to
-**23,192,560 bytes**, **6,294,464 bytes (6.00 MiB, 21.3%)** less including the new 4,096-byte
+**23,193,584 bytes**, **6,293,440 bytes (6.00 MiB, 21.3%)** less including the new 5,120-byte
 engine code journal, without shrinking any row bound from observed traffic: each reserve is derived
 from the worst case of the new encoding. The producer, consumer and admin workers each declare
-4,074,480 bytes, including that engine code journal. All declared bytes are
+4,075,504 bytes, including that engine code journal. All declared bytes are
 allocated and touched before `c0`; moving the allocation changes the disabled RSS baseline, which
 is disclosed, not a subtraction from the 64 MiB delta verdict.
 
@@ -97,7 +97,7 @@ is disclosed, not a subtraction from the 64 MiB delta verdict.
 
 All declared journal bytes count toward the baseline, the setup peak and the 160 MiB absolute
 peak. The share consumer's setup allowance is **96 MiB plus its declared journal bytes**,
-100,663,296 + 23,192,560 = 123,855,856 bytes (118.12 MiB); every other kind keeps 96 MiB. The
+100,663,296 + 23,193,584 = 123,856,880 bytes (118.12 MiB); every other kind keeps 96 MiB. The
 64 MiB increase over the control and the 160 MiB absolute peak are unchanged for every kind.
 The broker-free resource lane has its own per-Node setup allowance, measured on its own children
 (see `docs/Testing.md`).
@@ -116,7 +116,7 @@ start from one pre-packing reading of the Node 22 / Kafka 4.2.2 telemetry churn 
 `7fca0ccf` on `master`. For each worker they depend on four recorded values that this guide does
 not reproduce, and that another attempt at the same commit need not match: the delta over the
 control, the setup peak, the absolute peak, and the journal reserve allocated after the control.
-Only the 6,294,464-byte share reduction below follows from the declared constants above. Assume
+Only the 6,293,440-byte share reduction below follows from the declared constants above. Assume
 fully resident buffers and identical
 non-journal memory: add the new ordinary/share reserve to the control and setup peak; change the
 absolute peak by new minus old ordinary/share storage. Native/windows/sample storage was already
@@ -133,7 +133,7 @@ a passing run.
 
 Negative headroom predicts an overage. Consumer RSS remains a separate pre-existing concern.
 Under the same model the packed share layout lowers the share worker's setup and absolute peaks by
-6,294,464 bytes (6.00 MiB), including the engine code journal, and leaves its delta unchanged,
+6,293,440 bytes (6.00 MiB), including the engine code journal, and leaves its delta unchanged,
 because the reserve precedes `c0`. Against the 160 MiB absolute peak the share headroom is about
 −9.59 MiB, so packing alone is
 not predicted to clear that gate. Against its own setup allowance (96 MiB plus the declared bytes)
@@ -165,7 +165,7 @@ The existing `resources` job in `memory-gates.yml` runs the second layer seriall
 and 26. `scripts/soak/journalControls.js` runs paired virtual-time ownership children for each
 workload, then real-time seeded/unseeded children in both legacy and fixed modes. The job runs the
 producer, consumer and share workloads (`--kinds=producer,consumer,shareConsumer
---protocols=resource`); its 105-minute budget includes the original resource measurements and
+--protocols=resource`); its 120-minute limit includes the original resource measurements and
 twelve six-minute calibration arms. The separate `journal-controls` job runs, per Node line, the
 admin workload under both protocols and the live-flags arms of the other three, six six-minute arms
 each, so neither job's timeout grows. The `resource` protocol uses the resource workers'
@@ -285,6 +285,6 @@ the first. Use the existing `slope` function from `scripts/soak/bounds.js` for i
 point arithmetic. Absolute `at` identifies the reading; it is not the fit's x coordinate.
 
 Export allocates only after closed. Recording still uses the original fixed, non-zero-prefilled
-64-row, 4,096-byte engine arena, allocated before the disabled control and held through closed.
+64-row, 5,120-byte engine arena, allocated before the disabled control and held through closed.
 The export does not resize or release it. Overflow remains fatal through journal constancy even
 if a caller catches the append error.

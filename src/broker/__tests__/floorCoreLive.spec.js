@@ -4,6 +4,7 @@ const apiKeys = require('../../protocol/requests/apiKeys')
 const COORDINATOR_TYPES = require('../../protocol/coordinatorTypes')
 const ISOLATION_LEVEL = require('../../protocol/isolationLevel')
 const { Kafka, CompressionTypes, logLevel, PartitionAssigners } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const { lookupCodec } = require('../../protocol/message/compression')
 const { KafkaJSNotImplemented, KafkaJSServerDoesNotSupportApiKey } = require('../../errors')
 const {

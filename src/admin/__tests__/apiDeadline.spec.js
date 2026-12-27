@@ -932,6 +932,7 @@ describe('recovery and cleanup enrollment', () => {
         expect(scope.cleanups.size).toBe(0)
         expect(peer.settled).toBe(false)
         expect(queue.throttleCheckTimeoutId).not.toBeNull()
+        now.mockRestore()
         await jest.advanceTimersByTimeAsync(100)
         expect(peerSent).toHaveBeenCalledTimes(1)
         queue.fulfillRequest({ correlationId: 2, payload: Buffer.alloc(0), size: 0 })

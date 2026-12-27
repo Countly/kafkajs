@@ -192,7 +192,9 @@ describe('Consumer > fetch partition error contract', () => {
       const { parse } = require('../../protocol/requests/fetch/v12/parse')
 
       // parse resolves: it is the consumer that classifies and throws.
-      await expect(parse({ errorCode: 41, responses: [] })).resolves.toBeTruthy()
+      const response = { errorCode: 41, responses: [] }
+      expect(await parse(response)).toBe(response)
+      expect(response).toEqual({ errorCode: 41, responses: [] })
 
       setResponse(fetchResponse([{ partition: 0, errorCode: 0 }], { topLevel: 41 }))
 

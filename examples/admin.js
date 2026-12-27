@@ -1,17 +1,9 @@
 const fs = require('fs')
-const os = require('os')
 
 const { Kafka, logLevel } = require('../index')
 const PrettyConsoleLogger = require('./prettyConsoleLogger')
 
-const findIPv4 = () => {
-  const iface = Object.values(os.networkInterfaces())
-    .flat()
-    .find((i) => i && i.family === 'IPv4' && !i.internal)
-  return iface?.address
-}
-
-const host = process.env.HOST_IP || findIPv4() || '127.0.0.1'
+const host = process.env.HOST_IP || '127.0.0.1'
 
 const kafka = new Kafka({
   logLevel: logLevel.INFO,
@@ -20,7 +12,6 @@ const kafka = new Kafka({
   clientId: 'test-admin-id',
   ssl: {
     servername: 'localhost',
-    rejectUnauthorized: false,
     ca: [fs.readFileSync('./testHelpers/certs/cert-signed', 'utf-8')],
   },
   sasl: {

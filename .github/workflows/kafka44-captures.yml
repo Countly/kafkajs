@@ -6,15 +6,6 @@
 # The 4.4.0 job also uploads `completing-rebalance-capture-4.4.0`, a candidate capture that must be validated before use.
 name: Kafka broker captures
 on:
-  push:
-    branches: ['p9g/**']
-    paths:
-      - '.github/workflows/kafka44-captures.yml'
-      - 'scripts/protocol/**'
-      - 'scripts/e2e/apiVersionsProbe.js'
-      - 'scripts/dockerComposeUp.sh'
-      - 'scripts/waitForKafka.js'
-      - 'docker-compose.yml'
   workflow_dispatch:
     inputs:
       sha:
@@ -23,12 +14,12 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: kafka-broker-captures-${{ inputs.sha || github.sha }}
+  group: kafka-broker-captures-${{ inputs.sha }}
   cancel-in-progress: false
 jobs:
   capture:
     name: capture-${{ matrix.kafka }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     # Longest observed job: 99s; 1.5x rounded to 5m, minimum 10m.
     timeout-minutes: 10
     strategy:
@@ -44,18 +35,18 @@ jobs:
     env:
       KAFKA_VERSION: ${{ matrix.kafka }}
       FEATURE_STATE: ${{ matrix.state }}
-      CANDIDATE_SHA: ${{ inputs.sha || github.sha }}
+      CANDIDATE_SHA: ${{ inputs.sha }}
       NO_LOGS: '1'
       OUT: capture-out/${{ matrix.kafka }}
     steps:
       - name: Check the commit argument
         run: '[[ "$CANDIDATE_SHA" =~ ^[0-9a-f]{40}$ ]]'
-      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ env.CANDIDATE_SHA }}
       - name: Confirm the checked-out tree
         run: test "$(git rev-parse HEAD)" = "$CANDIDATE_SHA"
-      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: 26
           cache: npm
@@ -113,7 +104,7 @@ jobs:
           set -euo pipefail
           node node_modules/jest/bin/jest.js --runInBand --testPathPatterns 'src/consumer/__tests__/completingRebalanceLive\.spec\.js' --detectOpenHandles
           test -s ".tmp/e2e/completing-rebalance-candidate-$KAFKA_VERSION.json"
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always() && matrix.kafka == '4.4.0'
         with:
           name: completing-rebalance-capture-${{ matrix.kafka }}
@@ -134,13 +125,13 @@ jobs:
       - name: Stop the cluster
         if: always()
         run: docker compose down --volumes --remove-orphans
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: broker-capture-${{ matrix.kafka }}
           retention-days: 30
           path: capture-out/${{ matrix.kafka }}
-      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         if: always()
         with:
           name: broker-capture-logs-${{ matrix.kafka }}

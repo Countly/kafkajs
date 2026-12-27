@@ -93,7 +93,7 @@ const fakeKafka = ({ calls = [], fail = [], send } = {}) => {
 describe('consumer report rows', () => {
   test('every consumer row reports its controls and corpus identity', async () => {
     for (const name of Object.keys(ROWS)) {
-      const { result } = await fixture.runSession(name)
+      const { line, result, run } = await fixture.runSession(name)
       const row = ROWS[name]
       const { detail } = result
       const expected = row.owed?.length ? 'inconclusive' : 'valid'
@@ -104,6 +104,20 @@ describe('consumer report rows', () => {
       for (const config of row.configs) {
         const workload = [...row.node, row.driver, ...row.args, ...config.args].join(' ')
         expect(detail.notes).toContain(`workload ${config.name}: ${workload}`)
+      }
+      if (name === 'consumer-fetchRound') {
+        const flags = ['--expose-gc', '--max-semi-space-size=512', '--min-semi-space-size=512']
+        for (const tree of row.trees) {
+          for (const partitions of [100, 1000, 5000]) {
+            const calls = run.calls.filter(
+              ({ args }) =>
+                flag(args, '--tree') === line.trees[tree].dir &&
+                flag(args, '--partitions') === String(partitions)
+            )
+            expect(calls.length).toBeGreaterThan(0)
+            for (const { args } of calls) expect(args.slice(0, flags.length)).toEqual(flags)
+          }
+        }
       }
       if (!['consumer-stickyAssign-g6'].includes(name)) {
         const corpus = detail.controls.filter((c) => c.name === 'identical corpus on every tree')
@@ -804,6 +818,84 @@ describe('consumer report rows', () => {
     expect(() =>
       verifyCoverage({ partitions: 1000, populatedPartitions: 1000, partitionsWithData: 1000 })
     ).not.toThrow()
+  })
+
+  test.each(['head', 'alpha.9c', 'alpha.9b'])(
+    'the 1000-partition row rejects an underpopulated corpus on %s',
+    async (tree) => {
+      const run = fakeRun((args, n) => {
+        const control = args.some((arg) => arg.endsWith('consumeCoverage.js'))
+        const matches =
+          tree === HEAD
+            ? isHead(args)
+            : args.some((arg) => arg.includes(`${path.sep}${tree}${path.sep}`))
+        return control && matches ? { ...output(args, n), populatedPartitions: 999 } : undefined
+      })
+      const { result } = await fixture.runSession('consumer-partitions-1000', { run })
+      expect(result.detail.status).toBe('error')
+      expect(result.detail.reason).toContain(`${tree} data on every partition`)
+      expect(
+        run.calls.filter(({ args }) => args.some((arg) => arg.endsWith('consumeCoverage.js')))
+      ).toHaveLength(3)
+    }
+  )
+
+  test.each(['consumePartitioned.js', 'consumeCoverage.js', 'consumeThroughput.js'])(
+    'the 1000-partition row fails when an archived tree lacks %s',
+    async (file) => {
+      const env = fixture.frozenEnv()
+      const dirs = JSON.parse(env.BENCH_TREES)
+      fs.unlinkSync(path.join(dirs['alpha.9b'], 'scripts', 'benchmarks', file))
+      const { result } = await fixture.runSession('consumer-partitions-1000', { env })
+      expect(result.detail.status).toBe('error')
+      expect(result.detail.reason).toContain('alpha.9b data on every partition')
+      expect(result.detail.controls).toContainEqual(
+        expect.objectContaining({
+          arm: 'alpha.9b',
+          name: 'data on every partition',
+          passed: false,
+          detail: expect.stringContaining(file),
+        })
+      )
+    }
+  )
+
+  test('the 1000-partition row rejects a changed archived coverage driver', async () => {
+    const env = fixture.frozenEnv()
+    const dirs = JSON.parse(env.BENCH_TREES)
+    fs.writeFileSync(
+      path.join(dirs['alpha.9b'], 'scripts', 'benchmarks', 'consumeCoverage.js'),
+      '// different control\n'
+    )
+    const { result } = await fixture.runSession('consumer-partitions-1000', { env })
+    expect(result.detail.status).toBe('invalid')
+    expect(result.detail.reason).toContain('alpha.9b identical control driver')
+  })
+
+  test('the 1000-partition row rejects a changed inherited driver in an archived tree', async () => {
+    const env = fixture.frozenEnv()
+    const dirs = JSON.parse(env.BENCH_TREES)
+    fs.writeFileSync(
+      path.join(dirs['alpha.9c'], 'scripts', 'benchmarks', 'consumeThroughput.js'),
+      '// different helper\n'
+    )
+    const { result } = await fixture.runSession('consumer-partitions-1000', { env })
+    expect(result.detail.status).toBe('invalid')
+    expect(result.detail.reason).toContain(
+      'alpha.9c identical driver dependency consumeThroughput.js'
+    )
+  })
+
+  test('the 1000-partition row rejects a changed archived measurement wrapper', async () => {
+    const env = fixture.frozenEnv()
+    const dirs = JSON.parse(env.BENCH_TREES)
+    fs.writeFileSync(
+      path.join(dirs['alpha.9b'], 'scripts', 'benchmarks', 'consumePartitioned.js'),
+      '// different wrapper\n'
+    )
+    const { result } = await fixture.runSession('consumer-partitions-1000', { env })
+    expect(result.detail.status).toBe('invalid')
+    expect(result.detail.reason).toContain('alpha.9b identical comparison driver')
   })
 
   test('the fetch-session rows need the remove-byte-counter mutant rejected on every tree', async () => {

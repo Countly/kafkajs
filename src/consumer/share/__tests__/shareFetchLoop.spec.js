@@ -39,6 +39,7 @@ const { ShareFetchLoop } = require('../shareFetchLoop')
 const { ShareAckLedger } = require('../shareAckLedger')
 const { ShareRecordWalk } = require('../shareRecordWalk')
 const { ExpansionBudget } = require('../../../protocol/message/compression/expansionBudget')
+const { RECORD_CEILING_BYTES } = require('../../../protocol/recordBatch/v0/decoder')
 
 /** @param {object} [options] Planner overrides. @returns {object} A planner with no transport and a fixed clock. */
 const planner = (options = {}) => {
@@ -86,6 +87,21 @@ const prepared = (session, partition, renew = false) => {
 
 describe('share node frame planning', () => {
   afterEach(() => jest.restoreAllMocks())
+
+  test('settles 150000 alternating outcomes and prunes the cohort', () => {
+    const { loop } = planner()
+    const results = Array.from({ length: 150000 }, (_, i) => ({
+      type: i % 2 ? 'accept' : 'release',
+    }))
+    const row = { topicId: A, partition: 0 }
+    const ledger = { settle: () => results }
+    const prune = jest.spyOn(loop, 'prune')
+    const exchange = { prepared: [{ ledger, row, ticket: {} }] }
+    expect(loop.settlePrepared(exchange, ackAnswer([{ partition: 0 }]))).toHaveLength(
+      results.length
+    )
+    expect(prune).toHaveBeenCalled()
+  })
 
   test('a held handler prevents prefetch while an unawaited renewal stays ahead of the next fetch', async () => {
     const { loop, session } = planner()
@@ -2006,6 +2022,26 @@ describe('share node socket integration', () => {
       return { m, captured, next, prepare }
     }
 
+    test('a queued renewal remains eligible after handler completion', async () => {
+      h = await harness()
+      const [m] = h.members
+      m.want = [A0]
+      h.script('ShareFetch', [fetchAnswer([acquire(0, 10, ['a'])])])
+      h.script('ShareAcknowledge', [
+        ackAnswer([{ partition: 0 }], { acquisitionLockTimeoutMs: 20000 }),
+      ])
+      let renewal
+      m.dispatch = async ([cohort]) => {
+        const busy = deferred()
+        m.loop.session.enqueue(() => busy.promise)
+        renewal = settled(m.loop.acknowledge({ renew: [{ cohort, offsets: ['10'] }] }))
+        cohort.ledger.complete(['10'], 'accept')
+        busy.resolve()
+      }
+      await m.loop.poll()
+      expect(await renewal).toMatchObject({ value: { lockDuration: 20000 } })
+    })
+
     test('settles an unawaited renewal before preparing terminal work', async () => {
       const { m, captured, next, prepare } = await renewing(
         ackAnswer([{ partition: 0 }], { acquisitionLockTimeoutMs: 20000 })
@@ -2806,6 +2842,32 @@ describe('share node socket integration', () => {
         ['1', '1', 'accept', null],
         ['2', '2', 'accept', null],
       ])
+    })
+
+    test('decodes tiny-record batches in parts, each paying for its records', async () => {
+      // A budget for the objects of 4 records: each 4-record gzip batch fills one part.
+      h = await harness({ loop: { maxDecompressedBatchBytes: 4 * RECORD_CEILING_BYTES } })
+      const [m] = h.members
+      m.want = [A0]
+      const batches = []
+      for (let first = 0; first < 12; first += 4)
+        batches.push(await compressedBatch({ codec: 'gzip', records: 4, baseOffset: first }))
+      h.script('ShareFetch', [
+        fetchAnswer([
+          part({
+            partition: 0,
+            acquire: [acquired(0, 11)],
+            records: Buffer.concat(batches).toString('hex'),
+          }),
+        ]),
+      ])
+      const decodePart = jest.spyOn(ShareFetchLoop.prototype, 'decodePart')
+      await m.loop.poll()
+      expect(m.handled.map(({ offset }) => offset)).toEqual(
+        Array.from({ length: 12 }, (_, n) => String(n))
+      )
+      expect(decodePart).toHaveBeenCalledTimes(2)
+      expect(m.loop.remainder).toBeNull()
     })
 
     test('drops a part whose lock lapsed before it was decoded, with one warning and no acknowledgement', async () => {

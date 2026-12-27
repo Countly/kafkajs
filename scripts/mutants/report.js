@@ -311,7 +311,7 @@ class MutationReport {
       '# Mutation report',
       '',
       '- A mutation run plants one small deliberate bug (a mutant) in the code at a time and runs only its selected witness specs, sometimes one named test in a spec, not the whole suite.',
-      '- A killed mutant means a witness noticed the bug and failed through its own test body; a survivor means no witness produced a valid kill and at least one still passed (another may have been invalid): its missing assertion is a candidate for review, since another spec may already guard it.',
+      '- A killed mutant means a witness noticed the bug and failed through its own test body, or ran past the memory bound its control passed under; a survivor means no witness produced a valid kill and at least one still passed (another may have been invalid): its missing assertion is a candidate for review, since another spec may already guard it.',
       '- Score = killed / (killed + survived); stale, invalid, excluded and not-run mutants are listed but never counted as killed.',
       '',
       `Tree ${code(p.sha)} · run ${p.runId} · seed ${p.seed} · ${p.perArea} generated per area · areas: ${p.areas} · unit ledgers found: ${p.ledgers.found} of ${p.ledgers.expected}${

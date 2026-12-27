@@ -231,7 +231,7 @@ class PartitionSequencer {
    * @param {() => number} [options.now] the clock that stamps a new entry's `usedAt`; the drain
    *   stamps a numbered batch's entry with its gate's `now`
    */
-  constructor({ logger, maxInFlightPerPartition = 1, now = () => Date.now() }) {
+  constructor({ logger, maxInFlightPerPartition = 1, now = () => performance.now() }) {
     this.#logger = logger
     this.#maxInFlightPerPartition = maxInFlightPerPartition
     this.#now = now

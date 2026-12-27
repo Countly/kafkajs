@@ -1,13 +1,23 @@
 # Releasing
 
-This repository ships two npm packages:
+## GitHub pre-releases for 3.0.0-rc.0 and 3.0.0-rc.1
+
+These candidates are released on GitHub. Do not push a `v` tag for them. The only npm step for either is the [bootstrap](#u3-checked-bootstrap-from-300-rc1) of the main package, which publishes the released `3.0.0-rc.1` archive. `<version>` below is the candidate's version.
+
+1. Complete the release checks for the candidate commit on `master`. Download the `release-candidate` artifact from the successful **CI push run on that commit**. Pull request builds can contain a temporary merge commit.
+2. Check that `integrity.txt` names that commit and `countly-kafkajs-<version>.tgz`. Run `./scripts/sri.sh countly-kafkajs-<version>.tgz` and compare its output with both the receipt and the main package integrity in the pack job log. Stop on any mismatch or missing file. Keep the checked archive intact.
+3. After the release owner approves, tag that commit `<version>` and create a GitHub pre-release. Attach the checked `.tgz` and `integrity.txt` and include its integrity in the release notes. Verify the published asset against the recorded value. This tag does not start `release.yml`.
+
+## npm releases
+
+This repository publishes two packages to npm.
 
 | Package | Source | Published |
 |---|---|---|
 | `@countly/kafkajs` | repository root | on every `v*` tag (`next` for a release candidate, `latest` for a final version) |
 | `@countly/opentelemetry-instrumentation-kafkajs` | `otel/` (its own `package.json` and lockfile) | only with the final release, on the `v3.0.0` tag; never inside the main tarball |
 
-A release is a `v*` tag on a commit of `master`. Pushing the tag starts `.github/workflows/release.yml`. The workflow checks the tag, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
+Pushing a `v*` tag on a commit of `master` starts `.github/workflows/release.yml`. The workflow checks the tag, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
 
 Supported brokers: Apache Kafka 4.0–4.4.
 
@@ -16,13 +26,13 @@ Each step below is an action, its expected result, and what to do when it fails.
 ## The release workflow
 
 ```
-git push origin v3.0.0-rc.1
+git push origin v3.0.0
         |
         v
   +----------+     +------------+     +-------------------------------+
   |  verify  | --> |    pack    | --> |  publish (main package)       |
-  | rules    |     | main .tgz  |     |  environment: npm-release     |
-  | 1-11     |     | clean, SRI |     |  -> a person approves         |
+  | rules 1-8|     | main .tgz  |     |  environment: npm-release     |
+  | and 11-13|     | clean, SRI |     |  -> a person approves         |
   +----------+     +------------+     +-------------------------------+
                          |
                          v
@@ -30,6 +40,7 @@ git push origin v3.0.0-rc.1
                    | pack-otel  | --> |  publish-otel (v3.0.0 only)   |
                    | otel .tgz  |     |  needs publish and pack-otel  |
                    | guard,smoke|     |  environment: npm-release     |
+                   | rules 9-10 |     |  -> a person approves         |
                    +------------+     +-------------------------------+
 ```
 
@@ -69,7 +80,7 @@ All checks are about the exact commit the tag points at. A run on a branch or a 
 
 ### The `npm-release` Environment
 
-Create it in GitHub (Settings → Environments → New environment) **before any `v*` tag is pushed**. A workflow that names a missing Environment creates it with no protection.
+It has existed since 2026-12-22 with the values below. It must exist **before any `v*` tag is pushed**: a workflow that names a missing Environment creates it with no protection.
 
 | Setting | Value |
 |---|---|
@@ -92,54 +103,80 @@ gh api --paginate repos/Countly/kafkajs/environments/npm-release/deployment-bran
 |---|---|---|
 | Secret scanning and push protection | both `enabled` | `gh api repos/Countly/kafkajs --jq .security_and_analysis` |
 | Actions default workflow permissions | `read`; Actions cannot create or approve pull requests | `gh api repos/Countly/kafkajs/actions/permissions/workflow` (`default_workflow_permissions: "read"`, `can_approve_pull_request_reviews: false`) |
+| Tag ruleset `release tags` | active on `refs/tags/v*`; creating, moving and deleting a tag is restricted to its bypass list (organisation administrators and the release owner) | `gh api repos/Countly/kafkajs/rulesets --jq '.[] \| {id, name, enforcement}'`, then `gh api repos/Countly/kafkajs/rulesets/<id>` |
+| Required checks on `master` (ruleset `main`) | `lint`, `unit (22)`, `unit (24)`, `unit (26)`, `pack`, `otel` and `verdict` | the same two commands |
+| Private vulnerability reporting | enabled, because `SECURITY.md` links the form | `gh api repos/Countly/kafkajs/private-vulnerability-reporting` (`"enabled": true`) |
 
 A mismatch blocks the release candidate tag until it is corrected in Settings.
 
 ### npm account
 
 1. The publisher's npm account can publish to the `@countly` scope. Create the `@countly` organisation if it does not exist.
-2. For each manual bootstrap publish (main rc.0 below, and the OTel bootstrap if npm needs one), create a short-lived granular token. Revoke it right after that publish.
+2. Two-factor authentication is on for that account. A manual bootstrap uses an interactive `npm login`, not an access token: npm does not document that a token limited to a scope may create a new package name. Install the dependencies of the checkout first, so that its own installs finish before you log in. The smoke scripts still install packages while you are logged in, with `--ignore-scripts`. Then log in with a temporary npm config file, so the session never reaches your own `~/.npmrc`:
 
-## First publish of the main package
+   ```sh
+   export npm_config_userconfig=$(mktemp)
+   npm login
+   npm whoami               # expected: the publisher's user name
+   npm org ls countly       # expected: that user is listed as owner, admin or developer
+   ```
 
-`@countly/kafkajs` does not exist on npm until the first publish, and trusted publishing cannot be set up for a package that does not exist. So rc.0 is published by hand, and CI publishes from rc.1 on.
+   The session lasts two hours, and npm asks for the second factor again at each publish. It can only ask when both stdin and stdout are a terminal, so run the bootstrap scripts in a terminal and do not pipe or redirect them.
+3. Right after the last bootstrap publish, end the session, also when a publish failed: `npm logout`, then `rm -f "$npm_config_userconfig"; unset npm_config_userconfig`.
+
+## First npm publish of the main package
+
+npm accepts a trusted publisher only for a package that already exists, so the first version is published by hand. On 2026-12-22 the release owner chose the existing `3.0.0-rc.1` for that bootstrap instead of a new candidate. `3.0.0` is then the first version that `release.yml` publishes.
 
 | Step | Who | Action | Expected | On failure |
 |---|---|---|---|---|
-| U1 | Release owner | Create the `npm-release` Environment as above. | The read-back matches. | Correct the settings; read back again. |
-| U1b | Release owner | Negative control: push the throwaway tag `v0.0.0-release-check`, then delete it: `git push origin --delete v0.0.0-release-check`. | The `release.yml` run shows `verify` failing and no deployment. | Stop. Fix the workflow or Environment before any real tag. |
-| U2 | Release owner | Confirm npm access to `@countly` and create the short-lived token. | Access confirmed. | Fix the npm account first. |
-| U3 | Release owner | Checked bootstrap of `3.0.0-rc.0` (below). | Every check prints its expected result. | Stop at the first failure; nothing is published. |
+| U1 | Release owner | Read back the `npm-release` Environment and the repository settings as above. | The read-back matches. | Correct the settings; read back again. |
+| U1b | Release owner | Negative control: push the throwaway tag `v0.0.0-release-check` with an account on the `release tags` bypass list, then delete it: `git push origin --delete v0.0.0-release-check`. | The `release.yml` run shows `verify` failing and no deployment. | Stop. Fix the workflow or Environment before any real tag. |
+| U2 | Release owner | Run `npm ci --ignore-scripts --include=dev` in a checkout of the tag `3.0.0-rc.1` for [U3](#u3-checked-bootstrap-from-300-rc1) and both installs of [OT1](#ot1-checked-bootstrap-of-b) in its separate checkout, then log in and confirm npm access to `@countly` as in "npm account". | Access confirmed. | Fix the npm account first. |
+| U3 | Release owner | Publish the released `3.0.0-rc.1` archive with the checked bootstrap below. | The registry integrity matches. | Stop at the first failure. |
 | U4 | Release owner | Immediately before U5: npmjs.com → `@countly/kafkajs` settings → Trusted Publisher → GitHub Actions. Owner `Countly`, repository `kafkajs`, workflow `release.yml`, environment `npm-release`. **Allowed actions: tick `npm publish`. Leave `npm dist-tag` off.** | Saved. | npm does not check it on save; a wrong value shows as a refused publish in U5. |
-| U5 | Release owner | Push tag `v3.0.0-rc.1` on a candidate commit that has passed the release gate up to box 9. Approve the `npm-release` deployment. | `publish` is green. | See "When the release run fails". |
-| U6 | Anyone | Run "After every CI publish" for `@countly/kafkajs@3.0.0-rc.1`. | Both checks OK. | The release is blocked. |
-| U6b | Release owner (optional) | `npm dist-tag add @countly/kafkajs@3.0.0-rc.1 latest` while logged in. | `latest` moves from rc.0 to rc.1. | — |
+| U5 | Release owner | Push `v3.0.0` on the verified commit and approve the `npm-release` deployment. | `publish` is green. | See "When the release run fails". |
+| U6 | Anyone | Run "After every CI publish" for that exact package version. | All checks pass. | The release is blocked. |
 
-### U3: checked bootstrap of rc.0
+### U3. Checked bootstrap from 3.0.0-rc.1
 
-First, **accept in writing that npm may also point `latest` at rc.0**: the first publish of a new package gets `latest` even with `--tag next`. If that is not acceptable, stop: nothing is published.
+This publishes the exact archive of the GitHub pre-release, never a new pack: a rebuilt archive is not the one that was checked. `SRI` is the integrity recorded in that release's notes and `integrity.txt`. npm may assign `latest` on the initial publish even with `--tag next`; `3.0.0` takes `latest` over when it is published.
 
-From a clean checkout of the tag `3.0.0-rc.0` (the candidate commit), with the token from U2:
+Before you log in to npm, run `npm ci --ignore-scripts --include=dev` in a checkout of the tag `3.0.0-rc.1`: the smoke test uses its TypeScript compiler, and the package check of a later commit refuses this archive because it still contains the share consumer guide. Save the script outside the checkout, for example as `../u3.sh`, and run `bash ../u3.sh` from the root of the checkout, in a terminal and with `gh` signed in. It stops at the first failure.
 
-```sh
-npm ci --ignore-scripts
-tgz=$(npm pack --silent)                     # pack once; every step below uses this file
-./scripts/assertCleanTarball.sh "$tgz"       # expected: exit 0
-./scripts/packSmoke.sh "$tgz"                # smokes exactly this file, never repacks; expected: exit 0
-SRI=$(./scripts/sri.sh "$tgz"); echo "$SRI"  # record this sha512-… value
-npm publish "./$tgz" --access public --tag next --ignore-scripts
-test "$(npm view @countly/kafkajs@3.0.0-rc.0 dist.integrity)" = "$SRI" && echo "integrity OK"
-npm view @countly/kafkajs dist-tags --json   # record it
+```bash
+#!/bin/bash
+set -euo pipefail
+[ -t 0 ] && [ -t 1 ] || { echo "run this in a terminal: npm must ask for the second factor" >&2; exit 1; }
+version=3.0.0-rc.1
+SRI='sha512-KDfKbEn+X3Mlm+DipVcucrwZtfAZXGHvZ5xuJYKayjQrxuY2hPI4n0g+vpyyTiEVuOhaOdyn91/T5Ot4IdcZXA=='
+dir=$(mktemp -d)
+gh release download "$version" --repo Countly/kafkajs --dir "$dir"
+tgz="$dir/countly-kafkajs-$version.tgz"
+test "$(./scripts/sri.sh "$tgz")" = "$SRI"
+grep -Fx "sri: $SRI" "$dir/integrity.txt"
+grep -Fx "commit: $(git rev-parse "$version^{commit}")" "$dir/integrity.txt"
+./scripts/assertCleanTarball.sh "$tgz"
+./scripts/packSmoke.sh "$tgz"
+npm publish "$tgz" --access public --tag next --ignore-scripts
+echo "published $version, integrity $SRI"
 ```
 
-Then revoke the token. rc.0 has no provenance: it and the OTel bootstrap below are the only manual publishes. If a check fails before the publish, fix the cause on a new candidate. If the read-back does not print `integrity OK` (repeat it after a minute or two first, the registry can lag), the release is blocked: do not publish again over it.
+Then read it back. The first value must equal `SRI`:
+
+```sh
+npm view @countly/kafkajs@3.0.0-rc.1 dist.integrity
+npm view @countly/kafkajs dist-tags --json
+```
+
+If OT1 does not follow at once, log out now. If the integrity read-back fails, allow for registry lag and repeat the read. A persistent mismatch blocks the release. Never overwrite a published version.
 
 Why U4 is late: npm requires a new trusted-publisher configuration to complete its first successful publish within 2 days, and does not check the configuration when you save it. Configurations created after 2026-09-03 allow `npm stage publish` by default, so a direct `npm publish` is refused unless it is ticked.
 
 Tag names:
 
-- rc.0 is the one tag without `v` (`3.0.0-rc.0`). It is pushed by hand and `release.yml` does not run for it.
-- CI tags start at `v3.0.0-rc.1`.
+- The candidates released on GitHub are the tags without `v` (`3.0.0-rc.0`, `3.0.0-rc.1`). They are pushed by hand and `release.yml` does not run for them, so the npm copy of `3.0.0-rc.1` has no provenance.
+- Only push a `v*` tag for an approved npm release after trusted publishing is configured.
 - Until 3.0.0 is released, `latest` may also point at a release candidate. Install release candidates by exact version.
 
 ## The OpenTelemetry package
@@ -148,40 +185,62 @@ Tag names:
 
 | Step | Who | Action | Expected | On failure |
 |---|---|---|---|---|
-| OT1 | Release owner | **Only if npm needs a manual first publish to set up trusted publishing for the new name.** Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | `integrity OK`. | Stop; nothing more is published until the cause is fixed. |
+| OT1 | Release owner | **Required:** the package is not on npm yet, and npm accepts a trusted publisher only for a package that exists. Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | The registry integrity matches. | Stop; nothing more is published until the cause is fixed. |
 | OT2 | Release owner | Trusted Publisher for `@countly/opentelemetry-instrumentation-kafkajs`, same values as U4 (`npm publish` ticked, `npm dist-tag` off), right before pushing `v3.0.0`. | Saved. | A wrong value shows as a refused `publish-otel`. |
-| OT3 | Release owner | Push `v3.0.0` (release gate box 13). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
+| OT3 | Release owner | Push `v3.0.0` (release gate box 14). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
 
 ### OT1: checked bootstrap of B
 
-In a separate clean checkout of the `v3.0.0` candidate, with a short-lived token. The final tag's checkout keeps F; only this bootstrap checkout changes:
+Use a separate clean checkout of the `v3.0.0` commit. The final tag's checkout keeps F; only this bootstrap checkout changes. Before you log in to npm, install its dependencies:
 
 ```sh
-npm ci --ignore-scripts
-main=$(npm pack --silent)                                        # the main tarball to smoke against
-./scripts/assertCleanTarball.sh "$main"
-cd otel && npm version 0.1.1-rc.0 --no-git-tag-version && cd ..  # B, in otel/package.json and its lockfile
-(cd otel && npm ci --ignore-scripts)
-otel=$(cd otel && npm pack --silent --pack-destination ..)       # pack once
-./scripts/assertCleanOtelTarball.sh "$otel"                      # expected: exit 0
-./scripts/otelPackSmoke.sh "$otel" "$main"                       # expected: exit 0
-SRI=$(./scripts/sri.sh "$otel"); echo "$SRI"                     # record it
-npm publish "./$otel" --access public --tag next --ignore-scripts
-test "$(npm view @countly/opentelemetry-instrumentation-kafkajs@0.1.1-rc.0 dist.integrity)" = "$SRI" && echo "integrity OK"
+npm ci --ignore-scripts --include=dev
+(cd otel && npm ci --ignore-scripts --include=dev)
 ```
 
-Revoke the token. B has no provenance and does not replace the final CI publication of F.
+Save the script outside the checkout, for example as `../ot1.sh`, and run `bash ../ot1.sh` from the root of the checkout, in a terminal. It stops at the first failure; start again from a clean checkout.
+
+```bash
+#!/bin/bash
+set -euo pipefail
+[ -t 0 ] && [ -t 1 ] || { echo "run this in a terminal: npm must ask for the second factor" >&2; exit 1; }
+F=0.1.1
+B=0.1.1-rc.0
+version_of() { node -p 'JSON.parse(require("fs").readFileSync(0, "utf8")).version'; }
+test "$(version_of < package.json)" = 3.0.0
+test "$(version_of < otel/package.json)" = "$F"
+main=$(npm pack --silent)                                        # the main tarball to smoke against
+./scripts/assertCleanTarball.sh "$main"
+(cd otel && npm version "$B" --no-git-tag-version)               # B, in otel/package.json and its lockfile
+otel=$(cd otel && npm pack --silent --pack-destination ..)       # pack once
+test "$(tar -xOzf "$otel" package/package.json | version_of)" = "$B"
+./scripts/assertCleanOtelTarball.sh "$otel"
+./scripts/otelPackSmoke.sh "$otel" "$main"
+SRI=$(./scripts/sri.sh "$otel")
+echo "$SRI" | tee ../otel-bootstrap.sri                          # record it
+npm publish "./$otel" --access public --tag next --ignore-scripts
+echo "published $B, integrity $SRI"
+```
+
+Then read it back; the two values must be equal:
+
+```sh
+cat ../otel-bootstrap.sri
+npm view @countly/opentelemetry-instrumentation-kafkajs@0.1.1-rc.0 dist.integrity
+```
+
+Log out as in "npm account". B has no provenance and does not replace the final CI publication of F.
 
 ## After every CI publish
 
-Run for each name and version a `release.yml` run published: the main package on every tag, and the OTel package at F on `v3.0.0`. The manual bootstraps (rc.0 and B) have no workflow run or provenance; their read-back is the one in their own procedure.
+Run these checks for each name and version published by `release.yml`. This covers the main package on each `v*` tag and the OTel package at F on `v3.0.0`. A manual bootstrap has its own read-back procedure.
 
 Take the `sha512-…` value from that run's `publish` job summary ("Release tarball") or `publish-otel` job summary ("OTel release tarball").
 
 ```sh
 NAME=@countly/kafkajs          # or @countly/opentelemetry-instrumentation-kafkajs
-VERSION=3.0.0-rc.1             # or F
-TAG=v3.0.0-rc.1                # the tag that published it
+VERSION=3.0.0                  # or F
+TAG=v3.0.0                     # the tag that published it
 EXPECTED='sha512-<value from the job summary>'
 
 # 1. The registry's integrity equals the job summary.
@@ -220,29 +279,56 @@ Optional after U5 (and after OT3 for the OTel package): in npm, turn on "require
 Work top to bottom. Each box has its own evidence; keep the run URLs. **C** is the candidate commit (box 5). Any source, doc or tooling change after C makes a new candidate, and every box from 5 on is done again for it.
 
 - [ ] **1. Alpha work merged and tagged.** Expected: tags `3.0.0-alpha.9e`, `3.0.0-alpha.9f`, `3.0.0-alpha.9g` and `3.0.0-alpha.10` exist on `origin` (`git ls-remote --tags origin '3.0.0-alpha.*'`). Missing: tag the merged commit first.
-- [ ] **2. Settings and policy.** The `npm-release` Environment and repository settings read back as in "One-time setup". The release owner confirms the private reporting contact in `SECURITY.md` (`security@count.ly`). Mismatch: correct it before box 5.
+- [ ] **2. Settings and policy.** The `npm-release` Environment and repository settings read back as in "One-time setup". The release owner confirms both private reporting ways in `SECURITY.md`: `security@count.ly` is read, and the GitHub report form is switched on and its reports are read. Mismatch: correct it before box 5.
 - [ ] **3. `QUARANTINE.md` lists no quarantined test**, or the release owner has accepted each listed test in writing.
-- [ ] **4. Dependency advisories.** Run the four `npm audit` commands in "Dependency advisories". Expected: no production advisory, and every development advisory is listed in that section. A production advisory blocks the release; a new development one is fixed or added to the table with its reachability (that change is a new candidate).
+- [ ] **4. Dependency advisories.** Run the four `npm audit` commands in "Dependency advisories". Expected: no production advisory, and every development advisory is listed in that section. A production advisory blocks the release; a new development one is fixed or documented in that section with its reachability (that change is a new candidate).
 - [ ] **5. Candidate commit C on `master`.** Version `3.0.0-rc.N` in `package.json` and both version fields of `package-lock.json`, a `## 3.0.0-rc.N` CHANGELOG heading and the README status text, set before any evidence below. `otel/package.json` keeps F. Check: `node -e "const p=require('./package.json'),l=require('./package-lock.json');process.exit(p.version===l.version&&l.packages[''].version===p.version?0:1)"` exits 0.
-- [ ] **6. CI on C.** The `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs on `master` for C are green (Kafka 4.4.0 included), and `weekly.yml` dispatched on `master` at C is green (`gh workflow run weekly.yml --ref master`). A full gate dispatched on `master` at C (`gh workflow run gate.yml --ref master -f only=`) is green on its first attempt (rule 13), and no attempt of any full gate run on C ended red: a red full run is never rerun and a later green run does not lift it. If `master` has moved past C, dispatch on a branch that points at C instead. The `decoder-release-drift` job compares C with the release baseline; read its job summary: it names the role and both commits, and lists the rows accepted as host noise, each with its reason. A red drift run is not rerun until green, and the verifier rejects a drift run whose latest attempt is not its first: it is fixed on a new candidate, or accepted only by a recorded decision that moves the baseline. Red: fix on a new candidate; a runner or network failure of the `ci.yml` or `gate.yml` push run is rerun once (see "When the release run fails"), but a failed drift run or a red full gate run needs a new candidate.
+- [ ] **6. CI on C.** The `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs on `master` for C are green (Kafka 4.4.0 included), and `weekly.yml` dispatched on `master` at C is green (`gh workflow run weekly.yml --ref master`). A full gate dispatched on `master` at C (`gh workflow run gate.yml --ref master -f only=`) is green on its first attempt (rule 13), and no attempt of any full gate run on C ended red: a red full run is never rerun and a later green run does not lift it. If `master` has moved past C, dispatch on a branch that points at C instead. The `decoder-release-drift` job compares C with the release baseline; read its job summary: it names the role and both commits, lists the rows accepted as host noise, each with its reason, and shows every round of a partition that was measured three times because its first round was not clean; that repeat is part of the one run. A red drift run is not rerun until green, and the verifier rejects a drift run whose latest attempt is not its first: it is fixed on a new candidate, or accepted only by a recorded decision that moves the baseline. Red: fix on a new candidate; a runner or network failure of the `ci.yml` or `gate.yml` push run is rerun once (see "When the release run fails"), but a failed drift run or a red full gate run needs a new candidate.
 - [ ] **7. Memory gates on C.** While `master` is at C: `gh workflow run memory-gates.yml --ref master` (no `only`, `replicates` 3). Expected: `memory-gates-verdict` green with long-window replicates 1, 2 and 3 (rule 11). A partial selection or fewer replicates never counts. Red: investigate the failing job; a product fix is a new candidate.
 - [ ] **8. Benchmark report on C.** `gh workflow run bench.yml --ref master`, then read `bench-report.md` (artifact or job summary). No threshold gates the release: read every row, each `error`, `invalid` or `omitted` row with its reason, and the adaptive partitioner rows (`stickyBalance-*`), then the release owner decides. A regression the owner will not accept is fixed on a new candidate.
 - [ ] **9. Mutation report on C.** `gh workflow run mutants.yml --ref master -f ref=<C>`, then read `mutation-report.md` (artifact `mutation-report` or job summary). It gates nothing by itself. Expected: the live mutants ran with guard evidence (not `invalid` or `not-run`), or the release owner accepted their exclusion in writing; the owner reads every survivor (see [Testing](docs/Testing.md#mutation-report)) and decides.
 - [ ] **10. Final 12-hour soak on C** on the release owner's own machine or a dedicated machine provisioned for the run ("Final soak" below). Expected: core report `ACCEPTED`, all seven rows PASS. Anything else: triage as the runbook says; a product fix is a new candidate.
-- [ ] **11. Publish the candidate.** rc.0 by hand (U3), later ones by pushing `v3.0.0-rc.N` (U5), then "After every CI publish" for the main package. The same release run's `pack-otel` job is green and its `otel-tarball` artifact holds F.
-- [ ] **12. Countly canary.** Before it starts, record the rollback pin (the previous client and instrumentation versions and the set of workarounds in use) and the stop conditions. Install `@countly/kafkajs@3.0.0-rc.N` by exact version (never by tag) and the OTel tarball from the `otel-tarball` artifact of the same release run (`gh run download <run id> -n otel-tarball`). Record both installed versions and integrities (the `version` and `integrity` of both packages in the canary's `package-lock.json`, and `./scripts/sri.sh <otel tgz>`). Expected: `plugins/kafka` green. A stop condition met: roll back to the pin and fix on a new candidate.
-- [ ] **13. Release commit.** Only the version, the lockfile and the CHANGELOG heading (`## 3.0.0 — <date>`) differ from the canaried rc (`git diff --stat v3.0.0-rc.N..HEAD`). On that exact SHA: `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs, a dispatched `weekly.yml`, a full `memory-gates.yml` dispatch and a full `gate.yml` dispatch on its first attempt are green (rules 4, 5, 11 and 13 need each for the tagged commit), and the `gate.yml` push run's coverage-frozen check passed on the coverage floors, not on the temporary ratchet (rule 12). Anything else changed: cut a new rc and repeat from box 5.
-- [ ] **14. The release owner says go.** OT1 if npm needs it, then OT2. Push `v3.0.0` and approve both deployments (`publish`, then `publish-otel`). Run "After every CI publish" for `@countly/kafkajs@3.0.0` and for the OTel package at F. Expected: all checks OK and `latest` is 3.0.0 for the main package and F for the OTel package (`npm view <name> dist-tags --json`). Publication of both packages is complete only after these read-backs; the bootstraps and the rc runs never close it.
+- [ ] **11. Publish the candidate.** For `3.0.0-rc.0` and `3.0.0-rc.1`, follow the GitHub pre-release steps above. For an approved npm candidate, follow the applicable npm procedure and verify the registry read-back.
+- [ ] **12. Countly canary.** For `3.0.0-rc.0` and `3.0.0-rc.1`, install the checked GitHub package and pin the instrumentation from the same source commit. For a candidate published by `release.yml`, install the exact registry version and use the `otel-tarball` artifact from that run. Before it starts, record the rollback pin (the previous client and instrumentation versions and the set of workarounds in use) and the stop conditions. Record both installed versions and integrities. Verify that `plugins/kafka` passes. If a stop condition is met, roll back to the pin and fix on a new candidate.
+- [ ] **13. Release commit.** Only the version, the lockfile and the CHANGELOG heading (`## 3.0.0 — <date>`) differ from the canaried rc (`git diff --stat 3.0.0-rc.N..HEAD` for a GitHub-only candidate or `git diff --stat v3.0.0-rc.N..HEAD` for a candidate published by the npm workflow). On that exact SHA: `ci.yml`, `gate.yml` and `decoder-drift.yml` push runs, a dispatched `weekly.yml`, a full `memory-gates.yml` dispatch and a full `gate.yml` dispatch on its first attempt are green (rules 4, 5, 11 and 13 need each for the tagged commit), and the `gate.yml` push run's coverage-frozen check passed on the coverage floors, not on the temporary ratchet (rule 12). Anything else changed: cut a new rc and repeat from box 5.
+- [ ] **14. The release owner says go.** U3 and OT1, then U4 and OT2. Push `v3.0.0` and approve both deployments (`publish`, then `publish-otel`). Run "After every CI publish" for `@countly/kafkajs@3.0.0` and for the OTel package at F. Expected: all checks OK and `latest` is 3.0.0 for the main package and F for the OTel package (`npm view <name> dist-tags --json`). Publication of both packages is complete only after these read-backs; the bootstraps and the rc runs never close it.
+
+After both packages are published and read back:
+
+1. Create the GitHub release for `v3.0.0` from the prepared release text and mark it as the latest release. That text is the CHANGELOG section with full links to the files at the tag and issue numbers that name their repository. Do not paste the section itself: its links and issue numbers work only inside the repository.
+2. Edit the notes of the `3.0.0-rc.1` pre-release: its archive is now also on npm. Remove the sentence that says there is no npm registry release.
+3. Decide what `next` points at. It stays on `3.0.0-rc.1` (and `0.1.1-rc.0` for the OTel package), older than `latest`, until someone moves it by hand with `npm dist-tag`.
+
+### Waivers for 3.0.0
+
+The release owner waived two boxes for 3.0.0 on 2026-12-22. Both waivers are for this release only.
+
+| Box | Waived | Reason |
+|---|---|---|
+| 10 | No new 12-hour soak on the release commit. | The release owner ruled out another long soak for 3.0.0. The 12-hour runs were made on `3.0.0-rc.0` and `3.0.0-rc.1`. The client code changed after them (see the list below), so no 12-hour run covers the changed code. |
+| 13 | The release commit may differ from `3.0.0-rc.1` in more than the version, the lockfile and the CHANGELOG heading, without a new candidate. | The client changes since `3.0.0-rc.1` are the ones listed below. The other changes are tests, scripts, workflows and documentation. |
+
+Client changes since `3.0.0-rc.1`:
+
+- The search for a broker to ask for metadata passes over a broker that does not answer ([#350](https://github.com/Countly/kafkajs/pull/350)).
+- A producer keeps sending while one of its partitions has no leader.
+- A producer lets go of finished sends and their records.
+- The client no longer writes to the `sasl` object, and reads its values once per login.
+- `admin.listTopics()`, `describeCluster()` and `fetchTopicMetadata()` without topics recover after all brokers were replaced.
+- After a topic was deleted and created again, a consumer resets only the partitions it holds and has already read from. Any other partition starts from the group's committed offset.
+- `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch` commits the offsets again.
+- `consumer.pause()` and `consumer.resume()` no longer throw in work that a handler of an ended run left behind.
+- `kafka.shareConsumer()`, its types and its error class are no longer part of the package.
+
+The evidence for these changes is their review, the tests that came with them, runs against multi-broker Kafka clusters, CI, and the six runs that box 13 lists.
+
+The other requirements of box 13 stay: every run it lists must be green on the exact release commit.
 
 Useful read-only commands:
 
 ```sh
-# Push runs on master for a commit (replace the SHA)
-gh run list --branch master --json headSha,conclusion,event,workflowName | node -e '
-const sha = process.argv[1]
-const runs = JSON.parse(require("fs").readFileSync(0, "utf8")).filter((r) => r.headSha === sha)
-console.table(runs.map(({ workflowName, event, conclusion }) => ({ workflowName, event, conclusion })))
-' "$(git rev-parse HEAD)"
+# Runs for a commit
+gh run list --commit "$(git rev-parse HEAD)" --limit 100 --json workflowName,event,status,conclusion,attempt
 
 # dist-tags on the registry
 npm view @countly/kafkajs dist-tags --json
@@ -253,14 +339,14 @@ npm view @countly/kafkajs dist-tags --json
 - The version is set in `package.json` and in the lockfile (`npm version <version> --no-git-tag-version`).
 - After a release, the first change on the integration branch moves `decoderReleaseBaseline` in `scripts/ci/gate.json` to the released tag's commit, and only when that commit's `decoder-drift.yml` push run was green. The baseline never moves to a branch tip.
 - `CHANGELOG.md` has a `## <version>` heading for it. `verify` rule 3 fails without one.
-- Between the canaried rc and the release commit, nothing else changes, `otel/package.json` included. If something else must change, cut a new rc and canary it again.
+- Between the canaried rc and the release commit, nothing else changes, `otel/package.json` included. If something else must change, cut a new rc and canary it again. For 3.0.0, see [the waivers](#waivers-for-300).
 
 ## Full gate on the integration branch
 
-Pushes and draft pull requests run only part of the exit gate, so the whole gate also runs on the integration branch:
+Pushes and draft pull requests run only part of the exit gate, so the whole gate also runs on the integration branch, which is now `master`:
 
 - **Nightly.** `nightly-gate.yml` reads the integration branch head (`INTEGRATION_BRANCH` in that file, the one place it is set) and dispatches `gate.yml` there with an empty `only`, unless that commit already has a full run that is still going, passed on its first attempt or ended red. A red commit is not dispatched again: it is fixed on a new commit. Start it by hand with `gh workflow run nightly-gate.yml`. GitHub starts its `schedule` and `workflow_run` events only from the copy on the default branch, so it runs only once the file is on `master`, and GitHub disables a schedule in a public repository after 60 days without activity. Rule 13 does not depend on it: a release with no full run on its commit fails.
-- **Red.** When a full gate run on the integration branch ends red, the same workflow opens one issue labelled `nightly-gate`, or comments on the open one. A full run that passes on its first attempt closes it, unless that commit also has a red full run, so the issue stays open until a newer commit is green. A red nightly blocks the release, a phase tag and the merge to `master`, not pull request merges. Whether the completion of a gate run that `GITHUB_TOKEN` dispatched starts the issue workflow (a `workflow_run` event) is unverified as of 2026-12-07; if it does not, only the issue is missing, and the nightly dispatch and rule 13 still hold.
+- **Red.** When a full gate run on the integration branch ends red, the same workflow opens one issue labelled `nightly-gate`, or comments on the open one. A full run that passes on its first attempt closes it, unless that commit also has a red full run, so the issue stays open until a newer commit is green. A red nightly blocks the release, a phase tag and the merge to `master`, not pull request merges. A gate run that the nightly dispatched with `GITHUB_TOKEN` does not start the issue workflow (seen on two runs in December 2026), so a red nightly opens no issue: read the nightly gate run itself. A full gate run dispatched by a person does start it. The nightly dispatch and rule 13 are not affected.
 - **Before an rc, a phase tag and the integration branch's merge to `master`.** A full gate run on the exact commit, green on its first attempt and with no red full run on that commit, is required, as rule 13 checks for the release tag. Check it with `gh run list --workflow gate.yml --commit <sha> --event workflow_dispatch --json displayTitle,conclusion,attempt` (expect `Exit gate: full`, `success`, attempt 1, and no `failure` or `timed_out` row; for a row with an attempt above 1, read each earlier attempt with `gh api repos/<owner>/<repo>/actions/runs/<run id>/attempts/<n> --jq .conclusion`).
 
 ## Flaky tests
@@ -273,25 +359,46 @@ A test that needs a missing broker feature on 4.0.2 is skipped only with capture
 
 | Situation | What to do |
 |---|---|
-| `verify` fails | Read the rule number in the log. Rules 4, 5 or 11 usually mean a missing or red run for that SHA: get it green (rerun the push run, dispatch `weekly.yml` or `memory-gates.yml`), then rerun the failed `release.yml` run. A red `decoder-release-drift` verdict is never rerun until green (box 6), and the verifier rejects a rerun drift run. Rule 13 means the commit has no full gate dispatch, or its newest one is not a first-attempt green, or any attempt of any full dispatch on it ended `failure` or `timed_out`, an earlier attempt of a run rerun to green included: never rerun a red full run, because a rerun is attempt 2, the verifier reads the earlier attempts and a later green run does not lift the red one. Fix the failing check in a new commit, merge it, dispatch the full gate again on `master` (`gh workflow run gate.yml --ref master -f only=`) once it is green, then tag that commit. Rule 12 means the commit did not meet the coverage floors on its own, or `gate.yml` still sets `COVERAGE_RATCHET_UNTIL_GREEN` (both need a new commit, so a new tag), or the evidence expired after 90 days (rerun the `gate.yml` push run). Rules 1 to 3, 6 and 7 need a new commit, so a new tag. Rule 8: see "OTel version already on npm". |
+| `verify` fails | Read the rule number in the log. Rules 4, 5 or 11 usually mean a missing or red run for that SHA: get it green (rerun the push run, dispatch `weekly.yml` or `memory-gates.yml`), then rerun the failed `release.yml` run. A red `decoder-release-drift` verdict is never rerun until green (box 6), and the verifier rejects a rerun drift run. Rule 13 means the commit has no full gate dispatch, or its newest one is not a first-attempt green, or any attempt of any full dispatch on it ended `failure` or `timed_out`, an earlier attempt of a run rerun to green included: never rerun a red full run, because a rerun is attempt 2, the verifier reads the earlier attempts and a later green run does not lift the red one. Fix the failing check in a new commit, merge it, dispatch the full gate again on `master` (`gh workflow run gate.yml --ref master -f only=`) once it is green, then tag that commit. Rule 12 means the commit did not meet the coverage floors on its own, or `gate.yml` still sets `COVERAGE_RATCHET_UNTIL_GREEN` (both need a new commit, so a new tag), or the evidence expired after 90 days (GitHub reruns a run only within 30 days, so this needs a new commit and a new tag). Rules 1 to 3, 6 and 7 need a new commit, so a new tag. Rule 8: see "OTel version already on npm". |
 | `pack` or `pack-otel` fails a check | The tarball is wrong: fix the cause on a new candidate. Never publish a tarball that failed a check. |
 | The run fails for a reason outside the code (a runner or network problem) | Rerun the failed jobs of that run. Telemetry inputs are fetched from two pinned sources with retries and a cache; nothing is downloaded by hand. Re-pushing an unchanged tag triggers nothing. |
 | `publish` or `publish-otel` is rejected at approval | The release owner starts it again with "Re-run failed jobs" on the same run. |
+| npm refuses the publish in `publish` or `publish-otel` (wrong, missing or expired trusted publisher, or `npm publish` not ticked) | Nothing was published by that job. A saved trusted publisher cannot be edited: delete it on npmjs.com and create it again with the values of U4. Then "Re-run failed jobs" on the same run. A new configuration must complete its first publish within 2 days, for both packages. |
 | `publish` succeeded, `publish-otel` failed before F reached npm | Correct the cause, then "Re-run failed jobs" on the same run, which reuses the same `otel-tarball` artifact. |
 | OTel version already on npm (rule 8 or `publish-otel` stops) | Stop rerunning publication. Run "After every CI publish" for both packages and record the run and attempt that published F. An existing version or a failed job proves neither success nor a need to publish again. A missing or mismatched check keeps the release blocked. Do not repack, publish F by hand, fall back to a token or re-push the tag. |
 | Provenance or integrity check fails | See "After every CI publish". The release is blocked. |
+| A check fails after the release tag was pushed, the fix needs a new commit, and nothing of this release is on npm | Set the tag again on the new commit, as described in "Set the tag again before a publish". |
 
-A tag is never moved or deleted after a publish. If a published version is wrong, publish a new version.
+### Set the tag again before a publish
+
+This is allowed only while neither package of the release is on npm. For `v3.0.0`:
+
+1. Check that neither version is on npm. Both commands must print `404`. If one prints `200`, stop: the tag stays where it is. Any other answer also stops you until the registry answers again.
+
+   ```sh
+   curl -sS -o /dev/null -w '%{http_code}\n' 'https://registry.npmjs.org/@countly%2fkafkajs/3.0.0'
+   curl -sS -o /dev/null -w '%{http_code}\n' 'https://registry.npmjs.org/@countly%2fopentelemetry-instrumentation-kafkajs/<F>'
+   ```
+
+2. End the `release.yml` run of the old tag, so that it can publish nothing later. If it is not completed yet, cancel it with `gh run cancel <run id>`, which returns before the run has ended. Repeat the command below until it prints `completed`. If `publish` or `publish-otel` shows `success`, stop: the tag stays where it is. Otherwise repeat step 1. If one of these two jobs had started, wait a few minutes first, because the registry can lag. Never approve or rerun this run again.
+
+   ```sh
+   gh run view <run id> --json status,jobs --jq '.status, (.jobs[] | "\(.name): \(.conclusion)")'
+   ```
+
+3. Delete the tag: `git push origin --delete v3.0.0`, then `git tag -d v3.0.0`. Only someone on the bypass list of the `release tags` ruleset can do this (organisation administrators and the release owner).
+4. Fix the cause in a new commit on `master`. As for any other change, the release gate decides whether it needs a new release candidate. Every run that box 13 lists must be green on that exact commit. The rules above for red runs stay: a red full gate run or a red drift run is not rerun until green.
+5. Set the tag on that commit and push it. This starts a new `release.yml` run.
+
+A tag is never moved or deleted after a publish, also when only one of the two packages was published. If a published version is wrong, publish a new version.
 
 ## Dependency advisories
 
-Neither package's locked production graph has an `npm audit` advisory (checked 2026-11-18 for `package-lock.json` and `otel/package-lock.json`, with and without `--omit=dev`). The root lockfile has no development advisory either (checked 2026-12-12): `cross-spawn` is locked at 7.1.2, and the `overrides` in `package.json` move the `glob` and `minimatch` that Jest, `test-exclude` and `@typescript-eslint/typescript-estree` request (13, 10 and 9) to `glob` 14 and `minimatch` 11, whose APIs those packages use unchanged. The picomatch advisory GHSA-fc5q-39xc-vjpf was withdrawn.
-
-A development advisory that has no compatible fix is listed here in a table with the package and its locked copies, the advisory, what reaches it and why it can wait.
+On 2026-12-19, all four audits reported zero vulnerabilities across production and development dependencies in both lockfiles.
 
 The `audit` check of `gate.yml` and the `audit` job of `weekly.yml` (`scripts/ci/audit.sh`) fail on a high or critical production advisory in either lockfile and only print development advisories; Dependabot (`.github/dependabot.yml`) opens weekly update pull requests for both packages and the workflows. They do not replace the manual check below, which stays as the second gate and also covers lower severities.
 
-Before a release candidate, run `npm audit --package-lock-only` and `npm audit --package-lock-only --omit=dev` at the root and in `otel/`. A production advisory blocks the release. A new development advisory is fixed by a lockfile refresh or a scoped override when a compatible release exists, or listed in this section's table with its reachability.
+Before a release candidate, run `npm audit --package-lock-only` and `npm audit --package-lock-only --omit=dev` at the root and in `otel/`. A production advisory blocks the release. A new development advisory is fixed by a lockfile refresh or a scoped override when a compatible release exists, or documented under Dependency advisories with the affected package, reachability and reason for deferral.
 
 ## Benchmarks
 
@@ -310,7 +417,7 @@ Each run of `bash scripts/soak/finalSoakNode.sh <C> <smoke|rehearsal|acceptance>
 **Before.**
 
 1. Dispatch the `Final soak smoke (diagnostic)` workflow with `mode: rehearsal` on C. Expected core report: K1 to K4, K6 and K7 PASS, K5 judged on three boundaries, `NOT ACCEPTED`. A K5 FAIL is triaged as the runbook says before the acceptance run.
-2. Prepare the machine: a clean separate checkout at the full SHA of C; Node 22, 24 or 26; Docker Compose; the Kafka 4.4.0 image; a free `kafkajs` Compose project and ports 19092/19095/19098 (the runbook stops and restarts brokers and removes the project's volumes); the pinned reporter inputs (`TF1_CACHE=<dir> bash scripts/e2e/telemetry/fetch.sh`, which verifies every file's SHA-256; then set `TELEMETRY_JAVA_CACHE=<dir>`).
+2. Prepare the machine: a clean separate checkout at the full SHA of C; Linux with bash 5; Node 22, 24 or 26; a JDK 17 or later with `javac` and `jar` on `PATH`; Docker Compose; the Kafka 4.4.0 image; a free `kafkajs` Compose project and ports 19092/19095/19098 (the runbook stops and restarts brokers and removes the project's volumes); the pinned reporter inputs (`TF1_CACHE=<dir> bash scripts/e2e/telemetry/fetch.sh`, which verifies every file's SHA-256; then set `TELEMETRY_JAVA_CACHE=<dir>`).
 3. Disk: set `FINAL_SOAK_ARTIFACTS` outside the checkout on a volume with at least 200 GiB free (the preflight floor). The stream can reach about 15 GiB (an estimate made for 24 hours; a 12-hour run writes about half), raw share wire about 2 GiB and the heap snapshots about 3 to 5 GB (the run's disk monitor keeps 16 GiB free for them); keep room for the tarball and copies.
 4. Pause all other workloads for the whole run. The preflight's quiet-host check ignores only the processes inside this run's own broker containers; any other `java`, Kafka or test process fails it. Run it in the host's pid namespace: the check passes only when the process census sees all three broker container roots (the pid Docker reports, confirmed by its cgroup), and otherwise fails with "the process census cannot see the host", recorded under `censusView` in `preflight.json`. Leave `FINAL_SOAK_DIAGNOSTIC` unset (acceptance refuses it). `FINAL_SOAK_COMPANIONS` only archives companion files; the checker does not judge them.
 5. Run `bash scripts/soak/finalSoakNode.sh <C> smoke` in a persistent terminal. Expected: preflight confirms the exact SHA and clean checkout, the image digests, three brokers, finalized `share.version`, the share group reset read-back, the reporter and decoded telemetry preflight, and the host floors (at least 12 GiB available memory, 200 GiB free disk, one-minute load at most 3); core report K1 to K4, K6 and K7 PASS, K5 INCONCLUSIVE (one boundary), `NOT ACCEPTED`. A preflight failure names the floor: fix the machine and run the smoke again.

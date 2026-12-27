@@ -430,11 +430,7 @@ describe('scripts/mutants/generate.js', () => {
         'applyResolution(',
         '  applyResolution(ticket, offsets, epochSeeds, requestedIds, derived = new Set()) {',
         'early-return',
-        [
-          `${OFFSETS}/initializeConsumerOffsets.spec.js`,
-          `${OFFSETS}/resetSchedules.spec.js`,
-          `${OFFSETS}/commitOffsets.spec.js`,
-        ],
+        [`${OFFSETS}/resetSchedules.spec.js`, `${OFFSETS}/commitOffsets.spec.js`],
       ],
       [
         'offset manager: seeding consumed epochs from an epoch of zero',
@@ -941,7 +937,7 @@ describe('scripts/mutants/generate.js', () => {
         'offset manager: one pending topic is resolved',
         'src/consumer/offsetManager/index.js',
         'async resolveOffsets(',
-        '    if (pendingPartitions.length === 0) {',
+        '    if (pendingPartitions.length === 0) return true',
         'constant',
         [
           `${OFFSETS}/localOffsets.spec.js`,
@@ -1044,6 +1040,37 @@ describe('scripts/mutants/generate.js', () => {
         [
           'src/network/__tests__/frameValidation.spec.js',
           'src/network/__tests__/flexibleFraming.spec.js',
+        ],
+      ],
+      [
+        'network: a socket turns Nagle off',
+        'src/network/socketFactory.js',
+        'module.exports',
+        '    socket.setNoDelay(true)',
+        'constant',
+        [
+          'src/network/socketFactory.spec.js',
+          'src/network/__tests__/tlsNegative.spec.js',
+          'src/network/__tests__/dnsAddresses.spec.js',
+        ],
+      ],
+      [
+        'compression: an uncompressed batch that does not fit is deferred without the turn',
+        'src/protocol/message/compression/expansionBudget.js',
+        'charge(recordBytes)',
+        '    if (!this.#takeTurn()) throw new ExpansionBudgetExhausted()',
+        'negated-condition',
+        ['src/protocol/message/compression/expansionBudget.spec.js'],
+      ],
+      [
+        'compression: a small gzip stream past the calling-thread cap is decompressed again',
+        'src/protocol/message/compression/gzip.js',
+        'async decompress(',
+        "        if (!bounded || error.code !== 'ERR_BUFFER_TOO_LARGE') throw error",
+        'negated-condition',
+        [
+          'src/protocol/message/compression/compressionLevels.spec.js',
+          'src/protocol/message/compression/decompressionBound.spec.js',
         ],
       ],
       [

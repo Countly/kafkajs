@@ -168,6 +168,29 @@ const execInKafka1Async = (args) =>
   )
 
 /**
+ * Asks the quorum which node is the active controller now. The metadata cannot tell: a KRaft broker
+ * names any live broker as the controller there.
+ *
+ * A test that takes this node down can lose a second broker for some seconds: a survivor may wait
+ * for the dead controller longer than its own session lasts, and the new controller then fences it.
+ *
+ * @returns {Promise<number>} its node id
+ * @throws {Error} if the quorum names no leader, or as `execInKafka1Async`
+ */
+const activeController = async () => {
+  const { stdout } = await execInKafka1Async([
+    `${KAFKA_BIN}/kafka-metadata-quorum.sh`,
+    '--bootstrap-server',
+    BOOTSTRAP_SERVER,
+    'describe',
+    '--status',
+  ])
+  const leader = /^LeaderId:\s+(\d+)$/m.exec(stdout)
+  if (!leader) throw new Error(`The quorum names no active controller: ${diagnosticText(stdout)}`)
+  return Number(leader[1])
+}
+
+/**
  * Stops one broker container without removing it, so it can be started again with its log intact.
  *
  * Keeping the log is what makes a truncation scenario possible: the restarted broker comes back
@@ -622,6 +645,36 @@ const reassignPreferredReplica = (topic, replicas, newLeaderId) => {
 }
 
 /**
+ * Moves the leadership of partition 0 to `newLeaderId` without blocking the event loop, for a move
+ * under clients in the same process: a blocked client cannot read the old leader's answer in time,
+ * so it may never see the hint the move is made for. Reorders the replicas, waits until that is
+ * done and elects the preferred leader, in one command of at most 120 s.
+ *
+ * @param {string} topic
+ * @param {number[]} replicas the partition's current replica ids
+ * @param {number} newLeaderId the replica id that takes over
+ * @returns {Promise<{ stdout: string, stderr: string }>}
+ * @throws {Error} as `execInKafka1Async`
+ */
+const moveLeaderAsync = (topic, replicas, newLeaderId) => {
+  const order = [newLeaderId, ...replicas.filter((replicaId) => replicaId !== newLeaderId)]
+  const plan = JSON.stringify({
+    version: 1,
+    partitions: [{ topic, partition: 0, replicas: order }],
+  })
+  const server = `--bootstrap-server ${BOOTSTRAP_SERVER}`
+  const reassign = `${KAFKA_BIN}/kafka-reassign-partitions.sh ${server} --reassignment-json-file ${REASSIGNMENT_FILE}`
+  return execInKafka1Async([
+    'sh',
+    '-ec',
+    `echo '${plan}' > ${REASSIGNMENT_FILE}
+    ${reassign} --execute
+    until ${reassign} --verify | grep -q 'is completed'; do sleep 0.5; done
+    ${KAFKA_BIN}/kafka-leader-election.sh ${server} --election-type PREFERRED --topic ${topic} --partition 0`,
+  ])
+}
+
+/**
  * True once `kafka-reassign-partitions.sh --verify` reports the reassignment finished.
  *
  * Reads the plan `reassignPreferredReplica` wrote, so it only answers for the most recent
@@ -687,35 +740,8 @@ const triggerPreferredElection = (topic, partition = 0) =>
     String(partition),
   ])
 
-/**
- * Triggers an unclean leader election for one partition.
- *
- * Setting `unclean.leader.election.enable` dynamically is not enough on its own: the broker waits
- * for its periodic unclean-election thread (five minutes by default), which no test can wait out.
- * The topic is created with the config, and this triggers the election immediately.
- *
- * @see clients/src/main/java/org/apache/kafka/common/config/TopicConfig.java (Apache Kafka 4.3.1)
- * @param {string} topic
- * @param {number} [partition=0]
- * @returns {Buffer} the command's stdout
- * @throws {Error} if the CLI invocation exits non-zero
- */
-const triggerUncleanElection = (topic, partition = 0) =>
-  execInKafka1([
-    `${KAFKA_BIN}/kafka-leader-election.sh`,
-    '--bootstrap-server',
-    BOOTSTRAP_SERVER,
-    '--election-type',
-    // Upper case, matching `triggerPreferredElection`'s 'PREFERRED'. `kafka-leader-election.sh`
-    // accepts either, and consistency is what keeps the two wrappers reviewable side by side.
-    'UNCLEAN',
-    '--topic',
-    topic,
-    '--partition',
-    String(partition),
-  ])
-
 module.exports = {
+  activeController,
   composeArgs,
   execInKafka1,
   execInKafka1Async,
@@ -731,9 +757,9 @@ module.exports = {
   waitForReachable,
   rollingBounce,
   BrokerBouncer,
+  moveLeaderAsync,
   reassignPreferredReplica,
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 }

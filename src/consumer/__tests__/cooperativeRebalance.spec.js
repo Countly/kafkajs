@@ -527,7 +527,7 @@ describe('Consumer > cooperative rebalance apply', () => {
       })
       protocol.memberId = 'member-1'
       protocol.generationId = 7
-      protocol.lastRequest = 0
+      protocol.lastRequest = -Infinity
 
       const error = await protocol.heartbeat({ interval: 3000 }).catch((e) => e)
 
@@ -1013,6 +1013,29 @@ describe('Consumer > cooperative rebalance apply', () => {
       const committed = commitOffsets.mock.calls.find(([offsets]) => offsets && offsets.topics)
       expect(committed[0].topics).toEqual([
         { topic: TOPIC_A, partitions: [{ partition: 0, offset: '5' }] },
+      ])
+    })
+
+    it('commits what uncommittedOffsets() returned, and drops a revoked partition of it', async () => {
+      const { group } = createGroup()
+      await applyCooperative(group, { [TOPIC_A]: [0, 1] })
+      jest.spyOn(group, 'heartbeat').mockImplementation(async () => {})
+      const commitOffsets = jest.spyOn(group, 'commitOffsets').mockImplementation(async () => {})
+      group.resolveOffset({ topic: TOPIC_A, partition: 0, offset: '4' })
+      group.resolveOffset({ topic: TOPIC_A, partition: 1, offset: '8' })
+
+      const eachBatch = jest.fn(async ({ commitOffsetsIfNecessary, uncommittedOffsets }) => {
+        const offsets = uncommittedOffsets()
+        await applyCooperative(group, { [TOPIC_A]: [0] })
+        await commitOffsetsIfNecessary(offsets)
+      })
+
+      const runner = buildRunner({ group, eachBatch })
+      await runner.handleBatch(messageBatch(TOPIC_A, 0))
+
+      const committed = commitOffsets.mock.calls.find(([offsets]) => offsets && offsets.topics)
+      expect(committed[0].topics).toEqual([
+        { topic: TOPIC_A, partitions: [expect.objectContaining({ partition: '0', offset: '5' })] },
       ])
     })
 

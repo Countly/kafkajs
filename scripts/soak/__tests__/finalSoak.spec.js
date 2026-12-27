@@ -15,6 +15,7 @@ const dictionary = require('../../../src/utils/dictionary')
 const handlerContext = require('../../../src/consumer/handlerContext')
 const ISOLATION = require('../../../src/protocol/isolationLevel')
 const { ShareAckLedger } = require('../../../src/consumer/share/shareAckLedger')
+require('../../../testHelpers/shareConsumerAccess')
 const shareFetchV2 = require('../../../testHelpers/wire/shareFetchV2')
 const {
   CLIENT_KINDS,
@@ -1040,6 +1041,8 @@ describe('final soak driver', () => {
     }
     fs.mkdirSync(bin)
     const bodies = {
+      sleep:
+        'if [ -f "$CALLS.uptime" ]; then read -r up < "$CALLS.uptime"; echo "$((up + $1))" > "$CALLS.uptime"; fi',
       docker: [
         'echo "$COMPOSE_PROJECT_NAME $COMPOSE_FILE" >> "$CALLS.env"',
         'case "$*" in',
@@ -1090,6 +1093,17 @@ describe('final soak driver', () => {
       fs.writeFileSync(path.join(bin, name), script, { mode: 0o755 })
     }
     return {
+      /** Advances the watchdog clock only when the stubbed sleep runs. */
+      withClock() {
+        const script = path.join(bin, 'soak', 'finalSoakNode.sh')
+        fs.mkdirSync(path.dirname(script))
+        fs.writeFileSync(`${log}.uptime`, '0\n')
+        fs.writeFileSync(
+          script,
+          fs.readFileSync(RUNBOOK, 'utf8').replace('/proc/uptime', '"$CALLS.uptime"')
+        )
+        return script
+      },
       run(args, extra = {}, runbook = RUNBOOK) {
         return spawnSync('bash', [runbook, ...args], { env: this.reset(extra), encoding: 'utf8' })
       },
@@ -1491,7 +1505,11 @@ describe('final soak driver', () => {
     const harness = runbookHarness()
     try {
       const began = Date.now()
-      const result = harness.run([TREE, 'smoke'], { HANG: '1', DRIVER_LIMIT_S: '1' })
+      const result = harness.run(
+        [TREE, 'smoke'],
+        { HANG: '1', DRIVER_LIMIT_S: '1' },
+        harness.withClock()
+      )
       expect(Date.now() - began).toBeLessThan(30000)
       const { out, receipt } = harness.evidence()
       expect(result.status).toBe(143)
@@ -2016,7 +2034,7 @@ describe('final soak driver', () => {
         group.ownership.retain(0)
         group.ownership.renew()
         ticket = group.operations.begin([{ topic: 'main', partition: 0 }], { mutation: true })
-        group.obligations.owe('txn', IDS.B)
+        group.obligations.owe('txn', IDS.B, [0, 1])
         group.obligations.discharge('txn', 0, IDS.B)
       })
       const { sections, missingSources } = observer.ordinarySections('c03.1')
@@ -2078,7 +2096,7 @@ describe('final soak driver', () => {
         tickets: [begun.ticket],
       })
       expect(sections['reset-debt']).toEqual([
-        { client: 'c03.1', topic: 'txn', topicId: IDS.B, discharged: [0] },
+        { client: 'c03.1', topic: 'txn', topicId: IDS.B, owed: [1] },
       ])
       expect(sections.assignment).toEqual([
         {
@@ -3180,12 +3198,11 @@ describe('final soak driver', () => {
     expect(parseValue(null, RUN)).toBeNull()
   })
 
-  test('the smoke workflow runs the runbook diagnostic on dispatch or a smoke branch push, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours', () => {
+  test('the smoke workflow runs the runbook diagnostic on dispatch, in smoke mode unless a dispatch selects rehearsal, inside the hosted six hours', () => {
     const workflow = yaml.load(fs.readFileSync(WORKFLOW, 'utf8'))
     /** @param {string} body @returns {string} the GitHub expression around `body` */
     const expression = (body) => `$${'{{'} ${body} }}`
-    expect(workflow.on.push).toEqual({ branches: ['p11/soak-smoke*'] })
-    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch', 'push'])
+    expect(Object.keys(workflow.on)).toEqual(['workflow_dispatch'])
     for (const input of Object.values(workflow.on.workflow_dispatch.inputs ?? {}))
       expect(input.default).toBeDefined()
     expect(workflow.on.workflow_dispatch.inputs.mode).toMatchObject({

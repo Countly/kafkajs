@@ -34,10 +34,6 @@ concurrency:
   group: gate-${{ github.event_name }}-${{ github.event_name == 'push' && github.ref == 'refs/heads/p11/int' && github.sha || github.ref }}-${{ github.event.pull_request.draft == true }}-${{ inputs.only }}
   cancel-in-progress: true
 env:
-  # Temporary: while coverage-frozen misses its thresholds, it passes when no file and no threshold
-  # key has more uncovered items than its base commit and no changed src/ line is uncovered. Remove
-  # this line in the change that makes the thresholds pass.
-  COVERAGE_RATCHET_UNTIL_GREEN: '1'
   # The broker release of every check that sets no kafkaVersion; the Read check step exports it as KAFKA_VERSION.
   DEFAULT_KAFKA_VERSION: 4.4.0
   # Ubuntu 24.04 (docker.io/library/ubuntu index digest, read from the registry 2026-11-05). The KDC
@@ -48,7 +44,7 @@ env:
   TIERED_JAR_SHA256: ab62d0acf3ca64ba5cce7941c21c338d0399954b2c66c25efbf24a57241ff991
 jobs:
   plan:
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     permissions:
       contents: read
@@ -60,10 +56,10 @@ jobs:
       telemetry: ${{ steps.scope.outputs.telemetry }}
       node: ${{ steps.node.outputs.version }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 2
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
       # Resolved once: the decoder partitions are combined only when they ran on the same Node
@@ -165,7 +161,7 @@ jobs:
     needs: plan
     if: needs.plan.outputs.run == 'true'
     name: ${{ matrix.id }}
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: ${{ matrix.capMinutes }}
     # actions: read lets coverage-frozen download its base commit's measurement; pull-requests: read
     # lets a dispatch find the base branch of its branch's open pull request.
@@ -185,11 +181,11 @@ jobs:
       # coverage-frozen's base lookup bounds its wait by this job's time limit, counted from here.
       - name: Record the job start
         run: echo "JOB_STARTED_MS=$(date +%s%3N)" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           fetch-depth: 0
           fetch-tags: true
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: ${{ needs.plan.outputs.node }}
           cache: npm
@@ -217,12 +213,12 @@ jobs:
           fs.appendFileSync(process.env.GITHUB_ENV, `COMPOSE_FILE=${check.compose || 'docker-compose.yml'}\n`)
           fs.appendFileSync(process.env.GITHUB_ENV, `KAFKA_VERSION=${check.kafkaVersion || process.env.DEFAULT_KAFKA_VERSION}\n`)
           NODE
-      - uses: actions/setup-java@v4
+      - uses: actions/setup-java@v6
         if: fromJSON(steps.entry.outputs.check).needs.java || fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
           distribution: temurin
           java-version: '21'
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.java
         with:
           path: ${{ runner.temp }}/gate-java
@@ -267,7 +263,7 @@ jobs:
       # The patched coordinator jar is built from the Kafka source tarball with Gradle; a cache hit
       # skips the downloads, and a miss retries them with a growing pause, so a rate limit from
       # Maven Central can lift. Pushes to master and the integration branch save the cache.
-      - uses: actions/cache@v4
+      - uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.consumerGroupStates || fromJSON(steps.entry.outputs.check).compose == 'testHelpers/consumerGroupStates/compose.yml'
         with:
           path: testHelpers/consumerGroupStates/build
@@ -326,7 +322,7 @@ jobs:
           echo "::add-mask::$key"
           echo "KAFKA_DELEGATION_TOKEN_SECRET_KEY=$key" >> "$GITHUB_ENV"
       - name: Restore tiered storage jar
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         if: fromJSON(steps.entry.outputs.check).needs.tiered
         with:
           path: testHelpers/kafka/plugins/kafka-storage-4.4.0-test-fixtures.jar
@@ -399,6 +395,18 @@ jobs:
         env:
           RUN_OUTCOME: ${{ steps.run.outcome }}
         run: node scripts/ci/coverageRatchet.js --report "$RUNNER_TEMP/report.json" --run-outcome "$RUN_OUTCOME" --base-dir "$RUNNER_TEMP/coverage-base" --base-commit "${COVERAGE_BASE:-}" --base-note "${COVERAGE_BASE_NOTE:-}"
+      - id: badge_upload
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        continue-on-error: true
+        if: matrix.id == 'coverage-frozen' && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        with:
+          name: line-coverage-${{ github.run_attempt }}
+          path: coverage/coverage-summary.json
+          if-no-files-found: error
+          retention-days: 14
+      - name: Warn if the badge summary was not uploaded
+        if: steps.badge_upload.outcome == 'failure'
+        run: echo "::warning::Could not upload the line coverage summary for the README badge."
       - name: Verify evidence against checked-out tree and observed broker
         if: always() && steps.run.outcome != 'skipped' && fromJSON(steps.entry.outputs.check).evidence[0] != null
         run: |
@@ -420,7 +428,7 @@ jobs:
       - name: Stop cluster
         if: always() && fromJSON(steps.entry.outputs.check).kind == 'cluster'
         run: docker compose -f "$COMPOSE_FILE" down --volumes --remove-orphans
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: gate-evidence-${{ matrix.id }}
@@ -438,10 +446,13 @@ jobs:
             coverage/lcov.info
             coverage/coverage-ratchet.json
             ${{ runner.temp }}/compose.log
-      - uses: actions/upload-artifact@v4
+      # A rerun keeps the artifacts of earlier attempts, and download-artifact picks the highest id
+      # among equal names, which is not always the newest. So the artifacts that a later job reads
+      # name their attempt, and that job takes the highest one.
+      - uses: actions/upload-artifact@v7
         if: always() && matrix.partition != null
         with:
-          name: decoder-partition-${{ matrix.partition }}
+          name: decoder-partition-${{ matrix.partition }}-attempt-${{ github.run_attempt }}
           retention-days: 14
           include-hidden-files: true
           path: .tmp/decoder-comparison.json
@@ -450,37 +461,38 @@ jobs:
         env:
           RESULT: ${{ job.status }}
         run: |
-          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
-      - uses: actions/upload-artifact@v4
+          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/${process.env.MATRIX_ID}.${process.env.GITHUB_RUN_ATTEMPT}.json`, JSON.stringify({id: process.env.MATRIX_ID, result: process.env.RESULT}))'
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-result-${{ matrix.id }}
+          name: gate-result-${{ matrix.id }}-attempt-${{ github.run_attempt }}
           retention-days: 14
-          path: ${{ runner.temp }}/${{ matrix.id }}.json
+          path: ${{ runner.temp }}/${{ matrix.id }}.${{ github.run_attempt }}.json
 
   decoder-combine:
     needs: [plan, check]
     if: always() && needs.plan.result == 'success' && needs.plan.outputs.decoder == 'true'
     name: decoder-count-performance
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: decoder-partition-*
           path: .tmp/decoder-partitions
       - name: Combine decoder partitions
         run: |
+          newest() { printf '%s\n' ".tmp/decoder-partitions/decoder-partition-$1-attempt-"* | sort -V | tail -n 1; }
           node scripts/benchmarks/compareDecoderBounds.js --combine \
-            --input .tmp/decoder-partitions/decoder-partition-frame-1m/decoder-comparison.json \
-            --input .tmp/decoder-partitions/decoder-partition-frame-other/decoder-comparison.json \
-            --input .tmp/decoder-partitions/decoder-partition-batch-array/decoder-comparison.json \
+            --input "$(newest frame-1m)/decoder-comparison.json" \
+            --input "$(newest frame-other)/decoder-comparison.json" \
+            --input "$(newest batch-array)/decoder-comparison.json" \
             --out .tmp/decoder-combined.json || exit 1
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: decoder-combined
@@ -492,24 +504,24 @@ jobs:
         env:
           RESULT: ${{ job.status }}
         run: |
-          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
-      - uses: actions/upload-artifact@v4
+          node -e 'require("fs").writeFileSync(`${process.env.RUNNER_TEMP}/decoder-count-performance.${process.env.GITHUB_RUN_ATTEMPT}.json`, JSON.stringify({id: "decoder-count-performance", result: process.env.RESULT}))' || exit 1
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
-          name: gate-result-decoder-count-performance
+          name: gate-result-decoder-count-performance-attempt-${{ github.run_attempt }}
           retention-days: 14
-          path: ${{ runner.temp }}/decoder-count-performance.json
+          path: ${{ runner.temp }}/decoder-count-performance.${{ github.run_attempt }}.json
 
   verdict:
     needs: [plan, check, telemetry, decoder-combine]
     if: always() && needs.plan.result != 'skipped' && needs.plan.outputs.run != 'false'
-    runs-on: ${{ vars.GATE_RUNNER || 'ubuntu-latest' }}
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
     timeout-minutes: 10
     steps:
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: 26
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: gate-result-*
           path: results
@@ -521,19 +533,26 @@ jobs:
           DECODER: ${{ needs.plan.outputs.decoder }}
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECK_RESULT: ${{ needs.check.result }}
+          DECODER_RESULT: ${{ needs.decoder-combine.result }}
           TELEMETRY: ${{ needs.plan.outputs.telemetry }}
           TELEMETRY_RESULT: ${{ needs.telemetry.result }}
         run: |
           node <<'NODE'
           const fs = require('fs')
           const matrix = JSON.parse(process.env.MATRIX || '{"include":[]}')
-          const rows = matrix.include.map(({ id }) => {
-            const file = `results/${id}.json`
-            return { id, result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' }
-          })
+          // Files are <check id>.<attempt>.json. A rerun of the failed jobs leaves the others' results
+          // in earlier attempts, so each check is judged by its own newest one. A job that ended before
+          // it uploaded leaves only an older result, so the jobs' own results must be success as well.
+          const newest = {}
+          for (const file of fs.existsSync('results') ? fs.readdirSync('results') : []) {
+            const [, id, attempt] = /^(.+)\.(\d+)\.json$/.exec(file) || []
+            if (id && Number(attempt) > (newest[id]?.attempt ?? 0)) newest[id] = { attempt: Number(attempt), file }
+          }
+          const rowOf = id => ({ id, result: newest[id] ? JSON.parse(fs.readFileSync(`results/${newest[id].file}`, 'utf8')).result : 'missing' })
+          const rows = matrix.include.map(({ id }) => rowOf(id))
           if (process.env.DECODER === 'true') {
-            const file = 'results/decoder-count-performance.json'
-            rows.push({ id: 'decoder-count-performance', result: fs.existsSync(file) ? JSON.parse(fs.readFileSync(file, 'utf8')).result : 'missing' })
+            const row = rowOf('decoder-count-performance')
+            rows.push(process.env.DECODER_RESULT === 'success' ? row : { ...row, result: process.env.DECODER_RESULT || 'missing' })
           }
           if (process.env.TELEMETRY !== 'false') rows.push({ id: 'telemetry-full', result: process.env.TELEMETRY_RESULT })
           const summary = ['| Check id | Result |', '| --- | --- |', ...rows.map(({ id, result }) => `| ${id} | ${result} |`)]
@@ -547,3 +566,64 @@ jobs:
     uses: ./.github/workflows/telemetry.yml
     with:
       full: true
+
+  coverage-badge:
+    needs: verdict
+    continue-on-error: true
+    if: >-
+      github.event_name == 'push' && github.ref == 'refs/heads/master' &&
+      github.repository == 'Countly/kafkajs' && !cancelled() && needs.verdict.result == 'success'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: line-coverage-*
+          path: evidence
+      - name: Read line coverage
+        shell: node {0}
+        run: |
+          const fs = require('node:fs')
+          const reports = fs.globSync('evidence/**/coverage-summary.json')
+          reports.sort((a, b) => a.localeCompare(b, 'en', { numeric: true }))
+          const { pct, total } = JSON.parse(fs.readFileSync(reports.at(-1))).total.lines
+          if (!(total > 0 && Number.isFinite(pct) && pct >= 0 && pct <= 100)) throw new Error('Invalid line coverage')
+          const badge = { schemaVersion: 1, label: 'line coverage', message: pct.toFixed(1) + '%', color: 'blue' }
+          fs.writeFileSync('coverage.json', JSON.stringify(badge) + '\n')
+      - name: Publish coverage to the badges branch
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh auth setup-git
+          git init -b badges public
+          cd public
+          git remote add origin "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git"
+          for attempt in 1 2; do
+            if git ls-remote --exit-code origin refs/heads/badges; then
+              git fetch --depth=1 origin refs/heads/badges
+              git reset --mixed FETCH_HEAD
+              parent=$(git rev-parse HEAD)
+            else
+              status=$?
+              if [ "$status" != 2 ] || [ "$attempt" != 1 ]; then exit "$status"; fi
+              parent=
+            fi
+            if [ "$attempt" = 2 ] && [ "$parent" = "$previous" ]; then exit 1; fi
+            cp ../coverage.json .
+            git add coverage.json
+            git diff --cached --quiet && exit 0
+            git -c user.name='github-actions[bot]' -c user.email='41898282+github-actions[bot]@users.noreply.github.com' commit -m "Update line coverage for $GITHUB_SHA"
+            master=$(git ls-remote --exit-code origin refs/heads/master)
+            test "${master%%[[:space:]]*}" = "$GITHUB_SHA" || exit 0
+            if git push origin HEAD:refs/heads/badges; then exit 0; fi
+            previous=$parent
+          done
+          exit 1
+      - name: Warn if coverage publication failed
+        if: failure()
+        run: echo "::warning::Could not publish the README line coverage badge. The last published value may be stale."

@@ -14,6 +14,7 @@ const { createScriptedCluster } = require('./scriptedCluster')
 const { ShareSessionModel, installSessionModel } = require('./shareSessionModel')
 const { Schedule } = require('./schedule')
 const Kafka = require('../src')
+require('./shareConsumerAccess')
 const { performance: monotonicClock } = require('node:perf_hooks')
 const monotonicNow = monotonicClock.now.bind(monotonicClock)
 
@@ -305,7 +306,9 @@ const harness = async ({
       clientId: 'test-client',
       socketFactory: cluster.socketFactory,
       logger: newLogger(),
-      connectionTimeout: 1000,
+      // The setup deadline runs on the real clock and is not what these tests are about. A poll that
+      // misses it writes nothing, and its test then waits for a request that never comes.
+      connectionTimeout: 120000,
       requestTimeout: 1000,
       enforceRequestTimeout: false,
       connectionsMaxIdle: 0,
@@ -503,13 +506,13 @@ const harness = async ({
           }
         }),
       }))
-      const { clientId, brokers, socketFactory } = cluster.kafkaOptions()
+      const { clientId, brokers, socketFactory, connectionTimeout } = cluster.kafkaOptions()
       const real = new Cluster({
         logger: newLogger(),
         clientId,
         brokers,
         socketFactory,
-        connectionTimeout: 1000,
+        connectionTimeout,
         requestTimeout: 30000,
         enforceRequestTimeout: false,
         allowAutoTopicCreation: false,
@@ -719,7 +722,24 @@ const shareClient = ({
   }
 }
 
+/**
+ * Subscribe before the broker recreates a topic with a new, initially unknown ID.
+ * @param {object} h Scripted share client.
+ * @param {string} known Existing topic.
+ * @param {string} name Topic to recreate.
+ * @returns {Promise<void>}
+ */
+const subscribeBeforeRecreation = async (h, known, name) => {
+  h.table.set(name, {
+    topicId: 'deadbeef-1234-4567-abcd-123456789abc',
+    partitions: [{ leader: 0, epoch: 1 }],
+  })
+  await h.consumer.subscribe({ topics: [known, name] })
+  h.table.delete(name)
+}
+
 module.exports = {
+  subscribeBeforeRecreation,
   A,
   B,
   acquired,

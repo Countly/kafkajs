@@ -261,7 +261,7 @@ const ROWS = {
     adapter: 'fetchRound',
     driver: 'fetchRound.js',
     placement: 'head',
-    node: ['--expose-gc', '--max-semi-space-size=256'],
+    node: ['--expose-gc', '--max-semi-space-size=512', '--min-semi-space-size=512'],
     args: [],
     configs: [100, 1000, 5000].map((p) => ({ name: `p${p}`, args: ['--partitions', String(p)] })),
     trees: ALL_TREES,
@@ -314,6 +314,8 @@ const ROWS = {
   }),
   'consumer-partitions-1000': consume(['--partitions', '1000'], {
     contracts: ['performance/consume-partitions-1000'],
+    driver: 'consumePartitioned.js',
+    driverDependencies: ['consumeThroughput.js'],
     controls: [
       'handler entries',
       'delivered messages',
@@ -603,6 +605,11 @@ const describeTrees = (row, dirs, commit) =>
       const script = (file) => path.join(base, 'scripts', 'benchmarks', file)
       const driver = script(row.driver)
       const tree = { dir, sha: commit(dir), driver, driverDigest: digest(driver) }
+      if (row.driverDependencies) {
+        tree.dependencyDigests = Object.fromEntries(
+          row.driverDependencies.map((file) => [file, digest(script(file))])
+        )
+      }
       if (row.controlDriver) {
         tree.controlDriver = script(row.controlDriver)
         tree.controlDigest = digest(tree.controlDriver)
@@ -612,6 +619,9 @@ const describeTrees = (row, dirs, commit) =>
       const absent = [
         tree.driverDigest ? null : driver,
         tree.controlDriver && !tree.controlDigest ? tree.controlDriver : null,
+        ...(row.driverDependencies ?? [])
+          .filter((file) => !tree.dependencyDigests[file])
+          .map(script),
       ].filter(Boolean)
       return [label, absent.length ? { ...tree, error: `no driver ${absent.join(', ')}` } : tree]
     })
@@ -1179,6 +1189,16 @@ const rowAdapter = ({
         passed: Boolean(tree.sha) && Boolean(tree.driverDigest),
         detail: `${tree.sha ?? 'no SHA'}, driver ${tree.driverDigest ?? 'missing'}`,
       })
+      for (const file of row.driverDependencies ?? []) {
+        const actual = tree.dependencyDigests?.[file]
+        const expected = head.dependencyDigests?.[file]
+        checks.push({
+          arm: label,
+          name: `identical driver dependency ${file}`,
+          passed: Boolean(actual) && actual === expected,
+          detail: `${actual ?? 'missing'} vs ${expected ?? 'missing'}`,
+        })
+      }
       if (label === HEAD) continue
       checks.push({
         arm: label,

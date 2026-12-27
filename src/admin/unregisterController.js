@@ -15,7 +15,7 @@ class ControllerRegistration {
 
   /**
    * Unregisters one controller id on the first known broker, lowest node id first, that negotiated
-   * RPC 94. Retriable broker and transport errors retry under the inherited deadline; a broker
+   * RPC 94. Failures before the request is written retry under the inherited deadline; a broker
    * error code is rethrown as its typed protocol error.
    * @param {{controllerId: number}} options the non-negative int32 id to remove
    * @returns {Promise<void>} resolves once the broker reports success

@@ -6,6 +6,7 @@ const {
 } = require('../../../../testHelpers/shareLiveDiagnostics')
 const { isDeepStrictEqual } = require('util')
 const { Kafka, logLevel } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const { readLog } = require('../../../../testHelpers/rawLog')
 const {
   SHARE_TOPIC_PREFIX,

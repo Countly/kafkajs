@@ -1,7 +1,7 @@
 const { createHash } = require('node:crypto')
 const { isDeepStrictEqual } = require('node:util')
 const { readRequestHeader } = require('../../testHelpers/fakeSocket')
-const { produceCodecs } = require('../soak/shareProtocol')
+const { checkShareMetadata, produceCodecs } = require('../soak/shareProtocol')
 const { median, slope } = require('../soak/bounds')
 const { verifyShareQuietHeap } = require('./shareQuietHeap')
 const { ShareTimerObserver } = require('../soak/shareTimerObserver')
@@ -45,6 +45,60 @@ const OPERATION_APIS = {
   listTopics: 3,
 }
 
+/** @param {object[]} events Tap rows in recording order. @returns {boolean} Valid monotonic times. */
+const ordered = (events) =>
+  events.every(
+    (r, i) => Number.isSafeInteger(r.at) && r.at >= 0 && (!i || events[i - 1].at <= r.at)
+  )
+
+/**
+ * Both the workload and the quiet verifier await every subscribe and run. Check each call
+ * even when no Metadata request names it, so reassigning a request cannot hide a failure.
+ * @param {object[]} operations All public call observations in this scope.
+ * @param {Set<string>} invalid Operations with inconsistent histories.
+ * @returns {Map<number, object[]>} Unambiguous successful calls by ID.
+ */
+const successfulShareCalls = (operations, invalid) => {
+  const passed = new Map()
+  for (const [id, pair] of Map.groupBy(operations, (r) => r.id)) {
+    const call = pair.find((r) => r.role === 'share' && ['subscribe', 'run'].includes(r.name))
+    if (!call) continue
+    if (
+      Number.isSafeInteger(id) &&
+      id > 0 &&
+      pair.length === 2 &&
+      pair[0].status === 'started' &&
+      pair[1].status === 'passed' &&
+      pair.every((r) => r.role === 'share' && r.name === call.name) &&
+      ordered(pair)
+    )
+      passed.set(id, pair)
+    else invalid.add(call.name)
+  }
+  return passed
+}
+
+/**
+ * The tap serializes these events as they happen, even when several share a millisecond.
+ * Subscribe awaits its refresh. Run resolves at first join and can keep issuing requests.
+ * @param {object} request Original share Metadata request.
+ * @param {object} reply Matched reply.
+ * @param {object[]|undefined} calls Successful pair under the referenced ID in this scope.
+ * @param {Map<object, number>} order Original wire row positions.
+ * @returns {boolean} Whether one successful invocation accounts for this exchange.
+ */
+const successfulMetadataCall = (request, reply, calls, order) => {
+  if (!calls || calls[0].name !== request.operation) return false
+  const [start, end] = calls
+  const events = [start, request, reply, end].sort((a, b) => order.get(a) - order.get(b))
+  return (
+    events[0] === start &&
+    order.get(request) < order.get(reply) &&
+    (request.operation === 'run' || events.at(-1) === end) &&
+    ordered(events)
+  )
+}
+
 /**
  * Reconstructs negotiated coverage from matched original bytes and public-call observations.
  * A response is an answered attempt, never a claim that negotiation succeeded. All attempts,
@@ -57,6 +111,10 @@ const verifyShareProtocol = (rows) => {
   const requests = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'request')
   const replies = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'response')
   const operations = rows.filter((r) => r.event === 'soak-wire' && r.kind === 'operation')
+  const invalidCalls = new Set()
+  const calls = successfulShareCalls(operations, invalidCalls)
+  const order = new Map()
+  for (const [i, row] of rows.entries()) if (row.event === 'soak-wire') order.set(row, i)
   const inventory = new Map()
   const responseFrames = new Map()
   for (const reply of replies) {
@@ -88,8 +146,9 @@ const verifyShareProtocol = (rows) => {
       frames.add(key)
       const matched = responseFrames.get(key) ?? []
       if (matched.length > 1) throw new Error('duplicate response')
-      for (const reply of matched) {
-        const response = Buffer.from(reply.bytes, 'base64')
+      const [reply] = matched
+      const response = reply && Buffer.from(reply.bytes, 'base64')
+      if (reply) {
         if (
           response.length < 8 ||
           response.readInt32BE(0) !== response.length - 4 ||
@@ -111,9 +170,22 @@ const verifyShareProtocol = (rows) => {
         header.apiVersion !== (header.apiKey === 76 ? 1 : 2)
       )
         throw new Error('share negotiated version')
-      if (!matched.length) continue
-      const responseErrorCode =
-        header.apiKey === 18 ? Buffer.from(matched[0].bytes, 'base64').readInt16BE(8) : null
+      if (
+        header.apiKey === 3 &&
+        request.role === 'share' &&
+        ['subscribe', 'run'].includes(request.operation)
+      ) {
+        if (!reply) throw new Error(`unanswered share ${request.operation} Metadata`)
+        if (!successfulMetadataCall(request, reply, calls.get(request.operationId), order))
+          invalidCalls.add(request.operation)
+        try {
+          checkShareMetadata(response.subarray(8), header.apiVersion)
+        } catch (error) {
+          problems.push(`protocol: share ${request.operation} Metadata ${error.message}`)
+        }
+      }
+      if (!reply) continue
+      const responseErrorCode = header.apiKey === 18 ? response.readInt16BE(8) : null
       const entry = {
         attempt:
           responseErrorCode === null
@@ -133,6 +205,7 @@ const verifyShareProtocol = (rows) => {
       problems.push(`protocol: ${error.message}`)
     }
   }
+  for (const name of invalidCalls) problems.push(`protocol: invalid share ${name} call history`)
   for (const reply of replies)
     if (!frames.has(`${reply.socket}:${reply.frame}`)) problems.push('protocol: orphan response')
   const observed = [...inventory.values()].sort((a, b) =>
@@ -158,6 +231,8 @@ const verifyShareProtocol = (rows) => {
       problems.push(`protocol: missing public operation ${operation}`)
   if (!observed.some((r) => r.role === 'raw' && r.apiKey === 1))
     problems.push('protocol: missing raw Fetch')
+  if (!observed.some((r) => r.role === 'share' && r.operation === 'subscribe' && r.apiKey === 3))
+    problems.push('protocol: missing share subscribe Metadata')
   return {
     problems,
     inventory: observed,
@@ -170,21 +245,27 @@ const verifyShareProtocol = (rows) => {
  * Literal endpoints remain in each manifest; independent groups may select different brokers.
  * ApiVersions has its own client-role/version inventory: reconnect timing can put the same
  * negotiation under a different public call without selecting a different implementation.
+ * Coordinator discovery can repeat subscription Metadata during run. Only an actual subscribe
+ * in this scope can remove its matching run entry from the comparison.
  * @param {object[]} inventory Validated original manifest entries.
  * @returns {string[]} Distinct corresponding implementations in a stable order.
  */
-const correspondingImplementations = (inventory) =>
-  [
-    ...new Set(
-      inventory.map(({ endpoint, ...implementation }) =>
-        JSON.stringify(
-          implementation.apiKey === 18
-            ? { ...implementation, operation: 'ApiVersions' }
-            : implementation
-        )
-      )
-    ),
-  ].sort()
+const correspondingImplementations = (inventory) => {
+  const implementations = new Set()
+  for (const { endpoint, ...implementation } of inventory) {
+    if (implementation.apiKey === 18) implementation.operation = 'ApiVersions'
+    implementations.add(JSON.stringify(implementation))
+  }
+  for (const { endpoint, ...implementation } of inventory)
+    if (
+      implementation.role === 'share' &&
+      implementation.operation === 'subscribe' &&
+      implementation.apiKey === 3 &&
+      implementation.attempt === 'answered'
+    )
+      implementations.delete(JSON.stringify({ ...implementation, operation: 'run' }))
+  return [...implementations].sort()
+}
 
 /**
  * Binds actual cycle/verifier work to its original slot, cleanup and absolute scope cutoffs.
@@ -546,6 +627,7 @@ const verifySharePriming = (rows) => {
     if (
       manifest.length !== 1 ||
       manifest[0].sha256 !== protocol.sha256 ||
+      done.protocolSha256 !== protocol.sha256 ||
       !same(manifest[0].inventory, protocol.inventory)
     )
       problems.push(`${scope}: invalid observed protocol manifest`)

@@ -273,7 +273,7 @@ module.exports = class ClassicGroupProtocol {
      */
     this.selectedAssigner = null
     this.protocolType = null
-    this.lastRequest = Date.now()
+    this.lastRequest = performance.now()
     this.staticMembershipInactiveWarned = false
     /** @type {object|null} token of the join attempt currently suspending heartbeats */
     this.heartbeatSuspension = null
@@ -349,7 +349,7 @@ module.exports = class ClassicGroupProtocol {
         const late = guard?.()
         if (late) throw late
         this.instrumentationEmitter.emit(HEARTBEAT, payload)
-        this.lastRequest = Date.now()
+        this.lastRequest = performance.now()
         // A JoinGroup or an install can replace the membership without moving the revision.
         onAccepted?.(authority, sameMembership(authority, exchangeAuthority(this)))
       }
@@ -697,7 +697,8 @@ module.exports = class ClassicGroupProtocol {
             usedBinding = binding
             this.coordinator = broker
             this.coordinatorUnknown = false
-            return await broker.joinGroup(joinRequest, joinOptions)
+            const send = () => broker.joinGroup(joinRequest, joinOptions)
+            return await (round?.awaitJoinAnswer?.(send) ?? send())
           },
           { fence: round?.fence, guard: joinRefusal, origin: 'round' }
         )
@@ -1421,7 +1422,7 @@ module.exports = class ClassicGroupProtocol {
    * @returns {boolean}
    */
   heartbeatDue(interval) {
-    return Boolean(this.memberId) && Date.now() >= this.lastRequest + interval
+    return Boolean(this.memberId) && performance.now() >= this.lastRequest + interval
   }
 
   /**

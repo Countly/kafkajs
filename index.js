@@ -31,6 +31,7 @@ const {
   spentLookup,
   spentBudgetOf,
   nonRetriableOver,
+  KafkaJSShareAcknowledgementError,
   ...errors
 } = require('./src/errors')
 const { LEVELS } = require('./src/loggers')

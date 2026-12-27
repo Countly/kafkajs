@@ -1,3 +1,4 @@
+const credentialFile = require('../credentialFile')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
 const os = require('node:os')
@@ -377,7 +378,7 @@ describe('OAuth JWT bearer and signer', () => {
     ])('refuses %s algorithm before key-file access', (_, algorithm) => {
       const file = keyFile(keys.rsa.privateKey)
       const stat = jest.spyOn(fs, 'statSync')
-      const read = jest.spyOn(fs, 'readFileSync')
+      const read = jest.spyOn(credentialFile, 'readFileSync')
       let error
       try {
         signAssertion({ privateKey: { file }, algorithm })
@@ -534,7 +535,7 @@ describe('OAuth JWT bearer and signer', () => {
     test('unchanged key file avoids rereading material', async () => {
       const file = keyFile(keys.rsa.privateKey)
       const stat = jest.spyOn(fs.promises, 'stat')
-      const read = jest.spyOn(fs.promises, 'readFile')
+      const read = jest.spyOn(credentialFile, 'readFile')
       const supplier = signAssertion({ privateKey: { file }, jti: true })
       const assertions = [await supplier(), await supplier(), await supplier()]
       expect(stat).toHaveBeenCalledTimes(3)
@@ -594,6 +595,14 @@ describe('OAuth JWT bearer and signer', () => {
       expect(fetch).toHaveBeenCalledTimes(1)
     })
 
+    test('rejects oversized key files at construction and reload', async () => {
+      const file = keyFile(keys.rsa.privateKey)
+      const supplier = signAssertion({ privateKey: { file } })
+      fs.truncateSync(file, 1048577)
+      expect(() => signAssertion({ privateKey: { file } })).toThrow('privateKey')
+      await expect(supplier()).rejects.toThrow('key')
+    })
+
     test('a key file rewritten during the read is retried within the budget', async () => {
       const file = keyFile(keys.rsa.privateKey)
       touch(file, 0)
@@ -601,7 +610,7 @@ describe('OAuth JWT bearer and signer', () => {
       const created = provider({ assertion: signAssertion({ privateKey: { file } }), fetch })
       fs.writeFileSync(file, pem(keys.rsaOther.privateKey))
       touch(file, 10)
-      jest.spyOn(fs.promises, 'readFile').mockImplementationOnce(async () => {
+      jest.spyOn(credentialFile, 'readFile').mockImplementationOnce(async () => {
         fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
         touch(file, 20)
         return Buffer.from(`half written ${MARKER}`)
@@ -649,13 +658,15 @@ describe('OAuth JWT bearer and signer', () => {
       const supplier = signAssertion({ privateKey: { file } })
       fs.writeFileSync(file, pem(keys.rsaOther.privateKey))
       touch(file, 10)
-      const original = fs.promises.readFile
-      const read = jest.spyOn(fs.promises, 'readFile').mockImplementationOnce(async (...args) => {
-        const material = await original(...args)
-        fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
-        touch(file, 20)
-        return material
-      })
+      const original = credentialFile.readFile
+      const read = jest
+        .spyOn(credentialFile, 'readFile')
+        .mockImplementationOnce(async (...args) => {
+          const material = await original(...args)
+          fs.writeFileSync(file, pem(keys.rsaThird.privateKey))
+          touch(file, 20)
+          return material
+        })
       expect(verifies(await supplier(), keys.rsaOther.publicKey, 'sha256')).toBe(true)
       expect(verifies(await supplier(), keys.rsaThird.publicKey, 'sha256')).toBe(true)
       await supplier()
@@ -671,7 +682,7 @@ describe('OAuth JWT bearer and signer', () => {
       const held = deferred()
       let reads = 0
       const reading = deferred()
-      jest.spyOn(fs.promises, 'readFile').mockImplementation(() => {
+      jest.spyOn(credentialFile, 'readFile').mockImplementation(() => {
         if (++reads === 2) reading.resolve()
         return held.promise
       })

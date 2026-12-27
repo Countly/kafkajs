@@ -22,6 +22,7 @@ const { KafkaJSShareAcknowledgementError } = require('../../../errors')
 const fetchWire = require('../../../../testHelpers/wire/shareFetchV2')
 const ackWire = require('../../../../testHelpers/wire/shareAcknowledgeV2')
 const { Kafka, logLevel, ConfigResourceTypes } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const {
   createTopic,
   createConnectionPool,

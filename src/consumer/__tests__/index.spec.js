@@ -11,7 +11,6 @@ const createConsumer = require('../index')
 const createProducer = require('../../producer')
 const sleep = require('../../utils/sleep')
 const waitFor = require('../../utils/waitFor')
-const uniq = require('../../utils/uniq')
 
 describe('Consumer', () => {
   let topicName, groupId, consumer, consumer2, producer
@@ -110,7 +109,7 @@ describe('Consumer', () => {
       await sleep(500)
 
       expect([...consumerMessages, ...consumer2Messages]).toHaveLength(10)
-      expect(uniq([...consumerMessages, ...consumer2Messages])).toHaveLength(10)
+      expect(new Set([...consumerMessages, ...consumer2Messages]).size).toBe(10)
     })
   })
 })

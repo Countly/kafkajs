@@ -3,7 +3,7 @@ const { EventEmitter } = require('events')
 const SocketRequest = require('./socketRequest')
 const describeThrown = require('../describeThrown')
 const events = require('../instrumentationEvents')
-const { KafkaJSInvariantViolation } = require('../../errors')
+const { KafkaJSInvariantViolation, KafkaJSNonRetriableError } = require('../../errors')
 
 const PRIVATE = {
   EMIT_QUEUE_SIZE_EVENT: Symbol('private:RequestQueue:emitQueueSizeEvent'),
@@ -12,6 +12,9 @@ const PRIVATE = {
 
 const REQUEST_QUEUE_EMPTY = 'requestQueueEmpty'
 const CHECK_PENDING_REQUESTS_INTERVAL = 10
+const MAX_THROTTLE_MS = 60000
+const MAX_PENDING_REQUESTS = 10000
+const MAX_PENDING_BYTES = 128 * 1024 * 1024
 
 /**
  * Manages in-flight and queued requests for a single broker connection, enforcing
@@ -85,13 +88,14 @@ module.exports = class RequestQueue extends EventEmitter {
 
     this.inflight = new Map()
     this.pending = []
-    this.lastActivityAt = Date.now()
+    this.pendingBytes = 0
+    this.lastActivityAt = performance.now()
 
     /**
      * Until when this request queue is throttled and shouldn't send requests
      *
-     * The value represents the timestamp of the end of the throttling in ms-since-epoch. If the value
-     * is smaller than the current timestamp no throttling is active.
+     * The value is the end of the throttling on the monotonic clock (`performance.now()`), so a
+     * change of the system clock does not move it. No throttling is active once it has passed.
      *
      * @type {number}
      */
@@ -177,7 +181,7 @@ module.exports = class RequestQueue extends EventEmitter {
       this.requestTimeoutIntervalId = setInterval(
         () => {
           this.inflight.forEach((request) => {
-            if (Date.now() - request.sentAt > request.requestTimeout) {
+            if (performance.now() - request.writtenAt > request.requestTimeout) {
               const startEpoch = this.emptyPublishEpoch
               let threw = false
               this.settlingCount += 1
@@ -197,7 +201,7 @@ module.exports = class RequestQueue extends EventEmitter {
           })
 
           const wait = this.drainWait
-          if (wait !== null && Date.now() - wait.since > this.requestTimeout) {
+          if (wait !== null && performance.now() - wait.since > this.requestTimeout) {
             this.clearDrainWait()
             this.afterTimeout(wait.socketRequest)
           }
@@ -219,9 +223,10 @@ module.exports = class RequestQueue extends EventEmitter {
    */
   maybeThrottle(clientSideThrottleTime) {
     if (clientSideThrottleTime !== null && clientSideThrottleTime > 0) {
-      const minimumThrottledUntil = Date.now() + clientSideThrottleTime
+      const delay = Math.min(clientSideThrottleTime, MAX_THROTTLE_MS)
+      const minimumThrottledUntil = performance.now() + delay
       this.throttledUntil = Math.max(minimumThrottledUntil, this.throttledUntil)
-      this.debugContained(`Client side throttling in effect for ${clientSideThrottleTime}ms`)
+      this.debugContained(`Client side throttling in effect for ${delay}ms`)
     }
   }
 
@@ -313,7 +318,7 @@ module.exports = class RequestQueue extends EventEmitter {
    * @param {PushedRequest} pushedRequest
    */
   push(pushedRequest) {
-    this.lastActivityAt = Date.now()
+    this.lastActivityAt = performance.now()
     const { correlationId } = pushedRequest.entry
     const operation = currentDeadline()
     operation?.check()
@@ -343,7 +348,10 @@ module.exports = class RequestQueue extends EventEmitter {
         const index = this.pending.indexOf(socketRequest)
         if (index < 0 && !enrolling) return
         refused = true
-        if (index >= 0) this.pending.splice(index, 1)
+        if (index >= 0) {
+          this.pending.splice(index, 1)
+          this.pendingBytes -= socketRequest.frameLength || 0
+        }
         this.settleDetachedRequests([socketRequest], error)
         this.emitQueueState()
       })
@@ -361,6 +369,20 @@ module.exports = class RequestQueue extends EventEmitter {
     }
 
     operation?.check()
+    const bytes = socketRequest.frameLength || 0
+    if (
+      this.pending.length >= MAX_PENDING_REQUESTS ||
+      this.pendingBytes + bytes > MAX_PENDING_BYTES
+    ) {
+      enrolling = false
+      this.settleDetachedRequests(
+        [socketRequest],
+        new KafkaJSNonRetriableError('Pending request queue limit exceeded')
+      )
+      this.emitQueueState()
+      return
+    }
+    this.pendingBytes += bytes
     this.pending.push(socketRequest)
     enrolling = false
     this.scheduleCheckPendingRequests()
@@ -475,7 +497,7 @@ module.exports = class RequestQueue extends EventEmitter {
         !socketRequest.expectResponse &&
         this.inflight.get(socketRequest.correlationId) === socketRequest
       ) {
-        this.lastActivityAt = socketRequest.sentAt
+        this.lastActivityAt = socketRequest.writtenAt
         this.debugContained(`Request does not expect a response, resolving immediately`, {
           clientId: this.clientId,
           broker: this.broker,
@@ -517,7 +539,7 @@ module.exports = class RequestQueue extends EventEmitter {
    */
   awaitDrain(socketRequest) {
     if (this.whenDrained === null) return false
-    const wait = { socketRequest, remove: null, since: Date.now() }
+    const wait = { socketRequest, remove: null, since: performance.now() }
     this.drainWait = wait
     try {
       wait.remove = sharedSetup(() => this.whenDrained(() => this.drained(wait)))
@@ -557,7 +579,7 @@ module.exports = class RequestQueue extends EventEmitter {
         this.checkPendingRequests()
       } finally {
         if (completes) {
-          this.lastActivityAt = Date.now()
+          this.lastActivityAt = performance.now()
           try {
             socketRequest.completed({ size: 0, payload: null })
           } catch (error) {
@@ -607,7 +629,7 @@ module.exports = class RequestQueue extends EventEmitter {
    * @throws {Error} what sending a pending request, or an observer of that, threw
    */
   fulfillRequest({ correlationId, payload, size }) {
-    this.lastActivityAt = Date.now()
+    this.lastActivityAt = performance.now()
     const socketRequest = this.inflight.get(correlationId)
     this.inflight.delete(correlationId)
     const startEpoch = this.emptyPublishEpoch
@@ -702,6 +724,7 @@ module.exports = class RequestQueue extends EventEmitter {
   settleAll(error) {
     const requests = [...this.inflight.values(), ...this.pending]
     this.pending = []
+    this.pendingBytes = 0
     this.inflight.clear()
     this.clearDrainWait()
 
@@ -753,6 +776,7 @@ module.exports = class RequestQueue extends EventEmitter {
     }
 
     this.pending = remaining
+    for (const request of matched) this.pendingBytes -= request.frameLength || 0
     this.settleDetachedRequests(matched, error)
     this.emitQueueState()
     return matched.length
@@ -777,6 +801,7 @@ module.exports = class RequestQueue extends EventEmitter {
 
     const detached = this.pending
     this.pending = []
+    this.pendingBytes = 0
     this.settleDetachedRequests(detached, createError)
     this.emitQueueState()
     return detached.length
@@ -945,7 +970,7 @@ module.exports = class RequestQueue extends EventEmitter {
     const shouldEnqueue =
       this.drainWait !== null ||
       (this.maxInFlightRequests != null && this.inflight.size >= this.maxInFlightRequests) ||
-      this.throttledUntil > Date.now()
+      (this.throttledUntil > 0 && this.throttledUntil > performance.now())
 
     return !shouldEnqueue
   }
@@ -963,6 +988,7 @@ module.exports = class RequestQueue extends EventEmitter {
   checkPendingRequests() {
     while (this.pending.length > 0 && this.canSendSocketRequestImmediately()) {
       const pendingRequest = this.pending.shift() // first in first out
+      this.pendingBytes -= pendingRequest.frameLength || 0
       const startEpoch = this.emptyPublishEpoch
       let threw = false
       this.settlingCount += 1
@@ -1035,7 +1061,8 @@ module.exports = class RequestQueue extends EventEmitter {
       return
     }
 
-    const timeUntilUnthrottled = this.throttledUntil - Date.now()
+    const timeUntilUnthrottled =
+      this.throttledUntil > 0 ? Math.ceil(this.throttledUntil - performance.now()) : 0
     const isThrottled = timeUntilUnthrottled > 0
 
     // Nothing is waiting and no throttle to wait out: there is nothing for a future check to do.

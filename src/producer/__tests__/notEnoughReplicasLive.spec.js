@@ -1,13 +1,16 @@
 const { createBrokerRun } = require('../../../testHelpers/liveControl')
 const { Kafka, logLevel } = require('../../../index')
+const Broker = require('../../broker')
 const {
+  createConnectionPool,
+  newLogger,
   plainTextBrokers,
   secureRandom,
   waitForTopicPropagation,
   writeEvidence,
   wireVersionsOf,
 } = require('testHelpers')
-const { BrokerBouncer, NODES } = require('../../../testHelpers/leaderElection')
+const { BrokerBouncer, NODES, activeController } = require('../../../testHelpers/leaderElection')
 const { bounded, caseTimeout, liveCase, pollUntil } = require('./fixtures/bounded')
 const { createLiveSockets, repliesOf } = require('./fixtures/liveWire')
 const {
@@ -43,6 +46,7 @@ const DISCONNECT_BUDGET_MS = 8000
 const QUIET_BUDGET = { attempts: 40, delay: 100 } // 4 s
 const FULL_ISR_MS = 8000
 const GUARD_MS = Object.freeze({ stop: 20000, start: RESTORE_STEP_MS.start })
+const CONTROLLER_READ_MS = 130000 // the command's own limit is 120 s
 const HOOK_BUDGET_MS = PHASE_BUDGET_MS.restore + JOIN_RESERVE_MS
 const RELAXED_SENDS = 3
 const RECOVERY_MARKERS = 10
@@ -62,9 +66,11 @@ const guardedRun = createBrokerRun(GUARD_MS)
  * topic that needs all three replicas in sync (`min.insync.replicas` 3) cannot be written: the
  * send retries until its delivery deadline and ends with `KafkaJSDeliveryTimeout` whose cause is
  * NOT_ENOUGH_REPLICAS. A topic that needs two keeps accepting writes while the same follower stays
- * down, each send within the deadline. The follower is the one node that leads neither partition,
- * the other two voters stay up, and it is restored, and both partitions are back in sync, before
- * the recovery markers: the stop and start go through the guard or standalone Compose.
+ * down, each send within the deadline. The follower leads neither partition and is not the active
+ * controller: without that one a survivor can be fenced for some seconds, and then it leaves the
+ * ISR too. The other two voters stay up, and the follower is restored, and both partitions are back
+ * in sync, before the recovery markers: the stop and start go through the guard or standalone
+ * Compose.
  *
  * The topology is pinned before the fault: both partitions' replica sets and leaders. While the
  * fault is reached only the chosen follower may leave the ISR, and around every measured send,
@@ -72,10 +78,10 @@ const guardedRun = createBrokerRun(GUARD_MS)
  * replica sets the pinned ones; any other movement fails the case and its snapshots are stamped
  * in the evidence.
  *
- * Budget, serial and inside the 180 s of the case (`PHASE_BUDGET_MS`): 15 s setup, 25 s to refuse
+ * Budget, serial and inside the 205 s of the case (`PHASE_BUDGET_MS`): 15 s setup, 25 s to refuse
  * a bad cluster and stop the follower, 35 s for the leaders to drop it from the ISR, 30 s for the
- * four measured sends with their topology reads, 35 s to restore it and wait for the full ISR
- * (15 s start, 8 s reachable, 12 s ISR), 20 s for the markers and the probe and 15 s for the
+ * four measured sends with their topology reads, 57 s to restore it and wait for the full ISR
+ * (15 s start, 30 s reachable, 12 s ISR), 20 s for the markers and the probe and 15 s for the
  * cleanup, and a reserve of 4 s for the operations a phase told to stop. The case has one owner,
  * the `AbortController` of its `CaseTimeline`, and every phase takes its signal: each awaited
  * step is a `bounded` call, so a phase that runs out of time aborts its scope, the step that was
@@ -96,6 +102,12 @@ const guardedRun = createBrokerRun(GUARD_MS)
 describeReplicas('Producer > one follower down under min.insync.replicas (live)', () => {
   /** @type {FollowerOutage|null} the outage of the running case, until it ended restored */
   let owned = null
+  /** @type {number} the follower that goes down */
+  let follower
+
+  beforeAll(async () => {
+    follower = (await activeController()) === 3 ? 2 : 3
+  }, CONTROLLER_READ_MS)
 
   afterEach(async () => {
     const outage = owned
@@ -151,6 +163,14 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
         cleanup.add('admin', () => admin.disconnect())
         cleanup.add('producer', () => producer.disconnect({ timeout: DISCONNECT_BUDGET_MS }))
 
+        /** The topics as one broker shows them, in the shape of `fetchTopicMetadata`. */
+        const shownBy = async (broker, signal) => {
+          const { topicMetadata } = await bounded(signal, Infinity, () => broker.metadata(topics))
+          return topicMetadata.map(({ topic, partitionMetadata }) => ({
+            name: topic,
+            partitions: partitionMetadata,
+          }))
+        }
         /** One topology read inside a phase. */
         const readTopology = async (pinned, signal) =>
           pinned.snapshot(
@@ -175,7 +195,7 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
                 [relaxed, '2'],
               ].map(([topic, minimum]) => ({
                 topic,
-                replicaAssignment: [{ partition: 0, replicas: [1, 2, 3] }],
+                replicaAssignment: [{ partition: 0, replicas: [1, 5 - follower, follower] }],
                 configEntries: [{ name: 'min.insync.replicas', value: minimum }],
               })),
             })
@@ -211,18 +231,11 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
               replicas,
             })
           )
-          const leading = new Set(placed.map(({ leader }) => leader))
-          const follower = Object.values(NODES)
-            .map(({ nodeId }) => nodeId)
-            .filter((nodeId) => !leading.has(nodeId))
-            .at(-1)
-          if (follower === undefined) throw new Error('No node is a follower of both partitions')
           const ordered = topics.map((topic) => placed.find((entry) => entry.topic === topic))
           const pinned = new TopologyPin({ partitions: ordered, follower })
           pinned.whole(await readTopology(pinned, signal))
           return { configs: read, pin: pinned }
         })
-        const { follower } = pin
         const service = `kafka${follower}`
         const upBrokers = brokers.filter(
           (address) => Number(address.split(':')[1]) !== NODES[service].port
@@ -232,23 +245,46 @@ describeReplicas('Producer > one follower down under min.insync.replicas (live)'
         owned = outage
         const during = await outage.run(service, async () => {
           const { established, shrunkAt } = await timeline.run('shrink', async (signal) => {
+            // Each live broker applies the change on its own schedule, and any of them can answer
+            // the reads that follow.
+            const live = upBrokers.map((address) => {
+              const [host, port] = address.split(':')
+              return new Broker({
+                connectionPool: createConnectionPool({
+                  host,
+                  port: Number(port),
+                  connectionsMaxIdle: 0,
+                }),
+                logger: newLogger(),
+                allowAutoTopicCreation: false,
+              })
+            })
             let snapshot = null
-            await pollUntil(
-              signal,
-              Infinity,
-              async (scope) => {
-                let read
-                try {
-                  read = await readTopology(pin, scope)
-                } catch {
-                  return false
-                }
-                if (!pin.establishing(read)) return false
-                snapshot = read
-                return true
-              },
-              { label: `The wait for ${service} to leave the ISR` }
-            )
+            try {
+              await pollUntil(
+                signal,
+                Infinity,
+                async (scope) => {
+                  let reads
+                  try {
+                    reads = await Promise.all(
+                      live.map(async (broker) => {
+                        await bounded(scope, Infinity, () => broker.connect())
+                        return pin.snapshot(await shownBy(broker, scope))
+                      })
+                    )
+                  } catch {
+                    return false
+                  }
+                  if (!reads.map((read) => pin.establishing(read)).every(Boolean)) return false
+                  snapshot = reads[0]
+                  return true
+                },
+                { label: `The wait for ${service} to leave the ISR` }
+              )
+            } finally {
+              await Promise.allSettled(live.map((broker) => broker.disconnect()))
+            }
             return { established: snapshot, shrunkAt: performance.now() }
           })
 

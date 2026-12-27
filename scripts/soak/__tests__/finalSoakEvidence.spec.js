@@ -383,7 +383,7 @@ describe('final soak observer evidence', () => {
       }
       context.run('c03.1', () => {
         group.retainSubscription(['main'])
-        group.obligations.owe('main', DASHED)
+        group.obligations.owe('main', DASHED, [1, 0])
       })
       const { sections } = observer.ordinarySections('c03.1')
       expect(sections.subscription[0].observed).toEqual([
@@ -391,7 +391,7 @@ describe('final soak observer evidence', () => {
         { topic: 'unresolved', topicId: null },
       ])
       expect(sections['reset-debt']).toEqual([
-        { client: 'c03.1', topic: 'main', topicId: PRINTED, discharged: [] },
+        { client: 'c03.1', topic: 'main', topicId: PRINTED, owed: [0, 1] },
       ])
       for (const section of ['subscription', 'reset-debt'])
         expect(

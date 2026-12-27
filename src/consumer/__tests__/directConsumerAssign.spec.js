@@ -331,7 +331,8 @@ describe('Manual assignment replaces its state in one step', () => {
       const state = await subscribed()
       const { consumer, obligations, cluster } = state
       await refuseAndKeepState(state)
-      expect(obligations?.isOwed(OTHER, 0) ?? false).toBe(matched.length > 0)
+      // Nothing is assigned before run(), so the recreation owes no reset.
+      expect(obligations?.size() ?? 0).toBe(0)
 
       await consumer.unsubscribe()
       await consumer.assign([{ topic: TOPIC, partitions: [0] }])

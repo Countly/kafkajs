@@ -38,6 +38,10 @@ const OPTIONAL_METRICS = {
     supported: 'threadCpuUsageSupported',
     reason: 'the Node running this arm has no process.threadCpuUsage',
   },
+  mainThreadCpuMicrosPerSend: {
+    supported: 'threadCpuUsageSupported',
+    reason: 'the Node running this arm has no process.threadCpuUsage',
+  },
 }
 
 /**
@@ -310,7 +314,7 @@ const rows = (entry, arm, outcome, runs) => {
   const plain = rowsOf({ ...entry, metrics }, arm, outcome, runs)
   const short = outcome.outputs
     .map((output, i) => [i + 1, output.elapsedMs])
-    .filter(([, ms]) => !(ms >= MIN_WINDOW_MS))
+    .filter(([, ms]) => !Number.isFinite(ms) || ms < MIN_WINDOW_MS)
   const window = {
     arm,
     name: 'measured window',

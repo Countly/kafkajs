@@ -59,6 +59,7 @@ const {
   respondWithFrame,
   readRequestHeader,
 } = require('testHelpers')
+const { skipMonotonicTo } = require('../../../testHelpers/monotonicSkip')
 
 const TOPIC = 'topic-a'
 const OTHER_TOPIC = 'topic-b'
@@ -453,7 +454,7 @@ const createUnreliableCluster = (random, log) => {
  * @param {number} [options.deliveryTimeout]
  * @param {Function} [options.partitioner]
  * @param {Generation} [options.generation] the producer lifecycle every send runs under
- * @param {() => number} [options.now] the state manager's clock; `Date.now()` when absent
+ * @param {() => number} [options.now] the state manager's clock; `performance.now()` when absent
  */
 const createHarness = ({
   layout = { [TOPIC]: { 0: 1, 1: 2 } },
@@ -554,7 +555,7 @@ const createHarness = ({
    * deadline counted from the send's start.
    */
   const send = async (topicMessages, { acks = -1, timeout = 30000, compression = 0 } = {}) => {
-    const createdAt = Date.now()
+    const createdAt = performance.now()
     const batches = await sendMessages.partition(topicMessages)
     for (const batch of batches) {
       batch.createdAt = createdAt
@@ -1445,7 +1446,7 @@ describe('Producer > the idempotent drain loop', () => {
         }
         const first = batchSettler()
         const second = batchSettler()
-        const now = Date.now()
+        const now = performance.now()
         const combined = harness.sendMessages
           .sendPartitioned({
             acks: -1,
@@ -2112,6 +2113,7 @@ describe('Producer > the idempotent drain loop', () => {
       const harness = createHarness({ deliveryTimeout: 100 })
       harness.coordinator.initProducerId.mockImplementationOnce(() => new Promise(() => {}))
       jest.useFakeTimers({ now: 1000 })
+      skipMonotonicTo(1000)
       const request = (createdAt) =>
         harness.sendMessages
           .sendPartitioned({
@@ -2164,7 +2166,7 @@ describe('Producer > the idempotent drain loop', () => {
       const harness = createHarness({
         layout: { [TOPIC]: { 0: 1 } },
         retry: {},
-        now: () => Date.now() + skew,
+        now: () => performance.now() + skew,
       })
       harness.coordinator.initProducerId.mockResolvedValueOnce({
         producerId: '1000',
@@ -2278,11 +2280,11 @@ describe('Producer > the idempotent drain loop', () => {
       for (const nodeId of [1, 2, 3]) {
         expect(harness.broker(nodeId).produce).toHaveBeenCalledTimes(1)
       }
-      jest.setSystemTime(1995)
+      skipMonotonicTo(1995)
       retryAnswer.resolve()
       await jest.advanceTimersByTimeAsync(0)
       expect(harness.manager.sequencer.entry(TOPIC, 1).queued).toHaveLength(1)
-      jest.setSystemTime(2000)
+      skipMonotonicTo(2000)
       encoder.resolve()
       await jest.advanceTimersByTimeAsync(0)
     }
@@ -2317,7 +2319,7 @@ describe('Producer > the idempotent drain loop', () => {
 
       const sending = await sendEach(harness, [0, 0])
       const settled = settledFlag(Promise.all(sending))
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       held.resolve()
       await jest.advanceTimersByTimeAsync(0)
 
@@ -2339,7 +2341,7 @@ describe('Producer > the idempotent drain loop', () => {
 
       const sending = await sendEach(harness, [0, 1])
       const settled = settledFlag(Promise.all(sending))
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       added.resolve({})
       await jest.advanceTimersByTimeAsync(0)
 
@@ -2360,7 +2362,7 @@ describe('Producer > the idempotent drain loop', () => {
       jest.useFakeTimers({ now: 0 })
 
       const [queued] = await sendEach(harness, [0])
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       const arriving = harness.sendMessages
         .sendPartitioned({
           acks: -1,
@@ -2460,7 +2462,7 @@ describe('Producer > the idempotent drain loop', () => {
 
       await jest.advanceTimersByTimeAsync(1004)
       expect(produce).toHaveBeenCalledTimes(2)
-      expect(Date.now()).toBe(MAX_TIMER_DELAY + 999)
+      expect(performance.now()).toBe(MAX_TIMER_DELAY + 999)
       expect(isSettled()).toBe(false)
       await jest.advanceTimersByTimeAsync(1)
 
@@ -2476,6 +2478,7 @@ describe('Producer > the idempotent drain loop', () => {
       const held = await startMixedDeadlines()
       const { harness } = held
       jest.useFakeTimers({ now: 1000 })
+      skipMonotonicTo(1000)
       const settlers = [0, 1, 2].map(() => ({ resolve: jest.fn(), reject: jest.fn() }))
       const sending = harness.sendMessages
         .sendPartitioned({
@@ -2533,7 +2536,7 @@ describe('Producer > the idempotent drain loop', () => {
           .catch((e) => e)
       const appends = [append(0), append(1)]
       await jest.advanceTimersByTimeAsync(0)
-      jest.setSystemTime(1000)
+      skipMonotonicTo(1000)
       appends.push(append(2))
       await jest.advanceTimersByTimeAsync(0)
       const flushing = accumulator.flush()
@@ -3117,7 +3120,7 @@ describe('Producer > the idempotent drain loop', () => {
       expect(harness.produced).toHaveLength(1)
     })
 
-    test('a partition with no leader is refreshed and waited on exactly retry.retries times before its batches are rejected', async () => {
+    test('a partition with no leader is waited on exactly retry.retries times, with a metadata request for each attempt, before its batches are rejected', async () => {
       const harness = createHarness({ layout: { [TOPIC]: {} } })
       await harness.start()
       jest.useFakeTimers({ now: 0 })
@@ -3138,7 +3141,7 @@ describe('Producer > the idempotent drain loop', () => {
 
       expect(error).toBeInstanceOf(KafkaJSNumberOfRetriesExceeded)
       expect(error.retryCount).toBe(RETRY.retries)
-      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(RETRY.retries)
+      expect(harness.cluster.refreshMetadata).toHaveBeenCalledTimes(RETRY.retries + 1)
       expect(harness.produced).toEqual([])
       expect(harness.manager.sequencer.entry(TOPIC, 0)).toBeNull()
     })

@@ -163,6 +163,7 @@ describe('an old close settling late releases only what it owned', () => {
     await consumer.subscribe({ topic: 't' })
     await consumer.connect()
     await closeAroundReplacement(cluster, consumer)
+    clear.mock.contexts[0].claimAssignment(new Map([['t', new Set([0])]]))
     for (const handler of [...cluster.listeners]) handler({ payload: { topic: 't', topicId: 'x' } })
     expect(owe).toHaveBeenCalledTimes(1)
     const debtor = owe.mock.contexts[0]

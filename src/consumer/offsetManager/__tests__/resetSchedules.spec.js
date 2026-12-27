@@ -650,6 +650,47 @@ describe('Consumer > OffsetManager > reset schedules', () => {
     })
   })
 
+  test('a stale topic id does not make an empty partition reset committable', async () => {
+    const { manager, next, stored } = createScheduledOffsetManager({
+      partitions: [0, 1],
+      topicId: NEW_ID,
+      committed: '-1',
+      autoCommit: true,
+    })
+    const fresh = { previousTopicId: OLD_ID, topicId: NEW_ID }
+    manager.resetOffsetsForTopic(TOPIC, fresh)
+    await manager.resolveOffsets()
+    expect(next(1)).toBe('0')
+    manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '0', leaderEpoch: 3 })
+
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: NEW_ID, topicId: OLD_ID })
+    manager.resetOffsetsForTopic(TOPIC, fresh)
+    expect(next(1)).toBe('0')
+    await manager.commitOffsets({}, { auto: true })
+    expect(stored).toEqual({ 0: '1', 1: '-1' })
+  })
+
+  test('positions remembered under an older topic id go with the revoked partition', async () => {
+    const ctx = createScheduledOffsetManager()
+    const { manager } = ctx
+    await manager.resolveOffsets()
+    const { generationId, memberId, memberAssignment } = manager
+    const member = { generationId, memberId }
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: OLD_ID, topicId: NEW_ID })
+    expect(manager.positionsLeftUnder(TOPIC, OLD_ID).size).toBe(1)
+
+    manager.updateAssignment({
+      ...member,
+      revoked: [{ topic: TOPIC, partitions: [0] }],
+      memberAssignment: {},
+    })
+    expect(manager.leftPositions.size).toBe(0)
+
+    manager.updateAssignment({ ...member, revoked: [], memberAssignment })
+    manager.resetOffsetsForTopic(TOPIC, { previousTopicId: NEW_ID, topicId: OLD_ID })
+    expect(manager.positionOf(TOPIC, 0)).toBeNull()
+  })
+
   describe('commits, seeks and barriers ordered by when they began', () => {
     /** A manager whose cell is already resolved to the coordinator's 99. */
     const resolved = async (options) => {
@@ -1233,7 +1274,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
         })
         expect(operations.size()).toBe(0)
 
-        expect(obligations.size()).toBe(200)
+        expect(obligations.size()).toBe(0)
         await consumer.disconnect()
         expect(obligations.size()).toBe(0)
         expect(operations.size()).toBe(0)
@@ -1259,7 +1300,7 @@ describe('Consumer > OffsetManager > reset schedules', () => {
   })
 
   describe('what fences an answer, and what ends a ticket', () => {
-    test('a full-topic revoke during ListOffsets drops the answer and preserves the reset for reassignment', async () => {
+    test('a full-topic revoke during ListOffsets drops the answer and ends the reset, and the partition returns at the commit made meanwhile', async () => {
       const ctx = createScheduledOffsetManager({ topicId: NEW_ID })
       ctx.recreate(NEW_ID)
       const held = ctx.schedule.hold({ api: 'ListOffsets' })
@@ -1277,19 +1318,21 @@ describe('Consumer > OffsetManager > reset schedules', () => {
       await expect(resolving).resolves.toBe(false)
       expect(ctx.committedAt()).toBeUndefined()
       expect(ctx.manager.resolvedOffsetAt(TOPIC, 0)).toBeUndefined()
-      expect(ctx.owed()).toBe(true)
+      expect(ctx.owed()).toBe(false)
       expect(ctx.operations.size()).toBe(0)
 
+      // Another member owned it and committed on the new topic.
+      ctx.stored[0] = '7'
       ctx.manager.updateAssignment({
         revoked: [],
         memberAssignment: { [TOPIC]: [0] },
         ...membership,
       })
       await expect(ctx.manager.resolveOffsets()).resolves.toBe(true)
-      expect(ctx.next()).toEqual('0')
-      expect(ctx.heldAt()).toEqual('0')
-      expect(ctx.committedAt()).toBeUndefined()
-      expect(ctx.obligations.size()).toBe(1)
+      expect(ctx.next()).toEqual('7')
+      expect(ctx.heldAt()).toEqual('7')
+      expect(ctx.committedAt()).toEqual('7')
+      expect(ctx.obligations.size()).toBe(0)
       expect(ctx.operations.size()).toBe(0)
     })
 
@@ -1712,20 +1755,8 @@ describe('Consumer > OffsetManager > reset edges', () => {
     expect(manager.resetRefusals.has(TOPIC)).toBe(false)
   })
 
-  test('the known partitions of a topic the metadata cache cannot answer for are none', () => {
-    const { manager, cluster } = createScheduledOffsetManager()
-    expect(manager.knownPartitions(TOPIC)).toBeUndefined()
-    cluster.findTopicPartitionMetadata = jest.fn(() => {
-      throw new Error('no metadata')
-    })
-    expect(manager.knownPartitions(TOPIC)).toEqual([])
-    cluster.findTopicPartitionMetadata = () => [{ partitionId: 3 }]
-    expect(manager.knownPartitions(TOPIC)).toEqual([3])
-  })
-
-  test('forgetting an epoch or clearing offsets of a topic the manager never held is harmless', () => {
+  test('clearing offsets of a topic the manager never held is harmless', () => {
     const { manager, cache } = createScheduledOffsetManager()
-    manager.forgetConsumedEpoch('unheld', 0)
     delete cache[TOPIC]
     delete manager.resolvedOffsets[TOPIC]
     delete manager.resolvedEpochs[TOPIC]

@@ -165,6 +165,7 @@ describe('two-scope original share driver', () => {
         short,
         correlateCleanup: true,
         twoScopes: true,
+        retryScoredDiscovery: !short,
         checkBoundaryRoots: async (roots) => {
           boundaryRoots = await retainedRoots(roots)
           if (boundaryRoots.length) await diagnosePrimeRoots(`boundary, short=${short}`)
@@ -181,6 +182,12 @@ describe('two-scope original share driver', () => {
         const cycles = original.filter((r) => r.event === 'soak-cycle')
         const done = original.find((r) => ['priming-complete', 'case-complete'].includes(r.event))
         const requests = original.filter((r) => r.event === 'soak-wire' && r.kind === 'request')
+        if (!short) {
+          const repeats = requests.filter(
+            (r) => r.role === 'share' && r.operation === 'run' && r.apiKey === 3
+          )
+          expect(repeats).toHaveLength(scope === 'scored' ? 1 : 0)
+        }
         const barriers = original.filter((r) => r.event === 'soak-membership')
         const config = original.find((r) => r.event === 'soak-configuration').config
         expect(barriers).toHaveLength(90)
@@ -518,7 +525,8 @@ describe('two-scope original share driver', () => {
         fs.rmSync(root, { recursive: true, force: true })
       }
     },
-    600000
+    // Processor time of the machine, up to 13 minutes with coverage.
+    1200000
   )
 
   test('detects retained orchestration roots for the prime driver and its corpus', async () => {

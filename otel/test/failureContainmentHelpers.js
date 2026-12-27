@@ -326,6 +326,9 @@ class Harness {
 
     this.reason = outcome === 'throw-undefined' ? undefined : this.makeReason()
     this.instrumentation = new KafkaJsInstrumentation({ enabled: false })
+    // The wrappers pass calls through while disabled; these specs call them directly, without the
+    // module hook that enabling installs, so they see the wrappers as enabled.
+    this.instrumentation.isEnabled = () => true
     this.installDiagnostics()
     this.installContext()
     this.installPropagation()

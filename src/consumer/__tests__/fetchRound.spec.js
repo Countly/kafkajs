@@ -160,7 +160,7 @@ describe('node selection', () => {
         const preference = preferences[id]
         const node =
           preference &&
-          preference.expireAt > Date.now() &&
+          preference.expireAt > performance.now() &&
           !row.offlineReplicas.includes(preference.nodeId)
             ? preference.nodeId
             : row.leader
@@ -320,7 +320,7 @@ function oracleReadReplicas(topic, partitions, routing) {
     let nodeId = metadata.leader
     if (preferredReadReplicas) {
       const { nodeId: preferredReadReplica, expireAt } = preferredReadReplicas[partitionId] || {}
-      if (Date.now() >= expireAt) {
+      if (performance.now() >= expireAt) {
         this.logger.debug('Preferred read replica information has expired, using leader', {
           topic,
           partitionId,
@@ -1006,6 +1006,28 @@ describe('Consumer > ConsumerGroup > fetched data and the leader epoch it was ad
     expect(askedEpochs(h)).toEqual([5, 6])
     expect(h.group.positionValidator.entryOf(TOPIC, 0)).toBeUndefined()
     expect(h.fetchFrames()).toHaveLength(0)
+    expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
+  })
+
+  it('a check that ends without an answer after its position moved settles nothing, and the new position is checked before it is fetched', async () => {
+    const h = await createFetchGroup({ committedEpoch: 4, position: '10' })
+    let checks = 0
+    h.setValidationResponse((partitions) => {
+      checks += 1
+      if (checks > 1) {
+        return offsetForLeaderEpochResponse(
+          partitions.map((partition) => ({ partition, leaderEpoch: 4, endOffset: '20' }))
+        )
+      }
+      h.offsetManager.resolveOffset({ topic: TOPIC, partition: 0, offset: '10', leaderEpoch: 4 })
+      return offsetForLeaderEpochResponse([])
+    })
+
+    await h.group.fetch(NODE_ID)
+    await h.group.fetch(NODE_ID)
+
+    expect(askedEpochs(h)).toEqual([5, 5])
+    expect(h.fetchFrames()[0].topics[0].partitions[0]).toMatchObject({ fetchOffset: '11' })
     expect(h.offsetManager.lastConsumedEpoch(TOPIC, 0)).toBe(4)
   })
 

@@ -1,3 +1,4 @@
+const { AsyncResource } = require('node:async_hooks')
 const { Kafka, logLevel } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { RecordBatch } = require('../../protocol/recordBatch/v0')
@@ -645,8 +646,6 @@ describe('A manual consumer over a scripted broker', () => {
               () => consumer.unsubscribe(),
               () => consumer.subscribe({ topic: TOPIC }),
               () => consumer.run({ eachMessage: async () => {} }),
-              async () => consumer.pause([{ topic: TOPIC, partitions: [1] }]),
-              async () => consumer.resume([{ topic: TOPIC, partitions: [1] }]),
               () => consumer.connect(),
               ...lifecycle.map((call) => () => call(consumer)),
             ]) {
@@ -657,6 +656,10 @@ describe('A manual consumer over a scripted broker', () => {
                 )
               )
             }
+            // Pause and resume move no position, so they are allowed; the run owns only partition 1.
+            consumer.pause([{ topic: TOPIC, partitions: [0, 1] }])
+            outcomes.push(consumer.paused())
+            consumer.resume([{ topic: TOPIC, partitions: [0, 1] }])
             return outcomes
           })
         },
@@ -666,8 +669,16 @@ describe('A manual consumer over a scripted broker', () => {
       await consumer.assign([{ topic: TOPIC, partitions: [1] }])
       const commitsBefore = frames(cluster, 'OffsetCommit').length
       await consumer.run({ autoCommit: false, eachMessage: async () => {} })
+      const fetchesBefore = frames(cluster, 'Fetch').length
       letGo()
-      expect(await detached).toEqual(Array(10 + lifecycle.length).fill('CONSUMER_STOPPING'))
+      expect(await detached).toEqual([
+        ...Array(8 + lifecycle.length).fill('CONSUMER_STOPPING'),
+        [{ topic: TOPIC, partitions: [1] }],
+      ])
+      await until(() => frames(cluster, 'Fetch').length > fetchesBefore + 2, 'fetches after resume')
+      for (const { fields } of frames(cluster, 'Fetch').slice(fetchesBefore)) {
+        expect(fields.topics[0].partitions.map(({ partition }) => partition)).toEqual([1])
+      }
       expect(consumer.assignment()).toEqual([{ topic: TOPIC, partitions: [1] }])
       expect(consumer.paused()).toEqual([])
       expect(frames(cluster, 'OffsetCommit')).toHaveLength(commitsBefore)
@@ -676,6 +687,89 @@ describe('A manual consumer over a scripted broker', () => {
       expect(consumer.assignment()).toEqual([{ topic: TOPIC, partitions: [1] }])
     }
   )
+
+  describe('the pause and resume example of the consuming guide', () => {
+    class TooManyRequestsError extends Error {
+      retryAfter = 1234
+    }
+    let setTimer
+    /** Fires the example's timer, in the context the handler set it in. */
+    let fireTimer
+    /** Runs a function in the handler's context. */
+    let inHandler
+    let sent
+
+    beforeEach(() => {
+      fireTimer = inHandler = null
+      sent = []
+      const realSetTimeout = global.setTimeout
+      setTimer = jest.spyOn(global, 'setTimeout').mockImplementation((callback, ms, ...args) => {
+        if (ms !== 1234 * 1000) return realSetTimeout(callback, ms, ...args)
+        fireTimer = AsyncResource.bind(callback)
+      })
+    })
+    afterEach(() => setTimer.mockRestore())
+
+    /** @returns {Promise<object>} the example's consumer; its dependency is busy for the first message */
+    const runExample = async (retry) => {
+      wire = await scripted()
+      const consumer = track(
+        wire.kafka.consumer({ groupId: 'example-group', maxWaitTimeInMs: 20, retry })
+      )
+      const sendToDependency = async (message) => {
+        if (!inHandler) {
+          inHandler = AsyncResource.bind((work) => work())
+          throw new TooManyRequestsError()
+        }
+        sent.push(message.offset)
+      }
+      await consumer.connect()
+      await consumer.subscribe({ topics: [TOPIC], fromBeginning: true })
+      await consumer.run({
+        eachMessage: async ({ topic, message }) => {
+          try {
+            await sendToDependency(message)
+          } catch (e) {
+            if (e instanceof TooManyRequestsError) {
+              consumer.pause([{ topic }])
+              setTimeout(() => consumer.resume([{ topic }]), e.retryAfter * 1000)
+            }
+
+            throw e
+          }
+        },
+      })
+      await until(() => fireTimer !== null, 'the pause')
+      return consumer
+    }
+
+    test('its timer resumes the topic after the consumer crashed and restarted itself', async () => {
+      const consumer = await runExample({ retries: 0, initialRetryTime: 5 })
+      await until(() => sent.length === 9, 'every record after the restart')
+      expect(consumer.paused()).toEqual([])
+      consumer.pause([{ topic: TOPIC }])
+      expect(consumer.paused()).toEqual([{ topic: TOPIC, partitions: [0, 1, 2] }])
+      fireTimer()
+      expect(consumer.paused()).toEqual([])
+    })
+
+    test.each(['stop', 'disconnect'])('its timer does nothing after %s()', async (close) => {
+      const consumer = await runExample({ retries: 5, initialRetryTime: 5 })
+      await consumer[close]()
+      const requests = wire.cluster.requests().length
+      const timers = setTimer.mock.calls.length
+      fireTimer()
+      inHandler(() => consumer.pause([{ topic: TOPIC }]))
+      expect(setTimer).toHaveBeenCalledTimes(timers)
+      expect(consumer.paused()).toEqual([])
+      await new Promise((resolve) => setTimeout(resolve, 100))
+      expect(wire.cluster.requests()).toHaveLength(requests)
+      expect(sent).toEqual([])
+      for (const call of [consumer.pause, consumer.resume]) {
+        expect(() => call([{ topic: TOPIC }])).toThrow('consumer#run must be called first')
+      }
+    })
+  })
 
   describe('control over the same script', () => {
     test('a classic member rides out a lost fetch connection instead of crashing', async () => {

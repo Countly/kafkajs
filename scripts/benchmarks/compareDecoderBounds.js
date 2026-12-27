@@ -1,8 +1,12 @@
 /**
  * Decoder performance gate: one fixed collection of 30 paired A/C/B blocks per registered row.
  * A is baseline, C is another baseline invocation and B is candidate. All six orders occur five
- * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay both
+ * times in a seeded schedule saved before measurement. Identical benchmark scripts overlay all
  * trees; every invocation and its internal rounds remain in the output and raw files.
+ *
+ * Each side runs in its own extracted tree. The three trees lie side by side and their names have
+ * one length, because the folder alone can move a row: with the same commit in both places,
+ * `array-decode:readArray` was 5 % slower in the checkout than in a tree below it.
  *
  * Usage: node scripts/benchmarks/compareDecoderBounds.js --run --role pr|release-drift
  *          --baseline <40-hex sha> --partition frame-1m|frame-other|batch-array [--seed <uint32>]
@@ -33,14 +37,22 @@
  * and every report and job summary starts with them.
  *
  * The summary holds { role, baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
- * unavailable, unavailableInvocations, timedOut, result }. The result records informationOnlyRows
+ * unavailable, unavailableInvocations, timedOut, repeats, result }. The result records informationOnlyRows
  * with their reasons, noiseAcceptedRows naming strict rows accepted under either noise rule, and
  * noiseAcceptedReasons giving each such row its verdict and reason. --combine appends that table
  * to $GITHUB_STEP_SUMMARY when it is set.
  * Arms retain oldNsPerOp, newNsPerOp,
  * baselineControlNsPerOp and invocations with explicit block and A/C/B side. The old unpaired
- * delta is printed as information only. Each partition has its own 25-minute deadline; no retries or
- * adaptive extension. A timeout kills the running subprocess group and preserves partial data.
+ * delta is printed as information only. Each round has its own 25-minute deadline and is never
+ * extended. A timeout kills the running subprocess group and preserves partial data.
+ *
+ * Hosted runners differ in noise, so a partition whose first round is not clean (a row over a limit
+ * or not validly measured) is measured in two more complete rounds on the same machine, each with
+ * its own schedule. A row then fails when it is not clean in at least two of the three rounds,
+ * whatever the reason. The limits are those of one round. Structural errors and timeouts are never
+ * repeated and fail in any round. The record keeps the first round in its own fields and the other
+ * two in `repeats`, and the result's `repeated` gives every row's verdict in each round; the report
+ * and the job summary show them.
  */
 const fs = require('fs')
 const path = require('path')
@@ -53,9 +65,19 @@ const EXCEPTIONS_FILE = path.join(__dirname, 'decoderBoundsExceptions.json')
 const WORK_DIR = path.join('.tmp', 'decoder-comparison')
 const DEFAULT_OUT = path.join('.tmp', 'decoder-comparison.json')
 const DEFAULT_RAW = path.join(WORK_DIR, 'raw')
+/** Where each side runs: equal folders, so that only the code differs. */
+const SIDE_DIRS = Object.freeze({
+  A: path.join(REPO_ROOT, WORK_DIR, 'tree-a'),
+  C: path.join(REPO_ROOT, WORK_DIR, 'tree-c'),
+  B: path.join(REPO_ROOT, WORK_DIR, 'tree-b'),
+})
 const SHA = /^[0-9a-f]{40}$/
 const ROLES = ['pr', 'release-drift']
 const BLOCKS = 30
+/** Rounds of a partition whose first round is not clean, that one included. */
+const ROUNDS = 3
+/** What every partition of a comparison, and every round of a partition, must agree on. */
+const IDENTITY = ['role', 'baselineSha', 'candidateSha', 'node']
 const COLLECTION_DEADLINE_MS = 25 * 60 * 1000
 const MAX_RATIO = 1.05
 const MIN_CONTROL_RATIO = 0.95
@@ -107,7 +129,7 @@ const WORK_MULTIPLIERS = {
  * @property {boolean} required unavailable required rows fail
  * @property {string[]} argv command and arguments, run with the tree as working directory
  * @property {string} metric nanoseconds per operation in the benchmark JSON
- * @property {string} overlay copied unchanged into the baseline tree
+ * @property {string} overlay copied unchanged into every tree
  */
 /** @type {Arm[]} */
 const ARMS = [
@@ -511,10 +533,10 @@ const noiseAcceptance = (arms, problems) => {
 }
 
 /**
- * @param {*} input summary; live and offline use this same decision path
- * @returns {{ pass: boolean, problems: string[], unavailable: string[], arms: object[], informationOnlyRows: object, noiseAcceptedRows: string[], noiseAcceptedReasons: object }} gate verdict, information-only reasons and noise-only row acceptances
+ * @param {*} input one complete round
+ * @returns {ReturnType<typeof compare>} its own verdict
  */
-const compare = (input) => {
+const compareRound = (input) => {
   const problems = validateInput(input)
   const arms = (Array.isArray(input?.arms) ? input.arms : []).map((row) => {
     const issues = rowProblems(row, input.schedule, input.partition !== undefined)
@@ -528,6 +550,52 @@ const compare = (input) => {
     arms,
     informationOnlyRows: INFORMATION_ONLY_ROWS,
     ...noiseAcceptance(arms, problems),
+    repeated: [],
+  }
+}
+
+/**
+ * Judges a summary: its only round, or a row by row majority of three. The arms of a repeated
+ * summary are, for each row, the first round that shows the row's outcome.
+ * @param {*} input summary; live and offline use this same decision path
+ * @returns {{ pass: boolean, problems: string[], unavailable: string[], arms: object[], informationOnlyRows: object, noiseAcceptedRows: string[], noiseAcceptedReasons: object, repeated: { name: string, pass: boolean, rounds: { clean: boolean, verdict: string, slowdownPercent?: number, problems: string[] }[] }[] }} gate verdict, information-only reasons, noise-only row acceptances and the rows measured in three rounds
+ */
+const compare = (input) => {
+  const repeats = [].concat(input?.repeats ?? [])
+  const rounds = [input, ...repeats].map(compareRound)
+  if (rounds.length === 1) return rounds[0]
+  const problems = rounds.flatMap((round, index) =>
+    round.problems.map((problem) => `round ${index + 1}: ${problem}`)
+  )
+  if (rounds.length !== ROUNDS) problems.push(`a repeated partition needs ${ROUNDS} rounds`)
+  if (rounds[0].pass) problems.push('a clean first round is not repeated')
+  for (const key of ['partition', ...IDENTITY]) {
+    if (repeats.some((round) => round?.[key] !== input[key]))
+      problems.push(`${key} differs across rounds`)
+  }
+  const missing = { verdict: 'invalid', problems: ['not measured in this round'] }
+  const rows = rounds[0].arms.map(({ name }) => {
+    const seen = rounds.map(({ arms }) => arms.find((row) => row.name === name) ?? missing)
+    const pass = seen.filter(rowPassesGate).length > ROUNDS / 2
+    return { name, pass, seen }
+  })
+  const arms = rows.map(({ pass, seen }) => seen.find((row) => rowPassesGate(row) === pass))
+  return {
+    ...rounds[0],
+    pass: !problems.length && rows.every(({ pass }) => pass),
+    problems,
+    arms,
+    ...noiseAcceptance(arms, problems),
+    repeated: rows.map(({ name, pass, seen }) => ({
+      name,
+      pass,
+      rounds: seen.map((row) => ({
+        clean: rowPassesGate(row),
+        verdict: row.verdict,
+        slowdownPercent: row.slowdownPercent,
+        problems: row.problems,
+      })),
+    })),
   }
 }
 
@@ -547,6 +615,7 @@ const combine = (inputs) => {
       informationOnlyRows: INFORMATION_ONLY_ROWS,
       noiseAcceptedRows: [],
       noiseAcceptedReasons: {},
+      repeated: [],
     }
   const problems = []
   const seen = new Set()
@@ -554,7 +623,7 @@ const combine = (inputs) => {
     if (!Object.hasOwn(PARTITIONS, input?.partition ?? '') || seen.has(input.partition))
       problems.push('missing, unknown or duplicate partition')
     seen.add(input?.partition)
-    for (const key of ['role', 'baselineSha', 'candidateSha', 'node']) {
+    for (const key of IDENTITY) {
       if (input?.[key] !== inputs[0]?.[key]) problems.push(`${key} differs across partitions`)
     }
     return compare(input)
@@ -580,12 +649,35 @@ const combine = (inputs) => {
     arms,
     informationOnlyRows: INFORMATION_ONLY_ROWS,
     ...noiseAcceptance(arms, problems),
+    repeated: results.flatMap((result) => result.repeated),
   }
 }
 
+/**
+ * @param {ReturnType<typeof compare>['repeated'][number]['rounds'][number]} round one row's round
+ * @returns {string} its verdict and unpaired delta, and that it was not clean
+ */
+const formatRound = ({ clean, verdict, slowdownPercent }) =>
+  verdict +
+  (slowdownPercent === undefined
+    ? ''
+    : ` ${slowdownPercent >= 0 ? '+' : ''}${slowdownPercent.toFixed(2)}%`) +
+  (clean ? '' : ' (not clean)')
+
 /** @param {ReturnType<typeof compare>} result @returns {string} per-row bounds and diagnostic delta */
-const formatReport = ({ pass, problems, unavailable, arms, noiseAcceptedReasons = {} }) =>
+const formatReport = ({
+  pass,
+  problems,
+  unavailable,
+  arms,
+  noiseAcceptedReasons = {},
+  repeated = [],
+}) =>
   [
+    ...repeated.map(
+      ({ name, pass: accepted, rounds }) =>
+        `ROUNDS       ${name.padEnd(29)}${rounds.map(formatRound).join(' | ')} => ${accepted ? 'accepted' : 'rejected'}`
+    ),
     ...arms.map(
       (arm) =>
         (Object.hasOwn(noiseAcceptedReasons, arm.name)
@@ -605,11 +697,11 @@ const formatReport = ({ pass, problems, unavailable, arms, noiseAcceptedReasons 
     pass ? 'decoder performance: PASS' : 'decoder performance: FAIL',
   ].join('\n')
 
-/** One fixed seeded collection. Errors remain evidence; no measurement is retried or extended. */
+/** One round: a fixed seeded collection. Errors remain evidence; no measurement in it is retried or extended. */
 class MeasurementCollector {
   /**
    * @param {object} options dependencies
-   * @param {{ old: string, new: string }} options.trees tree directories
+   * @param {{ A: string, C: string, B: string }} options.trees the tree directory of each side
    * @param {string} options.rawDir invocation evidence directory
    * @param {Function} options.run asynchronous subprocess runner with a remaining timeout
    * @param {Function} options.save synchronous evidence writer
@@ -702,14 +794,14 @@ class MeasurementCollector {
 
   /**
    * @param {Arm} arm registered row
-   * @param {'A'|'C'|'B'} side C and A run in the baseline tree
+   * @param {'A'|'C'|'B'} side A and C hold the baseline, B the candidate
    * @param {number} block zero-based block identity
    * @param {number} timeoutMs remaining collection time
    * @returns {Promise<object>} unmodified parsed benchmark JSON, including every internal round
    * @throws {Error} failed process, invalid metric or timeout, always after preserving raw evidence
    */
   async measure(arm, side, block, timeoutMs) {
-    const result = await this.run(this.trees[side === 'B' ? 'new' : 'old'], arm.argv, { timeoutMs })
+    const result = await this.run(this.trees[side], arm.argv, { timeoutMs })
     const { status, stdout, stderr } = result
     const file = path.join(this.rawDir, arm.name.replace(':', '-'), `${block}-${side}.txt`)
     this.save(
@@ -733,6 +825,24 @@ class MeasurementCollector {
     return parsed
   }
 }
+
+/**
+ * Measures a partition in one round, and in two more when that round is complete but not clean. A
+ * clean round costs nothing extra; an error or a timeout is final.
+ * @param {(round: number) => Promise<object>} measure collects one round, numbered from zero
+ * @param {Function} [log] report sink
+ * @returns {Promise<object>} the first round, with the other two in `repeats` when they were needed
+ */
+const measureRounds = async (measure, log = () => {}) => {
+  const first = await measure(0)
+  const { pass, problems } = compare(first)
+  if (pass || problems.length) return first
+  log(`round 1 of ${ROUNDS} was not clean: measuring ${ROUNDS - 1} more complete rounds`)
+  const repeats = []
+  for (let round = 1; round < ROUNDS; round++) repeats.push(await measure(round))
+  return { ...first, repeats }
+}
+
 /**
  * Copies files of the candidate tree over the same paths of another tree, so that a benchmark
  * script the other tree predates runs there as the same bytes.
@@ -755,17 +865,17 @@ const overlayFiles = ({ repoRoot, dir, files }) => {
  * overlay files of this tree over it.
  * @param {object} options
  * @param {string} options.repoRoot the candidate tree
- * @param {string} options.sha the 40-hex baseline commit
+ * @param {string} options.sha the 40-hex commit of the side
  * @param {string} options.dir the directory to fill; anything already there is removed
  * @param {string[]} [options.overlay] files of the candidate tree to copy into the extracted tree
  * @returns {void}
  * @throws {Error} when the commit is not in this checkout, such as a shallow one
  */
-const prepareBaselineTree = ({ repoRoot, sha, dir, overlay = [] }) => {
+const prepareTree = ({ repoRoot, sha, dir, overlay = [] }) => {
   try {
     execFileSync('git', ['cat-file', '-e', `${sha}^{commit}`], { cwd: repoRoot, stdio: 'pipe' })
   } catch {
-    throw new Error(`baseline ${sha} is not in this checkout; a full-history checkout is required`)
+    throw new Error(`commit ${sha} is not in this checkout; a full-history checkout is required`)
   }
 
   fs.rmSync(dir, { recursive: true, force: true })
@@ -901,22 +1011,33 @@ const formatIdentity = (input) => {
 }
 
 /**
- * Appends the comparison's role and commits, then the rows accepted as runner noise with verdict
- * and reason, to the GitHub job summary.
+ * Appends the comparison's role and commits, the rows accepted as runner noise with verdict and
+ * reason, and every round of the partitions measured three times, to the GitHub job summary.
  * @param {string} file summary path from GITHUB_STEP_SUMMARY
  * @param {ReturnType<typeof combine>} result combined verdict
  * @param {object} identity a partition record naming the role and commits
  * @returns {void}
  */
-const appendStepSummary = (file, { noiseAcceptedReasons }, identity) => {
+const appendStepSummary = (file, { noiseAcceptedReasons, repeated }, identity) => {
   const rows = Object.entries(noiseAcceptedReasons).map(
     ([name, { verdict, reason }]) => `| ${name} | ${verdict} | ${reason} |`
   )
   const table = rows.length
     ? ['| Row | Verdict | Reason |', '| --- | --- | --- |', ...rows]
     : ['None.']
+  const rounds = repeated.length
+    ? [
+        '| Row | Round 1 | Round 2 | Round 3 | Result |',
+        '| --- | --- | --- | --- | --- |',
+        ...repeated.map(
+          ({ name, pass, rounds }) =>
+            `| ${name} | ${rounds.map(formatRound).join(' | ')} | ${pass ? 'accepted' : 'rejected'} |`
+        ),
+      ]
+    : ['None: every first round was clean.']
   const lines = [formatIdentity(identity), '', '### Decoder rows accepted as runner noise', '']
-  fs.appendFileSync(file, `${[...lines, ...table].join('\n')}\n`)
+  const repeats = ['', '### Decoder partitions measured in three rounds', '', ...rounds]
+  fs.appendFileSync(file, `${[...lines, ...table, ...repeats].join('\n')}\n`)
 }
 
 /** @param {string} file @param {string} text @returns {void} writes evidence with parent directories */
@@ -932,7 +1053,6 @@ const saveFile = (file, text) => {
  * @returns {Promise<number>} zero for complete accepted evidence with no proven regression
  */
 const main = async (argv, log = console.log, env = process.env) => {
-  const baselineDir = path.join(REPO_ROOT, WORK_DIR, 'baseline')
   let extracted = false
   try {
     const options = parseArgs(argv)
@@ -942,31 +1062,36 @@ const main = async (argv, log = console.log, env = process.env) => {
       input = options.inputs.map((file) => JSON.parse(fs.readFileSync(file, 'utf8')))
     else if (options.mode === 'input') input = JSON.parse(fs.readFileSync(options.input, 'utf8'))
     else {
+      const git = (...args) => execFileSync('git', args, { cwd: REPO_ROOT }).toString().trim()
+      if (git('status', '--porcelain', '--untracked-files=no'))
+        throw new Error('the candidate is measured from HEAD: commit the changes first')
+      const candidateSha = git('rev-parse', 'HEAD')
       extracted = true
-      prepareBaselineTree({
-        repoRoot: REPO_ROOT,
-        sha: options.baseline,
-        dir: baselineDir,
-        overlay: OVERLAY_FILES,
-      })
-      const collector = new MeasurementCollector({
-        trees: { old: baselineDir, new: REPO_ROOT },
-        rawDir: options.raw,
-        partition: options.partition,
-        seed: options.seed,
-        run: runCommand,
-        save: saveFile,
-      })
-      input = {
-        role: options.role,
-        baselineSha: options.baseline,
-        candidateSha: execFileSync('git', ['rev-parse', 'HEAD'], { cwd: REPO_ROOT })
-          .toString()
-          .trim(),
-        node: process.version,
-        commands: Object.fromEntries(ARMS.map((arm) => [arm.name, arm.argv.join(' ')])),
-        ...(await collector.collect()),
-      }
+      for (const [side, dir] of Object.entries(SIDE_DIRS))
+        prepareTree({
+          repoRoot: REPO_ROOT,
+          sha: side === 'B' ? candidateSha : options.baseline,
+          dir,
+          overlay: OVERLAY_FILES,
+        })
+      input = await measureRounds(async (round) => {
+        const collector = new MeasurementCollector({
+          trees: SIDE_DIRS,
+          rawDir: round ? path.join(options.raw, `round-${round + 1}`) : options.raw,
+          partition: options.partition,
+          seed: (options.seed + round) >>> 0,
+          run: runCommand,
+          save: saveFile,
+        })
+        return {
+          role: options.role,
+          baselineSha: options.baseline,
+          candidateSha,
+          node: process.version,
+          commands: Object.fromEntries(ARMS.map((arm) => [arm.name, arm.argv.join(' ')])),
+          ...(await collector.collect()),
+        }
+      }, log)
     }
     const result = options.mode === 'combine' ? combine(input) : compare(input)
     const identity = options.mode === 'combine' ? input[0] : input
@@ -986,7 +1111,8 @@ const main = async (argv, log = console.log, env = process.env) => {
     log(error.message)
     return 1
   } finally {
-    if (extracted) fs.rmSync(baselineDir, { recursive: true, force: true })
+    if (extracted)
+      for (const dir of Object.values(SIDE_DIRS)) fs.rmSync(dir, { recursive: true, force: true })
   }
 }
 
@@ -999,18 +1125,20 @@ module.exports = {
   ARMS,
   INFORMATION_ONLY_ROWS,
   PARTITIONS,
+  SIDE_DIRS,
   WORK_MULTIPLIERS,
   MeasurementCollector,
   combine,
   compare,
   formatReport,
   main,
+  measureRounds,
   medianInterval,
   createSchedule,
   overlayFiles,
   parseArgs,
   parseExceptions,
-  prepareBaselineTree,
+  prepareTree,
   runCommand,
   validateInput,
 }

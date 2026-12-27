@@ -10,6 +10,7 @@ const {
   part,
   recordsHex,
   shareClient,
+  subscribeBeforeRecreation,
   topError,
   until,
 } = require('../../../../testHelpers/shareHarness')
@@ -169,9 +170,10 @@ describe('public share token contract', () => {
 
   /**
    * @param {object} [options] `shareClient` options.
+   * @param {string} [recreatedTopic] Topic recreated after subscription.
    * @returns {Promise<object>} A subscribed client whose public events are collected in `h.seen`.
    */
-  const start = async (options) => {
+  const start = async (options, recreatedTopic) => {
     h = shareClient({ ...options })
     h.seen = { acks: [], joins: [], beats: [], crashes: [], resets: [], stops: [], assigned: [] }
     const { events, on } = h.consumer
@@ -182,7 +184,8 @@ describe('public share token contract', () => {
     on(events.SESSION_RESET, ({ payload }) => h.seen.resets.push(payload))
     on(events.STOP, () => h.seen.stops.push(true))
     on(events.ASSIGNMENT_CHANGED, ({ payload }) => h.seen.assigned.push(payload))
-    await h.consumer.subscribe({ topics: ['topic-a'] })
+    if (recreatedTopic) await subscribeBeforeRecreation(h, 'topic-a', recreatedTopic)
+    else await h.consumer.subscribe({ topics: ['topic-a'] })
     return h
   }
   /**
@@ -1474,7 +1477,7 @@ describe('public share token contract', () => {
 
     test('publishes the assignment of a held flight when its target is still current', async () => {
       const flights = holdFlights()
-      await start()
+      await start(undefined, 'topic-u1')
       h.script('ShareGroupHeartbeat', [target(U1)])
       await run({ eachMessage: async () => {} })
       await until(() => flights.length === 1, 'the held flight')

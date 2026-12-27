@@ -29,6 +29,12 @@ def prepare(version, source):
 
 
 if __name__ == '__main__':
-    if len(sys.argv) != 3:
+    if len(sys.argv) == 4 and sys.argv[1] == '--verify-archive':
+        manifest = json.loads(Path(__file__).with_name('provenance.json').read_text())
+        expected = manifest[sys.argv[2]].get('archiveSha256')
+        if not expected or hashlib.sha256(Path(sys.argv[3]).read_bytes()).hexdigest() != expected:
+            raise ValueError('Kafka archive digest missing or mismatched')
+    elif len(sys.argv) != 3:
         raise ValueError('usage: prepare.py <Kafka version> <source tree>')
-    prepare(sys.argv[1], sys.argv[2])
+    else:
+        prepare(sys.argv[1], sys.argv[2])

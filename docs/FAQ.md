@@ -17,7 +17,7 @@ Members subscribe to different topics most often when a `groupId` is re-used acr
 
 Ensure that your `groupId` is not used by any other application. A simple way to verify this is to [describe the consumer group](Consuming.md#describe-group) and verify that there are no unexpected members.
 
-Note: If you are switching from node-rdkafka, then this behavior is not the same. You may want to listen to the [RECEIVED_UNSUBSCRIBED_TOPICS](InstrumentationEvents.md#a-name-list-list-of-available-events) event and act accordingly.
+Note: If you are switching from node-rdkafka, then this behavior is not the same. You may want to listen to the [RECEIVED_UNSUBSCRIBED_TOPICS](InstrumentationEvents.md#list) event and act accordingly.
 
 ## What does it mean to get `REBALANCE_IN_PROGRESS` errors?
 
@@ -32,7 +32,7 @@ A rebalance will happen in a number of scenarios:
 * A member is considered dead by the group coordinator after no heartbeat arrives within `sessionTimeout`. Yielding asynchronous work is kept alive by the background heartbeat, while an event-loop-blocking handler can starve it. Processing is also bounded by `maxPollInterval`; increasing `sessionTimeout` or manually calling `heartbeat()` does not extend that deadline. The poll guard is global across all partitions, so progress on another partition can refresh it while one handler is stuck.
 * Partitions have been added or removed from the topic
 
-The rebalancing state is enforced on the broker side. When a consumer tries to commit offsets, the broker will respond with `REBALANCE_IN_PROGRESS`. Upon receiving that, the consumer group leader will receive a list of currently active members of the consumer group. Using the [partition assigner](Consuming.md#a-name-custom-partition-assigner-a-custom-partition-assigner) configured on the client, the consumer group leader will assign each partition to a consumer within the group and submit the assignment back to the group coordinator, which distributes the relevant assignments to the members of the consumer group. When this is done, the group is considered in-sync again and processing can continue.
+The rebalancing state is enforced on the broker side. When a consumer tries to commit offsets, the broker will respond with `REBALANCE_IN_PROGRESS`. Upon receiving that, the consumer group leader will receive a list of currently active members of the consumer group. Using the [partition assigner](Consuming.md#custom-partition-assigner) configured on the client, the consumer group leader will assign each partition to a consumer within the group and submit the assignment back to the group coordinator, which distributes the relevant assignments to the members of the consumer group. When this is done, the group is considered in-sync again and processing can continue.
 
 ## Can KafkaJS be used in a browser?
 

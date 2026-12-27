@@ -1,20 +1,37 @@
 # Contributing to @countly/kafkajs
 
-Contributions are made through Issues and Pull Requests on https://github.com/Countly/kafkajs.
+Thank you for helping. Bugs, ideas and changes go through [issues](https://github.com/Countly/kafkajs/issues) and [pull requests](https://github.com/Countly/kafkajs/pulls). Everyone who takes part follows the [code of conduct](./.github/CODE_OF_CONDUCT.md).
+
+Do not report a security problem in an issue. Follow the [security policy](./SECURITY.md).
 
 ## Issues
-- Search existing issues before opening a new one; add reproduction details to an existing issue when it matches yours.
-- Use the issue templates. Include Kafka broker version (4.0+ only is supported), Node.js version, and debug-level logs where relevant.
+
+- Search the existing issues first. If one matches yours, add your details there.
+- Use the forms. A small script that shows the problem helps most.
+- Kafka 4.0 or later is required.
 - Issues are not a support channel for general Kafka questions.
 
 ## Pull requests
-- One concern per PR; add tests for fixed or changed behavior (`npm run test:unit` for broker-free specs, `npm run test:kafka -- "npx jest"` for the integration suite — see `docs/DevelopmentEnvironment.md`).
-- Update `types/index.d.ts` when a public interface changes, and the relevant page under `docs/`.
-- Behavior changes to the public API need an issue first; the API is a compatibility contract with existing KafkaJS users.
-- Upstream KafkaJS fixes adopted here are credited by PR number in `CHANGELOG.md`; keep that convention.
 
-## Releases
-A release is a `v*` tag on a `master` commit; the `Release` workflow checks the tag and the CI runs for that commit, then publishes to npm after a maintainer approves it. Maintainers follow [RELEASING.md](./RELEASING.md); contributors do not publish.
+- One concern per pull request.
+- Open an issue before you change the behavior of the public API. The API is a contract with existing KafkaJS users.
+- Add tests for fixed or changed behavior.
+- If a public interface changes, update `types/index.d.ts` and the page under `docs/`.
+- If a user can notice the change, add an entry to `CHANGELOG.md`. A fix taken from upstream KafkaJS is credited there by its pull request number.
 
 ## Development
-See `docs/DevelopmentEnvironment.md` (Node 22+, Docker, `docker compose` for the KRaft test cluster) and `docs/Testing.md`.
+
+You need Node.js 22 or later, and Docker for the tests that use a broker. [Development environment](./docs/DevelopmentEnvironment.md) describes the setup, and [Testing](./docs/Testing.md) describes the test suites.
+
+```sh
+npm ci
+npm run lint                          # code style
+npm run format:check                  # formatting
+npm run test:types                    # TypeScript types
+npm run test:unit                     # tests without a broker
+npm run test:kafka -- "npx jest"      # all tests, on a Kafka cluster in Docker
+```
+
+## Releases
+
+Contributors do not publish. A release is a `v*` tag on a commit of `master`. The release workflow checks the tag and the CI runs of that commit, and publishes to npm after a maintainer approves it. Maintainers follow [RELEASING.md](./RELEASING.md).

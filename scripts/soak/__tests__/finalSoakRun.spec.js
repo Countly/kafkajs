@@ -3,7 +3,12 @@ const os = require('node:os')
 const path = require('node:path')
 const { EventEmitter } = require('node:events')
 const { AsyncLocalStorage } = require('node:async_hooks')
-const { buildConfig, Supervisor, workloadProblems } = require('../finalSoak')
+const { buildConfig, cleanup, Supervisor, workloadProblems } = require('../finalSoak')
+const {
+  KafkaJSConnectionClosedError,
+  KafkaJSDeleteGroupsError,
+  KafkaJSUnknownOutcomeError,
+} = require('../../../src/errors')
 const {
   MonotonicClock,
   planSchedule,
@@ -3656,5 +3661,107 @@ describe('final soak share request capture', () => {
     } finally {
       fs.rmSync(dir, { recursive: true, force: true })
     }
+  })
+})
+
+describe('final soak cleanup', () => {
+  const GROUPS = [...new Set(config.clients.map((c) => c.group).filter(Boolean))]
+  const lost = (api) =>
+    new KafkaJSUnknownOutcomeError(`${api}: no usable answer to a written request`, {
+      requests: [{ api, apiVersion: 3, nodeId: 2, items: GROUPS }],
+      cause: new KafkaJSConnectionClosedError('Closed connection', { host: 'k', port: 1 }),
+    })
+  const refused = (...codes) =>
+    new KafkaJSDeleteGroupsError(
+      'Error in DeleteGroups',
+      codes.map((errorCode, i) => ({ groupId: GROUPS[i], errorCode }))
+    )
+  let out
+
+  beforeEach(() => {
+    out = fs.mkdtempSync(path.join(os.tmpdir(), 'final-soak-cleanup-'))
+    fs.writeFileSync(path.join(out, 'config.json'), JSON.stringify(config))
+  })
+  afterEach(() => fs.rmSync(out, { recursive: true, force: true }))
+
+  /** Runs the cleanup against an admin whose deletions fail with the given errors, in order. */
+  const clean = async ({ topicFailures = [], groupFailures = [] }) => {
+    const failing = (failures) =>
+      jest.fn(async () => {
+        if (failures.length > 0) throw failures.shift()
+      })
+    const admin = {
+      connect: jest.fn(async () => {}),
+      disconnect: jest.fn(async () => {}),
+      listTopics: async () => [config.topics.main, 'another'],
+      deleteTopics: failing(topicFailures),
+      deleteGroups: failing(groupFailures),
+    }
+    const lines = []
+    const error = await cleanup(
+      { out },
+      { createAdmin: () => admin, wait: async () => {}, log: (line) => lines.push(line) }
+    ).then(
+      () => null,
+      (e) => e
+    )
+    expect(admin.disconnect).toHaveBeenCalledTimes(1)
+    return { admin, error, logged: lines.map((line) => JSON.parse(line.slice(line.indexOf('{')))) }
+  }
+
+  test('a deletion with no answer is logged in full and tried again; what it had deleted counts as deleted', async () => {
+    const gone = Object.assign(new Error('gone'), {
+      topicErrors: [{ topic: config.topics.main, errorCode: 3 }],
+    })
+    const { admin, error, logged } = await clean({
+      topicFailures: [lost('deleteTopics'), gone],
+      groupFailures: [lost('deleteGroups'), refused(69, 69)],
+    })
+    expect(error).toBeNull()
+    expect(admin.deleteTopics.mock.calls).toEqual(Array(2).fill([{ topics: [config.topics.main] }]))
+    expect(admin.deleteGroups.mock.calls).toEqual(Array(2).fill([GROUPS]))
+    expect(logged.map(({ operation, attempt, next }) => [operation, attempt, next])).toEqual([
+      ['deleteTopics', 1, 'retry'],
+      ['deleteTopics', 2, 'already deleted'],
+      ['deleteGroups', 1, 'retry'],
+      ['deleteGroups', 2, 'already deleted'],
+    ])
+    expect(logged[2]).toMatchObject({
+      elapsedMs: expect.any(Number),
+      error: {
+        name: 'KafkaJSUnknownOutcomeError',
+        message: 'deleteGroups: no usable answer to a written request',
+        retriable: false,
+        requests: [{ api: 'deleteGroups', nodeId: 2 }],
+        stack: expect.stringContaining('KafkaJS'),
+        cause: {
+          name: 'KafkaJSConnectionClosedError',
+          message: 'Closed connection',
+          retriable: true,
+          broker: 'k:1',
+          host: 'k',
+          port: 1,
+          stack: expect.any(String),
+        },
+      },
+    })
+  })
+
+  test('a deletion that never gets an answer fails after its last attempt', async () => {
+    const { admin, error, logged } = await clean({
+      groupFailures: Array.from({ length: 9 }, () => lost('deleteGroups')),
+    })
+    expect(error).toBeInstanceOf(KafkaJSUnknownOutcomeError)
+    expect(admin.deleteGroups).toHaveBeenCalledTimes(5)
+    expect(logged.at(-1)).toMatchObject({ attempt: 5, next: 'failed' })
+  })
+
+  test('a group the broker refuses to delete fails the cleanup, also beside one already gone', async () => {
+    const { admin, error, logged } = await clean({
+      groupFailures: [lost('deleteGroups'), refused(69, 68)],
+    })
+    expect(error).toBeInstanceOf(KafkaJSDeleteGroupsError)
+    expect(admin.deleteGroups).toHaveBeenCalledTimes(2)
+    expect(logged.at(-1).error.groups.map(({ errorCode }) => errorCode)).toEqual([69, 68])
   })
 })

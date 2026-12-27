@@ -1206,10 +1206,11 @@ const partitionsAddedToFollowerTopic =
         await pollUntil(
           scope,
           WAIT_MS,
-          () => leader.rebalances.some(({ at }) => at > timeline.grownAt),
+          () => leader.rebalances.some(({ at }) => at > timeline.growthStartedAt),
           { label: 'The leader round for the grown topic' }
         )
-        const detection = leader.rebalances.find(({ at }) => at > timeline.grownAt)
+        // From the start of the request: the leader can read the grown topic before its answer is here.
+        const detection = leader.rebalances.find(({ at }) => at > timeline.growthStartedAt)
         timeline.detectedAt = detection.at
         timeline.detectedReason = detection.reason
 
@@ -1236,7 +1237,7 @@ const partitionsAddedToFollowerTopic =
         expect(isExclusive(first, partitionKeys([a, c]))).toBe(true)
         expect(state.firstAssignment[c]).toHaveLength(PARTITIONS)
         expect(leader.joins.length).toBeGreaterThan(joinsBefore)
-        expect(timeline.grownAt).toBeLessThan(timeline.detectedAt)
+        expect(timeline.growthStartedAt).toBeLessThan(timeline.detectedAt)
         expect(detection.reason).toBe('stale-assignment')
         expect(detection.at).toBeLessThan(later.at)
         expect([...later.payload.memberAssignment[c]].sort((x, y) => x - y)).toEqual(

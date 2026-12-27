@@ -90,7 +90,6 @@ class FencedRetry {
               new KafkaJSNumberOfRetriesExceeded(error, {
                 retryCount,
                 retryTime,
-                cause: error.cause || error,
               })
             )
           if (this.deadline !== Infinity && performance.now() + retryTime > this.deadline)
@@ -104,6 +103,7 @@ class FencedRetry {
           }, retryTime)
         }
       )
+      .catch((error) => this.finish(error || new Error('Retry failed')))
   }
 }
 

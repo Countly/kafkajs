@@ -45,8 +45,22 @@ const LEADER_NOT_AVAILABLE = 5
 /** Least ms between two failed background refreshes, see `serveFromCache`. */
 const MIN_BACKGROUND_BACKOFF_MS = 10
 
-const mergeTopics = (obj, { topic, partitions }) =>
-  Object.assign(dictionary(), obj, { [topic]: [...(obj[topic] || []), ...partitions] })
+/**
+ * Appends one response topic's partitions to the accumulator in place, so merging B broker
+ * responses over T topics stays linear instead of copying the accumulator per topic.
+ * @param {object} obj the accumulator, a dictionary of topic to partitions
+ * @param {{ topic: string, partitions: object[] }} response one topic of one broker's response
+ * @returns {object} the accumulator
+ */
+const mergeTopics = (obj, { topic, partitions }) => {
+  const merged = obj[topic]
+  if (merged) {
+    for (const partition of partitions) merged.push(partition)
+  } else {
+    obj[topic] = [...partitions]
+  }
+  return obj
+}
 
 /**
  * Metadata error codes that describe ONE topic rather than the request: the response carries them
@@ -922,7 +936,10 @@ module.exports = class Cluster {
       if (error) throw error
     }
     check()
-    const known = Object.values(this.brokerPool.brokers).find((broker) => broker.isConnected())
+    const known = Object.values(this.brokerPool.brokers).find(
+      (broker) =>
+        broker.isConnected({ apiKey: apiKeys.Metadata }) && !this.brokerPool.isSilent(broker)
+    )
     let timer
     const timeout = new Promise((_, reject) => {
       timer = setTimeout(() => reject(expired), Math.max(0, deadlineAt - performance.now()))
@@ -972,8 +989,9 @@ module.exports = class Cluster {
 
   /**
    * The cluster's metadata for `topics` (every topic when empty), as a broker answers it now. In
-   * three stages for named topics. An all-topics snapshot skips the cache refresh and uses
-   * the connected seed if no broker inventory exists, so listing sends one Metadata request.
+   * three stages for named topics. An all-topics snapshot skips the cache refresh, so listing sends
+   * one Metadata request. It starts with a connected broker, or with discovery when there is none,
+   * which rebootstraps once every known broker is gone; while no broker is known it asks the seed.
    * 1. The refresh pre-step, `refreshMetadataIfNecessary`, which writes the metadata cache and
    *    emits `TOPIC_RECREATED` as any other route does, but only when the cache is missing,
    *    expired or lacks a named topic. The refresh retries `LEADER_NOT_AVAILABLE` on its own
@@ -1000,7 +1018,7 @@ module.exports = class Cluster {
    * @param {{ topics?: string[], includeTopicAuthorizedOperations?: boolean }} [options]
    * @returns {Promise<import("../../types").BrokerMetadata>}
    * @throws {Error} the last broker error, once every broker is connected to and has failed; or a
-   *   refresh error other than `LEADER_NOT_AVAILABLE`, as it is
+   *   refresh or discovery error other than `LEADER_NOT_AVAILABLE`, as it is
    * @throws {import("../errors").KafkaJSNumberOfRetriesExceeded} when brokers cannot be found or
    *   connected to for the whole `retry` budget
    * @throws {import("../errors").KafkaJSDeliveryTimeout} when `retry.maxTotalTime` passes before
@@ -1011,13 +1029,16 @@ module.exports = class Cluster {
   async metadata({ topics = [], includeTopicAuthorizedOperations = false } = {}) {
     return this.retrier(async (bail, retryCount, retryTime) => {
       try {
-        if (topics.length === 0 && this.brokerPool.getNodeIds().length === 0) {
+        if (topics.length === 0) {
           const broker = checked(await waitOf(() => this.findConnectedBroker()))
-          return checked(
-            await waitOf(() => broker.metadata(topics, { includeTopicAuthorizedOperations }))
-          )
+          if (this.brokerPool.getNodeIds().length === 0) {
+            return checked(
+              await waitOf(() => broker.metadata(topics, { includeTopicAuthorizedOperations }))
+            )
+          }
+        } else {
+          await this.brokerPool.refreshMetadataIfNecessary(topics)
         }
-        if (topics.length > 0) await this.brokerPool.refreshMetadataIfNecessary(topics)
       } catch (e) {
         if (e.type === 'LEADER_NOT_AVAILABLE') {
           throw e
@@ -1070,8 +1091,11 @@ module.exports = class Cluster {
       try {
         // discovery makes one pass per attempt, so this loop alone owns the retry budget
         const broker =
-          Object.values(this.brokerPool.brokers).find((candidate) => candidate.isConnected()) ||
-          (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
+          Object.values(this.brokerPool.brokers).find(
+            (candidate) =>
+              candidate.isConnected({ apiKey: apiKeys.Metadata }) &&
+              !this.brokerPool.isSilent(candidate)
+          ) || (await this.brokerPool.discoverOnce(bail, { guard, disconnects }))
         if (!broker) return undefined
 
         const brokerGuard = guard && (() => guard())
@@ -1101,6 +1125,9 @@ module.exports = class Cluster {
    * Adds topics to the targets and refreshes metadata when that changed them. On a producer
    * cluster, a topic this call adds that the broker refuses fails the call and is rolled back,
    * while an earlier target it refuses affects only itself (see `BrokerPool#settleTopicErrors`).
+   * A call whose topics are all targets already, with metadata loaded and the target lock neither
+   * held nor awaited, only stamps them, without taking the lock: under the lock it would change
+   * nothing else. Any other call takes the lock as before.
    * @public
    * @param {string[]} topics
    * @param {object} [options]
@@ -1113,6 +1140,14 @@ module.exports = class Cluster {
   async addMultipleTargetTopics(topics, { fence } = {}) {
     fence?.check()
     checked(null)
+    if (
+      this.brokerPool.metadata &&
+      !this.mutatingTargetTopics.isBusy() &&
+      topics.every((topic) => this.targetTopics.has(topic))
+    ) {
+      for (const topic of topics) this.touchTargetTopic(topic)
+      return
+    }
     await this.mutatingTargetTopics.acquire()
 
     try {
@@ -1242,7 +1277,7 @@ module.exports = class Cluster {
     if (this.targetTopicState === null || !this.targetTopics.has(topic)) return
     const previous = this.targetTopicState.get(topic)
     this.targetTopicState.set(topic, {
-      lastUsed: Date.now(),
+      lastUsed: performance.now(),
       incarnation: previous?.incarnation ?? ++this.nextTopicIncarnation,
     })
   }
@@ -1277,7 +1312,7 @@ module.exports = class Cluster {
    */
   pruneTargetTopics() {
     if (this.targetTopicState === null) return
-    const now = Date.now()
+    const now = performance.now()
     for (const [topic, { lastUsed }] of this.targetTopicState) {
       if (this.topicPins.has(topic) || now - lastUsed < this.metadataMaxIdle) continue
       this.forgetTargetTopic(topic)
@@ -2093,12 +2128,18 @@ module.exports = class Cluster {
 
       topicConfigurations[topic] = { timestamp }
 
-      keys(partitionsPerLeader).forEach((nodeId) => {
+      const leaderOf = new Map()
+      for (const nodeId of keys(partitionsPerLeader)) {
         partitionsPerBroker[nodeId] = partitionsPerBroker[nodeId] || dictionary()
-        partitionsPerBroker[nodeId][topic] = partitions.filter((p) =>
-          partitionsPerLeader[nodeId].includes(p.partition)
-        )
-      })
+        partitionsPerBroker[nodeId][topic] = []
+        for (const partitionId of partitionsPerLeader[nodeId]) {
+          if (!leaderOf.has(partitionId)) leaderOf.set(partitionId, nodeId)
+        }
+      }
+      for (const p of partitions) {
+        const nodeId = leaderOf.get(p.partition)
+        if (nodeId !== undefined) partitionsPerBroker[nodeId][topic].push(p)
+      }
     }
 
     // Create a list of requests to fetch the offset of all partitions

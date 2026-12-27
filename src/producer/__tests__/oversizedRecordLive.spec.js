@@ -34,7 +34,9 @@ const describeOversized = process.env.OVERSIZED_RECORD_E2E === '1' ? describe : 
 
 const EVIDENCE = 'oversized-record'
 const CASE_BUDGET_MS = 120000
-const REQUEST_TIMEOUT_MS = 1000
+// No case waits for this. A plain producer sends a record again when it passes, and a slow machine
+// would then store the record twice.
+const REQUEST_TIMEOUT_MS = 10000
 const DELIVERY_TIMEOUT_MS = 10000
 const DISCONNECT_BUDGET_MS = 15000
 const MAX_REQUEST_SIZE = 1048576

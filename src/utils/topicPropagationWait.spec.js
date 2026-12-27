@@ -6,6 +6,7 @@ const { Kafka } = require('../../index')
 const {
   createTopic,
   waitForTopicPropagation,
+  waitForTopicRemoval,
   disconnectPropagationBrokers,
 } = require('testHelpers')
 
@@ -49,6 +50,50 @@ describe('testHelpers > waiting for a created topic to reach every broker', () =
       name: 'KafkaJSTimeout',
       message: 'Timed out waiting for all brokers to serve metadata for topic "topic-a"',
     })
+  })
+
+  it('waits until the last broker has dropped a deleted topic', async () => {
+    jest.useFakeTimers()
+    const visible = { topicMetadata: [{ topic: 'topic-a', partitionMetadata: [{ leader: 0 }] }] }
+    let holders = 1
+    let opened = 0
+    Broker.mockImplementation(() => {
+      const index = opened++
+      const metadata = jest.fn(async () => {
+        if (index < holders) return visible
+        throw NOT_PROPAGATED
+      })
+      return { connect: jest.fn(async () => {}), metadata, disconnect: jest.fn(async () => {}) }
+    })
+    let settled = false
+    const pending = waitForTopicRemoval('topic-a').then(() => {
+      settled = true
+    })
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(settled).toBe(false)
+    holders = 0
+    await jest.advanceTimersByTimeAsync(1000)
+    await pending
+  })
+
+  it('owner cancellation stops the removal wait and later metadata reads', async () => {
+    jest.useFakeTimers()
+    const owner = new AbortController()
+    const failure = new Error('cancel topic removal')
+    const metadata = jest.fn(async () => ({ topicMetadata: [] }))
+    Broker.mockImplementation(() => ({
+      connect: jest.fn(async () => {}),
+      metadata,
+      disconnect: jest.fn(async () => {}),
+    }))
+    const outcome = waitForTopicRemoval('topic-a', { signal: owner.signal }).catch((e) => e)
+    await jest.advanceTimersByTimeAsync(150)
+    const reads = metadata.mock.calls.length
+    expect(reads).toBeGreaterThan(0)
+    owner.abort(failure)
+    await jest.advanceTimersByTimeAsync(1000)
+    expect(metadata).toHaveBeenCalledTimes(reads)
+    expect(await outcome).toBe(failure)
   })
 
   it('gives the leader wait of the CreateTopics call at least the same bound', async () => {

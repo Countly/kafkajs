@@ -1,6 +1,6 @@
 const { KafkaJSCommitFailedError } = require('../../errors')
 const { TOPIC, batchAt, gate, pause, until } = require('./fixtures/closeRig')
-const { RecreationRig } = require('./fixtures/recreationRig')
+const { RecreationRig, OLD_ID, NEW_ID } = require('./fixtures/recreationRig')
 
 const BOUND_MS = 300
 const NEW = ['value-0', 'value-1', 'value-2']
@@ -211,3 +211,56 @@ describe.each(['classic', 'consumer'])('an old-incarnation batch, %s protocol', 
     })
   })
 })
+
+describe.each(['classic', 'consumer'])(
+  'a late answer with the old topic id, %s protocol',
+  (protocol) => {
+    /** @type {RecreationRig|undefined} */
+    let rec
+    afterEach(async () => {
+      await rec?.dispose()
+      rec = undefined
+    })
+
+    test('the new topic is read on where it was, and its position is still committed', async () => {
+      rec = await RecreationRig.open({ protocol })
+      const { consumer, delivered } = await rec.start()
+      await rec.recreate()
+      await until(() => delivered.length >= 6, 'the records of the new topic')
+      const reads = rec.sent('ListOffsets').length
+
+      for (let late = 0; late < 2; late++) {
+        await rec.recreate(OLD_ID)
+        await rec.recreate(NEW_ID)
+        await pause(BOUND_MS)
+      }
+      await consumer.disconnect()
+
+      expect(delivered).toEqual([OLD, 'value-6', 'value-7', ...NEW])
+      expect(rec.sent('ListOffsets')).toHaveLength(reads)
+      expect(rec.offset).toBe('3')
+    })
+
+    test('a stop before the new id is back commits no position of the old topic', async () => {
+      rec = await RecreationRig.open({ protocol })
+      const { consumer, delivered } = await rec.start()
+      await rec.recreate()
+      await until(() => delivered.length >= 6, 'the records of the new topic')
+
+      await rec.recreate(OLD_ID)
+      await consumer.disconnect()
+
+      expect(rec.sent('OffsetCommit')).toEqual([])
+    })
+
+    test('a consumer that knew only the new topic reads it on as well', async () => {
+      rec = await RecreationRig.open({ protocol })
+      const { delivered } = await rec.start()
+      await rec.recreate(NEW_ID)
+      await rec.recreate(OLD_ID)
+      await pause(BOUND_MS)
+
+      expect(delivered).toEqual([OLD, 'value-6', 'value-7'])
+    })
+  }
+)

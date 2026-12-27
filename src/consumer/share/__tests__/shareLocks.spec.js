@@ -619,6 +619,29 @@ describe('public share lock contract', () => {
     expect(nextFetch.fields.topics).toEqual([])
   })
 
+  test('keeps one queued flush per acquisition behind a slow flush', async () => {
+    const { ShareSession } = require('../shareSession')
+    const enqueue = jest.spyOn(ShareSession.prototype, 'enqueue')
+    await start()
+    const values = Array.from({ length: 50 }, (_, i) => `v${i}`)
+    h.script('ShareFetch', [lock(1000, values)])
+    const gate = h.hold({ api: 'ShareAcknowledge' })
+    let handled = 0
+    await h.consumer.run({
+      eachMessage: async () => {
+        now = 1000
+        handled++
+      },
+    })
+    await gate.arrived()
+    await until(() => handled === 50, 'every handler behind the held flush')
+    // Two fetches and two flushes; one flush per record would queue about a hundred.
+    expect(enqueue.mock.calls.length).toBeLessThanOrEqual(4)
+    gate.release()
+    await until(() => h.frames(79).length === 2, 'the coalesced flush')
+    expect(h.frames(79).map(batchesOf)).toEqual([[batch(0, 0, [1])], [batch(1, 49, [1])]])
+  })
+
   test('has no boundary flush inside a long eachBatch call', async () => {
     await start()
     h.script('ShareFetch', [lock(1000, ['a', 'b'])])

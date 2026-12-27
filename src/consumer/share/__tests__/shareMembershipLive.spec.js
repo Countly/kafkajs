@@ -22,6 +22,7 @@ const { spawn } = require('child_process')
 const { isDeepStrictEqual } = require('util')
 const { runInNewContext } = require('vm')
 const { Kafka, logLevel } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const { readLog, endOffsets } = require('../../../../testHelpers/rawLog')
 const {
   SHARE_TOPIC_PREFIX,
@@ -81,6 +82,7 @@ const PER_PARTITION = STAGE_RECORDS / PARTITIONS
 const TIMESTAMP = '1700000000000'
 const CLEAN_LEAVE_MS = 1000
 const RELEASE_WITHIN_MS = 2000
+const SETTLE_WITHIN_MS = 10000
 const CHILD_RETURN_MS = Math.max(LOCK_MS, SESSION_MS) + 3000
 const GROUP_KEYS = ['share.auto.offset.reset', 'share.record.lock.duration.ms']
 const LEDGER_METHODS = [
@@ -169,7 +171,8 @@ const assertRecoveryTiming = ({
 }
 
 /**
- * Requires the undecided held record's single local loss, without conflating other partitions.
+ * Requires the undecided held record's single local loss, without conflating other partitions. A
+ * confirmed renewal before it only extended the lock and settled nothing, so it does not count.
  * @param {object} held Original held handler entry with its full immutable identity.
  * @param {object[]} outcomes The leaving member's public acknowledgement outcomes.
  * @returns {void} Throws for missing, repeated, successful or incorrectly classified settlement.
@@ -178,6 +181,7 @@ const assertHeldLeaveOutcome = (held, outcomes) => {
   const [topic, partition, offset] = JSON.parse(held.identity)
   const matching = outcomes.filter(
     (row) =>
+      !(row.type === 'renew' && row.error === null) &&
       row.topic === topic &&
       row.partition === partition &&
       BigInt(row.firstOffset) <= BigInt(offset) &&
@@ -662,6 +666,7 @@ const { ShareFetchLoop } = require(process.env.SHARE_LIVE_ROOT + '/src/consumer/
 const AcknowledgementTrace = ${AcknowledgementTrace.toString()}
 const AcquisitionTrace = ${AcquisitionTrace.toString()}
 const { Kafka, logLevel } = require(process.env.SHARE_LIVE_ROOT + '/index')
+require(process.env.SHARE_LIVE_ROOT + '/testHelpers/shareConsumerAccess')
 const { KafkaJSNonRetriableError } = require(process.env.SHARE_LIVE_ROOT + '/src/errors')
 const { ShareHandlerCall } = require(process.env.SHARE_LIVE_ROOT + '/src/consumer/share/shareHandlerCall')
 const RENEW_MS = ${RENEW_MS}
@@ -2108,14 +2113,15 @@ class MembershipCase {
     bGate.open()
     this.recovery.leave.bGateReleasedAt = performance.now()
     await this.awaitReleased(scope, this.frozen.cleanHandoverHeld, this.recovery.leave)
-    await this.converge(scope, ['A', 'C'], 'B left', this.recovery.leave.deadline)
+    // The records are back in time. The new assignment and the child's handler may take longer.
+    const settledBy = leftAt + SETTLE_WITHIN_MS
+    await this.converge(scope, ['A', 'C'], 'B left', settledBy)
     await c.waitFor(
       scope,
       () => c.of('finish').some(({ invocation }) => invocation === childInvocation),
       'The child finishing its phase2 invocation',
-      remainingRecovery(this.recovery.leave.deadline)
+      remainingRecovery(settledBy)
     )
-    remainingRecovery(this.recovery.leave.deadline)
     await this.settled(scope, 3 * PER_PARTITION)
 
     c.command({ cmd: 'hold', renew: false })
@@ -2812,8 +2818,12 @@ describe('scripted membership clean-leave outcomes', () => {
   })
 
   it('requires one failed membership release for the original held identity', () => {
+    const renewed = { ...accepted, type: 'renew' }
+    assertHeldLeaveOutcome(held, [renewed, renewed, lost])
     for (const outcomes of [
       [],
+      [renewed],
+      [{ ...lost, type: 'renew' }, lost],
       [lost, lost],
       [{ ...lost, partition: 1 }],
       [{ ...lost, topic: 'other' }],

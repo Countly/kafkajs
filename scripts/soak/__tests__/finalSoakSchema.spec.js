@@ -236,7 +236,7 @@ const ENTRIES = {
     { client, run: 'r1', token: 1, current: true, holders: 0, refused: false },
   ],
   'operation-cell': () => [{ ledger: 'L1', topic: 'main', partition: 0, open: 1, tickets: ['t1'] }],
-  'reset-debt': (client) => [{ client, topic: 'main', topicId: A, discharged: [0] }],
+  'reset-debt': (client) => [{ client, topic: 'main', topicId: A, owed: [0] }],
   'other-table': (client) => [
     { client, table: 'preferred-replicas', keys: [{ topic: 'main', topicId: A, partition: 0 }] },
   ],

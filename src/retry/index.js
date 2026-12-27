@@ -137,7 +137,6 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
               new KafkaJSNumberOfRetriesExceeded(e, {
                 retryCount,
                 retryTime,
-                cause: e?.cause || e,
               })
             )
           } else if (deadline !== Infinity && performance.now() + retryTime > deadline) {
@@ -150,6 +149,7 @@ const createRetriable = (configs, backoff, resolve, reject, fn, scope) => {
           reject(nonRetriableOver(e))
         }
       })
+      .catch(reject)
   }
 
   return retry

@@ -41,7 +41,7 @@ echo "tarball: $TARBALL_PATH"
 
 # The tarball must not contain tests, fixtures or the otel/ sub-package.
 "$ROOT/scripts/assertCleanTarball.sh" "$TARBALL_PATH"
-# The guard also requires the public share guide and excludes other documentation.
+# The guard also requires the client telemetry guide and excludes other documentation.
 
 cd "$PACK_DIR"
 [ -f package.json ] || echo '{ "name": "pack-smoke", "private": true, "type": "commonjs" }' > package.json

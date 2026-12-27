@@ -15,7 +15,7 @@ The log function is called synchronously. If it throws, the client discards that
 ```javascript
 {
     level: 4,
-    label: 'INFO', // NOTHING, ERROR, WARN, INFO, or DEBUG
+    label: 'INFO', // ERROR, WARN, INFO, or DEBUG
     timestamp: '2017-12-29T13:39:54.575Z',
     logger: 'kafkajs',
     message: 'Started',

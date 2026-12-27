@@ -49,6 +49,16 @@ describe('Network > SocketRequest', () => {
       expect(request.pendingDuration).toEqual(expect.any(Number))
     })
 
+    it('lets go of the send closure, and the frame it holds, once sent', () => {
+      request.send()
+      expect(request.sendRequest).toBeNull()
+    })
+
+    it('lets go of the send closure when rejected unsent', () => {
+      request.rejected(new Error('refused'))
+      expect(request.sendRequest).toBeNull()
+    })
+
     it('does not call sendRequest more than once', () => {
       request.send()
       expect(() => request.send()).toThrow(KafkaJSNonRetriableError)
@@ -190,7 +200,7 @@ describe('Network > SocketRequest', () => {
   })
 
   describe('instrumentation events', () => {
-    let emitter, removeListener, eventCalled
+    let emitter, eventCalled
 
     beforeEach(() => {
       eventCalled = jest.fn()
@@ -202,9 +212,7 @@ describe('Network > SocketRequest', () => {
       })
     })
 
-    afterEach(() => {
-      removeListener && removeListener()
-    })
+    afterEach(() => {})
 
     it('emits NETWORK_REQUEST', () => {
       emitter.addListener(events.NETWORK_REQUEST, eventCalled)

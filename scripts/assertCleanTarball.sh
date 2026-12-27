@@ -21,8 +21,8 @@ if echo "$FILES" | grep -E '^package/otel(/|$)'; then
   exit 1
 fi
 
-# Ship exactly the public share and client telemetry guides from docs/.
-for guide in ShareConsumer ClientTelemetry; do
+# Ship exactly the client telemetry guide from docs/.
+for guide in ClientTelemetry; do
   if ! echo "$FILES" | grep -Fxq "package/docs/$guide.md"; then
     echo "tarball is missing the $guide guide" >&2
     exit 1
@@ -32,7 +32,7 @@ for guide in ShareConsumer ClientTelemetry; do
     exit 1
   fi
 done
-if echo "$FILES" | grep -E '^package/docs/' | grep -Ev '^package/docs/(ShareConsumer|ClientTelemetry)\.md$'; then
+if echo "$FILES" | grep -E '^package/docs/' | grep -Ev '^package/docs/ClientTelemetry\.md$'; then
   echo "tarball contains unintended documentation" >&2
   exit 1
 fi

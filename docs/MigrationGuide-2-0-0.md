@@ -19,8 +19,6 @@ The default partitioner distributes messages consistently based on a hash of the
 * The partitioner previously called `JavaCompatiblePartitioner` is selected as the default partitioner if no partitioner is configured.
 * The old `DefaultPartitioner` is renamed `LegacyPartitioner`
 
-If no partitioner is selected when creating the producer, a warning will be logged. This warning can be silenced either by specifying a partitioner to use or by setting the environment variable `KAFKAJS_NO_PARTITIONER_WARNING`. This warning will be removed in a future version.
-
 ### What do I need to do?
 
 What you need to do depends on what partitioner you were previously using and whether or not co-partitioning is important to you.
@@ -69,7 +67,7 @@ The request timeout mechanism can be disabled like so:
 new Kafka({ enforceRequestTimeout: false })
 ```
 
-See [Request Timeout](/docs/2.0.0/configuration#request-timeout) for more details.
+See [Request Timeout](Configuration.md#request-timeout) for more details.
 
 ## Consumer: Supporting duplicate header keys
 
@@ -121,7 +119,7 @@ const participants = Array.isArray(message.headers["participants"])
 
 The `getTopicMetadata` method of the admin client has been replaced by `fetchTopicMetadata`. `getTopicMetadata` had limitations that did not allow it to get metadata for all topics in the cluster.
 
-See [Fetch Topic Metadata](/docs/2.0.0/admin#a-name-fetch-topic-metadata-a-fetch-topic-metadata) for details.
+See [Fetch Topic Metadata](Admin.md#fetch-topic-metadata) for details.
 
 ## Admin: `fetchOffsets` accepts `topics` instead of `topic`
 
@@ -138,7 +136,7 @@ for (const { partition, offset } of partitions) {
 
 // After
 const topics = await admin.fetchOffsets({ groupId, topics: ['topic-a', 'topic-b'] })
-for (const topic of topics) {
+for (const { topic, partitions } of topics) {
     for (const { partition, offset } of partitions) {
         admin.logger().info(`${groupId} is at offset ${offset} of ${topic}:${partition}`)
     }

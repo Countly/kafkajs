@@ -4808,7 +4808,6 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     }
 
     const policy = jest.fn(async () => true)
-    let depth7Fatal30 = null
     const run = await begin(
       async (_payload, held, call) => {
         if (call === 1) {
@@ -4824,7 +4823,7 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     const coordinator = run.coordinators[0]
     const ownership = coordinator.consumerGroup.ownership
     const depth8HeartbeatFatal = stampHeartbeatFatal(protocolError(30))
-    depth7Fatal30 = stampOwnership(
+    const depth7Fatal30 = stampOwnership(
       stampOffsetCommit(
         new KafkaJSError(protocolError(30), { cause: depth8HeartbeatFatal }),
         ownership
@@ -5317,7 +5316,7 @@ describe('Consumer > how a consumer-protocol run ends', () => {
     let fetch1Started = false
     let applySuspended = false
     let lostSent = false
-    let depth7Code22 = null
+    let depth7Code22
     let fetch0Error = null
 
     const run = await start({

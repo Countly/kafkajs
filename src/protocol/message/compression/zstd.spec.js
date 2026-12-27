@@ -126,6 +126,23 @@ describe('Protocol > Compression > ZSTD', () => {
       expect(defaultLevel).toEqual(explicitLevel3)
     })
 
+    it('refuses a frame that declares a window over 128 MiB, as the Java client does', async () => {
+      const codec = require('./zstd')
+      const payload = variedPayload()
+      const frame = zlib.zstdCompressSync(payload, {
+        params: { [zlib.constants.ZSTD_c_contentSizeFlag]: 0 },
+      })
+      // Byte 5 is the window descriptor of a frame without a single-segment flag or dictionary:
+      // window log = 10 + its top five bits.
+      expect(frame[4]).toBe(0)
+      const withWindowLog = (log) =>
+        Buffer.concat([frame.subarray(0, 5), Buffer.from([(log - 10) << 3]), frame.subarray(6)])
+      await expect(codec.decompress(withWindowLog(27))).resolves.toEqual(payload)
+      await expect(codec.decompress(withWindowLog(28))).rejects.toMatchObject({
+        code: 'ZSTD_error_frameParameter_windowTooLarge',
+      })
+    })
+
     describe('a stream cut short', () => {
       const codec = require('./zstd')
       const payload = variedPayload()
@@ -253,6 +270,45 @@ describe('Protocol > Compression > ZSTD', () => {
       await expect(codec.decompress(compressed, { maxOutputLength: 99999 })).rejects.toMatchObject({
         name: 'RangeError',
         code: 'ERR_BUFFER_TOO_LARGE',
+      })
+    })
+
+    it('decompresses a frame on the calling thread only when it declares up to 64 KiB', async () => {
+      const decompressSync = jest.spyOn(zlib, 'zstdDecompressSync')
+      const decompress = jest.spyOn(zlib, 'zstdDecompress')
+      try {
+        let codec
+        jest.isolateModules(() => {
+          codec = require('./zstd')
+        })
+        const small = Buffer.alloc(1000, 7)
+        await expect(codec.decompress(zlib.zstdCompressSync(small))).resolves.toEqual(small)
+        // single segment, an 8-byte content size of 5, one last raw block of 5 bytes
+        const wide = Buffer.from('28b52ffde005000000000000002900000102030405', 'hex')
+        await expect(codec.decompress(wide)).resolves.toEqual(Buffer.from([1, 2, 3, 4, 5]))
+        expect(decompressSync).toHaveBeenCalledTimes(2)
+        expect(decompress).not.toHaveBeenCalled()
+        const large = Buffer.alloc(70000, 7)
+        await expect(codec.decompress(zlib.zstdCompressSync(large))).resolves.toEqual(large)
+        expect(decompressSync).toHaveBeenCalledTimes(2)
+        expect(decompress).toHaveBeenCalledTimes(1)
+      } finally {
+        decompressSync.mockRestore()
+        decompress.mockRestore()
+      }
+    })
+
+    it('decompresses a small frame that understates its content size again off the thread, under the caller bound', async () => {
+      const codec = require('./zstd')
+      const contentSizeAfterWindowByte = 6
+      const frame = zlib.zstdCompressSync(Buffer.alloc(100000, 7), {
+        params: { [zlib.constants.ZSTD_c_windowLog]: 10 },
+      })
+      frame.writeUInt32LE(60000, contentSizeAfterWindowByte)
+      expect(frame.length).toBeLessThan(4096)
+
+      await expect(codec.decompress(frame)).rejects.toMatchObject({
+        code: 'ZSTD_error_corruption_detected',
       })
     })
   })

@@ -10,10 +10,8 @@ const statements = [
 ]
 
 describe('Share isolation guide contract', () => {
-  test.each(statements)('both guides state %s', (sentence) => {
-    for (const file of ['docs/ShareConsumer.md', 'docs/MigrationGuide-3-0-0.md']) {
-      expect(fs.readFileSync(path.join(root, file), 'utf8')).toContain(sentence)
-    }
+  test.each(statements)('the share guide states %s', (sentence) => {
+    expect(fs.readFileSync(path.join(root, 'docs/ShareConsumer.md'), 'utf8')).toContain(sentence)
   })
   test('rejects a per-client isolation option before runtime state', () => {
     expect(() => validateShareConsumerOptions({ groupId: 'g', readUncommitted: false })).toThrow(
@@ -37,10 +35,10 @@ describe('Share isolation guide contract', () => {
       expect(guide).toContain(text)
     expect(guide).not.toMatch(/\/var\/tmp\/|\/home\/[^ /]+\/|\.superpowers\//)
   })
-  test('allows only the public share guide through the documentation exclusion', () => {
+  test('keeps the share guide out of the package', () => {
     const ignore = fs.readFileSync(path.join(root, '.npmignore'), 'utf8').split('\n')
     expect(ignore).toContain('docs/*')
-    expect(ignore).toContain('!docs/ShareConsumer.md')
+    expect(ignore).not.toContain('!docs/ShareConsumer.md')
     expect(ignore).not.toContain('!docs/')
   })
 })
@@ -53,8 +51,6 @@ describe('Share isolation guide contract', () => {
 const read = (file) => fs.readFileSync(path.join(root, file), 'utf8')
 
 describe('Share guide API boundaries', () => {
-  const guides = ['docs/ShareConsumer.md', 'docs/MigrationGuide-3-0-0.md']
-
   test.each([
     [
       'documents the absence of a synchronous flush operation',
@@ -66,8 +62,8 @@ describe('Share guide API boundaries', () => {
       'documents the limit of the stopped replacement sequence',
       'This sequence does not preserve running-replacement semantics.',
     ],
-  ])('%s in both guides', (title, sentence) => {
-    for (const file of guides) expect(read(file)).toContain(sentence)
+  ])('%s in the share guide', (title, sentence) => {
+    expect(read('docs/ShareConsumer.md')).toContain(sentence)
   })
 
   test('documents exact offset reset composition in both guides', () => {
@@ -110,7 +106,6 @@ describe('Share guide API boundaries', () => {
     ]) {
       expect(text).toContain(phrase)
     }
-    expect(read('docs/MigrationGuide-3-0-0.md')).toContain('renew results are nonterminal')
   })
 
   test('documents event instrumentation without offering share spans', () => {
@@ -118,7 +113,6 @@ describe('Share guide API boundaries', () => {
     const sentence =
       'ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.'
     expect(guide).toContain(sentence)
-    expect(read('otel/README.md')).toContain(sentence)
     expect(guide).toContain('45 ordinary channels and 18 share channels')
     expect(guide).toContain('no built-in metrics registry')
     expect(guide).toContain('no built-in metrics registry or `metrics()` method')
@@ -149,21 +143,11 @@ describe('Share guide API boundaries', () => {
     ]) {
       expect(guide).toContain(name)
     }
-    for (const file of guides)
+    for (const file of ['docs/ShareConsumer.md', 'docs/MigrationGuide-3-0-0.md'])
       expect(read(file)).toContain('Hand-written Kafka/Admin test doubles need the added members.')
   })
 
-  test('names the share consumer in the migration limits', () => {
-    expect(read('docs/MigrationGuide-3-0-0.md')).toContain(
-      'The following limits belong to the share consumer. There is no callable synchronous flush-and-wait'
-    )
-  })
-
-  test('links the public guide with its share broker floor', () => {
-    const readme = read('README.md')
-    expect(readme).toContain('[Share groups (Kafka 4.2+)](docs/ShareConsumer.md)')
-    expect(readme).toContain(
-      'compact acknowledgement outcomes, offset-reset recipes and explicit API boundaries'
-    )
+  test('names no share consumer in the README', () => {
+    expect(read('README.md')).not.toMatch(/ShareConsumer\.md|shareConsumer/)
   })
 })

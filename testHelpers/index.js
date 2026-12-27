@@ -8,7 +8,8 @@ const crypto = require('crypto')
 const Cluster = require('../src/cluster')
 const Broker = require('../src/broker')
 const waitFor = require('../src/utils/waitFor')
-const { pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
+const { createErrorFromCode } = require('../src/protocol/error')
+const { NEVER, pollUntil } = require('../src/producer/__tests__/fixtures/bounded')
 const { warmUpTopic } = require('./topicWarmUp')
 const connectionBuilder = require('../src/cluster/connectionPoolBuilder')
 const ConnectionPool = require('../src/network/connectionPool')
@@ -49,7 +50,6 @@ const {
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 } = require('./leaderElection')
 
 const newLogger = (opts = {}) =>
@@ -270,6 +270,36 @@ const retryProtocol = (errorType, fn) =>
     { ignoreTimeout: true }
   )
 
+/**
+ * Sends the first request to a new partition again while its leader does not serve it yet: a
+ * broker lists itself as leader before the partition exists on it. Only NOT_LEADER_FOR_PARTITION
+ * is retried, thrown or, as from Fetch v12, in the answer. After `maxWait` it is passed on.
+ * @template T
+ * @param {() => Promise<T>} send
+ * @param {{ maxWait?: number }} [options] how long after the first send another one may start
+ * @returns {Promise<T>} the last answer
+ * @throws {Error} any other error, or the last NOT_LEADER_FOR_PARTITION
+ */
+const retryNotLeader = async (send, { maxWait = 10000 } = {}) => {
+  const deadline = Date.now() + maxWait
+  for (;;) {
+    const settled = await send().then(
+      (answer) => ({ answer }),
+      (error) => ({ error })
+    )
+    const errors = settled.error
+      ? [settled.error.type]
+      : (settled.answer.responses || []).flatMap(({ partitions }) =>
+          partitions.map(({ errorCode }) => createErrorFromCode(errorCode).type)
+        )
+    if (!errors.includes('NOT_LEADER_FOR_PARTITION') || Date.now() >= deadline) {
+      if (settled.error) throw settled.error
+      return settled.answer
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50))
+  }
+}
+
 const waitForMessages = (buffer, { number = 1, delay = 50 } = {}) =>
   waitFor(() => (buffer.length >= number ? buffer : false), { delay, ignoreTimeout: true })
 
@@ -401,6 +431,42 @@ const waitForTopicPropagation = async (topic, partitions, { signal, brokers } = 
       timeoutMessage: label,
     })
   }
+}
+
+/**
+ * Waits until no broker knows `topic` any more. Each broker applies a deletion on its own schedule,
+ * so one list or answer without the topic does not show that the next broker has dropped it.
+ * @param {string} topic a topic that was deleted
+ * @param {object} [options]
+ * @param {AbortSignal} [options.signal] cancels reads and polling under the same 30-second bound
+ * @returns {Promise<void>}
+ * @throws {Error} permanent metadata error, cancellation or removal timeout
+ */
+const waitForTopicRemoval = async (topic, { signal = NEVER } = {}) => {
+  signal.throwIfAborted()
+  const targets = getPropagationBrokers()
+  const dropped = async (broker, scope) => {
+    const options = { guard: () => (scope.aborted ? scope.reason : null) }
+    try {
+      await broker.connect(options)
+      await broker.metadata([topic], options)
+      return false
+    } catch (e) {
+      scope.throwIfAborted()
+      if (!TOPIC_NOT_READY_ERRORS.includes(e.type)) throw e
+      return e.type === 'UNKNOWN_TOPIC_OR_PARTITION'
+    }
+  }
+  await pollUntil(
+    signal,
+    TOPIC_PROPAGATION_MAX_WAIT_MS,
+    async (scope) =>
+      (await Promise.all(targets.map((broker) => dropped(broker, scope)))).every(Boolean),
+    {
+      delayMs: TOPIC_PROPAGATION_DELAY_MS,
+      label: `The wait for all brokers to drop topic "${topic}"`,
+    }
+  )
 }
 
 /** The request timeout of the warm-up producer: the client default, stated so no test lowers it. */
@@ -569,9 +635,11 @@ module.exports = {
   saslBrokers,
   newLogger,
   retryProtocol,
+  retryNotLeader,
   createTopic,
   warmUpNewTopic,
   waitForTopicPropagation,
+  waitForTopicRemoval,
   disconnectPropagationBrokers,
   waitFor: testWaitFor,
   waitForMessages,
@@ -601,7 +669,6 @@ module.exports = {
   reassignmentIsComplete,
   waitForReassignmentToComplete,
   triggerPreferredElection,
-  triggerUncleanElection,
 }
 
 // Loaded on first use, so a spec that never schedules or probes does not pay for requiring them.

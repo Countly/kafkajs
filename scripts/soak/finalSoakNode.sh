@@ -161,9 +161,12 @@ bounded() {
 # Removes the run's topics and groups, which exist only once the driver wrote config.json, then on
 # failure keeps the brokers' logs and stops the Compose cluster.
 cleanup() {
-  local status=$1
+  local status=$1 failed=
   if [[ -f "$out/config.json" ]]; then
-    bounded cleanup node scripts/soak/finalSoak.js --cleanup --out "$out" || true
+    bounded cleanup node scripts/soak/finalSoak.js --cleanup --out "$out" || {
+      echo "topic or group cleanup failed" >&3
+      failed=cleanup
+    }
   else
     echo "no driver config: the driver created no run topics or groups, so none are removed"
   fi
@@ -171,7 +174,15 @@ cleanup() {
     bounded compose-logs docker compose logs --no-color --timestamps > "$out.compose.log" 2>&1 || true
     echo "broker logs: $out.compose.log"
   fi
-  bounded compose-down docker compose down --volumes || true
+  bounded compose-down docker compose down --volumes || {
+    echo "compose-down failed" >&3
+    failed=${failed:-compose-down}
+  }
+  if [[ -n "$failed" ]] && ((status == 0)); then
+    stage=$failed
+    return 1
+  fi
+  return 0
 }
 
 # Seals the artifact once, while the cluster and the run's topics are still up: the receipt of the
@@ -250,7 +261,7 @@ finish() {
   fi
   if [[ -n "$started" ]]; then
     seal
-    cleanup "$status"
+    cleanup "$status" || { status=1; ending=1; }
   fi
   if ((status != 0)) && [[ "$stage" == workload && -n "$sealed" ]]; then diagnose_core; fi
   if ! bounded archive tar -czf "$out.tar.gz" -C "$(dirname "$out")" "$(basename "$out")" && ((status == 0)); then
@@ -340,7 +351,8 @@ stall_s=900
       fi
       if ((now - moved >= stall_s)); then reason="wrote no stream bytes for $stall_s s"; fi
     fi
-    if [[ -n "$reason" ]]; then
+    # Until setsid has run there is no group to stop, so the watchdog looks again.
+    if [[ -n "$reason" ]] && kill -0 -- "-$driver_group" 2> /dev/null; then
       stop_group "driver $reason" 60
       break
     fi

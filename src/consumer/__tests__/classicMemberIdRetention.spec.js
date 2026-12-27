@@ -120,12 +120,17 @@ describe('Consumer > classic member id retention', () => {
 
   it('drops an id assigned to a membership that was retired while its join was in flight', async () => {
     const { protocol, hooks, join, joinIds, assign } = build()
+    const revision = protocol.membershipRevision
     hooks.beforeNotify = () => {
       protocol.memberId = null
     }
     assign('A')
     await expect(join()).rejects.toThrow()
+    expect(protocol.retainableMemberId()).toBeNull()
 
+    // The join callback already filters stale replies. Replay the same late assignment
+    // at the identity writer and check what the next join actually sends.
+    protocol.keepPendingMemberId('A', revision)
     await join()
 
     expect(joinIds()).toEqual(['', ''])
@@ -560,7 +565,7 @@ describe('Consumer > classic member id retention', () => {
       it('leaves the replacement alone when the heartbeat it answered is obsolete', async () => {
         const { protocol, coordinator, retire } = withReplacement(replacement)
         protocol.generationId = 1
-        protocol.lastRequest = 0
+        protocol.lastRequest = -Infinity
         coordinator.heartbeat.mockImplementation(async () => {
           retire()
           throw unknownMember()

@@ -26,9 +26,11 @@ const { readLog, endOffsets, committedRecords } = require('../../../../testHelpe
 const { instrument } = require('../../../../scripts/soak/soak')
 const {
   createConnectionPool,
+  disconnectPropagationBrokers,
   newLogger,
   plainTextBrokers,
   waitForTopicPropagation,
+  retryNotLeader,
   saslBrokers,
   saslConnectionOpts,
   wireVersionsOf,
@@ -1369,13 +1371,18 @@ class FloorAdminCases {
       )
     })
     expect(names.configResourceNames).toEqual(names.legacyMetricsResourceNames)
-    const described = await p.invoke(() =>
-      admin.describeConfigs({
-        resources: [
-          { type, name: createdResourceName, configNames: entries.map(({ name }) => name) },
-        ],
-      })
-    )
+    // The broker that is asked here may be a third one, which has not applied the change yet.
+    let described
+    await p.poll(async () => {
+      described = await p.invoke(() =>
+        admin.describeConfigs({
+          resources: [
+            { type, name: createdResourceName, configNames: entries.map(({ name }) => name) },
+          ],
+        })
+      )
+      return described.resources[0].configEntries.length >= entries.length
+    })
     p.items(described.resources)
     for (const { name, value } of entries) {
       expect(described.resources[0].configEntries).toContainEqual(
@@ -1756,6 +1763,8 @@ class FloorAdminCases {
    */
   async connection() {
     const p = this.probe
+    // `topic` waits through connections the helper keeps for the file, each with a timer of its own.
+    p.cleanup.add('topic helper disconnect', disconnectPropagationBrokers)
     p.trackTimers()
     const facts = await this.capabilities(['ApiVersions', 'Fetch'])
     await p.start()
@@ -1813,9 +1822,10 @@ class FloorAdminCases {
     expect(await failed()).toBeInstanceOf(KafkaJSError)
     dial.holding = false
     expect(dial.attempts).toHaveLength(2)
+    // The client draws 400 to 600 ms, counted from just before the dial; a doubled time is 800 or more.
     for (const duration of dial.attempts) {
-      expect(duration).toBeGreaterThanOrEqual(400)
-      expect(duration).toBeLessThanOrEqual(750)
+      expect(duration).toBeGreaterThanOrEqual(390)
+      expect(duration).toBeLessThan(800)
     }
     await p.invoke(() => admin.connect())
     expect(await p.invoke(() => admin.listTopics())).toEqual(expect.any(Array))
@@ -1937,6 +1947,8 @@ class FloorAdminCases {
    * A fetch waiting on the broker is not an idle connection: it stays pending past the idle limit on
    * the pool's dedicated Fetch socket, which stays open, while the primary socket, idle since its
    * setup exchange, is reaped; the fetch then completes normally for exactly the requested partition.
+   * A fetch that waits for nothing comes first: it opens that socket, learns its versions and waits
+   * until the leader serves the new partition, so the held one is a single request.
    * @returns {Promise<boolean>} whether the held Fetch socket was closed early; false on success
    * @throws {Error} when the fetch settles early, its socket is replaced or closed, the idle primary
    *   socket is not reaped, or the fetch fails
@@ -1956,15 +1968,16 @@ class FloorAdminCases {
     })
     expect(dialed).toHaveLength(1)
     const [primary] = dialed
+    const fetch = (maxWaitTime) =>
+      broker.fetch({
+        minBytes: 1,
+        maxWaitTime,
+        topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
+      })
+    await p.invoke(() => retryNotLeader(() => fetch(0)))
     let settled = false
     const outcome = p
-      .invoke(() =>
-        broker.fetch({
-          minBytes: 1,
-          maxWaitTime: 10000,
-          topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
-        })
-      )
+      .invoke(() => fetch(10000))
       .then(
         (response) => ({ response }),
         (error) => ({ error })

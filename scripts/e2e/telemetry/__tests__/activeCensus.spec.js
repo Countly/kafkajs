@@ -1,4 +1,13 @@
 const path = require('node:path')
+const { SPACE_KINDS } = require('../../../../testHelpers/heapSpaces')
+const {
+  CONTROL_SETTLE_ROUNDS,
+  NativeJournal,
+  PendingSampler,
+  SETTLE,
+} = require('../../../../testHelpers/processMemory')
+const { LIMITS, MemoryOutput, phaseCatalogue } = require('../resourceArtifact')
+const { packActiveReadings, unpackActiveReadings } = require('../retained/activeOutput')
 
 const load = () => require(path.join(__dirname, '../retained/activeCensus'))
 const reading = (at, heapUsed) => ({
@@ -219,4 +228,109 @@ test('active census captures the original pending post-turn checkpoint and repor
   expect(absent.census.complete(['gzip']).checkpointCoverage).toEqual([
     { codec: 'gzip', pendingCheckpointCaptured: false },
   ])
+})
+
+test('active census fits full checkpoint and journal histories in stdout without losing evidence', () => {
+  const manifest = {
+    arm: 'public',
+    kind: 'shareConsumer',
+    childId: 'census',
+    gc: { available: true },
+    codecs: { gzip: true, zstd: true },
+  }
+  const uuid = '01020304-0506-0708-090a-0b0c0d0e0f10'
+  const { kind, childId } = manifest
+  const receipt = { receipt: 'disconnect', kind, childId, uuid, at: 50000 }
+  const spaces = Object.fromEntries(Object.keys(SPACE_KINDS).map((name) => [name, 0]))
+  let at = 0
+  const settled = (rounds = SETTLE.rounds) => {
+    const checkpoints = Array.from({ length: rounds }, () => {
+      at += 101.125
+      const heapUsed = 16000000 + Math.floor(at)
+      return {
+        ...reading(at, heapUsed),
+        admittedAt: at - 100,
+        observed: 3,
+        spaces: { ...spaces, old_space: heapUsed - 2300000, code_space: 2300000 },
+        heapUsedAfter: heapUsed + 100,
+        heapRead: { attempts: 2, problem: null },
+        engine: { bytecode: 1200000, code: 2300000, scripts: 3400000 },
+      }
+    })
+    return { ...reading(at, checkpoints.at(-1).heapUsed), gc: { checkpoints } }
+  }
+  let tick = 10000
+  const memory = { current: () => reading(++tick, 18000000 + tick) }
+  const sampler = new PendingSampler(memory, { set: () => 1, clear: () => {} })
+  const journal = new NativeJournal({ memory, sampler })
+  const buffer = Buffer.alloc(372000)
+  const result = Buffer.alloc(16384)
+  for (let i = 0; i < journal.capacity; i++) {
+    const codec = i < journal.capacity / 2 ? 'gzip' : 'zstd'
+    journal.end(journal.begin(codec, { buffer }), result.subarray(0, 12000 + i))
+  }
+  const late = ['activeCensus', 'liveCensus', 'contract', 'settlement'].map(
+    (name) => `scripts/e2e/telemetry/retained/${name}.js`
+  )
+  const readings = {
+    manifest,
+    uuid,
+    diagnostic: true,
+    acceptanceEligible: false,
+    activeCensus: {
+      checkpointCoverage: [
+        { codec: 'gzip', pendingCheckpointCaptured: true },
+        { codec: 'zstd', pendingCheckpointCaptured: false },
+      ],
+    },
+    c0: settled(CONTROL_SETTLE_ROUNDS),
+    between: Array.from({ length: 3 }, () => settled(CONTROL_SETTLE_ROUNDS)),
+    c1: settled(CONTROL_SETTLE_ROUNDS),
+    released: settled(),
+    warmup: { m0: settled(), end: settled() },
+    matched: settled(),
+    actives: ['gzip', 'zstd', 'held'].map((phase) => ({ phase, ...settled() })),
+    closed: settled(),
+    native: journal.summary(),
+    samples: sampler.summary(),
+    marks: phaseCatalogue('public', true).map((phase, i) => ({
+      phase,
+      imports: { count: 1000, late: i < 2 ? [] : late },
+    })),
+  }
+  const wire = (body) =>
+    Buffer.from(`${JSON.stringify(receipt)}\n${JSON.stringify({ readings: body })}\n`)
+  const plain = wire(readings)
+  expect(plain.length).toBeGreaterThan(LIMITS.outputBytes)
+  const overflow = new MemoryOutput(manifest)
+  overflow.write(plain)
+  expect(overflow.finish().failure).toBe('child output exceeded its bound')
+
+  const packed = wire(packActiveReadings(readings))
+  expect(packed.length).toBeLessThan((LIMITS.outputBytes * 7) / 8)
+  const output = new MemoryOutput(manifest)
+  output.write(packed)
+  const parsed = output.finish()
+  expect(parsed).toMatchObject({ failure: null, receipt, receipts: 1, results: 1 })
+  expect(unpackActiveReadings(parsed.readings)).toStrictEqual(readings)
+})
+
+test('active census reads legacy evidence and rejects corrupt or oversized compressed data', () => {
+  const original = {
+    diagnostic: true,
+    acceptanceEligible: false,
+    matched: reading(1, 50),
+    native: { rows: [] },
+  }
+  expect(unpackActiveReadings(original)).toBe(original)
+  const packed = packActiveReadings(original)
+  const invalid = { ...packed, censusGzip: `${packed.censusGzip}!` }
+  expect(() => unpackActiveReadings(invalid)).toThrow('invalid census encoding')
+  const truncated = { ...packed, censusGzip: packed.censusGzip.slice(0, -8) }
+  expect(() => unpackActiveReadings(truncated)).toThrow()
+  expect(() => unpackActiveReadings({ ...packed, matched: reading(1, 99) })).toThrow(
+    'invalid census evidence'
+  )
+  const oversized = packActiveReadings({ ...original, excess: 'x'.repeat(256 * 1024) })
+  expect(() => unpackActiveReadings(oversized)).toThrow()
 })

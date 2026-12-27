@@ -2,11 +2,9 @@ const { normalizeResetPolicy, resetTimestamp } = require('../offsetReset')
 const { KafkaJSNonRetriableError } = require('../../errors')
 const Generation = require('../../producer/generation')
 const GroupOwnership = require('../groupOwnership')
-const ResetObligations = require('../offsetManager/resetObligations')
 const {
   TOPIC,
   NEW_ID,
-  OLD_ID,
   createScheduledOffsetManager,
   listOffsetsAnswer,
   offsetFetchAnswer,
@@ -563,7 +561,8 @@ describe('recreation debt after a confirmed commit', () => {
       })
       gate.release()
     })
-    expect(left.owed).toBe(true)
+    // The revoke ended the reset, not the late commit.
+    expect(left.owed).toBe(false)
 
     const ownership = new GroupOwnership()
     const lost = owing()
@@ -590,31 +589,22 @@ describe('recreation debt after a confirmed commit', () => {
   })
 
   test('partial and empty assignments cannot erase another partition debt', async () => {
-    const ctx = owing({ partitions: [0, 1] })
-    ctx.cluster.findTopicPartitionMetadata = () => [{ partitionId: 0 }, { partitionId: 1 }]
-    const holder = ctx.build({ memberAssignment: { [TOPIC]: [0] } })
-    await holder.commitOffsets(commitOf('1'))
-    await holder.resolveOffsets()
+    const ctx = owing({ partitions: [0, 1, 2] })
+    await ctx.manager.commitOffsets(commitOf('1'))
     expect(ctx.obligations.isOwed(TOPIC, 0)).toBe(false)
     expect(ctx.obligations.isOwed(TOPIC, 1)).toBe(true)
-    expect(ctx.obligations.size()).toBe(1)
 
-    const table = new ResetObligations()
-    table.owe(TOPIC, NEW_ID)
-    table.discharge(TOPIC, 0)
-    table.settle(TOPIC, [], [0, 1])
-    table.settle(TOPIC, [0], [0, 1])
-    table.settle(TOPIC, [0], [])
-    expect(table.size()).toBe(1)
-    table.discharge(TOPIC, 1)
-    table.settle(TOPIC, [], [0, 1])
-    expect(table.size()).toBe(0)
+    // Partition 2 goes to another member; partition 1 stays, with nothing committed yet.
+    const holder = ctx.build({ memberAssignment: { [TOPIC]: [0, 1] } })
+    expect(ctx.obligations.isOwed(TOPIC, 1)).toBe(true)
+    expect(ctx.obligations.isOwed(TOPIC, 2)).toBe(false)
 
-    table.owe(TOPIC, OLD_ID)
-    table.discharge(TOPIC, 0)
-    table.owe(TOPIC, NEW_ID)
-    table.settle(TOPIC, [0], [0])
-    expect(table.size()).toBe(1)
+    // An empty assignment that is not in force ends nothing; the one in force does.
+    const empty = { revoked: [], memberAssignment: {}, generationId: 2, memberId: 'member-a' }
+    holder.updateAssignment({ ...empty, partial: true })
+    expect(ctx.obligations.isOwed(TOPIC, 1)).toBe(true)
+    holder.updateAssignment(empty)
+    expect(ctx.obligations.size()).toBe(0)
   })
 })
 

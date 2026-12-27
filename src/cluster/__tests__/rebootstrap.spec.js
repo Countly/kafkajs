@@ -1,4 +1,5 @@
 const Cluster = require('../index')
+const { Kafka } = require('../../../index')
 const Encoder = require('../../protocol/encoder')
 const InstrumentationEventEmitter = require('../../instrumentation/emitter')
 const Generation = require('../../producer/generation')
@@ -22,6 +23,7 @@ const {
   respondWithFrame,
   readRequestHeader,
 } = require('testHelpers')
+const { ScriptedCluster } = require('../../../testHelpers/scriptedCluster')
 
 /** A v3/v4-shaped ApiVersions body advertising Metadata up to v13. */
 const apiVersionsBody = () =>
@@ -137,9 +139,9 @@ describe('BrokerPool > rebootstrap', () => {
       })
 
       await pool.refreshMetadata([]) // success, clock null
-      jest.spyOn(Date, 'now').mockReturnValue(Date.now() + 600000) // idle 10 minutes
+      jest.spyOn(performance, 'now').mockReturnValue(performance.now() + 600000) // idle 10 minutes
       await pool.refreshMetadata([]).catch(() => {}) // one failure: starts the clock, does not fire
-      Date.now.mockRestore()
+      performance.now.mockRestore()
       await pool.refreshMetadata([]) // success: clears the clock
 
       expect(events).toEqual([])
@@ -152,14 +154,14 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
       await pool.refreshMetadata([]).catch(() => {})
-      jest.spyOn(Date, 'now').mockReturnValue(start + 2000)
+      jest.spyOn(performance, 'now').mockReturnValue(start + 2000)
       await pool.refreshMetadata([]).catch(() => {})
-      Date.now.mockRestore()
+      performance.now.mockRestore()
 
       expect(events).toEqual([{ reason: 'timeout' }])
     })
@@ -176,12 +178,12 @@ describe('BrokerPool > rebootstrap', () => {
       const pool = cluster.brokerPool
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([])
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 2500, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -196,12 +198,12 @@ describe('BrokerPool > rebootstrap', () => {
       // all fail is not stuck: the clock starts at its first failure like any other.
       const { cluster, events } = createCluster({ metadataRecoveryRebootstrapTriggerMs: 1000 })
       const pool = cluster.brokerPool
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -240,7 +242,7 @@ describe('BrokerPool > rebootstrap', () => {
           retriable: true,
         })
       })
-      const before = Date.now()
+      const before = performance.now()
       await pool.refreshMetadata([]).catch(() => {})
 
       expect(pool.metadataUnavailableSince).toBeGreaterThanOrEqual(before)
@@ -272,7 +274,7 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('bad credentials'), {
           name: 'KafkaJSSASLAuthenticationError',
@@ -280,7 +282,7 @@ describe('BrokerPool > rebootstrap', () => {
         })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -300,13 +302,13 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         const saslError = new KafkaJSSASLAuthenticationError('bad credentials')
         throw new KafkaJSNonRetriableError(saslError, { cause: saslError })
       })
 
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -429,11 +431,11 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([])
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         throw Object.assign(new Error('down'), { retriable: false })
       })
-      const nowSpy = jest.spyOn(Date, 'now')
+      const nowSpy = jest.spyOn(performance, 'now')
       for (const at of [start, start + 2000, start + 5000]) {
         nowSpy.mockReturnValue(at)
         await pool.refreshMetadata([]).catch(() => {})
@@ -919,7 +921,7 @@ describe('BrokerPool > rebootstrap', () => {
       stubSeed(pool, async () => ok)
       await pool.refreshMetadata([]) // arm
 
-      const start = Date.now()
+      const start = performance.now()
       stubSeed(pool, async () => {
         await new Promise((resolve) => setTimeout(resolve, 5))
         throw Object.assign(new Error('down'), { retriable: false })
@@ -1338,6 +1340,80 @@ describe('BrokerPool > rebootstrap', () => {
       expect(seedBuilds).toHaveBeenCalledTimes(1)
       expect(brokersCreated).not.toHaveBeenCalled()
     })
+  })
+})
+
+describe('Admin > metadata for every topic without a connected broker', () => {
+  const seed = { id: 9, host: '127.0.0.1', port: 9099 }
+  const known = [1, 2, 3].map((id) => ({ id, host: '127.0.0.1', port: 9090 + id }))
+  let scripted, admin, events, before
+
+  // The client has learned three brokers and lost every connection; `requests` counts from here.
+  beforeEach(async () => {
+    scripted = new ScriptedCluster({ nodes: [seed, ...known] })
+    scripted.answer('Metadata', () => ({
+      brokers: known.map(({ id, host, port }) => ({ nodeId: id, host, port, rack: null })),
+      topics: [],
+    }))
+    const retry = { retries: 0 }
+    const brokers = [`${seed.host}:${seed.port}`]
+    admin = new Kafka(scripted.kafkaOptions({ brokers, retry })).admin()
+    events = []
+    admin.on(admin.events.REBOOTSTRAP, ({ payload }) => events.push(payload))
+    await admin.connect()
+    await admin.fetchTopicMetadata({ topics: ['learns-the-brokers'] }).catch(() => {})
+    for (const socket of scripted.sockets()) socket.destroy()
+    before = scripted.requests().length
+  })
+
+  afterEach(async () => {
+    await admin.disconnect()
+    scripted.assertClean()
+  })
+
+  const metadataNodes = () =>
+    scripted
+      .requests()
+      .slice(before)
+      .filter(({ api }) => api === 'Metadata')
+      .map(({ node }) => node)
+
+  test('many calls at once share one rebootstrap when every known broker is gone', async () => {
+    for (const { id } of known) scripted.down(id)
+    const dials = scripted.socketsOpenedTo(seed)
+
+    await Promise.all(Array.from({ length: 50 }, () => admin.listTopics()))
+
+    expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+    expect(scripted.socketsOpenedTo(seed) - dials).toBe(1)
+  })
+
+  test('a client that asks only for a group finds the new brokers when every known broker is gone', async () => {
+    for (const { id } of known) scripted.down(id)
+    scripted.answer('FindCoordinator', ({ coordinatorKeys }) => ({
+      coordinators: coordinatorKeys.map((key) => ({
+        key,
+        nodeId: seed.id,
+        host: seed.host,
+        port: seed.port,
+        errorCode: 0,
+        errorMessage: null,
+      })),
+    }))
+    scripted.answer('OffsetFetch', ({ groupId }) => ({ groupId, topics: [] }))
+
+    await expect(admin.fetchOffsets({ groupId: 'group' })).resolves.toEqual([])
+
+    expect(events).toEqual([{ reason: 'all-brokers-unavailable' }])
+  })
+
+  test('a known broker that can still be reached answers the one request, with no rebootstrap', async () => {
+    scripted.down(1).down(2)
+
+    await expect(admin.listTopics()).resolves.toEqual([])
+
+    expect(events).toEqual([])
+    expect(metadataNodes()).toEqual([3])
   })
 })
 

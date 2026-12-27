@@ -1,5 +1,6 @@
 const dns = require('dns')
 const { Kafka } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const {
   KafkaJSBootstrapResolutionError,
   KafkaJSInvalidConfigurationError,

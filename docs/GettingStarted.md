@@ -4,9 +4,7 @@ title: Getting Started
 sidebar_label: Getting Started
 ---
 
-> `@countly/kafkajs` is not published to npm yet. The install commands below describe the intended usage once it is released.
-
-Install using `npm`:
+Install the package from npm in your application directory.
 
 ```bash
 npm install @countly/kafkajs
@@ -50,7 +48,7 @@ await consumer.subscribe({ topic: 'test-topic', fromBeginning: true })
 await consumer.run({
   eachMessage: async ({ topic, partition, message }) => {
     console.log({
-      value: message.value.toString(),
+      value: message.value?.toString(),
     })
   },
 })

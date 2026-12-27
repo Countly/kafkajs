@@ -318,6 +318,7 @@ const collectorCatalogue = async (state, index) => {
   }
   actives.push({ phase: 'held', ...(await settled(`${identity.arm}:block:${index}:held`)) })
   state.metrics.abandon(snapshot)
+  // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
   snapshot = null
   state.builder.retire()
   state.metrics.resetTransient()

@@ -111,10 +111,15 @@ const REQUIRED = {
       'messagesPerSecond vs listener-0 (listener-1): within +3 % of the no-listener arm',
     ],
   },
-  'performance/consume-partitions-1000': consume(
-    ['--partitions', '1000'],
-    ['handler entries', 'delivered messages', '1000 partitions', 'data on every partition']
-  ),
+  'performance/consume-partitions-1000': {
+    ...consume(
+      ['--partitions', '1000'],
+      ['handler entries', 'delivered messages', '1000 partitions', 'data on every partition']
+    ),
+    driver: 'consumePartitioned.js',
+    controlDriver: 'consumeCoverage.js',
+    driverDependencies: ['consumeThroughput.js'],
+  },
   'performance/fetch-sessions-s1': sessionsArm('S1', [
     'sample.messagesPerSecond: -3 %',
     'sample.deliveryGapP99: +5 %',
@@ -204,6 +209,13 @@ const inventoryProblems = (rows) => {
       if (missing.length) problems.push(`${name} lacks ${what} ${missing.join(', ')}`)
     }
     if (row.driver !== need.driver) problems.push(`${name} runs ${row.driver}`)
+    if (need.controlDriver && row.controlDriver !== need.controlDriver)
+      problems.push(`${name} control driver`)
+    if (
+      need.driverDependencies &&
+      JSON.stringify(row.driverDependencies) !== JSON.stringify(need.driverDependencies)
+    )
+      problems.push(`${name} driver dependencies`)
     if (JSON.stringify(row.args) !== JSON.stringify(need.args)) problems.push(`${name} args`)
     lacks('arm tree', row.trees, TREES)
     lacks(
@@ -331,6 +343,16 @@ describe('consumer measurement inventory', () => {
         (row) => {
           row.aa = false
         },
+        ...(contract === 'performance/consume-partitions-1000'
+          ? [
+              (row) => {
+                row.driverDependencies = []
+              },
+              (row) => {
+                row.controlDriver = undefined
+              },
+            ]
+          : []),
         (row) => {
           row.measured = 3
         },

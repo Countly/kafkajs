@@ -35,6 +35,32 @@ describe('Network > RequestQueue', () => {
     requestQueue.destroy()
   })
 
+  it('limits pending requests even when frames are built at write time', () => {
+    requestQueue.maybeThrottle(60000)
+    const reject = jest.fn()
+    for (let id = 0; id <= 10000; id++) {
+      requestQueue.push({ entry: { correlationId: id, reject }, sendRequest: () => {} })
+    }
+    expect(requestQueue.pending).toHaveLength(10000)
+    expect(reject).toHaveBeenCalledTimes(1)
+  })
+
+  it('bounds throttle and restores pending byte capacity on revocation', () => {
+    const owner = {}
+    const push = () => {
+      const entry = createEntry()
+      requestQueue.push({ entry, owner, frameLength: 128 * 1024 * 1024, sendRequest: jest.fn() })
+      return entry
+    }
+    requestQueue.maybeThrottle(2147483647)
+    expect(requestQueue.throttledUntil).toBeLessThanOrEqual(performance.now() + 60000)
+    push()
+    expect(push().reject).toHaveBeenCalledWith(expect.objectContaining({ retriable: false }))
+    expect(requestQueue.revokePending(owner, new Error())).toBe(1)
+    expect(push().reject).not.toHaveBeenCalled()
+    expect(requestQueue.pending).toHaveLength(1)
+  })
+
   describe('#waitForPendingRequests', () => {
     let request, send, size, payload
 
@@ -196,13 +222,13 @@ describe('Network > RequestQueue', () => {
     it('respects the client-side throttling', async () => {
       const sendDone = new Promise((resolve) => {
         request.sendRequest = () => {
-          resolve(Date.now())
+          resolve(performance.now())
         }
       })
 
       expect(requestQueue.canSendSocketRequestImmediately()).toBe(true)
 
-      const before = Date.now()
+      const before = performance.now()
       const throttledUntilBefore = requestQueue.throttledUntil
       expect(throttledUntilBefore).toBeLessThan(before)
 
@@ -218,7 +244,7 @@ describe('Network > RequestQueue', () => {
     it('ensure request is sent when client-side throttling delay is marginal', async () => {
       const sendDone = new Promise((resolve) => {
         request.sendRequest = () => {
-          resolve(Date.now())
+          resolve(performance.now())
         }
       })
 
@@ -226,7 +252,7 @@ describe('Network > RequestQueue', () => {
       const socketRequest = requestQueue.createSocketRequest(request)
       requestQueue.pending.push(socketRequest)
 
-      const before = Date.now()
+      const before = performance.now()
       const clientSideThrottleTime = 1
       requestQueue.maybeThrottle(clientSideThrottleTime)
       // Sleep until the marginal delay is passed before calling scheduleCheckPendingRequests()
@@ -360,7 +386,7 @@ describe('Network > RequestQueue', () => {
   })
 
   describe('instrumentation events', () => {
-    let emitter, removeListener, eventCalled, request, payload, size, requestTimeout
+    let emitter, eventCalled, request, payload, size, requestTimeout
 
     beforeEach(() => {
       requestTimeout = 1
@@ -380,9 +406,7 @@ describe('Network > RequestQueue', () => {
       size = 32
     })
 
-    afterEach(() => {
-      removeListener && removeListener()
-    })
+    afterEach(() => {})
 
     it('does not emit the event if the queue size remains the same', () => {
       emitter.addListener(events.NETWORK_REQUEST_QUEUE_SIZE, eventCalled)

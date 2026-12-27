@@ -6,29 +6,33 @@ fork for Apache Kafka 4.0 and later. It is derived from
 0.32.0, tag `instrumentation-kafkajs-v0.32.0` of
 [open-telemetry/opentelemetry-js-contrib](https://github.com/open-telemetry/opentelemetry-js-contrib/tree/instrumentation-kafkajs-v0.32.0/packages/instrumentation-kafkajs)
 (commit `cc263ac4e94320402ac3afe50d50eb00905e1bb8`), by the OpenTelemetry Authors and Aspecto, and
-is licensed under Apache-2.0 like it (see [LICENSE](LICENSE)).
+is licensed under Apache-2.0 like it (see [LICENSE](LICENSE)). Countly modified every source file; see
+"Differences" below. The upstream NOTICE file reads:
+
+```text
+[Based on the instrumentation written by Aspecto](https://github.com/aspecto-io/opentelemetry-ext-js/tree/master/packages/instrumentation-kafkajs).
+
+The library contains the following changes compared to the original:
+* The codebase was converted to TypeScript.
+* bufferTextMapGetter compares propagation headers in a case insensitive manner.
+* Removed `moduleVersionAttributeName` configuration option.
+* Changed the function signature of `producerHook` and `consumerHook`.
+* Removed `messaging.destination_kind` attribute.
+```
 
 The upstream package does not instrument this client: it hooks the package `kafkajs` at versions
 below 3. Replace it with this one; spans and metrics keep their names.
 
 ## Installation
 
-The instrumentation package is first published to npm with the final `@countly/kafkajs` 3.0.0 release. During release-candidate testing, install the already built OTel tarball for the same candidate (the `otel-tarball` CI artifact); see [RELEASING.md](../RELEASING.md) for the artifact procedure.
-
 ```bash
-npm install ./<downloaded-otel-tarball>.tgz @opentelemetry/api
+npm install @countly/kafkajs @countly/opentelemetry-instrumentation-kafkajs '@opentelemetry/api@~1.10.0' @opentelemetry/sdk-node
 ```
 
-After the final release:
-
-```bash
-npm install @countly/opentelemetry-instrumentation-kafkajs @opentelemetry/api
-```
-
-Supported: `@countly/kafkajs` `>=3.0.0-0 <4` (the 3.0.0 prereleases included), on Node.js 22 or
+Supported: `@countly/kafkajs` `>=3.0.0-0 <4` (the 3.0.0 prereleases included), on Node.js 22.15 or
 later. The client is matched under either name it can be installed as: `@countly/kafkajs`, or
 `kafkajs` when it is installed through an npm alias such as
-`"kafkajs": "npm:@countly/kafkajs@3.0.0-rc.1"`. The range `@3` does not match release candidates
+`"kafkajs": "npm:@countly/kafkajs@^3.0.0"`. The range `@3` does not match release candidates
 such as `3.0.0-rc.1`, so pin the exact version to install one. A `kafkajs` 2.x install is left to
 `@opentelemetry/instrumentation-kafkajs`.
 
@@ -57,10 +61,15 @@ const { Kafka } = require('@countly/kafkajs')
 The instrumentation must be enabled before the client is first required; a client required
 earlier is left as it is.
 
-`disable()` stops instrumenting clients created afterwards; clients created while enabled stay
-instrumented. It restores `Kafka#producer` and `Kafka#consumer`, and the producers and consumers
-those had already created keep their wrapped methods and their `REQUEST` listener, as with the
-upstream package.
+`disable()` stops instrumenting every client, including those created while it was enabled. It
+restores `Kafka#producer` and `Kafka#consumer`, so clients created afterwards are left as they
+are. Producers and consumers created earlier keep their wrapped methods and their `REQUEST`
+listener, but while the instrumentation is disabled these pass every call straight to the client:
+no spans, metrics, hooks, header changes or context. `enable()` resumes them, without wrapping or
+listening twice; a consumer whose `run()` was called while disabled is instrumented too. A
+transaction whose span was already open when `disable()` was called still ends that span once, at
+its `commit()` or `abort()`; its `send` and `sendBatch` add no spans meanwhile. See the
+differences from upstream below.
 
 **ESM applications** need the loader hook, as with the upstream package: start Node.js with
 `--experimental-loader=@opentelemetry/instrumentation/hook.mjs`. Without it an
@@ -85,7 +94,7 @@ documents it.
 | --- | --- |
 | `messaging.process.duration` | each consumed message (in `eachBatch`, the whole batch's duration) |
 | `messaging.client.consumed.messages` | consumed messages |
-| `messaging.client.operation.duration` | every request the client sends, from its `REQUEST` event |
+| `messaging.client.operation.duration` | every request a producer or consumer completes, from its `REQUEST` event; a request that times out or fails and an admin client record nothing |
 | `messaging.client.sent.messages` | messages a producer attempted to send |
 
 Attributes: `messaging.system`, `messaging.destination.name`, `messaging.destination.partition.id`,
@@ -97,7 +106,16 @@ message's `headers` (the caller's message object), and the consumer reads it bac
 
 ## Differences from `@opentelemetry/instrumentation-kafkajs` 0.32.0
 
-- ShareConsumer emits instrumentation events and diagnostics channels; this package does not create share-consumer spans.
+- **`disable()` stops instrumenting clients that already exist.** Upstream restores only the
+  factories, so producers and consumers created while it was enabled keep producing spans,
+  metrics and header changes after `disable()`. This package's wrappers and `REQUEST` listener
+  check whether the instrumentation is enabled on every call, so `disable()` takes effect at once
+  and `enable()` resumes them. This is an intentional change from upstream.
+- **A propagation header longer than 16 KiB is ignored** when a consumed message's trace context
+  is extracted (in UTF-8 bytes, with the commas that join a repeated key's values), so a producer cannot make each message
+  parse an arbitrarily large `baggage` or `tracestate` header. Upstream reads any length.
+- **No empty `headers` on a sent message when the propagator injects nothing**, as the no-op
+  propagator does. Upstream creates `headers: {}` on such a message.
 - **No `messaging.kafka.message.key` unless `captureMessageKey: true`.** Upstream always sets it;
   keys may hold personal data, so this package leaves it out by default. The tombstone attribute
   is unchanged. Set `captureMessageKey: true` to get the upstream behaviour.

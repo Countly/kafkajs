@@ -144,7 +144,8 @@ live('Connection setup live', () => {
         await admin.connect()
         expect(probe.attempts).toHaveLength(4)
         for (const attempt of probe.attempts) {
-          expect(attempt.duration).toBeGreaterThanOrEqual(500)
+          // The time is counted from just before the dial.
+          expect(attempt.duration).toBeGreaterThanOrEqual(490)
           expect(attempt.duration).toBeLessThanOrEqual(750)
         }
         writeEvidence('connect-setup', {

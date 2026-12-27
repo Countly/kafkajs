@@ -189,6 +189,35 @@ describe('Protocol > RecordBatch > Record > v0', () => {
     expect(Object.getPrototypeOf(headers)).toBe(Object.prototype)
   })
 
+  test('key, value and header values are views of a 4 MiB answer, not copies', () => {
+    const body = new Decoder(
+      record({
+        key: 'k',
+        value: 'v',
+        headers: [
+          ['repeat', 'a'],
+          ['repeat', 'b'],
+          ['empty', ''],
+          ['none', null],
+        ],
+      })
+    ).readVarIntBytes()
+    const answer = Buffer.alloc(4 * 1024 * 1024)
+    body.copy(answer, 1024)
+
+    const { key, value, headers } = recordDecoder(
+      new Decoder(answer.subarray(1024, 1024 + body.length)),
+      { firstOffset: '0', firstTimestamp: '0', magicByte: 2 }
+    )
+
+    expect(key).toEqual(Buffer.from('k'))
+    expect(value).toEqual(Buffer.from('v'))
+    expect(headers.repeat).toEqual([Buffer.from('a'), Buffer.from('b')])
+    for (const view of [key, value, ...headers.repeat]) expect(view.buffer).toBe(answer.buffer)
+    expect(headers.empty).toEqual(Buffer.alloc(0))
+    expect(headers.none).toBeNull()
+  })
+
   test.each(RECORD_KINDS)(
     '%s decodes to a plain object with the own properties, prototype and equality of an object literal',
     (_, isControlBatch) => {

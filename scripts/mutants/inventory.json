@@ -1513,14 +1513,14 @@
       "id": "E/E01",
       "area": "E",
       "target": "src/consumer/offsetManager/index.js",
-      "line": 1646,
+      "line": 2368,
       "operator": "patch",
       "original": "",
       "mutated": "      for (const partition of written) this.obligations.discharge(topic, partition, this.cluster.topicId(topic))",
       "spec": "src/consumer/__tests__/offsetReset.spec.js",
       "title": "offset reset recreation resolution stays owed until a successful concrete commit",
       "commandClass": "unit",
-      "patchSha": "d3d31520974e50a6ecc3c533241b7817cb2118ec237852242c76c1884c99bb23"
+      "patchSha": "458c9c1fba657944d340734a5eb730e8c5be16d2d9a4457b8ba9cdedc5d2f362"
     },
     {
       "id": "E/E02",
@@ -2551,14 +2551,14 @@
       "id": "G/I13.c",
       "area": "G",
       "target": "src/consumer/offsetManager/index.js",
-      "line": 2119,
+      "line": 2368,
       "operator": "patch",
       "original": "",
       "mutated": "      for (const partition of written) this.obligations.discharge(topic, partition)",
       "spec": "src/consumer/__tests__/offsetReset.spec.js",
       "title": "offset reset recreation resolution stays owed until a successful concrete commit",
       "commandClass": "unit",
-      "patchSha": "d1438b02eaf3ff1de853e3b76a677364d07e7b671f896af678dee765071ee0ba"
+      "patchSha": "9a753f1452e118163adac8774c9555648fbd82185bd65b759f3d3e2068c680bd"
     },
     {
       "id": "G/I14",
@@ -2590,14 +2590,14 @@
       "id": "G/I15",
       "area": "G",
       "target": "src/consumer/offsetManager/resetObligations.js",
-      "line": 97,
+      "line": 72,
       "operator": "patch",
-      "original": "    const partitions =",
-      "mutated": "    const partitions = [...assignedPartitions]",
+      "original": "          if (!this.assigned.get(topic)?.has(partition)) partitions.delete(partition)",
+      "mutated": "          if (!partial) partitions.delete(partition)",
       "spec": "src/consumer/__tests__/offsetReset.spec.js",
       "title": "recreation debt after a confirmed commit partial and empty assignments cannot erase another partition debt",
       "commandClass": "unit",
-      "patchSha": "06e5f961de10fc341ed9b3509c69a0c694c54fd1d76dfd166f3ea0d54d0cdbe8"
+      "patchSha": "430716797c8a8bf7741f06b00d538652e1ce8b74b931f5784f39073580d14146"
     },
     {
       "id": "G/I16",

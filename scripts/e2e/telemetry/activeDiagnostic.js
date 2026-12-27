@@ -10,6 +10,7 @@ const { MEMORY_FLAGS, hostContext } = require('../../../testHelpers/processMemor
 const { MemoryOutput, KINDS, LIMITS } = require('./resourceArtifact')
 const { archiveSources, verifySources } = require('./retainedDiagnostic')
 const { BUDGET } = require('./retained/contract')
+const { unpackActiveReadings } = require('./retained/activeOutput')
 
 const ROOT = path.resolve(__dirname, '../../..')
 const FLAGS = { diagnostic: true, acceptanceEligible: false, attributionComplete: false }
@@ -86,6 +87,13 @@ const supervise = (directory, identity) =>
         ...output.finish(),
       }
       result.failure = failure ?? result.failure
+      if (result.readings) {
+        try {
+          result.readings = unpackActiveReadings(result.readings)
+        } catch (error) {
+          result.failure ??= error.message
+        }
+      }
       const manifest = result.readings?.manifest
       result.complete =
         code === 0 &&

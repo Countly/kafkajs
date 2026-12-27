@@ -114,17 +114,6 @@ describe('Consumer > committed leader epoch', () => {
       expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(-1)
     })
 
-    it('forgetConsumedEpoch clears the epoch without moving the offset', () => {
-      const manager = createManager({})
-      manager.resolveOffset({ topic: TOPIC, partition: 0, offset: '10', leaderEpoch: 4 })
-      const before = manager.nextOffset(TOPIC, 0).toString()
-
-      manager.forgetConsumedEpoch(TOPIC, 0)
-
-      expect(manager.lastConsumedEpoch(TOPIC, 0)).toEqual(-1)
-      expect(manager.nextOffset(TOPIC, 0).toString()).toEqual(before)
-    })
-
     it('uncommittedOffsets carries the epoch, and the commit sends it', async () => {
       const offsetCommit = jest.fn(async () => ({}))
       const manager = createManager({ isConnected: () => true, offsetCommit })
@@ -232,9 +221,8 @@ describe('Consumer > committed leader epoch', () => {
 
   describe('read-back on assignment, on a mixed assignment', () => {
     it('seeds the committed epoch for a resolved partition and -1 for one that needed resolution', async () => {
-      // Two partitions: 0 has a committed offset carrying an epoch, 1 has none, so
-      // initializeConsumerOffsets rebuilds BOTH entries and drops committedLeaderEpoch from both.
-      // A single-partition version of this case passes even against that bug.
+      // Two partitions: 0 has a committed offset carrying an epoch, 1 has none, so only 1 is
+      // resolved through ListOffsets. The epoch of 0 must survive that.
       const coordinator = {
         isConnected: () => true,
         offsetFetch: async () => ({
@@ -315,6 +303,7 @@ describe('Consumer > committed leader epoch', () => {
       }
 
       const obligations = new ResetObligations()
+      obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       obligations.owe(TOPIC, 'new-id')
 
       const manager = new OffsetManager({

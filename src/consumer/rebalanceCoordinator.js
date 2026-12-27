@@ -325,7 +325,7 @@ module.exports = class RebalanceCoordinator {
    */
   async runRounds(reason, kind, recovery) {
     let ownsLostRecovery = false
-    let ownsWithheldRecovery = false
+    let ownsWithheldRecovery
     do {
       if (this.runner.stopRequested) {
         return
@@ -347,7 +347,7 @@ module.exports = class RebalanceCoordinator {
         ownsLostRecovery = true
       }
       /** @type {Promise<void>|null} the commit the join window owes once this round applied */
-      let heldFlush = null
+      let heldFlush
       try {
         if (reason) {
           this.instrumentationEmitter.emit(REBALANCING, {
@@ -386,7 +386,7 @@ module.exports = class RebalanceCoordinator {
           this.consumerGroup.forgetOwnedPartitions()
         }
 
-        const roundStartedAt = Date.now()
+        const roundStartedAt = performance.now()
         // From here only the round's own requests go to the coordinator until it knows its
         // assignment, and no loop request until it applied it; the JoinGroup waits for the
         // requests already admitted (`JoinWindow`).
@@ -485,7 +485,7 @@ module.exports = class RebalanceCoordinator {
             ),
             groupProtocol: this.consumerGroup.groupProtocol,
             membershipProtocol: this.consumerGroup.kind || 'classic',
-            duration: Date.now() - roundStartedAt,
+            duration: Math.floor(performance.now() - roundStartedAt),
             rebalanceProtocol: this.consumerGroup.rebalanceProtocol(),
           }
           this.instrumentationEmitter.emit(GROUP_JOIN, payload)
@@ -628,7 +628,7 @@ module.exports = class RebalanceCoordinator {
     const holdRound = { ...round, pin: null, guard: holdGuard }
     const applyNothing = () =>
       group.applyRebalanceResult(
-        { assignment: {}, userData: null, unionSnapshot: null },
+        { assignment: {}, userData: null, unionSnapshot: null, partial: true },
         { round: holdRound, ...(additionHold && { additionHold }) }
       )
     await applyNothing()

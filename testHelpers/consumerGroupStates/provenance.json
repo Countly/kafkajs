@@ -5,7 +5,8 @@
     "transition": "maybeUpdateTargetAssignment",
     "gatePatchSha256": "f6c9999fd41ccf6a9a593350686ab6f4e86372f7f3b608736be91d3faa691156",
     "apiVisibleCapture": "unverified as of 2026-11-11",
-    "finalCaptureOwner": "consumer state live tests"
+    "finalCaptureOwner": "consumer state live tests",
+    "archiveSha256": "af8d7c7d1c5b146ae6b21000b6da6c172275fb95e0143fa86d508c4732d999e2"
   },
   "4.3.1": {
     "url": "https://raw.githubusercontent.com/apache/kafka/4.3.1/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java",
@@ -13,7 +14,8 @@
     "transition": "maybeUpdateTargetAssignment",
     "gatePatchSha256": "30444a5db0b4f8bc5c301cd1e47be548d6181e3e1a7cfc7995900d671e344b99",
     "apiVisibleCapture": "unverified as of 2026-10-18",
-    "finalCaptureOwner": "consumer state live tests"
+    "finalCaptureOwner": "consumer state live tests",
+    "archiveSha256": "914c0b0787f181dc6f603103b4bdaf5df718a94d0f7996106906194cb10edc04"
   },
   "4.2.2": {
     "url": "https://raw.githubusercontent.com/apache/kafka/4.2.2/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java",
@@ -21,7 +23,8 @@
     "transition": "consumerGroupHeartbeat",
     "gatePatchSha256": "26e61f1189e724d9dfe687fe5592fae076dc848151ff7b323bec36c44d53e3ec",
     "apiVisibleCapture": "unverified as of 2026-10-18",
-    "finalCaptureOwner": "consumer state live tests"
+    "finalCaptureOwner": "consumer state live tests",
+    "archiveSha256": "5a63292fe65fa1368818ba97c490cd54cd2c1c972c040111924fe0f03be24fe9"
   },
   "4.1.2": {
     "url": "https://raw.githubusercontent.com/apache/kafka/4.1.2/group-coordinator/src/main/java/org/apache/kafka/coordinator/group/GroupMetadataManager.java",
@@ -29,6 +32,7 @@
     "transition": "consumerGroupHeartbeat",
     "gatePatchSha256": "cc7bc0d5c6f98538ca54842f7aa3396f04e9458b641f70b78ec9b80f73b83c7a",
     "apiVisibleCapture": "unverified as of 2026-10-18",
-    "finalCaptureOwner": "consumer state live tests"
+    "finalCaptureOwner": "consumer state live tests",
+    "archiveSha256": "6199613644ec5f1b0fffb6d3edf2c325c39a095a8ed9f49c406fd7ba2d0fa3d6"
   }
 }

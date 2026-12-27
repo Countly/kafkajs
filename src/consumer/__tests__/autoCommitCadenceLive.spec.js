@@ -23,7 +23,6 @@ const QUIET_WINDOW_MS = 30000
 const WINDOW_RECORDS = 600
 const OFFER_EVERY_MS = 1000
 const OFFERS = QUIET_WINDOW_MS / OFFER_EVERY_MS
-const MAX_COMMIT_FRAMES = Math.ceil(QUIET_WINDOW_MS / INTERVAL_MS) + 2
 const MAX_WAIT_MS = 500
 /** The broker's smallest accepted session timeout, so the lost member's seat expires well inside a step. */
 const LOSS_SESSION_MS = 6000
@@ -214,7 +213,8 @@ describeCadence('Consumer > automatic commit cadence (live)', () => {
           expect(new Set(member.delivered.map(({ value }) => value)).size).toBe(1 + WINDOW_RECORDS)
           expect(observed.opportunities).toBeGreaterThanOrEqual(2)
           expect(inWindow).toBeGreaterThanOrEqual(2)
-          expect(inWindow).toBeLessThanOrEqual(MAX_COMMIT_FRAMES)
+          // The window is as long as its sends took, not only its pauses.
+          expect(inWindow).toBeLessThanOrEqual(Math.ceil(observed.windowMs / INTERVAL_MS) + 2)
         }
       )
   )

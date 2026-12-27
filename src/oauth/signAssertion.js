@@ -1,6 +1,7 @@
+const credentialFile = require('./credentialFile')
 const crypto = require('node:crypto')
 const fs = require('node:fs')
-const { or, invalid, isRecord, text, integer, failure, fileVersion } = require('./tokenCache')
+const { or, invalid, isRecord, text, integer, failure, safe, fileVersion } = require('./tokenCache')
 
 /** The JOSE algorithms of RFC 7518 §3.3 and §3.4 a signer accepts, with the key each needs. */
 const ALGORITHMS = {
@@ -113,7 +114,9 @@ class AssertionSigner {
     this.file = material ? undefined : text(privateKey.file, 'privateKey.file')
     try {
       if (this.file) this.version = fileVersion(fs.statSync(this.file, { bigint: true }))
-      this.key = this.load(this.file ? fs.readFileSync(this.file) : privateKey)
+      this.key = this.load(
+        this.file ? credentialFile.readFileSync(this.file, this.version) : privateKey
+      )
     } catch {
       invalid('privateKey')
     }
@@ -126,6 +129,12 @@ class AssertionSigner {
    *   key needs at least 2048 bits (RFC 7518 §3.3)
    */
   load(material) {
+    if (
+      !(material instanceof crypto.KeyObject) &&
+      Buffer.byteLength(material) > credentialFile.limit
+    ) {
+      throw new Error('Private key exceeds the size limit')
+    }
     const key =
       material instanceof crypto.KeyObject
         ? material
@@ -157,9 +166,9 @@ class AssertionSigner {
     try {
       version = fileVersion(await fs.promises.stat(this.file, { bigint: true }))
       if (version === this.version) return
-      material = await fs.promises.readFile(this.file)
-    } catch {
-      throw failure('key')
+      material = await credentialFile.readFile(this.file, version, 'key')
+    } catch (error) {
+      throw safe(error, 'key')
     }
     try {
       this.key = this.load(material)

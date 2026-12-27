@@ -7,7 +7,8 @@ const manifest = require('../../benchmarks/manifest.json')
 const benchJobs = require('../benchJobs')
 const report = require('../../benchmarks/report')
 const { setupFailure } = require('../../benchmarks/session')
-const { ROWS: CONSUMER_ROWS } = require('../../benchmarks/adapters/consumerSession')
+const consumerSession = require('../../benchmarks/adapters/consumerSession')
+const { ROWS: CONSUMER_ROWS } = consumerSession
 
 const WORKFLOW_FILE = path.join(__dirname, '..', '..', '..', '.github', 'workflows', 'bench.yml')
 const raw = fs.readFileSync(WORKFLOW_FILE, 'utf8')
@@ -145,6 +146,21 @@ describe('bench.yml', () => {
     expect(script).toMatch(/npm install --prefix "\$RUNNER_TEMP\/base" kafkajs@2\.2\.4\b/)
   })
 
+  test('packs the base_ref branch into its own prefix without failing the job, and gives report.js that prefix', () => {
+    const job = workflow.jobs.bench
+    const install = stepIn(job, 'base-src')
+
+    expect(install['continue-on-error']).toBe(true)
+    expect(install.env.BASE_REF).toBe(expr("inputs.base_ref || 'master'"))
+    expect(runs(install)).toMatch(/\^\[A-Za-z0-9\._\/-\]\+\$/)
+    expect(runs(install)).toMatch(
+      /git archive origin\/bench-base \| tar -x -C "\$RUNNER_TEMP\/base-src"/
+    )
+    expect(runs(install)).toMatch(/npm install --prefix "\$RUNNER_TEMP\/fork-base" /)
+    expect(at(job, 'base-src')).toBeLessThan(at(job, 'report.js'))
+    expect(runs(stepIn(job, 'report.js'))).toContain('--base-fork-dir "$RUNNER_TEMP/fork-base"')
+  })
+
   test('runs report.js for 3 runs against the two prefixes and writes into one directory', () => {
     const job = workflow.jobs.bench
     const command = runs(stepIn(job, 'report.js'))
@@ -168,6 +184,12 @@ describe('bench.yml', () => {
         description: expect.any(String),
         required: false,
         default: '',
+        type: 'string',
+      },
+      base_ref: {
+        description: expect.any(String),
+        required: false,
+        default: 'master',
         type: 'string',
       },
     })
@@ -374,7 +396,7 @@ describe('bench.yml', () => {
     const row = manifest.entries.find((entry) => entry.name === 'snappyReadback')
     const { timeoutMs } = require('../../benchmarks/adapters/snappyReadback')
 
-    expect(java.uses).toBe('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3')
+    expect(java.uses).toBe('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880')
     expect(java.with).toEqual({ distribution: 'temurin', 'java-version': '21' })
     expect(job.env).toEqual({ BENCH_SNAPPY_ROWS: '1', BENCH_ROW: expr('matrix.row') })
     expect(benchJobs.plan('snappyReadback').snappy).toEqual([
@@ -552,6 +574,32 @@ describe('bench.yml', () => {
     expect(at(job, 'cp -R')).toBeLessThan(at(job, 'report.js'))
     expect(runs(stepIn(job, 'report.js'))).toMatch(/ --only "\$BENCH_ROW"$/m)
     expect(benchJobs.plan('consumer-session-audit').audit[0].row).toBe('consumer-session-audit')
+    for (const layout of ['single', 'multiple', 'mixed']) {
+      const root = tmp()
+      const single = path.join(root, 'rows', 'bench-raw')
+      const nested = path.join(root, 'rows', 'report-consumer-b', 'bench-raw')
+      const other = path.join(root, 'rows', 'report-consumer-a', 'bench-raw')
+      const write = (dir, name) => {
+        fs.mkdirSync(dir, { recursive: true })
+        fs.writeFileSync(path.join(dir, name), name)
+      }
+      if (layout !== 'multiple') write(single, 'a')
+      if (layout !== 'single') write(nested, 'b')
+      if (layout === 'multiple') write(other, 'a')
+      const result = spawnSync('bash', ['-c', join], {
+        env: { ...process.env, RUNNER_TEMP: root },
+        encoding: 'utf8',
+      })
+      const files = fs.readdirSync(path.join(root, 'bench', 'bench-raw')).sort()
+      if (layout === 'mixed') {
+        expect(result.status).toBe(1)
+        expect(result.stderr).toContain('Mixed single and per-row receipt layouts')
+        expect(files).toEqual([])
+      } else {
+        expect(result.status).toBe(0)
+        expect(files).toEqual(layout === 'single' ? ['a'] : ['a', 'b'])
+      }
+    }
   })
 
   test('runs each selected telemetry row in its own job on the telemetry cluster', () => {
@@ -672,6 +720,119 @@ describe('bench.yml', () => {
     expect(markdown).toContain(`### ${each} (node 22): valid`)
   })
 
+  test('preserves the consumer audit results and rejects missing, duplicate or foreign rows', () => {
+    const { AUDIT } = consumerSession
+    const reports = tmp()
+    const input = AUDIT.name + ',consumer-eachMessage,consumer-eachBatch'
+    const scope = benchJobs.plan(input).audit[0].scope.split(',')
+    const results = consumerSession.audit(path.join(reports, 'raw', 'audit.jsonl'), {
+      BENCH_AUDIT_ROWS: scope.join(','),
+    })
+    results.rows[scope[0]] = { status: 'valid', aaSpreadPercent: 1.25 }
+    const { rows, detail } = consumerSession.rows(AUDIT, 'fork', { outputs: [results] })
+    const write = (dir, table) => {
+      const details = [{ ...detail, benchmark: AUDIT.name, raw: 'bench-raw/audit/' }]
+      fs.writeFileSync(
+        path.join(dir, 'bench-report.json'),
+        JSON.stringify({ rows: table, details })
+      )
+      return benchJobs.collect(reports, { input })
+    }
+    const fromAudit = (joined) => joined.rows.filter((r) => r.source === AUDIT.name)
+    const lone = write(reports, rows)
+    expect(fromAudit(lone)).toEqual(rows.map((r) => ({ ...r, source: AUDIT.name })))
+    expect(lone.details).toMatchObject([{ benchmark: AUDIT.name, status: 'error' }])
+    expect(rows.filter((r) => r.status === 'valid')).toHaveLength(1)
+    expect(rows.filter((r) => r.status === 'error')).toHaveLength(1)
+    expect(rows.filter((r) => r.status === 'omitted')).toHaveLength(rows.length - 2)
+
+    const dir = path.join(reports, `report-${AUDIT.name}`)
+    fs.mkdirSync(dir)
+    const [missing, duplicate, ...rest] = rows
+    const foreign = { ...duplicate, benchmark: `${AUDIT.name}/unknown` }
+    const broken = fromAudit(write(dir, [...rest, duplicate, duplicate, foreign]))
+    const find = (row) => broken.find((r) => r.benchmark === row.benchmark)
+    expect(find(missing)).toMatchObject({
+      status: 'error',
+      reason: expect.stringMatching(/no row/),
+    })
+    expect(find(duplicate)).toMatchObject({
+      status: 'error',
+      reason: 'duplicate consumer audit result',
+    })
+    expect(find(foreign)).toMatchObject({
+      status: 'error',
+      reason: expect.stringMatching(/does not own/),
+    })
+    const failed = consumerSession.rows(AUDIT, 'fork', { error: 'audit failed' })
+    expect(fromAudit(write(dir, failed.rows))).toEqual([{ ...failed.rows[0], source: AUDIT.name }])
+    const omitted = consumerSession.rows(AUDIT, 'fork', { outputs: [{ omitted: 'unavailable' }] })
+    expect(fromAudit(write(dir, omitted.rows))).toEqual([
+      { ...omitted.rows[0], source: AUDIT.name },
+    ])
+  })
+
+  test.each(['named', 'lone'])(
+    'checks scope and spread in a %s consumer audit report',
+    (layout) => {
+      const { AUDIT } = consumerSession
+      const reports = tmp()
+      const dir = layout === 'lone' ? reports : path.join(reports, `report-${AUDIT.name}`)
+      fs.mkdirSync(dir, { recursive: true })
+      const batch = 'consumer-eachBatch'
+      const message = 'consumer-eachMessage'
+      const input = `${AUDIT.name},${batch}`
+      const results = consumerSession.audit(path.join(reports, 'raw', 'audit.jsonl'), {
+        BENCH_AUDIT_ROWS: batch,
+      })
+      results.rows[batch] = { status: 'valid', aaSpreadPercent: 1.25 }
+      const { rows } = consumerSession.rows(AUDIT, 'fork', { outputs: [results] })
+      const child = (name) => `${AUDIT.name}/${name}`
+      const measured = rows.find((row) => row.benchmark === child(batch))
+      const sibling = rows.find((row) => row.benchmark === child(message))
+      const collect = (selection, table) => {
+        const out = tmp()
+        fs.writeFileSync(path.join(dir, 'bench-report.json'), JSON.stringify({ rows: table }))
+        const status = benchJobs.main(['collect', reports, out], {
+          env: { ROWS: selection },
+          log: jest.fn(),
+        })
+        expect(status).toBe(0)
+        const markdown = fs.readFileSync(path.join(out, 'bench-report.md'), 'utf8')
+        const joined = JSON.parse(fs.readFileSync(path.join(out, 'bench-report.json'), 'utf8'))
+        const find = (name) => joined.rows.find((row) => row.benchmark === child(name))
+        return { markdown, find, rows: joined.rows.filter((row) => row.source === AUDIT.name) }
+      }
+      const mismatch = { status: 'error', reason: expect.stringMatching(/dispatch scope/) }
+      const swapped = collect(`${AUDIT.name},${message}`, rows)
+      expect(swapped.find(batch)).toMatchObject(mismatch)
+      expect(swapped.find(message)).toMatchObject(mismatch)
+      const full = collect(AUDIT.name, rows)
+      expect(full.find(batch)).toMatchObject(measured)
+      expect(full.find(message)).toMatchObject(mismatch)
+
+      for (const change of [
+        { min: undefined },
+        {
+          status: 'inconclusive',
+          reason: 'noise',
+          min: undefined,
+          median: undefined,
+          max: undefined,
+        },
+        { max: 2 },
+        { ratio: 'invalid' },
+      ]) {
+        const malformed = rows.map((r) => (r === measured ? { ...r, ...change } : r))
+        const result = collect(input, malformed)
+        expect(result.find(batch)).toMatchObject({ status: 'error' })
+        expect(result.markdown).toContain(result.find(batch).reason)
+        expect(result.find(message)).toMatchObject(sibling)
+      }
+      expect(collect(input, [null, ...rows]).rows).toMatchObject([{ status: 'error' }])
+    }
+  )
+
   test('joins the lone report that the download extracts into the reports directory itself when one artifact matched', () => {
     const reports = tmp()
     const input = 'compare-produce-latency,compare-consume-throughput,compare-consume-throughput-1k'
@@ -759,7 +920,7 @@ describe('bench.yml', () => {
   test('pins every action to a full commit SHA', () => {
     for (const step of steps.filter((step) => step.uses))
       expect(step.uses).toMatch(/^[\w.-]+\/[\w.-]+@[0-9a-f]{40}$/)
-    expect(raw).toContain('actions/setup-java@cf277c60eb25467037889841efdb72551f06f6c3 # v4.9.1')
+    expect(raw).toContain('actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0')
   })
 
   test('passes no expression into a run script', () => {

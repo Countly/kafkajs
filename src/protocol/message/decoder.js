@@ -28,11 +28,13 @@ const BODY_DECODERS = { 0: V0Decoder, 1: V1Decoder }
  *
  * @param {string} offset the message's offset, a decimal string
  * @param {number} size the message's byte length, from the set entry's size field
- * @param {import('../decoder')} decoder positioned at the message's CRC
+ * @param {import('../decoder')} decoder positioned at the message's CRC; it is moved past the
+ *   message's `size` bytes, whatever the body reads of them
  * @param {object} [options]
  * @param {boolean} [options.checkCrcs=true] verify the CRC-32 (Java's `check.crcs`)
  * @returns {object} the message with its entry `offset`, `size`, `crc` and `magicByte`
- * @throws {KafkaJSCorruptRecordError} with reason `length` for a size below the smallest message,
+ * @throws {KafkaJSCorruptRecordError} with reason `length` for a size below the smallest message
+ *   or a key or value that runs past it,
  *   with reason `magic` for a magic byte outside 0 to 2 (a negative one included), and with reason
  *   `checksum` for a CRC that does not match; each carries the message's `offset`
  * @throws {KafkaJSPartialMessageError} when fewer than `size` bytes remain
@@ -56,9 +58,15 @@ module.exports = (offset, size, decoder, { checkCrcs = true } = {}) => {
     )
   }
 
-  const crc = decoder.readInt32()
-  const covered = checkCrcs ? decoder.slice(size - CRC_BYTES) : null
-  const magicByte = decoder.readInt8()
+  // The message is read within its declared size and the decoder moves past all of it, as Java
+  // reads a legacy record from its own slice: bytes the body leaves unread are skipped, never
+  // decoded as further entries.
+  const message = decoder.slice(size)
+  decoder.forward(size)
+
+  const crc = message.readInt32()
+  const covered = checkCrcs ? message.slice(size - CRC_BYTES) : null
+  const magicByte = message.readInt8()
   const decodeBody = BODY_DECODERS[magicByte]
 
   if (decodeBody === undefined) {
@@ -85,5 +93,19 @@ module.exports = (offset, size, decoder, { checkCrcs = true } = {}) => {
     }
   }
 
-  return Object.assign({ offset, size, crc, magicByte }, decodeBody(decoder))
+  let body
+  try {
+    body = decodeBody(message)
+  } catch (error) {
+    // Every byte of the size is here, so a key or value that runs past it is a size that lies.
+    if (error instanceof KafkaJSPartialMessageError) {
+      throw new KafkaJSCorruptRecordError(
+        `Legacy message body runs past its size ${size}: ${error.message}`,
+        { reason: 'length', offset, cause: error }
+      )
+    }
+    throw error
+  }
+
+  return Object.assign({ offset, size, crc, magicByte }, body)
 }

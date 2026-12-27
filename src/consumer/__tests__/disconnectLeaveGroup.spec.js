@@ -166,6 +166,29 @@ describe('Consumer > disconnect({ leaveGroup })', () => {
     ...(instanceId ? { instanceId } : {}),
   })
 
+  test.each(['stop', 'disconnect'])('%s ends a pending position check', async (method) => {
+    const { consumer, cluster, runner } = await start('consumer')
+    const group = runner().consumerGroup
+    const { promise, resolve } = Promise.withResolvers()
+    cluster.leaderEpoch = () => 5
+    cluster.findLeaderForPartitions = () => ({ 0: [0] })
+    cluster.findBroker = async () => ({
+      negotiatedVersion: () => 4,
+      offsetForLeaderEpoch: () => promise,
+    })
+    group.offsetManager.committedOffsets()[TOPIC][0] = '10'
+    group.offsetManager.resolvedEpochs[TOPIC][0] = 4
+    const round = group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+    await new Promise(setImmediate)
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(true)
+
+    await consumer[method]()
+    expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    resolve({ topics: [] })
+    await round
+    expect(group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
+  })
+
   describe('what each protocol sends', () => {
     // protocol, member kind, leaveGroup, the one request it sends (or none)
     test.each([

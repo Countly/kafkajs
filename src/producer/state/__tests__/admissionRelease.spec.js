@@ -622,6 +622,7 @@ describe('Producer > the buffer > release at the terminal owner', () => {
     const shares = records.map((record) => held(record) - 8192)
     const sent = watch(producer.send({ topic: TOPIC, messages: records }))
     records.length = 0
+    // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
     store = null
     await flushAll()
 

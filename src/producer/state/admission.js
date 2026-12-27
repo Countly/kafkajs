@@ -52,7 +52,7 @@ class Reservation {
 /**
  * @typedef {object} Waiter a send waiting for room
  * @property {number} bytes its charge
- * @property {number} since when it began to wait, epoch ms
+ * @property {number} since when it began to wait, monotonic ms
  * @property {ReturnType<typeof setTimeout>} timer its `maxBlockMs` or deadline timer
  * @property {(reservation: Reservation) => void} resolve
  * @property {(error: Error) => void} reject
@@ -158,7 +158,8 @@ class Admission {
       return new Reservation(bytes, this.#give)
     }
 
-    const remaining = deadline.remaining()
+    // Whole milliseconds: a deadline as long as maxBlockMs, begun a moment ago, does not come first.
+    const remaining = Math.ceil(deadline.remaining())
     const byDeadline = remaining < this.#maxBlockMs
     const wait = byDeadline ? remaining : this.#maxBlockMs
     if (wait === 0) {
@@ -183,7 +184,7 @@ class Admission {
         reject(this.#lastCancel)
         return
       }
-      const waiter = { bytes, since: Date.now(), timer: null, resolve, reject }
+      const waiter = { bytes, since: performance.now(), timer: null, resolve, reject }
       this.#waiters.push(waiter)
       this.#waitingBytes += bytes
       if (abortSignal != null) {
@@ -204,7 +205,9 @@ class Admission {
         waiter.resolve = null
         this.#detachAbort(waiter)
         this.#waitingBytes -= bytes
-        reject(this.#refusal(byDeadline, bytes, deadline, Date.now() - waiter.since))
+        reject(
+          this.#refusal(byDeadline, bytes, deadline, Math.floor(performance.now() - waiter.since))
+        )
         this.#grant()
       }, wait)
       if (waiter.resolve === null) {

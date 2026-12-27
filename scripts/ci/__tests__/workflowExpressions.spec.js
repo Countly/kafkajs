@@ -64,7 +64,7 @@ describe('long-window acceptance workflow', () => {
     for (const flag of ['--verdict', '--tree', '--run', '--attempt']) expect(run).toContain(flag)
     expect(run).not.toContain('--replay-diagnostic')
     expect(config.jobs.verdict.needs).toContain('telemetry-long-window-verdict')
-    expect(config.jobs.verdict.needs).not.toContain('telemetry-seeded-control')
+    expect(config.jobs).not.toHaveProperty('telemetry-seeded-control')
     const select = config.jobs.select.steps[0].run
     expect(select).toContain("['telemetry-long-window', 'telemetry-long-window-verdict']")
   })

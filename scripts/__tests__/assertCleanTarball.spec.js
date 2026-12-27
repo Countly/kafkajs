@@ -10,7 +10,6 @@ const COMPLETE = [
   'package.json',
   'index.js',
   'src/protocol/requests/describeCluster/index.js',
-  'docs/ShareConsumer.md',
   'docs/ClientTelemetry.md',
   'NOTICE',
   'LICENSE-APACHE-2.0',

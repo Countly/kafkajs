@@ -6,6 +6,7 @@ const {
   newLogger,
   createTopic,
   retryProtocol,
+  retryNotLeader,
 } = require('testHelpers')
 
 const EARLIEST = -2
@@ -58,7 +59,7 @@ describe('Broker > ListOffsets', () => {
       },
     ]
 
-    await broker.produce({ topicData: produceData })
+    await retryNotLeader(() => broker.produce({ topicData: produceData }))
 
     const topics = [
       {
@@ -104,7 +105,7 @@ describe('Broker > ListOffsets', () => {
       },
     ]
 
-    await broker.produce({ topicData: produceData() })
+    await retryNotLeader(() => broker.produce({ topicData: produceData() }))
     await broker.produce({ topicData: produceData() })
 
     let topics = [

@@ -66,10 +66,6 @@ module.exports = class Decoder {
     return (value >>> 1) ^ -(value & 1)
   }
 
-  static decodeZigZag64(longValue) {
-    return longValue.shiftRightUnsigned(1).xor(longValue.and(Long.fromInt(1)).negate())
-  }
-
   /**
    * Refuses a null array that the message definition does not allow to be null at the version
    * being read. `readUVarIntArray` and `readUVarIntArrayAsync` return null for a compact length
@@ -113,7 +109,8 @@ module.exports = class Decoder {
     return value
   }
 
-  constructor(buffer) {
+  constructor(buffer, budget = { remaining: buffer.length }) {
+    this.arrayBudget = budget
     this.buffer = buffer
     this.offset = 0
   }
@@ -134,7 +131,8 @@ module.exports = class Decoder {
   }
 
   /**
-   * Refuses a decoded array count above 1,000,000 before anything is allocated or read for it.
+   * Allow one array entry per frame byte across this decoder and its slices.
+   * Keep the separate one-million-entry cap on each individual allocation.
    * Complements `ensureReadable`, which only checks that the bytes exist: a large buffer could
    * otherwise make a hostile count allocate and decode millions of elements. Call it after the
    * reader's null and negative-length handling; compact readers pass the wire value minus one.
@@ -147,6 +145,10 @@ module.exports = class Decoder {
     if (count > MAX_ARRAY_COUNT) {
       throw countLimitError(count, MAX_ARRAY_COUNT, label)
     }
+    if (count > this.arrayBudget.remaining) {
+      throw countLimitError(count, this.arrayBudget.remaining, label)
+    }
+    this.arrayBudget.remaining -= count
 
     return count
   }
@@ -616,16 +618,29 @@ module.exports = class Decoder {
    */
   readVarLong() {
     let currentByte
-    let result = Long.fromInt(0)
     let i = 0
 
+    // Up to 7 bytes (49 bits) add up exactly in a Number: the common case, with no BigInt.
+    let small = 0
+    do {
+      this.ensureReadable(1, 'readVarLong')
+      currentByte = this.buffer[this.offset++]
+      small += (currentByte & OTHER_BITS) * 2 ** i
+      i += 7
+    } while (currentByte >= MOST_SIGNIFICANT_BIT && i < 49)
+
+    if (currentByte < MOST_SIGNIFICANT_BIT) {
+      return new Long(BigInt(small % 2 === 0 ? small / 2 : -(small + 1) / 2))
+    }
+
+    let result = BigInt(small)
     do {
       if (i > 63) {
         throw new KafkaJSInvalidLongError('Invalid Long, must contain 9 bytes or less')
       }
       this.ensureReadable(1, 'readVarLong')
       currentByte = this.buffer[this.offset++]
-      result = result.add(Long.fromInt(currentByte & OTHER_BITS).shiftLeft(i))
+      result += BigInt(currentByte & OTHER_BITS) << BigInt(i)
       i += 7
     } while (currentByte >= MOST_SIGNIFICANT_BIT)
 
@@ -634,11 +649,12 @@ module.exports = class Decoder {
       throw new KafkaJSInvalidLongError('Invalid Long, the tenth byte carries bits beyond 64')
     }
 
-    return Decoder.decodeZigZag64(result)
+    // zigzag
+    return new Long((result >> 1n) ^ -(result & 1n))
   }
 
   slice(size) {
-    return new Decoder(this.buffer.slice(this.offset, this.offset + size))
+    return new Decoder(this.buffer.slice(this.offset, this.offset + size), this.arrayBudget)
   }
 
   forward(size) {

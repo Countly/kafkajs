@@ -93,7 +93,6 @@ const AREAS = [
     specs: [
       'src/cluster/__tests__/committedOffsetRevisions.spec.js',
       'src/consumer/offsetManager/__tests__/commitOffsets.spec.js',
-      'src/consumer/offsetManager/__tests__/initializeConsumerOffsets.spec.js',
       'src/consumer/offsetManager/__tests__/isInvalidOffset.spec.js',
       'src/consumer/offsetManager/__tests__/offsetOperations.spec.js',
       'src/consumer/offsetManager/__tests__/resetObligations.spec.js',
@@ -114,10 +113,7 @@ const AREAS = [
           `${OFFSET_TESTS}/localOffsets.spec.js`,
           `${OFFSET_TESTS}/resetSchedules.spec.js`,
         ],
-        applyResolution: [
-          `${OFFSET_TESTS}/initializeConsumerOffsets.spec.js`,
-          `${OFFSET_TESTS}/resetSchedules.spec.js`,
-        ],
+        applyResolution: [`${OFFSET_TESTS}/resetSchedules.spec.js`],
         seedConsumedEpochs: [`${OFFSET_TESTS}/resolveOffsetsEpoch.spec.js`],
       },
       'src/consumer/offsetManager/offsetOperations.js': {
@@ -350,6 +346,7 @@ const AREAS = [
         `${NETWORK_TESTS}/connectionLifecycle.spec.js`,
       ],
       'src/network/socketFactory.js': [
+        'src/network/socketFactory.spec.js',
         `${NETWORK_TESTS}/tlsNegative.spec.js`,
         `${NETWORK_TESTS}/dnsAddresses.spec.js`,
       ],
@@ -402,6 +399,11 @@ const AREAS = [
         `${COMPRESSION}/compressionLevels.spec.js`,
         `${COMPRESSION}/customCodec.spec.js`,
         `${COMPRESSION}/codecBombs.spec.js`,
+        `${COMPRESSION}/decompressionBound.spec.js`,
+      ],
+      [`${COMPRESSION}/expansionBudget.js`]: [`${COMPRESSION}/expansionBudget.spec.js`],
+      [`${COMPRESSION}/gzip.js`]: [
+        `${COMPRESSION}/compressionLevels.spec.js`,
         `${COMPRESSION}/decompressionBound.spec.js`,
       ],
       [`${RECORD_BATCH}/decoder.js`]: [

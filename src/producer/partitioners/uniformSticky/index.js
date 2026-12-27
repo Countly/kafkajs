@@ -143,7 +143,7 @@ const UniformStickyPartitioner = ({
         return toPositive(murmur2(message.key)) % partitionMetadata.length
       }
 
-      const now = Date.now()
+      const now = performance.now()
       const current =
         sticky.get(topic) ??
         sticky.add(topic, { partition: -1, bytes: 0, usedAt: now, checked: null }, now)

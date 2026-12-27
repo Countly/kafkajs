@@ -10,6 +10,15 @@ const plainAuthenticatorProvider =
         if (sasl.username == null || sasl.password == null) {
           throw new KafkaJSSASLAuthenticationError('SASL Plain: Invalid username or password')
         }
+        if (
+          [sasl.authorizationIdentity, sasl.username, sasl.password].some(
+            (field) => field != null && `${field}`.includes('\u0000')
+          )
+        ) {
+          throw new KafkaJSSASLAuthenticationError(
+            'SASL Plain: authorizationIdentity, username and password must not contain a NUL character'
+          )
+        }
 
         const broker = `${host}:${port}`
 

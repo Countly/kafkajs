@@ -741,7 +741,7 @@ const SECTIONS = Object.freeze({
     key: (e) => `${e.ledger}\0${e.topic}\0${e.partition}`,
   },
   'reset-debt': {
-    entry: { client: Id, topic: Topic, topicId: Uuid, discharged: listOf(Count) },
+    entry: { client: Id, topic: Topic, topicId: Uuid, owed: listOf(Count) },
     key: (e) => `${e.client}\0${e.topicId}`,
   },
   'other-table': {

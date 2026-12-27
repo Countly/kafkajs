@@ -1,6 +1,8 @@
 const Encoder = require('./encoder')
 const { requestHeaderVersion, REQUEST_HEADER_V2 } = require('./headers')
 
+const INT32_SIZE = 4
+
 /**
  * Frames one encoded body: a 4-byte size, the request header, then the body.
  * @param {number} correlationId
@@ -11,19 +13,30 @@ const { requestHeaderVersion, REQUEST_HEADER_V2 } = require('./headers')
  * @returns {Encoder} the complete, size-prefixed frame
  */
 const frame = (correlationId, clientId, apiKey, apiVersion, payload) => {
-  const requestPayload = new Encoder()
+  const header = new Encoder(INT32_SIZE + 64)
+    .writeInt32(0) // the size, written below once it is known
     .writeInt16(apiKey)
     .writeInt16(apiVersion)
     .writeInt32(correlationId)
     .writeString(clientId)
 
   if (requestHeaderVersion(apiKey, apiVersion) === REQUEST_HEADER_V2) {
-    requestPayload.writeTaggedFields()
+    header.writeTaggedFields()
   }
 
-  requestPayload.writeEncoder(payload)
+  if (payload == null || !Buffer.isBuffer(payload.buf)) {
+    throw new Error('value should be an instance of Encoder')
+  }
 
-  return new Encoder().writeInt32(requestPayload.size()).writeEncoder(requestPayload)
+  // One exact-size buffer, every byte of it written below, and a single copy of the body.
+  const headerBytes = header.buffer
+  const body = payload.buffer
+  const buffer = Buffer.allocUnsafe(headerBytes.length + body.length)
+  headerBytes.copy(buffer, 0)
+  body.copy(buffer, headerBytes.length)
+  buffer.writeInt32BE(buffer.length - INT32_SIZE, 0)
+
+  return Encoder.wrap(buffer)
 }
 
 /**

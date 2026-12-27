@@ -1,3 +1,4 @@
+const boundedAuthBytes = require('../../../sasl/boundedAuthBytes')
 const Decoder = require('../../../decoder')
 const Encoder = require('../../../encoder')
 const { parse: parseV0 } = require('../v0/response')
@@ -26,7 +27,7 @@ const decode = async (rawData) => {
 
   // Re-wrapped with an INT32 length so a mechanism provider's response.decode() still finds the
   // prefix it has always been handed. The compact framing stops at this codec's boundary.
-  const authBytes = new Encoder().writeBytes(decoder.readUVarIntBytes()).buffer
+  const authBytes = new Encoder().writeBytes(boundedAuthBytes(decoder.readUVarIntBytes())).buffer
   const sessionLifetimeMs = decoder.readInt64().toString()
 
   decoder.readTaggedFields()

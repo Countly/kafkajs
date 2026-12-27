@@ -360,7 +360,7 @@ describe('round-owned retry and stale-epoch waits', () => {
       Object.assign(new Error('stale epoch'), { type: 'STALE_MEMBER_EPOCH' }),
       2
     )
-    const standalone = observe(group.awaitFreshEpochFor(error, Date.now() + 1000))
+    const standalone = observe(group.awaitFreshEpochFor(error, performance.now() + 1000))
     await jest.advanceTimersByTimeAsync(0)
     group.generationId = 3
     await jest.advanceTimersByTimeAsync(100)

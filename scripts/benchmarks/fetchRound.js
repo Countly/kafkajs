@@ -280,7 +280,7 @@ async function measure(
   }
   throw new Error(
     `Void no-GC window in ${attempts} attempt(s): the last saw ${collections} collection(s) and ` +
-      `${allocated} allocated bytes; run with --expose-gc --max-semi-space-size=256`
+      `${allocated} allocated bytes; run with --expose-gc --max-semi-space-size=512 --min-semi-space-size=512`
   )
 }
 

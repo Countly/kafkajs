@@ -1,0 +1,27 @@
+name: Feature request
+description: Suggest a new feature or a change.
+labels: ['enhancement']
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: What do you want to do that you cannot do today?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: What should the client do?
+      description: If you can, show how the API could look. Link the Kafka Improvement Proposal (KIP), or how another client does it.
+    validations:
+      required: true
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: What do you use until then?
+  - type: checkboxes
+    id: help
+    attributes:
+      label: Help
+      options:
+        - label: I would like to work on this myself.

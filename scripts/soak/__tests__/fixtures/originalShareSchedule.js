@@ -35,6 +35,7 @@ const diagnostics = require('../../../../testHelpers/shareLiveDiagnostics')
  * @param {Function} [options.processResources] Scripts process gauges from real timer ownership; omitted gauges are empty.
  * @param {boolean} [options.twoScopes=false] Runs paced priming/archive controls instead of the original immediate-reply fault schedule.
  * @param {boolean} [options.correlateCleanup=false] Scripts the OS clock port from the fake schedule for archive controls.
+ * @param {boolean} [options.retryScoredDiscovery=false] Refuse the first scored coordinator lookup on every broker.
  * @returns {Promise<object>} Original owner/evidence and weak first-use roots only.
  * @throws {Error} A scripted transport, cleanup or schedule failure.
  */
@@ -42,6 +43,7 @@ const originalShareSchedule = async ({
   short = true,
   correlateCleanup = false,
   twoScopes = false,
+  retryScoredDiscovery = false,
   retainPrime,
   checkBoundaryRoots = async () => {},
   damage = () => {},
@@ -299,6 +301,19 @@ const originalShareSchedule = async ({
           if (twoScopes && !priming && !boundaryChecked) {
             boundaryChecked = true
             await checkBoundaryRoots(primeRoots)
+            // A full pass of COORDINATOR_NOT_AVAILABLE triggers a real Metadata refresh.
+            if (retryScoredDiscovery)
+              for (const node of [0, 1, 2])
+                transport.schedule.once({ api: 'FindCoordinator', node }, ({ fields }) => ({
+                  coordinators: fields.coordinatorKeys.map((key) => ({
+                    key,
+                    nodeId: -1,
+                    host: '',
+                    port: -1,
+                    errorCode: 15,
+                    errorMessage: null,
+                  })),
+                }))
           }
         },
         disconnect: async () => io('admin-disconnect', { owner, driver, clock }),

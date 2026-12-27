@@ -185,8 +185,8 @@ describe('Broker > deleteRecords', () => {
     beforeEach(async () => {
       secondTopicName = `test-topic-${secureRandom()}`
 
-      // 3 partitions per broker
-      await createTopic({ topic: secondTopicName, partitions: 9 })
+      // 3 partitions per broker. A broker lists itself as leader before the partition exists on it.
+      await createTopic({ topic: secondTopicName, partitions: 9, warmUp: true })
 
       metadata = await retryProtocol('UNKNOWN_TOPIC_OR_PARTITION', () =>
         retryProtocol('LEADER_NOT_AVAILABLE', () => seedBroker.metadata([secondTopicName]))

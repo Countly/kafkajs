@@ -10,8 +10,13 @@
  * `hookTimeoutsRecorded: true`. Events that belong to no test (`error`, `describe_retry`, `*All` hook
  * failures) go to `run`. The record lives in memory and is written once, at teardown, to
  * `MUTANT_EVIDENCE_FILE` with the per-run `MUTANT_NONCE` the runner chose.
+ *
+ * A worker thread (`memoryGuard.js`) kills the run once its processes hold more than
+ * `MUTANT_MEMORY_LIMIT` bytes of resident memory, and says so in the event record.
  */
 const fs = require('fs')
+const path = require('path')
+const { Worker } = require('worker_threads')
 
 const base = require(process.env.MUTANT_BASE_ENVIRONMENT)
 const Base = base.TestEnvironment || base.default || base
@@ -67,6 +72,15 @@ class EventEnvironment extends Base {
     super(config, context)
     this.tests = new Map()
     this.run = []
+    if (process.env.MUTANT_EVIDENCE_FILE && process.env.MUTANT_MEMORY_LIMIT) {
+      const { MUTANT_EVIDENCE_FILE: file, MUTANT_NONCE: nonce } = process.env
+      const limit = Number(process.env.MUTANT_MEMORY_LIMIT)
+      this.memoryGuard = new Worker(path.join(__dirname, 'memoryGuard.js'), {
+        workerData: { file, nonce, limit },
+      })
+      this.memoryGuard.unref()
+      this.memoryGuardExit = new Promise((resolve) => this.memoryGuard.once('exit', resolve))
+    }
   }
 
   /**
@@ -109,10 +123,16 @@ class EventEnvironment extends Base {
   }
 
   /**
-   * Writes the evidence from private state, then lets the project's environment tear down.
+   * Has the memory guard kill the run's detached processes and end, writes the evidence from private
+   * state, then lets the project's environment tear down.
    * @returns {Promise<void>}
    */
   async teardown() {
+    if (this.memoryGuard) {
+      this.memoryGuard.ref() // or Jest could exit while waiting for it
+      this.memoryGuard.postMessage('stop')
+      await this.memoryGuardExit
+    }
     if (process.env.MUTANT_EVIDENCE_FILE) {
       fs.writeFileSync(
         process.env.MUTANT_EVIDENCE_FILE,

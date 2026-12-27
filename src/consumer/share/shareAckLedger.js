@@ -144,6 +144,15 @@ const encodeAcknowledgements = (entries, isRenewAck = false) => {
 }
 
 /**
+ * @param {object[]} entries Ledger entries.
+ * @returns {boolean} Whether they are in ascending offset order already.
+ */
+const ascending = (entries) => {
+  for (let i = 1; i < entries.length; i++) if (entries[i - 1].first > entries[i].first) return false
+  return true
+}
+
+/**
  * Owns one partition/acquisition's compact decisions and single-use request tickets. Transport,
  * handler authority, error-code classification and event emission belong to callers. No retries,
  * timers, broker access or automatic acquisition of replacement authority occur in this class.
@@ -154,6 +163,8 @@ class ShareAckLedger {
   #token
   #retired = false
   #flushEntry = null
+  /** Decided entries not yet in a terminal ticket, so a flush never scans held ones. */
+  #decided = new Set()
 
   /**
    * @param {object} options Acquisition metadata and classified walk.
@@ -218,7 +229,10 @@ class ShareAckLedger {
       if (entry.first <= previous || entry.first > entry.last)
         throw new KafkaJSNonRetriableError('Acquisition classifications overlap')
       this.#entries.set(String(entry.first), entry)
-      if (entry.state === 'decided') this.#trackFlush(entry)
+      if (entry.state === 'decided') {
+        this.#decided.add(entry)
+        this.#trackFlush(entry)
+      }
       previous = entry.last
     }
   }
@@ -239,13 +253,42 @@ class ShareAckLedger {
   }
 
   /**
+   * @param {string[]} offsets Offsets selected before the session queue runs.
+   * @returns {WeakSet<object>} Eligibility survives handler completion only for these entries.
+   * @throws {KafkaJSNonRetriableError} For an offset no longer held.
+   */
+  reserveRenewal(offsets) {
+    return new WeakSet(offsets.map((offset) => this.#held(offset)))
+  }
+
+  /**
+   * Keys are canonical decimal text, so a string that is a key needs no parsing: only a miss or
+   * another type goes through {@link parseOffset}, which throws for a malformed offset.
+   * @param {string|bigint|number} offset An offset.
+   * @returns {object|undefined} The entry starting at it, if any.
+   * @throws {KafkaJSNonRetriableError} For a malformed offset.
+   */
+  #entry(offset) {
+    return (
+      (typeof offset === 'string' && this.#entries.get(offset)) ||
+      this.#entries.get(String(parseOffset(offset)))
+    )
+  }
+
+  /**
    * @param {string|bigint|number} offset Delivered offset.
+   * @param {WeakSet<object>} [reserved] Entries held when this renewal joined the queue.
    * @returns {object} Held delivered entry; never returns automatic range entries.
    * @throws {KafkaJSNonRetriableError} For a late, foreign, retired or already-completed decision.
    */
-  #held(offset) {
-    const entry = this.#entries.get(String(parseOffset(offset)))
-    if (this.#retired || !entry || entry.automatic || entry.state !== 'held') {
+  #held(offset, reserved) {
+    const entry = this.#entry(offset)
+    if (
+      this.#retired ||
+      !entry ||
+      entry.automatic ||
+      (entry.state !== 'held' && !(entry.state === 'decided' && reserved?.has(entry)))
+    ) {
       throw new KafkaJSNonRetriableError(
         'Acknowledgement is outside its active handler acquisition'
       )
@@ -281,8 +324,8 @@ class ShareAckLedger {
 
   /**
    * Same promotion as {@link ShareAckLedger#complete} for `offsets[start, end)`, read in place, so
-   * a caller on a hot path builds neither an offset array nor a `Set`. It is not allocation-free:
-   * every lookup still parses its offset and stringifies the entry key.
+   * a caller on a hot path builds neither an offset array nor a `Set`. A repeated offset is
+   * promoted once, as in {@link ShareAckLedger#complete}.
    * @param {string[]} offsets Acquired offsets, ascending, normally {@link ShareAckLedger#offsets}
    *   or a subset of it.
    * @param {number} start First offset of the selection.
@@ -296,7 +339,10 @@ class ShareAckLedger {
     if (defaultType !== 'accept' && defaultType !== 'release')
       throw new KafkaJSNonRetriableError('Invalid default acknowledgement')
     for (let i = start; i < end; i++) this.#held(offsets[i])
-    for (let i = start; i < end; i++) this.#promote(this.#held(offsets[i]), defaultType)
+    for (let i = start; i < end; i++) {
+      const entry = this.#entry(offsets[i])
+      if (entry.state === 'held') this.#promote(entry, defaultType)
+    }
   }
 
   /**
@@ -307,6 +353,7 @@ class ShareAckLedger {
   #promote(entry, defaultType) {
     entry.type = entry.type ?? TYPES[defaultType]
     entry.state = 'decided'
+    this.#decided.add(entry)
     this.#trackFlush(entry)
   }
 
@@ -374,21 +421,23 @@ class ShareAckLedger {
    * An overdue terminal acknowledgement remains eligible; only starting a handler is lock-gated.
    * @param {object} options Captured original identity and request kind.
    * @param {object|symbol} options.token Original identity, never a rebuilt equivalent.
+   * @param {WeakSet<object>} [options.reserved] Eligibility captured at enqueue time.
    * @param {string[]} [options.renewOffsets] Held offsets to renew; absent means terminal decisions.
    * @returns {{ticket:object|null,results:object[]}} Ticket is opaque apart from immutable wire fields.
    * @throws {KafkaJSNonRetriableError} For conflicting renewals or malformed selected entries.
    */
-  prepare({ token, renewOffsets }) {
+  prepare({ token, renewOffsets, reserved }) {
     if (this.#retired) return { ticket: null, results: [] }
     if (token !== this.#token) return { ticket: null, results: this.invalidate('session-lost') }
     const isRenewAck = renewOffsets !== undefined
     const entries = isRenewAck
-      ? [...new Set(renewOffsets)].map((offset) => this.#held(offset))
-      : [...this.#entries.values()].filter((e) => e.state === 'decided')
+      ? [...new Set(renewOffsets)].map((offset) => this.#held(offset, reserved))
+      : [...this.#decided]
     if (entries.some((e) => e.renewing))
       throw new KafkaJSNonRetriableError('Renewal already pending')
     if (!entries.length) return { ticket: null, results: [] }
-    if (isRenewAck) entries.sort((a, b) => (a.first < b.first ? -1 : a.first > b.first ? 1 : 0))
+    if (isRenewAck || !ascending(entries))
+      entries.sort((a, b) => (a.first < b.first ? -1 : a.first > b.first ? 1 : 0))
     const batches = encodeAcknowledgements(entries, isRenewAck)
     for (const batch of batches) {
       Object.freeze(batch.acknowledgeTypes)
@@ -400,7 +449,10 @@ class ShareAckLedger {
       if (isRenewAck) entry.renewing = true
       else entry.state = 'sent'
     }
-    if (!isRenewAck) this.#flushEntry = null
+    if (!isRenewAck) {
+      this.#decided.clear()
+      this.#flushEntry = null
+    }
     return { ticket, results: [] }
   }
 
@@ -433,13 +485,11 @@ class ShareAckLedger {
             })
       for (const range of ranges) output.push({ ...range, type: TYPE_NAMES[type], error })
     }
-    return output.sort((a, b) =>
-      BigInt(a.firstOffset) < BigInt(b.firstOffset)
-        ? -1
-        : BigInt(a.firstOffset) > BigInt(b.firstOffset)
-          ? 1
-          : 0
-    )
+    return output.sort((a, b) => {
+      const first = BigInt(a.firstOffset)
+      const other = BigInt(b.firstOffset)
+      return first < other ? -1 : first > other ? 1 : 0
+    })
   }
 
   /**
@@ -474,9 +524,7 @@ class ShareAckLedger {
         entry.duration = lockDuration ?? entry.duration
       }
       this.#flushEntry = null
-      for (const entry of this.#entries.values()) {
-        if (entry.state === 'decided') this.#trackFlush(entry)
-      }
+      for (const entry of this.#decided) this.#trackFlush(entry)
     }
     this.#pending.delete(ticket)
     for (const entry of entries) {
@@ -515,6 +563,7 @@ class ShareAckLedger {
     for (const outcome of this.#outcomes(entries, false, reason, cause)) results.push(outcome)
     for (const entry of entries) this.#entries.delete(String(entry.first))
     this.#retired = true
+    this.#decided.clear()
     this.#flushEntry = null
     return results
   }

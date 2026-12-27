@@ -1,5 +1,6 @@
 const { resultProblems } = require('./shareSoakResults')
 const { ShareProduceEvidence } = require('./shareSoakProduce')
+const { checkShareMetadata } = require('../soak/shareProtocol')
 const Decoder = require('../../src/protocol/decoder')
 const { responseHeaderVersion } = require('../../src/protocol/headers')
 const { readRequestHeader } = require('../../testHelpers/fakeSocket')
@@ -105,13 +106,20 @@ const verifyProtocolAnswers = async (rows) => {
           : {}
       const decoded = await codec.decode(body, options)
       const codes = errors(decoded)
+      const shareMetadata =
+        header.apiKey === 3 &&
+        request.role === 'share' &&
+        ['subscribe', 'run'].includes(request.operation)
       if (codes.some((code) => !Number.isInteger(code))) throw new Error('Invalid wire error code')
       if (codes.some((code) => code !== 0)) {
+        if (shareMetadata) throw new Error(`share ${request.operation} Metadata error response`)
         if (errors(operationResults.get(request.operationId)).some((code) => code !== 0))
           answers.push({ request, decoded, answeredAt: reply.at })
         continue
       }
       if (header.apiKey === 3) {
+        // The versioned codec reports errors independently but does not check exhaustion.
+        if (shareMetadata) checkShareMetadata(bytes.subarray(8), version)
         for (const topic of decoded.topicMetadata) {
           if (!topic.topicId || topic.topicId === '00000000-0000-0000-0000-000000000000') continue
           const previous = metadataTopics.get(topic.topicId)

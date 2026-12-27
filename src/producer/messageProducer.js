@@ -285,7 +285,7 @@ module.exports = ({
    */
   const sendBatchBy = async (request, refusal, track, abortSignal) => {
     // The delivery deadline counts from here, the option reads included.
-    const startedAt = Date.now()
+    const startedAt = performance.now()
     const generation = getGeneration()
     return produce(startedAt, request, false, generation, refusal, track, abortSignal)
   }
@@ -327,7 +327,7 @@ module.exports = ({
    * only after them. For a completed capture, every refusal is decided (`refusal`, the topic, the
    * config rule for `acks`, the records, the connection status); only then does the send change
    * anything. A successful admission can downgrade idempotence for acks other than -1.
-   * @param {number} startedAt when the public call began, in epoch ms
+   * @param {number} startedAt when the public call began, in monotonic ms
    * @param {ProduceRequest|SendBatchRequest} request
    * @param {boolean} single
    * @param {import('./generation')|undefined} generation the lifecycle that received the call
@@ -447,7 +447,7 @@ module.exports = ({
    * @returns {Promise}
    */
   const sendBy = async (request, refusal, track, abortSignal) => {
-    const startedAt = Date.now()
+    const startedAt = performance.now()
     const generation = getGeneration()
     return produce(startedAt, request, true, generation, refusal, track, abortSignal)
   }

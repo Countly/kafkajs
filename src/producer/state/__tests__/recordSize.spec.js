@@ -946,6 +946,188 @@ describe("Producer > the buffer > the producer's own copy of a send", () => {
     expect(partition.toString).toHaveBeenCalledTimes(1)
   })
 
+  test('a key and a partition the record inherits are captured as its own fields', () => {
+    const message = Object.assign(Object.create({ key: 'k', partition: 2 }), { value: 'v' })
+
+    const [copy] = Accumulator.snapshot([{ topic: TOPIC, messages: [message] }], () => {})
+
+    expect(copy.messages[0]).toEqual({ key: 'k', value: 'v', partition: 2 })
+  })
+
+  /** A one-record list whose `length` is what `length()` returns, counting its reads. */
+  const listWithLength = (length, reads = { length: 0 }) =>
+    new Proxy([{ value: 'v' }], {
+      get: (target, key) => {
+        if (key !== 'length') return target[key]
+        reads.length += 1
+        return length()
+      },
+    })
+
+  test('a messages list whose length is a record is refused, and that record is neither copied nor sent', async () => {
+    const { producer, admission, written, release } = await heldProducer()
+    const record = { value: 'hidden' }
+    const messages = listWithLength(() => record)
+
+    const refused = producer.send({ topic: TOPIC, messages }).catch((e) => e)
+    await release()
+    const error = await refused
+
+    expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+    expect(error.message).toBe(`Invalid messages array length [object] for topic "${TOPIC}"`)
+    expect(() => Accumulator.snapshot([{ topic: TOPIC, messages }])).toThrow(
+      KafkaJSNonRetriableError
+    )
+    expect(written).toEqual([])
+    expect(countersOf(admission)).toEqual(quiescent(admission))
+    await producer.disconnect()
+  })
+
+  test.each([
+    [2.5, '2.5'],
+    [-1, '-1'],
+    ['1', '"1"'],
+    [2 ** 32, '4294967296'],
+  ])(
+    'a messages list whose length is %p is refused with the invalid-length error, sending nothing',
+    async (length, shown) => {
+      const { producer, admission, written, release } = await heldProducer()
+
+      const refused = producer
+        .send({ topic: TOPIC, messages: listWithLength(() => length) })
+        .catch((e) => e)
+      await release()
+      const error = await refused
+
+      expect(error).toBeInstanceOf(KafkaJSNonRetriableError)
+      expect(error.message).toBe(`Invalid messages array length [${shown}] for topic "${TOPIC}"`)
+      expect(written).toEqual([])
+      expect(countersOf(admission)).toEqual(quiescent(admission))
+      await producer.disconnect()
+    }
+  )
+
+  test('a list length is read once and never converted', () => {
+    const reads = { length: 0 }
+    const length = { valueOf: jest.fn(() => 1) }
+
+    expect(() =>
+      Accumulator.snapshot([{ topic: TOPIC, messages: listWithLength(() => length, reads) }])
+    ).toThrow(`Invalid messages array length [object] for topic "${TOPIC}"`)
+    expect(reads.length).toBe(1)
+    expect(length.valueOf).not.toHaveBeenCalled()
+  })
+
+  test('a topicMessages list or a header-value array with an invalid length is refused, naming its place', () => {
+    expect(() => Accumulator.snapshot(listWithLength(() => -1))).toThrow(
+      new KafkaJSNonRetriableError('Invalid topicMessages array length [-1]')
+    )
+    const trace = new Proxy(['one'], {
+      get: (target, key) => (key === 'length' ? 1.5 : target[key]),
+    })
+    expect(() =>
+      Accumulator.snapshot([
+        { topic: TOPIC, messages: [{ value: 'v' }, { value: 'v', headers: { trace } }] },
+      ])
+    ).toThrow(
+      new KafkaJSNonRetriableError(
+        `Invalid header array length [1.5] for header "trace" of the message at index 1 for topic "${TOPIC}"`
+      )
+    )
+  })
+
+  test('snapshot captures repeated header Buffers after timestamp conversion', () => {
+    const store = new ArrayBuffer(4, { maxByteLength: 8 })
+    const trace = Object.setPrototypeOf(new Uint8Array(store), Buffer.prototype)
+    const timestamp = {
+      valueOf: () => {
+        store.resize(8)
+        return 1
+      },
+    }
+    const messages = [{ value: 'v', headers: { trace: [trace] }, timestamp }]
+    const [copy] = Accumulator.snapshot([{ topic: TOPIC, messages }])
+
+    expect(copy.messages[0].headers.trace[0]).toHaveLength(8)
+  })
+
+  test("a value Buffer that a partition's conversion grows is captured and charged as the conversion left it", async () => {
+    const { producer, admission, written, release } = await heldProducer()
+    const store = new ArrayBuffer(4, { maxByteLength: 16 })
+    const value = Object.setPrototypeOf(new Uint8Array(store), Buffer.prototype)
+    value.fill(0x61)
+    const partition = {
+      toString: () => {
+        store.resize(8)
+        new Uint8Array(store).fill(0x62)
+        return '0'
+      },
+    }
+
+    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value, partition }] }))
+    await flushAll()
+    expect(admission.reserved).toBe(
+      chargeOf(
+        [{ topic: TOPIC, messages: [{ value: Buffer.alloc(8, 'b'), partition: '0' }] }],
+        admission.capacity
+      ).total
+    )
+    await release()
+
+    expect(sent.state).toBe('fulfilled')
+    const { records } = await readBatch(written[0].bytes)
+    expect(records.map(({ value: bytes }) => String(bytes))).toEqual(['bbbbbbbb'])
+    await producer.disconnect()
+  })
+
+  test('an element added to Array.prototype after the call does not fill a hole of a header-value array', async () => {
+    const { producer, written, release } = await heldProducer()
+    const trace = ['first']
+    trace[2] = 'third'
+
+    const sent = watch(
+      producer.send({ topic: TOPIC, messages: [{ value: 'v', headers: { trace } }] })
+    )
+    try {
+      // eslint-disable-next-line no-extend-native
+      Object.defineProperty(Array.prototype, 1, {
+        value: 'planted',
+        configurable: true,
+        writable: true,
+      })
+      await release()
+    } finally {
+      delete Array.prototype[1]
+    }
+
+    expect(sent.state).toBe('fulfilled')
+    const { records } = await readBatch(written[0].bytes)
+    expect(records[0].headers.trace.map(String)).toEqual(['first', 'third'])
+    await producer.disconnect()
+  })
+
+  test('a key or timestamp added to Object.prototype after the call is not sent for a record that lacks it', async () => {
+    const { producer, written, release } = await heldProducer()
+
+    const sent = watch(producer.send({ topic: TOPIC, messages: [{ value: 'v' }] }))
+    try {
+      // eslint-disable-next-line no-extend-native
+      Object.prototype.key = 'planted'
+      // eslint-disable-next-line no-extend-native
+      Object.prototype.timestamp = 1
+      await release()
+    } finally {
+      delete Object.prototype.key
+      delete Object.prototype.timestamp
+    }
+
+    expect(sent.state).toBe('fulfilled')
+    const { records } = await readBatch(written[0].bytes)
+    expect(records[0].key).toBeNull()
+    expect(records[0].timestamp).not.toBe('1')
+    await producer.disconnect()
+  })
+
   test('changing a record, its headers, a header-value array or its timestamps after the call changes neither the bytes nor the charge', async () => {
     const { producer, admission, written, release } = await heldProducer()
     const date = new Date(1700000000123)

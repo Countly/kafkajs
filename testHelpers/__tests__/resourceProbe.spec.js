@@ -230,6 +230,7 @@ describe('createResourceProbe', () => {
       const { heapUsed: during } = await probe.snapshot()
       expect(retained).toHaveLength(2_000_000)
       expect(retained.reduce((sum, entry) => sum + entry.index, 0)).toBe(1_999_999_000_000)
+      // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
       retained = null
       const { heapUsed: after } = await probe.snapshot()
 

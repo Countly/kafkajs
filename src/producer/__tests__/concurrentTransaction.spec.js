@@ -4,21 +4,16 @@ const createProducer = require('../index')
 describe('Producer > Transactional producer', () => {
   let producer1, producer2, topicName, transactionalId, message
 
-  // The default retry budget (5 retries, ~9s) can be shorter than the coordinator's timed-out
-  // transaction cleanup interval (10s), so initProducerId gives up on CONCURRENT_TRANSACTIONS
-  // before producer1's abandoned transaction is aborted. The budget below waits ~21s in total
-  // (50 ms doubling to a 3 s cap, 12 retries) whatever the retrier's run-mode defaults are. It
-  // starts at 50 ms because the test cluster's coordinator left the abort pending for minutes when
-  // the first retry came as late as 300 ms. It goes to the producer: that is where
-  // initProducerId's retries read it from.
+  // No short transactionTimeout here: the coordinator also gives its own log writes that long, and
+  // looks at a write that missed it only every 30 s (Kafka 4.4 TransactionStateManager and
+  // TransactionMarkerChannelManager). With 100 ms the abort stayed pending past any retry budget.
+  // Producer 2's InitProducerId starts the abort, whatever the timeout is.
   const newProducer = () =>
     createProducer({
       cluster: createCluster(),
-      retry: { retries: 12, initialRetryTime: 50, multiplier: 2, maxRetryTime: 3000 },
       logger: newLogger(),
       idempotent: true,
       transactionalId,
-      transactionTimeout: 100,
     })
 
   beforeEach(async () => {

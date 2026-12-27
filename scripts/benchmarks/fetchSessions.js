@@ -393,6 +393,7 @@ async function memoryControl(options) {
   const withHeld = await retained(options)
   if (held.length !== 2097152 || held[2097151].value !== 2097151)
     throw new Error('Incomplete memory control')
+  // eslint-disable-next-line no-useless-assignment -- drops the reference so it can be collected
   held = null
   const withoutHeld = await retained(options)
   const delta = withHeld - withoutHeld

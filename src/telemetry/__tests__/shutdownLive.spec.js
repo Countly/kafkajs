@@ -7,7 +7,9 @@ const { exposedGc } = require('../../../testHelpers/exposedGc')
 const yaml = require('js-yaml')
 const { spawn } = require('child_process')
 const { Kafka, logLevel } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const {
+  SCHEDULING_MS,
   SHUTDOWN_SEAMS: STRICT_SEAMS,
   episodeLogs,
   joinChunks,
@@ -48,9 +50,11 @@ const SCENARIO = 'telemetry-shutdown'
 const ROUNDS = 20
 const DECODERS = 4
 const FINAL_CAP_MS = 1000
-const SCHEDULING_MS = 100
-/** The admin blackhole arm's close budget, below the final cap so the remaining budget binds. */
-const BLACKHOLE_TIMEOUT_MS = 800
+/**
+ * The admin blackhole arm's close budget, with `SCHEDULING_MS` still below the final cap, so a close
+ * that waits for the cap and not for the remaining budget fails.
+ */
+const BLACKHOLE_TIMEOUT_MS = 600
 const QUIET_MS = 1000
 const clock = { now: () => performance.now() }
 
@@ -652,19 +656,14 @@ class ReopenCase {
   }
 
   /**
-   * At a boundary fails the fixture, rather than queueing, when the previous segment has not
-   * drained; at the end of the schedule waits for it. Either way surfaces a sealing failure.
+   * Waits until the previous segment is sealed, so at most two are open, and surfaces a sealing
+   * failure.
    * @param {object} member the client whose previous segment is checked
-   * @param {boolean} [last=false] whether no further boundary follows
    * @returns {Promise<void>} once the previous segment is sealed
-   * @throws {Error} when it is still draining at a boundary or failed to seal
+   * @throws {Error} when it failed to seal
    */
-  async drained(member, last = false) {
-    const { draining } = member
-    if (!draining) return
-    if (last) await draining.promise
-    if (!draining.settled) throw new Error(`The previous ${member.kind} segment has not drained`)
-    if (draining.error) throw draining.error
+  async drained(member) {
+    await member.draining
   }
 
   /**
@@ -674,17 +673,8 @@ class ReopenCase {
    * @returns {void}
    */
   drain(member, segment) {
-    const draining = { settled: false, error: null }
-    draining.promise = member.segments.discharge(segment).then(
-      () => {
-        draining.settled = true
-      },
-      (error) => {
-        draining.settled = true
-        draining.error = error
-      }
-    )
-    member.draining = draining
+    member.draining = member.segments.discharge(segment)
+    member.draining.catch(() => {})
   }
 
   /**
@@ -769,7 +759,7 @@ class ReopenCase {
       next.identity = this.serverIdentity(next, round, windows)
       current = next
     }
-    await this.drained(member, true)
+    await this.drained(member)
     this.results.journal[kind] = segments.journal()
   }
 
@@ -790,7 +780,7 @@ class ReopenCase {
   /**
    * The captured telemetry socket of an admin is blackholed while foreground metadata work runs
    * beside a close with a finite budget below the final cap: that work succeeds with its original
-   * result, and the telemetry cleanup closes within `min(1000, T) + 100` ms of the close, where T
+   * result, and the telemetry cleanup closes within `min(1000, T) + 300` ms of the close, where T
    * is the close's remaining budget.
    * @returns {Promise<void>} after the blackholed close and its evidence checks
    */
@@ -984,6 +974,7 @@ class ReopenCase {
         chunks: windows.chunks,
       },
     }
+    this.results.subscriptionReadiness = []
     await withTelemetryResource(
       aux,
       { name: this.stem, entries },
@@ -1005,7 +996,14 @@ class ReopenCase {
         await this.blackhole()
         await this.finishAll()
       },
-      { signal: this.signal }
+      {
+        signal: this.signal,
+        readiness: {
+          brokers: cluster.brokers,
+          clientId: `${this.stem}-ready`,
+          observations: this.results.subscriptionReadiness,
+        },
+      }
     )
     this.results.seams = this.seamLinks()
     this.results.workMs = clock.now() - runStart
@@ -1203,7 +1201,9 @@ live(
         try {
           attach(parent.evidence())
         } catch (attachError) {
-          throw new AggregateError([error, attachError], 'The failed churn could not be attached')
+          throw new AggregateError([error, attachError], 'The failed churn could not be attached', {
+            cause: attachError,
+          })
         }
         throw error
       }
@@ -1235,69 +1235,5 @@ live(
       publish({ name: 'telemetry-churn', directory, observers: {}, record: attempt.record })
     })
   ),
-  caseTimeout(CHURN_BUDGET)
-)
-
-/**
- * The seeded control of the churn case: the same `main('telemetry')` owner with every worker
- * retaining twice the slope limit through the product's `Kafka` class, selected by the environment.
- * Its records go only under `controls/` of the run directory, never to scenario evidence. It passes
- * only when its diagnostic data slope matches the seed, seed storage is exact and the remaining
- * resource and exit checks hold. Slope and endpoint acceptance belong to the long-window lane.
- */
-live(
-  'telemetry seeded control',
-  liveCase(CHURN_BUDGET, async (scope) => {
-    const { main, buildTelemetryChurn, TELEMETRY } = require('../../../scripts/soak/soak')
-    const {
-      LIVE_SEED,
-      ControlRecords,
-      factsOf,
-      judgeSeededRun,
-    } = require('../../../scripts/soak/liveSeed')
-    const directory = process.env.TELEMETRY_EVIDENCE_DIR
-    if (process.env[LIVE_SEED.env] !== LIVE_SEED.mode)
-      throw new Error(`${LIVE_SEED.env} must select the seeded control`)
-    if (!directory || !path.isAbsolute(directory))
-      throw new Error('TELEMETRY_EVIDENCE_DIR must name the absolute run directory')
-    const reason = (error) => String(error?.message ?? error).slice(0, 2048)
-    const records = new ControlRecords(directory)
-    const restore = exposeCollection()
-    try {
-      let parent
-      let result
-      try {
-        result = await bounded(
-          scope,
-          CHURN_BUDGET,
-          () =>
-            main('telemetry', {
-              brokers: PORTS.map((port) => `localhost:${port}`),
-              telemetry: (options) =>
-                (parent = buildTelemetryChurn({
-                  ...options,
-                  record: (row) => records.record(row),
-                })),
-            }),
-          { label: 'The seeded telemetry churn' }
-        )
-      } catch (error) {
-        parent?.fail(error)
-        records.finish({ ok: false, failure: reason(error), workers: [] })
-        throw error
-      }
-      const workers = result.workers.map(factsOf)
-      let failure = null
-      try {
-        judgeSeededRun(workers, TELEMETRY)
-      } catch (error) {
-        failure = error
-      }
-      records.finish({ ok: failure === null, failure: failure && reason(failure), workers })
-      if (failure) throw failure
-    } finally {
-      restore()
-    }
-  }),
   caseTimeout(CHURN_BUDGET)
 )

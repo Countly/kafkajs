@@ -5,8 +5,11 @@ const MAX_INT = (1n << 63n) - 1n
 
 /** Writes only the protobuf primitives used by numeric telemetry, or counts their bytes. */
 class ProtoWriter {
-  /** @param {Buffer|null} buffer fixed output or null for measurement @returns {ProtoWriter} writer */
-  constructor(buffer = null) {
+  /** @param {Buffer|null} buffer fixed output or null for measurement
+   * @param {number[]} [lengths] message sizes in traversal order @returns {ProtoWriter} writer */
+  constructor(buffer = null, lengths = []) {
+    this.lengths = lengths
+    this.index = 0
     this.buffer = buffer
     this.offset = 0
   }
@@ -49,12 +52,20 @@ class ProtoWriter {
    * @returns {void} length-delimited message; never grows the destination buffer
    */
   message(field, body) {
-    const size = new ProtoWriter()
-    body(size)
     this.varint(field * 8 + 2)
-    this.varint(size.offset)
-    if (this.buffer) body(this)
-    else this.offset += size.offset
+    const index = this.index++
+    if (this.buffer) {
+      this.varint(this.lengths[index])
+      body(this)
+      return
+    }
+    // Reserve the parent's index before measuring its children. Only the total
+    // matters here, so count the length prefix after the body.
+    const start = this.offset
+    body(this)
+    const length = this.offset - start
+    this.lengths[index] = length
+    this.varint(length)
   }
 
   /** @param {number} field field number @param {bigint|number} value exact scalar
@@ -83,9 +94,11 @@ class ProtoWriter {
 /** Traverses the fixed MetricsData Sum/Gauge subset with deterministic field and point ordering. */
 class MetricsDataEncoding {
   /** @param {object} snapshot immutable collector sample @param {Array} points selected whole points
+   * @param {Map} [sorted] canonical attributes shared by probes of one snapshot
    * @returns {MetricsDataEncoding} bounded traversal @throws {RangeError} for excessive cardinality
    */
-  constructor(snapshot, points) {
+  constructor(snapshot, points, sorted = new Map()) {
+    this.sorted = sorted
     if (points.length > 257 || snapshot.resources.length > 5)
       throw new RangeError('Invalid telemetry size')
     this.snapshot = snapshot
@@ -104,9 +117,12 @@ class MetricsDataEncoding {
    * @param {number} field repeated field number @returns {void} canonical attributes
    */
   attributes(writer, attributes, field) {
-    for (const attr of [...attributes].sort((a, b) =>
-      a.key < b.key ? -1 : a.key > b.key ? 1 : 0
-    )) {
+    if (!this.sorted.has(attributes))
+      this.sorted.set(
+        attributes,
+        [...attributes].sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+      )
+    for (const attr of this.sorted.get(attributes)) {
       writer.message(field, (kv) => {
         kv.string(1, attr.key)
         kv.message(2, (value) => value.string(1, attr.value, true))
@@ -202,17 +218,31 @@ const measureMetricsData = (snapshot, points = snapshot.points) => {
  * @throws {RangeError} before allocation when raw size exceeds the positive local cap
  */
 const encodeMetricsData = (snapshot, { points = snapshot.points, maxBytes = MAX_BYTES } = {}) => {
-  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES)
-    throw new RangeError('Invalid telemetry cap')
-  const encoding = new MetricsDataEncoding(snapshot, points)
-  const size = new ProtoWriter()
-  encoding.write(size)
-  if (size.offset > maxBytes) throw new RangeError('Telemetry body exceeds cap')
-  const buffer = Buffer.alloc(size.offset)
-  const writer = new ProtoWriter(buffer)
-  encoding.write(writer)
-  if (writer.offset !== buffer.length) throw new RangeError('Telemetry length changed')
-  return buffer
+  return prepareMetricsData(snapshot, points, maxBytes).encode()
 }
 
-module.exports = { encodeMetricsData, measureMetricsData }
+/** Retain the winning prefix's message lengths for the final write.
+ * @param {object} snapshot immutable sample @param {Array} points selected points
+ * @param {number} maxBytes raw cap @param {Map} [sorted] canonical attributes for this sample
+ * @returns {object} measured size and bounded encoder
+ */
+const prepareMetricsData = (snapshot, points, maxBytes, sorted) => {
+  if (!Number.isInteger(maxBytes) || maxBytes < 1 || maxBytes > MAX_BYTES)
+    throw new RangeError('Invalid telemetry cap')
+  const encoding = new MetricsDataEncoding(snapshot, points, sorted)
+  const size = new ProtoWriter()
+  encoding.write(size)
+  return {
+    size: size.offset,
+    encode() {
+      if (size.offset > maxBytes) throw new RangeError('Telemetry body exceeds cap')
+      const buffer = Buffer.alloc(size.offset)
+      const writer = new ProtoWriter(buffer, size.lengths)
+      encoding.write(writer)
+      if (writer.offset !== buffer.length) throw new RangeError('Telemetry length changed')
+      return buffer
+    },
+  }
+}
+
+module.exports = { encodeMetricsData, measureMetricsData, prepareMetricsData }

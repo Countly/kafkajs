@@ -32,6 +32,7 @@ const {
   heartbeatAnswer,
   part,
   shareClient,
+  subscribeBeforeRecreation,
   until,
 } = require('./shareHarness')
 /**
@@ -821,11 +822,18 @@ class FaultCase {
    * @param {object} [options] Client options.
    * @param {number} [options.requestTimeout=30000] The Kafka request timeout.
    * @param {boolean} [options.enforce=true] The Kafka `enforceRequestTimeout` option.
+   * @param {string} [options.recreatedTopic] Topic recreated after subscription.
    * @param {object} [options.share] Overrides of the shareConsumer options.
    * @param {object} [options.retry] Overrides of the share retry policy.
    * @returns {Promise<void>}
    */
-  async start({ requestTimeout = 30000, enforce = true, share = {}, retry = {} } = {}) {
+  async start({
+    recreatedTopic,
+    requestTimeout = 30000,
+    enforce = true,
+    share = {},
+    retry = {},
+  } = {}) {
     process.on('unhandledRejection', this.onUnhandled)
     jest.useFakeTimers(FAKE)
     await advance(1000)
@@ -876,7 +884,11 @@ class FaultCase {
     this.removers.push(on(events.ACKNOWLEDGE, ({ payload }) => this.observeResult(payload)))
     this.cluster.answer('ShareFetch', (fields) => this.fetchAnswerFor(fields))
     this.cluster.answer('ShareGroupHeartbeat', (fields) => this.beatAnswerFor(fields))
-    await this.observer.scope(() => this.h.consumer.subscribe({ topics: [NAME] }))
+    await this.observer.scope(() =>
+      recreatedTopic
+        ? subscribeBeforeRecreation(this.h, NAME, recreatedTopic)
+        : this.h.consumer.subscribe({ topics: [NAME] })
+    )
   }
 
   /**

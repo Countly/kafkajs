@@ -3,6 +3,7 @@ const Encoder = require('../../../encoder')
 const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
+const buildBatches = require('../buildBatches')
 
 /**
  * Produce Request (Version: 3) => transactional_id acks timeout [topic_data]
@@ -42,37 +43,33 @@ module.exports = ({
   apiName: 'Produce',
   expectResponse: () => acks !== 0,
   encode: async () => {
-    const encodeTopic = topicEncoder(compression, compressionLevel, compressionCodec)
-    const encodedTopicData = []
+    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
+    const { topics, sizeBound } = await buildBatches({
+      topicData,
+      transactionalId,
+      compression,
+      encodePartition: (data) =>
+        encodePartitions({ ...data, transactionalId, producerId, producerEpoch }),
+    })
 
-    for (const data of topicData) {
-      encodedTopicData.push(
-        await encodeTopic({ ...data, transactionalId, producerId, producerEpoch })
-      )
-    }
-
-    return new Encoder()
+    // Everything is written straight into this one encoder, sized for it, so each record batch is
+    // copied once.
+    const encoder = new Encoder(sizeBound)
       .writeString(transactionalId)
       .writeInt16(acks)
       .writeInt32(timeout)
-      .writeArray(encodedTopicData)
-  },
-})
+      .writeInt32(topics.length)
 
-const topicEncoder =
-  (compression, compressionLevel, compressionCodec) =>
-  async ({ topic, partitions, transactionalId, producerId, producerEpoch }) => {
-    const encodePartitions = partitionsEncoder(compression, compressionLevel, compressionCodec)
-    const encodedPartitions = []
-
-    for (const data of partitions) {
-      encodedPartitions.push(
-        await encodePartitions({ ...data, transactionalId, producerId, producerEpoch })
-      )
+    for (const { key: topic, batches } of topics) {
+      encoder.writeString(topic).writeInt32(batches.length)
+      for (const { partition, recordBatch } of batches) {
+        encoder.writeInt32(partition).writeInt32(recordBatch.size()).writeEncoder(recordBatch)
+      }
     }
 
-    return new Encoder().writeString(topic).writeArray(encodedPartitions)
-  }
+    return encoder
+  },
+})
 
 const partitionsEncoder =
   (compression, compressionLevel, compressionCodec) =>
@@ -96,8 +93,5 @@ const partitionsEncoder =
       producerEpoch,
     })
 
-    return new Encoder()
-      .writeInt32(partition)
-      .writeInt32(recordBatch.size())
-      .writeEncoder(recordBatch)
+    return { partition, recordBatch }
   }

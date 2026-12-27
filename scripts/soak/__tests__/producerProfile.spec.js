@@ -2,6 +2,7 @@ const fs = require('node:fs')
 const os = require('node:os')
 const path = require('node:path')
 const { PROFILES, WORKLOADS, main, parseArgs } = require('../soak')
+const { RETAINED_BYTES } = require('../bounds')
 const { ObservationJournal } = require('../churnLedger')
 const { ClosingProbe } = require('../closingProbe')
 const {
@@ -391,8 +392,8 @@ describe('Producer churn > a run over fake ports', () => {
       const violations = await violationsOfHeap({ atEnd: (phase) => retained[phase] })
 
       expect(violations).toEqual([
-        `resources: after buffer-pressure: ${3 * MIB} bytes retained above after steady, more than ${2 * MIB}`,
-        `resources: after disconnect: ${3 * MIB} bytes retained above after steady, more than ${2 * MIB}`,
+        `resources: after buffer-pressure: ${3 * MIB} bytes retained above after steady, more than ${RETAINED_BYTES}`,
+        `resources: after disconnect: ${3 * MIB} bytes retained above after steady, more than ${RETAINED_BYTES}`,
       ])
     })
   })

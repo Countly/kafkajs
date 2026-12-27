@@ -1,5 +1,11 @@
 const { Kafka, logLevel } = require('../../../index')
-const { plainTextBrokers, secureRandom, createTopic, newLogger } = require('testHelpers')
+const {
+  plainTextBrokers,
+  secureRandom,
+  createTopic,
+  newLogger,
+  retryNotLeader,
+} = require('testHelpers')
 const { instrument } = require('../../../scripts/soak/soak')
 const { readLog } = require('../../../testHelpers/rawLog')
 const { writeEvidence, wireVersionsOf } = require('../../../testHelpers/e2eEvidence')
@@ -75,6 +81,8 @@ live('Idle reaping live', () => {
       try {
         await createTopic({ topic, partitions: 1 })
         await admin.connect()
+        // Answers once the leader has created the partition; until then a consumer keeps rejoining.
+        await admin.fetchTopicOffsets(topic)
         await producer.connect()
         await consumer.connect()
         await consumer.subscribe({ topic, fromBeginning: true })
@@ -183,11 +191,16 @@ live('Idle reaping live', () => {
         broker = new Broker({ connectionPool: pool, logger })
         await broker.connect()
       }
-      pending = broker.fetch({
-        minBytes: 1,
-        maxWaitTime: 10000,
-        topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
-      })
+      const poll = (maxWaitTime) =>
+        broker.fetch({
+          minBytes: 1,
+          maxWaitTime,
+          topics: [{ topic, partitions: [{ partition: 0, fetchOffset: '0', maxBytes: 1048576 }] }],
+        })
+      // Opens the Fetch connection, learns its versions and waits until the leader serves the new
+      // partition, so the held fetch is a single request.
+      await retryNotLeader(() => poll(0))
+      pending = poll(10000)
       pending.catch(() => {})
       await waitFor(
         () => pool.pool.some((connection) => connection.requestQueue.inflight.size > 0),
@@ -203,7 +216,8 @@ live('Idle reaping live', () => {
       expect(fetch.socket).toBe(socket)
       expect(socket.destroyed).toBe(false)
       expect(fetch.requestQueue.inflight.size).toBe(1)
-      await pending
+      const { responses } = await pending
+      expect(responses[0].partitions[0]).toMatchObject({ partition: 0, errorCode: 0 })
       writeEvidence('idle-reap', {
         kind: 'held-fetch',
         protected: true,

@@ -2,6 +2,9 @@ const { inspect } = require('util')
 const { KafkaJSInvalidConfigurationError, KafkaJSNonRetriableError } = require('../../errors')
 const { ShareRunner } = require('./shareRunner')
 
+/** Key of the share consumer factory on the Kafka client. The factory is not part of the public API. */
+const SHARE_CONSUMER = Symbol('private:Kafka:shareConsumer')
+
 const MAX_INT = 2147483647
 const REJECTED = Object.freeze({
   fromBeginning: 'use the group config share.auto.offset.reset',
@@ -21,13 +24,14 @@ const DEFAULTS = Object.freeze({
   acknowledgementMode: 'implicit',
   acquireMode: 'record_limit',
   maxRecords: 500,
+  maxDecompressedBatchBytes: 67108864,
   minBytes: 1,
   maxBytes: 10485760,
   maxWaitTimeInMs: 500,
   metadataMaxAge: 300000,
   maxPollInterval: 300000,
   rackId: '',
-  retry: { retries: 5 },
+  retry: undefined,
   allowAutoTopicCreation: true,
   checkCrcs: true,
   maxInFlightRequests: 5,
@@ -35,6 +39,7 @@ const DEFAULTS = Object.freeze({
 const SHARE_CONSUMER_FIELDS = Object.freeze([...Object.keys(REJECTED), ...Object.keys(DEFAULTS)])
 const INTEGER_RANGES = [
   ['maxRecords', 1],
+  ['maxDecompressedBatchBytes', 1],
   ['minBytes', 0],
   ['maxBytes', 1],
   ['maxWaitTimeInMs', 0],
@@ -93,7 +98,7 @@ const validateShareConsumerOptions = (input, inheritedRetry = {}) => {
       'maxInFlightRequests must be null (unbounded) or an integer >= 1'
     )
   }
-  config.retry = { ...inheritedRetry, ...config.retry }
+  config.retry = { retries: 5, ...inheritedRetry, ...config.retry }
   const maxTotalTime = config.retry.maxTotalTime
   if (
     maxTotalTime != null &&
@@ -107,11 +112,16 @@ const validateShareConsumerOptions = (input, inheritedRetry = {}) => {
 }
 
 /**
- * Creates the public share consumer from validated factory dependencies.
+ * Creates the share consumer from validated factory dependencies.
  * @param {object} options Cluster, emitter, logger, requestTimeout, and normalized config.
- * @returns {import('../../../types').ShareConsumer} An independent public client facade.
+ * @returns {object} An independent client facade.
  */
 const createShareConsumer = (options) =>
   new ShareRunner({ ...options, logger: options.logger.namespace('ShareConsumer') }).api()
 
-module.exports = { createShareConsumer, validateShareConsumerOptions, SHARE_CONSUMER_FIELDS }
+module.exports = {
+  createShareConsumer,
+  validateShareConsumerOptions,
+  SHARE_CONSUMER,
+  SHARE_CONSUMER_FIELDS,
+}

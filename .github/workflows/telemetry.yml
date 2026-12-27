@@ -61,8 +61,8 @@ jobs:
       matrix:
         node: ${{ fromJSON(inputs.full && '[22, 24, 26]' || '[24]') }}
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - run: npm ci
         timeout-minutes: 5
@@ -91,11 +91,11 @@ jobs:
       TELEMETRY_EVIDENCE_DIR: ${{ github.workspace }}/.tmp/telemetry-evidence
       KAFKAJS_LANE: docker
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v7
+      - uses: actions/setup-node@v7
         with: { node-version: '${{ matrix.node }}', cache: npm }
       - if: matrix.compose == 'docker-compose.telemetry.yml'
-        uses: actions/setup-java@v4
+        uses: actions/setup-java@v6
         with: { distribution: temurin, java-version: '21' }
       - run: npm ci
         timeout-minutes: 5
@@ -226,7 +226,7 @@ jobs:
           path: .tmp/telemetry-interop
           key: ${{ steps.interop-cache.outputs.cache-primary-key }}
       - if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: e2e-${{ matrix.group }}-${{ matrix.kafka }}-node${{ matrix.node }}
           path: |

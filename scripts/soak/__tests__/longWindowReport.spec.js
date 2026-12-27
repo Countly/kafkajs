@@ -422,7 +422,8 @@ describe('long-window acceptance', () => {
     [
       'S1 failure',
       (records) => {
-        records[1].workers[0].wouldBe.s1.pass = false
+        expect(records[1].arm).toBe('seeded')
+        expect(records[1].workers[0].wouldBe.s1.pass).toBe(true)
         records[1].workers[0].mid.data.slopeBytesPerMinute = 95 * KIB
       },
     ],

@@ -244,6 +244,7 @@ describe('Consumer > OffsetOperations', () => {
     const attachedTable = () => {
       const obligations = new ResetObligations()
       obligations.attachTo(operations)
+      obligations.claimAssignment(new Map([[T, new Set([0])]]))
       obligations.owe(T, 'id-b')
       return obligations
     }
@@ -496,6 +497,7 @@ describe('Consumer > OffsetOperations', () => {
       const second = new ResetObligations()
       first.attachTo(operations)
       second.attachTo(operations)
+      for (const table of [first, second]) table.claimAssignment(new Map([[T, new Set([0])]]))
       first.owe(T, 'id-b')
       second.owe(T, 'id-b')
       const mutation = operations.begin([cell(0)], { mutation: true })
@@ -511,6 +513,7 @@ describe('Consumer > OffsetOperations', () => {
       obligations.attachTo(operations)
       obligations.owe(T, 'id-b')
       obligations.clear()
+      obligations.claimAssignment(new Map([[T, new Set([0])]]))
       obligations.owe(T, 'id-b')
       const mutation = operations.begin([cell(0)], { mutation: true })
 
@@ -535,6 +538,7 @@ describe('Consumer > OffsetOperations', () => {
     test('a superseded mutation that its caller does not apply discharges nothing', () => {
       const obligations = new ResetObligations()
       obligations.attachTo(operations)
+      obligations.claimAssignment(new Map([[T, new Set([0])]]))
       obligations.owe(T, 'id-b')
       const older = operations.begin([cell(0)], { mutation: true })
       const newer = operations.begin([cell(0)], { mutation: true })

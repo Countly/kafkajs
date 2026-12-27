@@ -1,7 +1,7 @@
 const { Kafka } = require('../../../index')
 const { createScriptedCluster, groupScript } = require('../../../testHelpers/scriptedCluster')
 const { lanes } = require('../../../testHelpers/lane')
-const { plainTextBrokers, secureRandom } = require('testHelpers')
+const { createTopic, plainTextBrokers, secureRandom, waitForTopicRemoval } = require('testHelpers')
 const { writeEvidence } = require('../../../testHelpers/e2eEvidence')
 const { TOPIC } = require('./fixtures/fetchHarness')
 
@@ -126,17 +126,11 @@ describe.each(lanes())('Auto topic creation on %s', (lane) => {
     })
     try {
       await admin.connect()
-      await admin.createTopics({
-        topics: [{ topic: name, numPartitions: 1, replicationFactor: 1 }],
-      })
+      await createTopic({ topic: name })
       await consumer.connect()
       await consumer.subscribe({ topic: name })
       await admin.deleteTopics({ topics: [name] })
-      for (let attempt = 0; attempt < 100; attempt++) {
-        if (!(await admin.listTopics()).includes(name)) break
-        await new Promise((resolve) => setTimeout(resolve, 50))
-      }
-      expect(await admin.listTopics()).not.toContain(name)
+      await waitForTopicRemoval(name)
       expect((await startAfterDeletion(consumer)).topic).toBe(name)
       for (let attempt = 0; attempt < 20; attempt++) {
         expect(await admin.listTopics()).not.toContain(name)

@@ -1,3 +1,4 @@
+const boundedAuthBytes = require('../../../sasl/boundedAuthBytes')
 const Decoder = require('../../../decoder')
 const Encoder = require('../../../encoder')
 const { failure, createErrorFromCode, failIfVersionNotSupported } = require('../../../error')
@@ -19,7 +20,7 @@ const decode = async (rawData) => {
   // This is necessary to make the response compatible with the original
   // mechanism protocols. They expect a byte response, which starts with
   // the size
-  const authBytesEncoder = new Encoder().writeBytes(decoder.readBytes())
+  const authBytesEncoder = new Encoder().writeBytes(boundedAuthBytes(decoder.readBytes()))
   const authBytes = authBytesEncoder.buffer
 
   return {

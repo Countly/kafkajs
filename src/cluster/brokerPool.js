@@ -28,12 +28,14 @@ const {
 const {
   isBrokerUnreachable,
   isConnectionFailure,
+  isConnectionLoss,
   isIllegalSaslState,
   illegalSaslStateFailure,
 } = require('../network/connectionFailure')
 const { evaluateGuard, throwIfRefused } = require('../network/evaluateGuard')
 const { failure, createErrorFromCode } = require('../protocol/error')
 const { checkPartitions } = require('../protocol/requests/metadata')
+const apiKeys = require('../protocol/requests/apiKeys')
 
 /** The code a consumer's named refresh isolates for an established target. */
 const UNKNOWN_TOPIC_OR_PARTITION = 3
@@ -45,6 +47,12 @@ const ISOLATED_RECHECK_MS = 1000
  * error always comes first; the line's bound only ends a request the connection does not time out.
  */
 const METADATA_BOUND_MARGIN_MS = 200
+/**
+ * The connection a Metadata request uses. A broker is chosen for one only while this connection is
+ * up. Its fetch connection alone says nothing: a broker that stopped answering keeps an idle one
+ * open, and would be chosen, dialled and time out again while other brokers answer.
+ */
+const METADATA_CONNECTION = { apiKey: apiKeys.Metadata }
 
 /** Topic errors that drop an earlier producer target the broker no longer serves. */
 const DROPPED_TOPIC_ERRORS = new Set([
@@ -457,7 +465,7 @@ module.exports = class BrokerPool {
           if (broker !== seed && broker !== installed) this.closeObsolete(broker)
         }
         this.topology.clear()
-        this.lastRebootstrapAt = Date.now()
+        this.lastRebootstrapAt = performance.now()
         this.metadataUnavailableSince = null
         this.rebootstrapArmed = false
         this.metadataCache.clear()
@@ -1053,12 +1061,14 @@ module.exports = class BrokerPool {
 
   /**
    * @private
-   * @returns {Broker|null} a connected ordinary broker, else the bootstrap broker when it is
-   *   connected, else null
+   * @returns {Broker|null} an ordinary broker whose request connection is up, one that answers
+   *   before one that `isSilent`, else the bootstrap broker when it is connected, else null
    */
   connectedBroker() {
-    const ordinary = values(this.brokers).find((broker) => broker.isConnected())
-    if (ordinary) return ordinary
+    const ordinary = values(this.brokers).filter((broker) =>
+      broker.isConnected(METADATA_CONNECTION)
+    )
+    if (ordinary.length > 0) return ordinary.find((broker) => !this.isSilent(broker)) ?? ordinary[0]
     return this.seedBroker?.isConnected() ? this.seedBroker : null
   }
 
@@ -1099,7 +1109,7 @@ module.exports = class BrokerPool {
     throwIfRefused(guard)
     await this.awaitBootstrapReady({ fence, guard })
     const connected = this.connectedBroker()
-    if (connected) return connected
+    if (connected && !this.isSilent(connected)) return connected
 
     fence?.check()
     checked(null)
@@ -1329,11 +1339,12 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, then by
-   * remaining setup backoff, so a broker that can be dialled now comes before one that would first
-   * wait out its backoff. The Java client's `NetworkClient#leastLoadedNode` likewise never picks a
-   * node in reconnect backoff while another can connect. A SASL authentication blackout does not
-   * move a broker: dialling it fails at once with the credentials error, which ends the pass.
+   * The table's node ids in the order a discovery pass and `withBroker` try them: shuffled, those
+   * that left their last request unanswered last (`isSilent`), then by remaining setup backoff, so a
+   * broker that can be dialled now comes before one that would first wait out its backoff. The Java
+   * client's `NetworkClient#leastLoadedNode` likewise never picks a node in reconnect backoff while
+   * another can connect. A SASL authentication blackout does not move a broker: dialling it fails at
+   * once with the credentials error, which ends the pass.
    * @private
    * @returns {string[]}
    */
@@ -1348,7 +1359,17 @@ module.exports = class BrokerPool {
         return [nodeId, address ? states.state(address, now).waitMs : 0]
       })
     )
-    return nodeIds.sort((a, b) => wait.get(a) - wait.get(b))
+    const silent = (nodeId) => Number(this.isSilent(this.brokers[nodeId]))
+    return nodeIds.sort((a, b) => silent(a) - silent(b) || wait.get(a) - wait.get(b))
+  }
+
+  /**
+   * @param {Broker} broker
+   * @returns {boolean} whether the broker recently left its last request unanswered, on
+   *   any connection of this client; one of its other connections can still look healthy
+   */
+  isSilent(broker) {
+    return this.setupStates?.isSilent(broker.connectionPool?.brokerAddress) ?? false
   }
 
   /**
@@ -1402,7 +1423,13 @@ module.exports = class BrokerPool {
     let stoppingFailure = null
     for (const nodeId of pass.nodeIds) {
       try {
-        const broker = await this.findBroker({ nodeId, fence, ...preDial })
+        const broker = await this.findBroker({
+          nodeId,
+          fence,
+          ...preDial,
+          ...METADATA_CONNECTION,
+          discovering: true,
+        })
         const refusal = evaluateGuard(guard)
         if (refusal) return bail(refusal)
         this.versions = broker.versions
@@ -1805,7 +1832,7 @@ module.exports = class BrokerPool {
               if (!isLatest()) return
               onMetadata?.(metadata)
               if (!isLatest()) return
-              this.metadataExpireAt = Date.now() + this.metadataMaxAge
+              this.metadataExpireAt = performance.now() + this.metadataMaxAge
             },
           }
           try {
@@ -1940,7 +1967,7 @@ module.exports = class BrokerPool {
     const candidates = ordinary.length > 0 ? ordinary : seed ? [seed] : []
     return (
       preferred.find(eligible) ??
-      candidates.find((broker) => eligible(broker) && broker.isConnected()) ??
+      candidates.find((broker) => eligible(broker) && broker.isConnected(METADATA_CONNECTION)) ??
       null
     )
   }
@@ -2078,7 +2105,8 @@ module.exports = class BrokerPool {
   judgeMetadata(response, { topics, accept, establishment, allowLeaderless }) {
     if (accept) {
       const settled = this.settleTopicErrors(response.topicMetadata, accept)
-      checkPartitions(settled, { allowLeaderless })
+      // One offline partition must not keep a producer's other targets from their new leaders.
+      checkPartitions(settled, { allowLeaderless: true })
       const rows = settled.filter(({ topic }) => accept(topic))
       return { rows, merge: true, full: false }
     }
@@ -2202,7 +2230,10 @@ module.exports = class BrokerPool {
    * code wins over code 3, whatever the wire order, so a missing topic never hides a fatal one (17,
    * 29); between two such codes the first in wire order wins. The healthy topics' partitions are
    * checked only then, so a topic error takes precedence over a partition error as in the strict
-   * parse, and nothing changes before the whole answer passed. Then the healthy topics are
+   * parse, and nothing changes before the whole answer passed. A partition without a leader is
+   * installed as leader -1 for an established target, so it does not keep the consumer's other
+   * partitions from their new leaders; for a topic no answer accepted yet it is an error, so
+   * `subscribe()` reports it. Then the healthy topics are
    * established and installed. A topic that stopped being a target since the refresh began (a
    * withdrawn first-add row, say), or that the refresh did not ask for, is left out first: it is
    * neither judged, installed nor reported.
@@ -2214,7 +2245,8 @@ module.exports = class BrokerPool {
    * recreation is seen against its kept id and reset as any recreation is.
    * @param {object[]} answered the answer's topics, topic and partition errors retained
    * @param {TargetEstablishment} establishment captured when the refresh began
-   * @param {{ allowLeaderless?: boolean }} options lets a partition without a leader through
+   * @param {{ allowLeaderless?: boolean }} options lets a partition of any topic without a leader
+   *   through
    * @returns {object[]} the topics answered without an error
    * @throws {import('../errors').KafkaJSProtocolError} the first topic error other than code 3,
    *   else the first code 3 not isolated, else the first partition error
@@ -2231,9 +2263,10 @@ module.exports = class BrokerPool {
     const healthy = failed.length
       ? topicMetadata.filter((entry) => !failed.includes(entry))
       : topicMetadata
-    checkPartitions(healthy, { allowLeaderless })
+    checkPartitions(healthy, { allowLeaderless: true })
+    if (!allowLeaderless) checkPartitions(healthy.filter(({ topic }) => !isEstablished(topic)))
     establish(healthy.map(({ topic }) => topic))
-    this.isolatedRecheckAt = Date.now() + Math.min(this.metadataMaxAge, ISOLATED_RECHECK_MS)
+    this.isolatedRecheckAt = performance.now() + Math.min(this.metadataMaxAge, ISOLATED_RECHECK_MS)
 
     for (const { topic } of failed) {
       if (this.unavailableTopics.has(topic)) continue
@@ -2328,7 +2361,7 @@ module.exports = class BrokerPool {
     // and a client that keeps failing rebootstraps once per window, for as long as it keeps
     // failing - which is KIP-1102's behaviour. Gating it on `rebootstrapArmed` as well would cap
     // an unreachable cluster at exactly one rebootstrap, ever.
-    const now = Date.now()
+    const now = performance.now()
 
     if (this.metadataUnavailableSince == null) {
       this.metadataUnavailableSince = now
@@ -2393,7 +2426,7 @@ module.exports = class BrokerPool {
    */
   metadataState(topics, metadataScope = this.consumerMetadataScope) {
     if (this.metadata == null || this.metadataExpireAt == null) return 'missing'
-    const now = Date.now()
+    const now = performance.now()
     const known = (topic) =>
       (this.unavailableTopics?.has(topic) && now <= this.isolatedRecheckAt) ||
       BrokerPool.topicRowsByName(this.metadata).has(topic)
@@ -2479,7 +2512,7 @@ module.exports = class BrokerPool {
    * @returns {Promise<Broker>}
    * @throws {Error} the lifecycle's close error
    */
-  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey }) {
+  async findBroker({ nodeId, fence, preDialGuard, preDialCancel, apiKey, discovering }) {
     fence?.check()
     checked(null)
     const broker = this.brokers[nodeId]
@@ -2495,6 +2528,7 @@ module.exports = class BrokerPool {
             ...(preDialGuard ? { preDialGuard } : null),
             ...(preDialCancel ? { preDialCancel } : null),
             ...(apiKey !== undefined ? { apiKey } : null),
+            ...(discovering ? { discovering } : null),
           }
         : null
     await this.connectBroker(broker, ...(connectOptions ? [connectOptions] : []))
@@ -2566,9 +2600,9 @@ module.exports = class BrokerPool {
   }
 
   /**
-   * A connected ordinary broker when there is one, else the broker discovery connects
-   * (`connectDiscovery`), under the retry policy; discovery owns the all-brokers-unavailable
-   * rebootstrap.
+   * An ordinary broker that answers and whose request connection is up, else the broker discovery
+   * connects (`connectDiscovery`), under the retry policy; discovery owns the
+   * all-brokers-unavailable rebootstrap.
    * @public
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] the producer lifecycle asking: once
@@ -2592,8 +2626,10 @@ module.exports = class BrokerPool {
             ...(preDialCancel ? { preDialCancel } : null),
           }
         : null
-    const connectedBrokerId = shuffle(keys(this.brokers)).find((nodeId) =>
-      this.brokers[nodeId].isConnected()
+    const connectedBrokerId = shuffle(keys(this.brokers)).find(
+      (nodeId) =>
+        this.brokers[nodeId].isConnected(METADATA_CONNECTION) &&
+        !this.isSilent(this.brokers[nodeId])
     )
     if (connectedBrokerId) {
       return await this.findBroker({ nodeId: connectedBrokerId, fence, ...brokerPreDial })
@@ -2617,9 +2653,13 @@ module.exports = class BrokerPool {
    * @param {object} [options]
    * @param {import('../producer/generation')} [options.fence] see `findBroker`
    * @param {number} [options.apiKey] see `findBroker`
+   * @param {boolean} [options.discovering] a discovery pass asks, which has other brokers to try: a
+   *   setup that lost its connection, a request timeout included, is not tried again here, and the
+   *   broker's other connections stay open. The failed connection has closed itself.
    * @returns {Promise<void>}
    */
-  async connectBroker(broker, { fence, preDialGuard, preDialCancel, apiKey } = {}) {
+  async connectBroker(broker, options = {}) {
+    const { fence, preDialGuard, preDialCancel, apiKey, discovering = false } = options
     if (broker.isConnected(apiKey === undefined ? undefined : { apiKey })) {
       return
     }
@@ -2651,7 +2691,7 @@ module.exports = class BrokerPool {
         const e = isNativeError(caught)
           ? caught
           : new KafkaJSNonRetriableError(describeThrown(caught), { cause: caught })
-        if (isConnectionFailure(e) || isIllegalSaslState(e)) {
+        if ((isConnectionFailure(e) && !discovering) || isIllegalSaslState(e)) {
           try {
             await broker.disconnect()
           } catch (closeError) {
@@ -2665,7 +2705,7 @@ module.exports = class BrokerPool {
 
         // To avoid reconnecting to an unavailable host, we bail on connection errors
         // and refresh metadata on a higher level before reconnecting
-        if (isConnectionFailure(e)) {
+        if (isConnectionFailure(e) || (discovering && isConnectionLoss(e))) {
           return bail(e)
         }
 
@@ -2741,7 +2781,8 @@ module.exports = class BrokerPool {
       this.rebootstrapArmed &&
       this.recoveries === recoveries &&
       this.metadataPublications === publications &&
-      this.connectedBroker() === null
+      this.connectedBroker() === null &&
+      !values(this.brokers).some((broker) => broker.isConnected())
     )
   }
 

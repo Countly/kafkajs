@@ -11,6 +11,7 @@ const {
 const net = require('net')
 const { EventEmitter } = require('events')
 const { Kafka, logLevel } = require('../../../../index')
+require('../../../../testHelpers/shareConsumerAccess')
 const {
   createTopic,
   newLogger,

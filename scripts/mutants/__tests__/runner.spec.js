@@ -202,6 +202,97 @@ describe('scripts/mutants/runner.js', () => {
     expect(fs.readFileSync(path.join(root, TARGET), 'utf8')).toBe('module.exports = 1\n')
   }, 120000)
 
+  describe('the memory bound', () => {
+    const MIB = 1024 ** 2
+    // Holds 1.5 GiB of Buffers without returning to the event loop: no timer or heap limit stops it.
+    // It keeps them for a while, so the outcome does not depend on when the guard samples.
+    const HOARD = [
+      'const held = []',
+      'while (held.length < 192) held.push(Buffer.alloc(8 << 20, 1))',
+      'for (const until = Date.now() + 10000; Date.now() < until; );',
+    ].join('\n')
+    const HOARDER = [
+      "test('w', () => {",
+      `  if (require('./value') !== 1) { ${HOARD} }`,
+      '  expect(true).toBe(true)',
+      '})',
+      '',
+    ].join('\n')
+    const bounded = (memoryLimit) =>
+      new MutantRunner({
+        exec: (rec, root, out, run) =>
+          MutantRunner.jestExec(rec, root, out, { ...run, memoryLimit }),
+      })
+
+    test('a mutant that allocates past it is killed by the spec that ran', () => {
+      const root = tree({ [SPEC]: HOARDER })
+      const entry = bounded(700 * MIB).runOne(record(), root, root)
+      expect(entry).toMatchObject({ verdict: 'killed', witness: SPEC })
+      expect(entry.reason).toMatch(/^the run exceeded its memory bound \(\d+ MiB resident\)$/)
+    }, 120000)
+
+    test.each([
+      ['child in its process group', "spawn(process.execPath, ['hoard.js'])"],
+      ['detached child', "spawn(process.execPath, ['hoard.js'], { detached: true })"],
+      [
+        'detached grandchild, left by a parent that exited,',
+        "spawn(process.execPath, ['helper.js'])",
+      ],
+    ])(
+      'a mutant whose %s allocates past it is killed with that process',
+      async (_, start) => {
+        const pidFile = path.join(probeDir(), 'child.pid')
+        const root = tree({
+          'hoard.js': [
+            `require('fs').writeFileSync(${JSON.stringify(pidFile)}, String(process.pid))`,
+            '// Started by the helper, it allocates only once the helper has exited.',
+            'while (process.ppid === Number(process.argv[2]));',
+            HOARD,
+          ].join('\n'),
+          // Lives for several samples of the guard, so the grandchild is seen while still linked.
+          'helper.js': [
+            "const { spawn } = require('child_process')",
+            "const options = { detached: true, stdio: 'ignore' }",
+            "spawn(process.execPath, ['hoard.js', String(process.pid)], options).unref()",
+            'setTimeout(() => {}, 1500)',
+          ].join('\n'),
+          [SPEC]: [
+            "const { spawn } = require('child_process')",
+            "test('w', async () => {",
+            "  if (require('./value') === 1) return",
+            `  ${start}`,
+            '  await new Promise((resolve) => setTimeout(resolve, 12000))',
+            '}, 30000)',
+            '',
+          ].join('\n'),
+        })
+        const entry = bounded(700 * MIB).runOne(record(), root, root)
+        expect(entry).toMatchObject({ verdict: 'killed', witness: SPEC })
+        expect(entry.reason).toMatch(/^the run exceeded its memory bound/)
+        const pid = Number(fs.readFileSync(pidFile, 'utf8'))
+        const alive = () => {
+          try {
+            return process.kill(pid, 0)
+          } catch {
+            return false
+          }
+        }
+        // Killed, it goes once its memory is freed; left alone, it would run for 10 s.
+        const deadline = Date.now() + 3000
+        while (alive() && Date.now() < deadline) await new Promise((r) => setTimeout(r, 20))
+        expect(alive()).toBe(false)
+      },
+      120000
+    )
+
+    test('a control that reaches it is invalid', () => {
+      const root = tree({ [SPEC]: HOARDER.replace('!== 1', '=== 1') })
+      const entry = bounded(700 * MIB).runOne(record(), root, root)
+      expect(entry.verdict).toBe('invalid')
+      expect(entry.reason).toMatch(/^the control: the run exceeded its memory bound/)
+    }, 120000)
+  })
+
   test('a mutant whose witness passes is a survivor', () => {
     const root = tree({ [SPEC]: WITNESS })
     const entry = new MutantRunner().runOne(record({ mutated: 'module.exports = 1.0' }), root, root)
@@ -821,23 +912,27 @@ describe('scripts/mutants/runner.js', () => {
    * @param {string} root a tree holding both specs, the writer and any `env.js`
    * @param {string} probe the test's probe directory
    * @param {() => Promise<void>} [provoke] what the test does while the first mutant runs
+   * @param {boolean} [survives] whether the writer outlives its run and writes; if not, it must be killed
    * @returns {Promise<object[]>} the ledger
    */
-  const twoRecords = async (root, probe, provoke) => {
+  const twoRecords = async (root, probe, provoke, survives = true) => {
     const before = snapshot(root)
     const records = [record(), record({ id: 'fixture/M2', spec: OTHER_SPEC })]
     const { child, exited, ledger } = cli(root, probe, records)
     try {
       if (provoke) await provoke()
       await until(() => fs.existsSync(path.join(probe, 'second.ready')), 90000)
-      expect(alive(orphan(probe))).toBe(true)
+      expect(alive(orphan(probe))).toBe(survives)
       expect(snapshot(root)).toEqual(before)
       await settled(probe)
-      expect(await wholeTargets(root)).toEqual(['module.exports = 1\n', 'module.exports = 9\n'])
+      expect(await wholeTargets(root)).toEqual([
+        'module.exports = 1\n',
+        ...(survives ? ['module.exports = 9\n'] : []),
+      ])
       expect(snapshot(root)).toEqual(before)
       fs.writeFileSync(path.join(probe, 'release'), '')
       expect(await exited).toEqual({ code: 0, signal: null })
-      expect(alive(orphan(probe))).toBe(true)
+      expect(alive(orphan(probe))).toBe(survives)
       expect(snapshot(root)).toEqual(before)
       return ledger()
     } finally {
@@ -938,7 +1033,7 @@ describe('scripts/mutants/runner.js', () => {
   test('a descendant that leaves its session with an empty environment changes neither the checkout nor a later record', async () => {
     const probe = probeDir()
     const root = twoRecordTree(probe, { [SPEC]: launching(probe, '{ detached: true, env: {} }') })
-    const ledger = await twoRecords(root, probe)
+    const ledger = await twoRecords(root, probe, undefined, false)
     expect(ledger.map((l) => [l.id, l.verdict, l.reason])).toEqual([
       ['fixture/M1', 'killed', ''],
       ['fixture/M2', 'killed', ''],

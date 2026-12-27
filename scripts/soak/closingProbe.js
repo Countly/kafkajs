@@ -146,12 +146,27 @@ class ClosingProbe {
         ],
         waitForLeaders: true,
       })
-      const { resources } = await admin.describeConfigs({
-        includeSynonyms: false,
-        resources: [
-          { type: ConfigResourceTypes.TOPIC, name: this.topic, configNames: Object.keys(settings) },
-        ],
-      })
+      // The broker asked may not know the topic yet: the wait for its leader asked another one.
+      const deadline = performance.now() + 5000
+      const read = () =>
+        admin
+          .describeConfigs({
+            includeSynonyms: false,
+            resources: [
+              {
+                type: ConfigResourceTypes.TOPIC,
+                name: this.topic,
+                configNames: Object.keys(settings),
+              },
+            ],
+          })
+          .catch(async (error) => {
+            if (error.type !== 'UNKNOWN_TOPIC_OR_PARTITION' || performance.now() >= deadline)
+              throw error
+            await new Promise((resolve) => setTimeout(resolve, 100))
+            return read()
+          })
+      const { resources } = await read()
       for (const [name, value] of Object.entries(settings)) {
         const entry = resources[0].configEntries.find(({ configName }) => configName === name)
         if (entry?.configValue !== value) {

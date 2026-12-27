@@ -210,6 +210,7 @@ module.exports = class Runner extends EventEmitter {
       handler: (batch) => this.handleBatch(batch, true),
       concurrency,
     })
+    consumerGroup.onNodesRouted = () => this.fetchManager.syncNodes()
 
     /**
      * The run's awaited rebalance callbacks, or null without a listener: every listener-only branch
@@ -856,6 +857,14 @@ module.exports = class Runner extends EventEmitter {
         } catch (error) {
           failed = true
           caught = error
+        }
+        if (caught?.name === 'KafkaJSNoBrokerAvailableError') {
+          try {
+            // A stop or a rebalance may have come meanwhile, so the attempt starts over.
+            if (await this.recoverNodes()) return true
+          } catch (error) {
+            caught = error
+          }
         }
         handlers = this.roundHandlerFailures
         drainedFetchVerdict = this.roundFetchVerdict
@@ -1634,8 +1643,9 @@ module.exports = class Runner extends EventEmitter {
    * timer share one exchange, which ends it through {@link Runner#heartbeatAccepted} once, on a
    * success the live run accepted.
    *
-   * A call the group reports idle (classic, none in flight, none due) skips the group call and only
-   * ends the outage, as the group call would have: the eachMessage loop pays one check per message.
+   * A call the group reports idle (classic or consumer protocol, none in flight, none due) skips
+   * the group call and only ends a classic outage, as the group call would have: the eachMessage
+   * loop pays one check per message (`loopHeartbeat`).
    * A group without the probe always gets the call.
    *
    * The fetch loop's own call (`loop`) is admitted before and after (`admitWork`), and reports a
@@ -1694,6 +1704,39 @@ module.exports = class Runner extends EventEmitter {
       throw this.markOwnRequest(stampHeartbeat(e, this.consumerGroup.ownership), 'heartbeat')
     }
     if (loop) this.admitWork()
+  }
+
+  /**
+   * `heartbeat(true)` for the per-message loop, without a promise when it would do nothing: a
+   * live run outside a join window whose group reports the heartbeat idle runs the same admission
+   * checks and outage end synchronously and returns undefined. Any other case, and a probe that
+   * throws, is `heartbeat(true)` itself, so its classification is unchanged.
+   * @returns {Promise<void>|undefined} the heartbeat's promise, or undefined when it was idle
+   * @throws {Error} the run's lookup failure (`admitWork`), as `heartbeat(true)` rejects with it
+   */
+  loopHeartbeat() {
+    const group = this.consumerGroup
+    if (!this.running || this.retirement || group.joinWindow?.active || !this.heartbeatIsIdle()) {
+      return this.heartbeat(true)
+    }
+    this.admitWork()
+    if (group.kind !== 'consumer') this.outages.heartbeat.end()
+    this.admitWork()
+    return undefined
+  }
+
+  /**
+   * @private
+   * @returns {boolean} whether the group reports a heartbeat call idle now; false when it has no
+   *   probe or the probe throws, so the caller makes the call and classifies what it throws
+   */
+  heartbeatIsIdle() {
+    const group = this.consumerGroup
+    try {
+      return group.heartbeatIdle?.(group.heartbeatInterval()) === true
+    } catch {
+      return false
+    }
   }
 
   /**
@@ -1856,6 +1899,23 @@ module.exports = class Runner extends EventEmitter {
     const delay = this.fetchOutageDelay(error, nodeId)
     if (delay === undefined) this.recordRoundLoopError(error)
     return delay
+  }
+
+  /**
+   * Loads the brokers again when the client knows none. A lost connection meanwhile is an outage of
+   * the loop's own Fetch work, as when a fetcher loads metadata.
+   * @private
+   * @returns {Promise<boolean>} whether the brokers were gone and are known again
+   * @throws {Error} what the refresh failed with
+   */
+  async recoverNodes() {
+    try {
+      const recovered = await this.consumerGroup.recoverNodes()
+      if (recovered) this.outages.fetch.end(undefined)
+      return recovered
+    } catch (error) {
+      throw this.markOwnRequest(error, 'fetch')
+    }
   }
 
   /**
@@ -2129,8 +2189,10 @@ module.exports = class Runner extends EventEmitter {
         break
       }
 
-      await this.heartbeat(true)
-      await this.autoCommitDelivered(undefined, true)
+      const beat = this.loopHeartbeat()
+      if (beat) await beat
+      const commit = this.autoCommitDelivered(undefined, true)
+      if (commit) await commit
 
       if (this.consumerGroup.isPaused(topic, partition)) {
         break
@@ -2276,7 +2338,8 @@ module.exports = class Runner extends EventEmitter {
    * `eachBatch`'s `commitOffsetsIfNecessary(offsets)` takes a full payload, which may name
    * partitions other than the batch's own - so ownership is decided per partition rather than
    * from the batch. A payload naming only partitions that were revoked commits nothing at all,
-   * rather than committing an offset the new owner controls.
+   * rather than committing an offset the new owner controls. A partition may be a string, as
+   * `uncommittedOffsets()` returns it.
    *
    * A payload with no `topics` list means "commit what is resolved", which the offset manager
    * already keeps free of revoked partitions, so it passes through untouched.
@@ -2320,7 +2383,7 @@ module.exports = class Runner extends EventEmitter {
       .map((entry) => ({
         ...entry,
         partitions: entry.partitions.filter(({ partition }) =>
-          this.consumerGroup.isAssigned(entry.topic, partition)
+          this.consumerGroup.isAssigned(entry.topic, Number(partition))
         ),
       }))
       .filter(({ partitions }) => partitions.length > 0)
@@ -2385,7 +2448,7 @@ module.exports = class Runner extends EventEmitter {
     }
 
     this.admitWork()
-    const startFetch = Date.now()
+    const startFetch = performance.now()
 
     this.instrumentationEmitter.emit(FETCH_START, { nodeId })
 
@@ -2407,7 +2470,7 @@ module.exports = class Runner extends EventEmitter {
        * @since 2019-11-29
        */
       numberOfBatches: 0,
-      duration: Date.now() - startFetch,
+      duration: Math.floor(performance.now() - startFetch),
       nodeId,
     })
 
@@ -2701,7 +2764,7 @@ module.exports = class Runner extends EventEmitter {
 
     /** @param {import('./batch')} batch */
     const onBatch = async (batch) => {
-      const startBatchProcess = Date.now()
+      const startBatchProcess = performance.now()
       const payload = {
         topic: batch.topic,
         partition: batch.partition,
@@ -2758,7 +2821,7 @@ module.exports = class Runner extends EventEmitter {
         if (this.#paused(batch) || !admission.admitted) {
           this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
             ...payload,
-            duration: Date.now() - startBatchProcess,
+            duration: Math.floor(performance.now() - startBatchProcess),
           })
           return
         }
@@ -2769,7 +2832,7 @@ module.exports = class Runner extends EventEmitter {
 
         this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
           ...payload,
-          duration: Date.now() - startBatchProcess,
+          duration: Math.floor(performance.now() - startBatchProcess),
         })
 
         await this.heartbeat(true)
@@ -2821,7 +2884,7 @@ module.exports = class Runner extends EventEmitter {
 
       this.instrumentationEmitter.emit(END_BATCH_PROCESS, {
         ...payload,
-        duration: Date.now() - startBatchProcess,
+        duration: Math.floor(performance.now() - startBatchProcess),
       })
 
       // A rebalance can land while the handler runs - a poll-interval overrun drops the
@@ -3195,10 +3258,15 @@ module.exports = class Runner extends EventEmitter {
    * transport that evaluates it later, in another async context, still checks the same batch.
    * @param {object|null} [batch] the batch committing; defaults to the calling handler's, `null`
    *   for none
+   * An automatic commit goes straight to the offset manager (`commitThroughWindow`), which commits
+   * nothing unless `commitDue()`, so that is asked first and a commit that is not due makes no
+   * promise.
    * @returns {Promise<void>|undefined} undefined when nothing is attempted
    */
   autoCommitOffsetsIfNecessary(batch = handlerContext.current() ?? null) {
     if (this.autoCommit && !this.commitRefusal(undefined, batch)) {
+      const manager = this.consumerGroup.offsetManager
+      if (manager && manager.commitDue?.() === false) return undefined
       return this.consumerGroup.commitOffsetsIfNecessary({
         auto: true,
         guard: () => this.commitRefusal(undefined, batch),

@@ -50,9 +50,9 @@ const SENDS = 2000
 // requests the producer keeps unanswered to one broker, so that cap is what binds.
 const PARTITIONS = 20
 // The same-broker merge case: six partitions over three brokers, a window much longer than the
-// millisecond the sends are apart.
+// millisecond the sends are apart and than a stall of a busy machine between two of them.
 const MERGE_PARTITIONS = 6
-const MERGE_LINGER_MS = 50
+const MERGE_LINGER_MS = 500
 // A partition's records carry their own request timeout, so the batches of different partitions
 // never share a Produce request and every partition's batch is a request of its own.
 const BASE_TIMEOUT = 30000

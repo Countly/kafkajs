@@ -15,11 +15,14 @@ const {
   KafkaJSUnsupportedMagicByteInMessageSet,
 } = require('../../errors')
 
+// An entry's offset and size, before its message.
+const ENTRY_OVERHEAD = 12
+
 /**
  * Decodes a legacy message set in wire order. Each message gets its CRC-32 checked before it is
  * decoded, and each compressed message is checked, bounded and counted before its entries are
- * decoded: the wrapper's CRC, then the output bound, then the record ceiling with the CRC of every
- * inner message as it is decoded. On return, the primary decoder advances past the set.
+ * decoded: the wrapper's CRC, then the output bound, then the record ceiling, then the CRC of
+ * every inner message as it is decoded. On return, the primary decoder advances past the set.
  *
  * A partial tail ends the set and returns the preceding complete messages, and so does a record
  * batch (magic 2) after the set. A message that is all here and impossible (a bad CRC, size or
@@ -45,8 +48,8 @@ const {
  *   compressed message, forwarded as maxOutputLength to the codec; it also sets the record ceiling
  *   of each compressed message, `max(1, floor(bytes / 512))` inner messages
  * @param {import('../message/compression/expansionBudget').ExpansionBudget} [options.expansion]
- *   the answer's decompression budget; a compressed message that does not fit it ends the set
- *   like a partial tail and sets `deferred`
+ *   the answer's expansion budget, charged `RECORD_CEILING_BYTES` for every message, inner ones
+ *   included; a message that does not fit it ends the set like a partial tail and sets `deferred`
  * @param {boolean} [options.keepRest=false] return `rest` with a deferred result
  * @returns {Promise<{ messages: object[], deferred?: true, rest?: Buffer, corruption?: {
  *   reason: string, offset: string, error: KafkaJSCorruptRecordError } }>} complete messages
@@ -87,7 +90,13 @@ module.exports = async (
               codec,
               message.attributes,
               message.value,
-              maxDecompressedBatchBytes
+              maxDecompressedBatchBytes,
+              (output) => {
+                // A wrapper past the record ceiling is corrupt whatever the budget, so it is
+                // judged now: EntriesDecoder halts it.
+                const count = countEntries(output)
+                return count > recordLimit ? 0 : count * RECORD_CEILING_BYTES
+              }
             )
           : await decompressBounded(
               codec,
@@ -100,6 +109,7 @@ module.exports = async (
           messages.push(entry)
         }
       } else {
+        if (expansion) expansion.charge(RECORD_CEILING_BYTES)
         messages.push(message)
       }
     } catch (e) {
@@ -138,6 +148,27 @@ module.exports = async (
 }
 
 /**
+ * Counts the entries of a decompressed legacy wrapper from their size fields alone, before any is
+ * decoded, so the budget can charge for them first. Each entry is decoded within its size, so the
+ * count is the number of entries the decoder meets. A cut or impossible entry is counted and ends
+ * the count; {@link EntriesDecoder} judges it.
+ * @param {Buffer} buffer the decompressed inner messages
+ * @returns {number} the entries the buffer starts, at least one when it is not empty
+ */
+const countEntries = (buffer) => {
+  let count = 0
+  let offset = 0
+  while (offset < buffer.length) {
+    count++
+    if (buffer.length - offset < ENTRY_OVERHEAD) break
+    const size = buffer.readInt32BE(offset + 8)
+    if (size < 0) break
+    offset += ENTRY_OVERHEAD + size
+  }
+  return count
+}
+
+/**
  * Decodes the inner messages of one compressed legacy message and rebases magic 1 offsets on the
  * wrapper's offset.
  * @param {Decoder} decoder over the decompressed inner messages
@@ -146,19 +177,21 @@ module.exports = async (
  * @param {boolean} checkCrcs verify the CRC-32 of each inner message
  * @returns {object[]} the inner messages, in wire order
  * @throws {KafkaJSCorruptRecordError} with reason `count`, the wrapper's offset and `limit`, before
- *   the inner message that would pass `recordLimit` is decoded; with reason `length` when there is
- *   no inner message at all, as in Java; and the inner message's own error otherwise
+ *   any inner message is decoded when the wrapper holds more than `recordLimit`; with reason
+ *   `length` when there is no inner message at all, as in Java; and the inner message's own error
+ *   otherwise
  */
 const EntriesDecoder = (decoder, compressedMessage, recordLimit, checkCrcs) => {
+  if (countEntries(decoder.buffer) > recordLimit) {
+    throw new KafkaJSCorruptRecordError(
+      `Compressed message holds more than the ${recordLimit} inner messages that maxDecompressedBatchBytes allows`,
+      { reason: 'count', offset: compressedMessage.offset, limit: recordLimit }
+    )
+  }
+
   const messages = []
 
   while (decoder.offset < decoder.buffer.length) {
-    if (messages.length === recordLimit) {
-      throw new KafkaJSCorruptRecordError(
-        `Compressed message holds more than the ${recordLimit} inner messages that maxDecompressedBatchBytes allows`,
-        { reason: 'count', offset: compressedMessage.offset, limit: recordLimit }
-      )
-    }
     messages.push(InnerEntryDecoder(decoder, compressedMessage, checkCrcs))
   }
 

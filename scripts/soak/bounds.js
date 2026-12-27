@@ -3,7 +3,7 @@
  * wrote and says which bound broke, so every bound can be shown to catch what it is for.
  *
  * The bounds are those of a short-run screen. The first run records what it measures and a later
- * run may only tighten them; a positive slope inside its bound can still be linear growth, so a
+ * run may only tighten them. A positive slope inside its bound can still be linear growth, so a
  * pass here is never proof of bounded long-run memory.
  */
 
@@ -15,6 +15,27 @@ const WARMUP_MS = 180000
 
 /** The most the heap may have grown, the median of the last three samples over the first three. */
 const ENDPOINT_BYTES = 2 * 1024 * 1024
+
+/**
+ * The most a producer-churn run may retain at a later quiet point above the end of its steady
+ * phase. Nearly all of it is compiled code and the engine's records about it, for paths that the
+ * steady phase does not run: 1,457 KiB in heap snapshots on Node 26. No more sends, records,
+ * batches or connections are left than before.
+ *
+ * The limit does not cover one table that the library keeps until the process ends, and that
+ * 3.0.1 is to remove: `src/errorMetadata.js` classifies every error in a `WeakMap`. The engine
+ * doubles the table when it holds many errors at once and never shrinks it, although the errors
+ * are gone: 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 2 MiB after 44,000, 4 MiB
+ * after 88,000 and 32 MiB after a million, on Node 22, 24 and 26. Its size after a run was a
+ * matter of chance, so the run gives it 2 MiB before the first reading, enough for every error
+ * between two readings. The limit was 2,269 KiB while it had to leave 512 KiB for the table.
+ *
+ * It grows less with every outage phase, and the limit is for the one phase of this check. In two
+ * runs of 20 outage phases in a row it grew by 131 and 113 KiB a phase over the first five and by
+ * 13 and 24 KiB a phase over the last five. From the tenth phase on the growth was mostly
+ * compiled code.
+ */
+const RETAINED_BYTES = 1757 * 1024
 
 /** The steepest least-squares slope of the post-warm-up heap, per minute. */
 const SLOPE_BYTES_PER_MINUTE = 256 * 1024
@@ -230,7 +251,7 @@ const phaseHeap = (phase, samples, warmupMs, minSamples) => {
  * - inside each phase, from its warm-up on: growth of at most `ENDPOINT_BYTES` and a slope of at
  *   most `SLOPE_BYTES_PER_MINUTE`, from at least `minSamples` samples;
  * - across the quiet points: what is retained at each later phase end and after the last
- *   disconnect exceeds the first phase end's reading by at most `ENDPOINT_BYTES`.
+ *   disconnect exceeds the first phase end's reading by at most `RETAINED_BYTES`.
  * @param {object} run
  * @param {SoakSnapshot} run.baseline taken before any client was built
  * @param {Array<{ phase: string, snapshot: SoakSnapshot }>} run.phaseEnds in the order of the phases
@@ -275,9 +296,9 @@ const evaluatePhases = ({
     }
     const aboveFirstBytes = bytes - first
     measured.quietPoints.push({ when, aboveFirstBytes })
-    if (aboveFirstBytes > ENDPOINT_BYTES) {
+    if (aboveFirstBytes > RETAINED_BYTES) {
       violations.push(
-        `${when}: ${aboveFirstBytes} bytes retained above ${firstWhen}, more than ${ENDPOINT_BYTES}`
+        `${when}: ${aboveFirstBytes} bytes retained above ${firstWhen}, more than ${RETAINED_BYTES}`
       )
     }
   }
@@ -291,6 +312,7 @@ module.exports = {
   PHASE_WARMUP_MS,
   MIN_PHASE_SAMPLES,
   ENDPOINT_BYTES,
+  RETAINED_BYTES,
   SLOPE_BYTES_PER_MINUTE,
   median,
   slope,

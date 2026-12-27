@@ -252,6 +252,7 @@ const pollTolerating = async (signal, ms, check, options) => {
   } catch (error) {
     if (last === undefined) throw error
     const detail = `${last?.name ?? 'Error'}: ${String(last?.message ?? last).slice(0, 150)}`
+    // eslint-disable-next-line preserve-caught-error -- the cause is the last tolerated failure, as documented
     throw new Error(`${error.message}; last error: ${detail}`, { cause: last })
   }
 }

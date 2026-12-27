@@ -8,6 +8,7 @@ jest.mock('../../consumer/share', () => ({
 jest.mock('../../cluster')
 
 const { Kafka } = require('../../../index')
+require('../../../testHelpers/shareConsumerAccess')
 const createProducer = require('../../producer')
 const createConsumer = require('../../consumer')
 const createAdmin = require('../../admin')

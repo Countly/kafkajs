@@ -2359,6 +2359,33 @@ describe('Consumer > Runner', () => {
       expect(handlers.eachMessage || handlers.eachBatch).not.toHaveBeenCalled()
     })
 
+    it.each([
+      ['string', '100'],
+      ['number', 100],
+      ['bigint', 100n],
+      ['zero-padded string', '00100'],
+    ])(
+      'keeps the leader epoch of a record resolved mid-batch by a %s offset',
+      async (_type, offset) => {
+        await start({
+          eachBatch: async ({ resolveOffset }) => resolveOffset(offset),
+          eachBatchAutoResolve: false,
+        })
+        const retained = batchBytes({
+          baseOffset: 100n,
+          partitionLeaderEpoch: EPOCH,
+          lastOffsetDelta: 1,
+          records: [recordBytes({ key: 'k', value: 'v' }), recordBytes({ offsetDelta: 1 })],
+        })
+
+        await runner.handleBatch(await decoded(100, retained))
+
+        expect(consumerGroup.resolveOffset.mock.calls).toEqual([
+          [{ topic: topicName, partition, offset, leaderEpoch: EPOCH }],
+        ])
+      }
+    )
+
     it('leaves a handler that resolves explicitly with its own resolution', async () => {
       const handler = jest.fn(async ({ resolveOffset }) => resolveOffset('100'))
       await start({ eachBatch: handler, eachBatchAutoResolve: false })
@@ -2651,7 +2678,7 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
 
   beforeEach(() => {
     now = 1_000_000
-    jest.spyOn(Date, 'now').mockImplementation(() => now)
+    jest.spyOn(performance, 'now').mockImplementation(() => now)
   })
 
   afterEach(() => jest.restoreAllMocks())
@@ -2722,18 +2749,21 @@ describe('Consumer > Runner > heartbeat through a real group membership', () => 
     expect(wire.heartbeat).toHaveBeenCalledTimes(1)
   })
 
-  it('makes the full group heartbeat call on every consumer-protocol heartbeat', async () => {
+  it('makes the group heartbeat call on a consumer-protocol heartbeat only when its probe is not idle', async () => {
     build({ groupProtocol: 'consumer' })
     const membershipHeartbeat = jest
       .spyOn(group.groupMembership, 'heartbeat')
       .mockResolvedValue(undefined)
+    const idle = jest.spyOn(group.groupMembership, 'heartbeatIdle')
     const interval = group.heartbeatInterval()
 
+    idle.mockReturnValue(false)
     await runner.heartbeat()
+    idle.mockReturnValue(true)
     await runner.heartbeat()
 
-    expect(group.heartbeatIdle(interval)).toBe(false)
-    expect(membershipHeartbeat).toHaveBeenCalledTimes(2)
+    expect(idle).toHaveBeenCalledWith(interval)
+    expect(membershipHeartbeat).toHaveBeenCalledTimes(1)
     expect(membershipHeartbeat).toHaveBeenCalledWith(expect.objectContaining({ interval }))
   })
 })

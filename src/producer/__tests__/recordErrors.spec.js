@@ -947,7 +947,7 @@ describe('Producer > the record errors of a shared batch', () => {
           {
             key: Buffer.from('key2'),
             value: 'v2',
-            headers: { a: 'x', b: ['y', Buffer.from('z')] },
+            headers: { a: 'x', b: Object.assign(new Array(3), { 0: 'y', 2: Buffer.from('z') }) },
             timestamp: { valueOf },
           },
           { value: null, timestamp: 0 },
@@ -964,7 +964,14 @@ describe('Producer > the record errors of a shared batch', () => {
     expect(sent.state).toBe('rejected')
     expect(sent.value).toBeInstanceOf(KafkaJSProtocolError)
     expect(sent.value.code).toBe(INVALID_RECORD)
-    const records = sent.value.recordErrors.map(({ record }) => record)
+    let records
+    try {
+      // eslint-disable-next-line no-extend-native
+      Array.prototype[1] = 'inherited'
+      records = sent.value.recordErrors.map(({ record }) => record)
+    } finally {
+      delete Array.prototype[1]
+    }
     expect(records).toHaveLength(7)
     expect(records).toEqual([
       { key: null, value: Buffer.from('v0'), headers: {}, timestamp: '1700000000000' },

@@ -797,9 +797,9 @@ class KafkaJSCorruptRecordError extends KafkaJSNonRetriableError {
 }
 
 /**
- * A topic this consumer holds positions of came back under a new topic id: it was deleted and
- * recreated. The new topic has its own offsets, so the consumer's run stops with this error and is
- * never restarted automatically, whatever `restartOnFailure` decides. Non-retriable.
+ * A topic came back under a new topic id: it was deleted and recreated. Nothing in the client raises
+ * this error yet. A run that ends with it, because a handler threw it, is never restarted
+ * automatically, whatever `restartOnFailure` decides. Non-retriable.
  */
 class KafkaJSTopicRecreatedError extends KafkaJSNonRetriableError {
   /**

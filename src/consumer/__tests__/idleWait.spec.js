@@ -424,8 +424,8 @@ describe('idle wait on a real fetch round', () => {
       await drain()
       // The broken preparation sought and validated nothing on node 1, then built partition 0.
       expect(events.filter(([label]) => label !== 'frame')).toEqual([
-        ['seek', [[]]],
-        ['validate', [[]]],
+        ['seek', []],
+        ['validate', []],
         ['build', [[0]]],
       ])
       expect(h.group.positionValidator.validatedAgainst(TOPIC, 0)).toBeUndefined()
@@ -454,7 +454,7 @@ describe('idle wait on a real fetch round', () => {
       await drain()
       expect(events.filter(([label]) => label === 'seek')).toEqual([
         ['seek', [[0]]],
-        ['seek', [[]]],
+        ['seek', []],
       ])
       expect(events.some(([label]) => label === 'frame')).toBe(false)
       h.group.onStopRequested()
@@ -470,7 +470,7 @@ describe('idle wait on a real fetch round', () => {
       fakeTimers()
       h.group.maxWaitTime = 5000
       h.group.positionValidator.markValidated(TOPIC, 0, 5)
-      h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = Date.now() + 1000
+      h.group.preferredReadReplicasPerTopicPartition[TOPIC][0].expireAt = performance.now() + 1000
       h.group.pause([{ topic: TOPIC }])
       const { settled, done } = startFetch(1)
       await settle()
@@ -724,7 +724,7 @@ describe('idle wait on a real fetch round', () => {
 
   it('disconnect ends an idle five second fetch within fifty milliseconds', async () => {
     await pausedGroup()
-    const start = Date.now()
+    const start = performance.now()
     h.group.maxWaitTime = 5000
     h.cluster.getNodeIds = () => [NODE_ID]
     h.group.leave = async () => {}
@@ -764,7 +764,7 @@ describe('idle wait on a real fetch round', () => {
     await settle()
     await Promise.all([stopped, fetching])
     expect(order).toEqual(['onStopRequested', 'fetchManager.stop'])
-    expect(Date.now() - start).toBe(50)
+    expect(performance.now() - start).toBe(50)
     expect(jest.getTimerCount()).toBe(0)
   })
 })
@@ -1184,7 +1184,7 @@ describe('stop during an unresolved preparation', () => {
       runner.heartbeat = async () => {}
       h.group.startIdleWait()
       runner.running = true
-      const start = Date.now()
+      const start = performance.now()
       const fetching = runner.fetchManager.start()
       await drain()
       const stopped = jest.fn()
@@ -1193,7 +1193,7 @@ describe('stop during an unresolved preparation', () => {
       await drain(3)
       expect(stopped).toHaveBeenCalledTimes(1)
       await Promise.all([stopping, fetching])
-      expect(Date.now() - start).toBe(50)
+      expect(performance.now() - start).toBe(50)
       expect(h.group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
       held.gates[0].release(held.late)
       await drain()
@@ -1338,6 +1338,33 @@ describe('idle registration boundary', () => {
     expect(jest.getTimerCount()).toBe(0)
     yielded.mockRestore()
   })
+
+  it('reuses a node route while routing is unchanged and filters again once it changes', async () => {
+    h = await createFetchGroup({
+      partitions: [0, 1],
+      knownNodes: [0, 1],
+      partitionLeaders: { 0: 0, 1: 0 },
+    })
+    fakeTimers()
+    const rows = h.cluster.findTopicPartitionMetadata(TOPIC)
+    h.cluster.findTopicPartitionMetadata = () => rows
+    const filter = jest.spyOn(h.group, 'filterPartitionsByNode')
+    const prepare = (node = 0) =>
+      h.group.prepareFetch(node, h.group.authority, h.group.ownership.token())
+
+    await prepare()
+    const steady = await prepare()
+    expect(filter).toHaveBeenCalledTimes(1)
+    expect(steady.parts).toEqual([{ topic: TOPIC, partitions: [0, 1] }])
+    expect((await prepare(1)).parts).toEqual([])
+
+    rows[0].leader = 1
+    h.installRouting({ 0: 1 })
+    const moved = await prepare()
+    expect(filter).toHaveBeenCalledTimes(3)
+    expect(moved.parts).toEqual([{ topic: TOPIC, partitions: [1] }])
+    expect([...h.group.fetchRoutes.byNode.keys()]).toEqual([0])
+  })
 })
 
 describe('run fence and preparation snapshot', () => {
@@ -1389,7 +1416,7 @@ describe('run fence and preparation snapshot', () => {
     const open = new FetchPreparation(group, fence, [], Infinity, token)
     expect(open.isCurrent()).toBe(true)
     expect(open.idleDuration(5000)).toBe(5000)
-    const leased = new FetchPreparation(group, fence, [], Date.now() + 1000, token)
+    const leased = new FetchPreparation(group, fence, [], performance.now() + 1000, token)
     expect(leased.idleDuration(5000)).toBe(1000)
     expect(leased.idleDuration(400)).toBe(400)
     group.routingChanged()
@@ -1639,7 +1666,7 @@ describe('terminal run cancellation of work started by a run', () => {
 })
 
 describe('validation response continuation', () => {
-  it('leaves validation enabled once its run retires during the last outcome', async () => {
+  it('validates nothing without an answer once its run retires during the last outcome', async () => {
     const group = idleGroup()
     group.offsetManager = { clearPendingSeeks() {} }
     const { FetchPreparation } = require('../fetchPreparation')
@@ -1670,7 +1697,7 @@ describe('validation response continuation', () => {
     group.logger.warn = jest.fn()
     jest
       .spyOn(group.positionValidator, 'complete')
-      .mockReturnValueOnce({ action: 'fatal' })
+      .mockReturnValueOnce({ action: 'retry' })
       .mockReturnValueOnce({ action: 'truncated', divergingOffset: '0', leaderEpoch: 1 })
     group.instrumentationEmitter = new InstrumentationEventEmitter()
     group.instrumentationEmitter.addListener(
@@ -1680,7 +1707,6 @@ describe('validation response continuation', () => {
         group.startIdleWait()
       }
     )
-    const disable = jest.spyOn(group.positionValidator, 'disable')
     const markAll = jest.spyOn(group, 'markAllValidated')
     await group
       .applyValidationResponse(
@@ -1706,7 +1732,6 @@ describe('validation response continuation', () => {
       .catch(() => {})
     expect(group.positionValidator.complete).toHaveBeenCalledTimes(2)
     expect(prep.fence.closed).toBe(true)
-    expect(disable).not.toHaveBeenCalled()
     expect(markAll).not.toHaveBeenCalled()
     group.onStopRequested()
   })

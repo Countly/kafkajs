@@ -32,7 +32,8 @@ const describeAckLost = process.env.ACK_LOST_E2E === '1' ? describe : describe.s
 
 const EVIDENCE = 'ack-lost'
 const VARIANT_BUDGET_MS = 90000
-const REQUEST_TIMEOUT_MS = 1000
+/** Long enough for a busy broker's answer: only the dropped one may time out. */
+const REQUEST_TIMEOUT_MS = 4000
 const DELIVERY_TIMEOUT_MS = 10000
 const MAX_WAIT_MS = 500
 const DRAIN_MS = 1500

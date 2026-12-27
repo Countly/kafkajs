@@ -66,7 +66,7 @@ services:
     <<: *kafka-common
     container_name: kafka1
     hostname: kafka1
-    ports: ["9092:9092", "9093:9093", "9094:9094"]
+    ports: ["127.0.0.1:9092:9092", "127.0.0.1:9093:9093", "127.0.0.1:9094:9094"]
     labels: ['custom.project=kafkajs', 'custom.service=kafka1']
     environment:
       <<: *kafka-env
@@ -78,7 +78,7 @@ services:
     <<: *kafka-common
     container_name: kafka2
     hostname: kafka2
-    ports: ["9095:9095", "9096:9096", "9097:9097"]
+    ports: ["127.0.0.1:9095:9095", "127.0.0.1:9096:9096", "127.0.0.1:9097:9097"]
     labels: ['custom.project=kafkajs', 'custom.service=kafka2']
     environment:
       <<: *kafka-env
@@ -90,7 +90,7 @@ services:
     <<: *kafka-common
     container_name: kafka3
     hostname: kafka3
-    ports: ["9098:9098", "9099:9099", "9100:9100"]
+    ports: ["127.0.0.1:9098:9098", "127.0.0.1:9099:9099", "127.0.0.1:9100:9100"]
     labels: ['custom.project=kafkajs', 'custom.service=kafka3']
     environment:
       <<: *kafka-env
