@@ -103,9 +103,9 @@ module.exports = class Batch {
    * batch), and an index is built lazily only for a lookup that is not the last entry, so a
    * handler resolving many offsets is linear overall rather than quadratic.
    *
-   * @param {string} offset The offset exactly as the decoder produced it. Offsets are compared as
-   *   strings, so a numeric or `Long` offset answers -1 rather than the epoch it carries; that
-   *   degrades safely (unknown disables validation, it never reports a stale epoch).
+   * @param {string|number|bigint|Long} offset Matched by value. The string the decoder produced is
+   *   found as it is; only an offset not found that way is converted to it, so another form of the
+   *   same offset (a number, a bigint, `'007'`) answers the same epoch.
    * @returns {number}
    */
   leaderEpochAt(offset) {
@@ -129,8 +129,11 @@ module.exports = class Batch {
       }
     }
 
-    const epoch = this.leaderEpochIndex.get(offset)
-    return epoch === undefined ? -1 : epoch
+    return (
+      this.leaderEpochIndex.get(offset) ??
+      this.leaderEpochIndex.get(Long.fromValue(offset).toString()) ??
+      -1
+    )
   }
 
   isEmpty() {

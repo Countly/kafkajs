@@ -112,9 +112,13 @@ class RecreationRig {
     })
   }
 
-  /** @returns {Promise<void>} the topic is deleted and recreated: the cluster reads the new id */
-  async recreate() {
-    this.topicId = NEW_ID
+  /**
+   * The topic is deleted and recreated: the cluster reads the new id.
+   * @param {string} [topicId] the id the brokers answer from now on
+   * @returns {Promise<void>}
+   */
+  async recreate(topicId = NEW_ID) {
+    this.topicId = topicId
     await this.lookup.cluster.refreshMetadata()
   }
 

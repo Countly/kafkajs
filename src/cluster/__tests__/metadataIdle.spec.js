@@ -563,6 +563,22 @@ describe('producer metadata idle expiry', () => {
     expect(cluster.brokerPool.metadataUnavailableSince).toBeNull()
   })
 
+  test('an admin refresh still fails while a target partition has no leader', async () => {
+    const { cluster, broker } = build({ metadataMaxIdle: undefined })
+    await cluster.addTargetTopic('offline')
+    broker.metadata.mockImplementation(async (topics) => {
+      const next = answer(topics, ID_A, 2)
+      Object.assign(next.topicMetadata[0].partitionMetadata[0], {
+        leader: -1,
+        partitionErrorCode: 5,
+      })
+      return next
+    })
+    await expect(cluster.refreshMetadata()).rejects.toThrow(
+      expect.objectContaining({ type: 'LEADER_NOT_AVAILABLE' })
+    )
+  })
+
   test('a refresh with no topic list merges nothing and keeps the routing it holds', async () => {
     const { cluster, broker } = build()
     await cluster.addTargetTopic('topic')

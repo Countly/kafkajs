@@ -210,6 +210,7 @@ module.exports = class Runner extends EventEmitter {
       handler: (batch) => this.handleBatch(batch, true),
       concurrency,
     })
+    consumerGroup.onNodesRouted = () => this.fetchManager.syncNodes()
 
     /**
      * The run's awaited rebalance callbacks, or null without a listener: every listener-only branch
@@ -856,6 +857,14 @@ module.exports = class Runner extends EventEmitter {
         } catch (error) {
           failed = true
           caught = error
+        }
+        if (caught?.name === 'KafkaJSNoBrokerAvailableError') {
+          try {
+            // A stop or a rebalance may have come meanwhile, so the attempt starts over.
+            if (await this.recoverNodes()) return true
+          } catch (error) {
+            caught = error
+          }
         }
         handlers = this.roundHandlerFailures
         drainedFetchVerdict = this.roundFetchVerdict
@@ -1890,6 +1899,23 @@ module.exports = class Runner extends EventEmitter {
     const delay = this.fetchOutageDelay(error, nodeId)
     if (delay === undefined) this.recordRoundLoopError(error)
     return delay
+  }
+
+  /**
+   * Loads the brokers again when the client knows none. A lost connection meanwhile is an outage of
+   * the loop's own Fetch work, as when a fetcher loads metadata.
+   * @private
+   * @returns {Promise<boolean>} whether the brokers were gone and are known again
+   * @throws {Error} what the refresh failed with
+   */
+  async recoverNodes() {
+    try {
+      const recovered = await this.consumerGroup.recoverNodes()
+      if (recovered) this.outages.fetch.end(undefined)
+      return recovered
+    } catch (error) {
+      throw this.markOwnRequest(error, 'fetch')
+    }
   }
 
   /**

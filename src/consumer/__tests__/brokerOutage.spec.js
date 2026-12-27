@@ -153,15 +153,16 @@ describe('Consumer > broker outages', () => {
   /**
    * @param {object} [options] consumer options over the scenario's
    * @param {object} [kafkaOptions]
-   * @param {{ batches?: number, nodes?: object[], partitions?: number }} [script] how many Fetches carry the record batch
+   * @param {{ batches?: number, nodes?: object[], partitions?: number, profile?: string }} [script] how many Fetches carry the record batch
    * @returns {{ cluster: object, breaker: ReturnType<typeof outages>, events: object }}
    */
   const scenario = (
     options = {},
     kafkaOptions = {},
-    { batches = 1, nodes = NODES, partitions = 1 } = {}
+    { batches = 1, nodes = NODES, partitions = 1, profile } = {}
   ) => {
-    const cluster = groupScript(createScriptedCluster({ nodes }), {
+    const script = profile === 'consumer' ? consumerProtocolScript : groupScript
+    const cluster = script(createScriptedCluster({ nodes, ...(profile && { profile }) }), {
       coordinator: COORDINATOR,
       partitions,
       batches,
@@ -826,6 +827,92 @@ describe('Consumer > broker outages', () => {
         expect(wire(cluster, 'JoinGroup')).toHaveLength(1)
       }
     )
+  })
+
+  it.each(['classic', 'consumer'])(
+    'a %s member whose fetch loop starts while the client knows no broker, as it starts again from the bootstrap list, waits for the brokers and reads on',
+    async (groupProtocol) => {
+      const profile = groupProtocol === 'consumer' ? 'consumer' : undefined
+      const timing = profile && { sessionTimeout: undefined, heartbeatInterval: undefined }
+      const { cluster, breaker, events } = scenario({ groupProtocol, ...timing }, {}, { profile })
+      endlessRecords(cluster)
+      const known = []
+      const schedule = Runner.prototype.scheduleFetchManager
+      jest.spyOn(Runner.prototype, 'scheduleFetchManager').mockImplementation(function () {
+        const { fetchManager } = this
+        const { brokerPool } = this.consumerGroup.cluster
+        const startFetchers = fetchManager.start
+        fetchManager.start = async () => {
+          fetchManager.start = startFetchers
+          for (const { id } of NODES) breaker.take(id, 'refused')
+          await brokerPool.rebootstrap('no broker answers')
+          known.push(brokerPool.getNodeIds().length)
+          setTimeout(() => NODES.forEach(({ id }) => breaker.restore(id)), OUTAGE_MS)
+          return startFetchers()
+        }
+        return schedule.call(this)
+      })
+      await start(events)
+      await until(() => events.records.length > 5 || events.crashes.length > 0, 'reading on')
+
+      expect(events.crashes).toEqual([])
+      expect(known[0]).toBe(0)
+      expect(events.records.slice(0, 3)).toEqual(['0', '1', '2'])
+    }
+  )
+
+  it('reads a partition as soon as its broker is back, while the Fetch of the other broker still waits for records', async () => {
+    const nodes = [...NODES, { id: 2, host: 'node2', port: 9092 }]
+    const { cluster, events } = scenario({ maxWaitTimeInMs: 5000 }, {}, { nodes, partitions: 2 })
+    let away = true
+    const asked = []
+    cluster.answer('Metadata', () => ({
+      brokers: nodes
+        .filter(({ id }) => !(away && id === 2))
+        .map(({ id, host, port }) => ({ nodeId: id, host, port, rack: null })),
+      controllerId: COORDINATOR,
+      topics: [
+        {
+          errorCode: 0,
+          name: TOPIC,
+          topicId: TOPIC_ID,
+          isInternal: false,
+          topicAuthorizedOperations: -2147483648,
+          partitions: [LEADER, away ? -1 : 2].map((leaderId, partitionIndex) => ({
+            errorCode: leaderId === -1 ? 5 : 0,
+            partitionIndex,
+            leaderId,
+            leaderEpoch: 5,
+            replicas: [partitionIndex === 0 ? LEADER : 2],
+            isr: [partitionIndex === 0 ? LEADER : 2],
+            offlineReplicas: [],
+          })),
+        },
+      ],
+    }))
+    cluster.answer('Fetch', async ({ maxWaitMs, topics }) => {
+      asked.push(topics.flatMap(({ partitions }) => partitions.map(({ partition }) => partition)))
+      await sleep(maxWaitMs)
+      return { partitions: [] }
+    })
+    // `subscribe()` refuses a topic with a partition that has no leader.
+    away = false
+    await consumer.connect()
+    await consumer.subscribe({ topic: TOPIC, fromBeginning: true })
+    away = true
+    const running = consumer.run({ eachMessage: async () => {} })
+    await until(() => asked.length > 0, 'the first Fetch')
+    await sleep(100)
+    const before = asked.length
+
+    away = false
+    const back = performance.now()
+    await until(() => asked.length > before, 'a Fetch from the broker that is back')
+
+    expect(asked.at(-1)).toEqual([1])
+    expect(performance.now() - back).toBeLessThan(2500)
+    expect(events.crashes).toEqual([])
+    await running
   })
 
   it('a disconnect while the fetch loop rides out a leader outage reports no crash', async () => {

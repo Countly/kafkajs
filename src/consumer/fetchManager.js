@@ -94,20 +94,27 @@ const createFetchManager = ({
   }
 
   /**
-   * Runs once per fetcher round, before its Fetch. When the cluster's node set differs from the
-   * one in use it reconciles; an empty node list is not a change, so the Fetch itself reports a
-   * cluster with no broker, as before.
+   * Brings the fetchers to the cluster's node set when it differs from the one in use. An empty
+   * node list is not a change, so the Fetch itself reports a cluster with no broker. Does nothing
+   * unless the manager runs. Called before every fetcher round and when the client's routing
+   * changed, so the fetcher of a broker that came back does not wait for another broker's Fetch.
+   * @returns {void}
+   */
+  const syncNodes = () => {
+    if (reconciling || stopped || failure || !settleStart) return
+    const current = getNodeIds()
+    if (current.length !== 0 && differs(wanted, current)) reconcile(current)
+  }
+
+  /**
+   * Runs once per fetcher round, before its Fetch, after the fetchers follow the node set.
    * @param {number} nodeId the node the calling fetcher serves
    * @returns {Promise<import('../../types').Batch[]>} the round's batches; none when the node has
    *   left or the manager stopped or failed, including during reconciliation, so no further
    *   Fetch is issued after a synchronous stop
    */
   const round = async (nodeId) => {
-    if (!reconciling && !stopped && !failure) {
-      const current = getNodeIds()
-      if (current.length !== 0 && differs(wanted, current)) reconcile(current)
-    }
-
+    syncNodes()
     return !stopped && !failure && wanted.has(nodeId) ? fetch(nodeId) : []
   }
 
@@ -282,7 +289,7 @@ const createFetchManager = ({
     }
   }
 
-  return { start, stop, getFetchers }
+  return { start, stop, syncNodes, getFetchers }
 }
 
 module.exports = createFetchManager

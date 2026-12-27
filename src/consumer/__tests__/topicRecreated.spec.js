@@ -182,7 +182,10 @@ describe('Consumer > topic recreation', () => {
       cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
 
       expect(obligations.current(TOPIC)).toEqual(ID_B)
-      expect(invalidateTopic).toHaveBeenCalledWith(TOPIC)
+      expect(invalidateTopic).toHaveBeenCalledWith(TOPIC, {
+        previousTopicId: ID_A,
+        topicId: ID_B,
+      })
     })
 
     test('each recorded recreation fences the open operations of the topic in the group ledger, and an ignored topic does not', async () => {
@@ -589,7 +592,10 @@ describe('Consumer > topic recreation', () => {
       const { obligations } = Runner.prototype.start.mock.instances.at(-1).consumerGroup
       obligations.claimAssignment(new Map([[TOPIC, new Set([0])]]))
       cluster.emitRecreated({ topic: TOPIC, previousTopicId: ID_A, topicId: ID_B })
-      expect(invalidateTopic).toHaveBeenCalledWith(TOPIC)
+      expect(invalidateTopic).toHaveBeenCalledWith(TOPIC, {
+        previousTopicId: ID_A,
+        topicId: ID_B,
+      })
       expect(obligations.current(TOPIC)).toEqual(ID_B)
     })
 

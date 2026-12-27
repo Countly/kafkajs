@@ -189,6 +189,22 @@ describe('Consumer > FetchManager reconciliation', () => {
     expect(rig.logged('Fetcher started')).toEqual([1, 2, 3])
   })
 
+  it('starts an added node at once when told that routing changed, while every other fetch stays open, and never once stopped', async () => {
+    rig = new Rig([1, 2])
+    await rig.start()
+
+    rig.nodeIds = [1, 2, 3]
+    rig.manager.syncNodes()
+    await settle()
+
+    expect(rig.calls).toEqual([1, 2, 3])
+    rig.manager.stop()
+    rig.nodeIds = [1, 2, 3, 4]
+    rig.manager.syncNodes()
+    await settle()
+    expect(rig.count(4)).toBe(0)
+  })
+
   it('stops the fetcher of a node that left on its own, while the others fetch on', async () => {
     rig = new Rig([1, 2, 3])
     await rig.start()
