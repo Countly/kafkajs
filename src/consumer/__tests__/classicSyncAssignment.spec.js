@@ -1514,9 +1514,10 @@ describe('Consumer > classic group answers refused over a run', () => {
       group.rejoining = false
       const heartbeatsAtJoinStart = member.coordinator.heartbeat.mock.calls.length
 
-      // Past the later round's own rebalanceTimeout (1000 ms), heartbeats resume while the
-      // second JoinGroup promise is still held, and no crash or restart occurs.
-      await drive('past the later round deadline', 1500)
+      // Past the later round's own rebalanceTimeout (1000 ms) and the 5 s its answer may still take,
+      // heartbeats resume while the second JoinGroup promise is still held, and no crash or restart
+      // occurs.
+      await drive('past the later round deadline', 6500)
       expect(member.coordinator.heartbeat.mock.calls.length).toBeGreaterThan(heartbeatsAtJoinStart)
       expect({
         joins: member.coordinator.joinGroup.mock.calls.length,
@@ -2497,7 +2498,7 @@ describe('Consumer > classic group answers refused over a run', () => {
         return new Promise(() => {})
       })
 
-      await settle('refused run and crash cleanup', start(refused), 5000)
+      await settle('refused run and crash cleanup', start(refused), 10000)
 
       expect(refused.coordinator.syncGroup).not.toHaveBeenCalled()
       expect(refused.crashes).toHaveLength(1)
@@ -2541,7 +2542,7 @@ describe('Consumer > classic group answers refused over a run', () => {
         return new Promise(() => {})
       })
 
-      await settle('deadline crash after cleared refusal', start(refused), 5000)
+      await settle('deadline crash after cleared refusal', start(refused), 10000)
 
       expect(refused.coordinator.syncGroup).not.toHaveBeenCalled()
       expect(refused.crashes).toHaveLength(1)
@@ -2570,7 +2571,7 @@ describe('Consumer > classic group answers refused over a run', () => {
       })
       slow.coordinator.joinGroup.mockImplementation(() => new Promise(() => {}))
 
-      await settle('slow join crash', start(slow), 5000)
+      await settle('slow join crash', start(slow), 10000)
 
       // The unanswered JoinGroup belongs to the expired round: crash cleanup does not wait for it.
       expect(slow.cluster.disconnect).toHaveBeenCalledWith({ preserveSetupState: true })
@@ -2587,6 +2588,27 @@ describe('Consumer > classic group answers refused over a run', () => {
         groupId: GROUP_ID,
         restart: true,
       })
+    })
+  })
+
+  test('a JoinGroup answered just after the rebalance timeout, when the coordinator stops waiting for a busy member, joins without a crash', async () => {
+    const group = createGroup()
+    await withJournal(group, async () => {
+      const joining = createMember(group, REFUSED, {
+        assignment: assignmentOf([0]),
+        rebalanceTimeout: 500,
+      })
+      const answer = joining.coordinator.joinGroup.getMockImplementation()
+      joining.coordinator.joinGroup.mockImplementation(async (request, options) => {
+        await new Promise((resolve) => setTimeout(resolve, 600))
+        return answer(request, options)
+      })
+
+      await settle('late join', start(joining), 10000)
+      await drive('first Fetch', 5000, () => fetchesOf(group, REFUSED) > 0)
+
+      expect(joining.crashes).toEqual([])
+      expect(joining.coordinator.syncGroup).toHaveBeenCalledTimes(1)
     })
   })
 

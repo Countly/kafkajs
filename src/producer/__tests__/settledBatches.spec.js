@@ -7,7 +7,7 @@ const createRetry = require('../../retry')
 const { CONNECTION_STATUS } = require('../../network/connectionStatus')
 const { KafkaJSConnectionError } = require('../../errors')
 const { Types, Codecs } = require('../../protocol/message/compression')
-const { exposedGc } = require('../../../testHelpers/exposedGc')
+const { exposedGc, reachable } = require('../../../testHelpers/exposedGc')
 const { createFakeCluster } = require('./fixtures/fakeCluster')
 const { newLogger } = require('testHelpers')
 
@@ -27,25 +27,6 @@ const sendRecord = async (producer, index) => {
 }
 
 const settle = () => new Promise((resolve) => setImmediate(resolve))
-
-/**
- * Counts the referenced objects a garbage collection leaves. One collection may leave objects that
- * nothing holds any more, so it collects again, each time in a later turn of the event loop,
- * because reading a `WeakRef` keeps its object for the rest of the turn.
- * @param {() => void} gc
- * @param {WeakRef<object>[]} refs
- * @param {number} [expected] stops as soon as no more than this many are left
- * @returns {Promise<number>} how many are left, at the latest after 20 collections
- */
-const reachable = async (gc, refs, expected = 0) => {
-  let left = Infinity
-  for (let tries = 0; tries < 20 && left > expected; tries += 1) {
-    await settle()
-    gc()
-    left = refs.filter((ref) => ref.deref() !== undefined).length
-  }
-  return left
-}
 
 describe('Producer > the idempotent send path does not keep settled batches', () => {
   it('lets the records of acknowledged sends be collected while the producer lives on', async () => {

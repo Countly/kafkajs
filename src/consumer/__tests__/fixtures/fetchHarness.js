@@ -1585,8 +1585,10 @@ const createFetchGroup = async ({
   ]
   /** @type {Promise<void>|null} */
   let tearingDown = null
+  /** @type {ConsumerGroup|null} */
+  let group = null
   /**
-   * Ends the fixture: every held or later broker lookup rejects, and every node's fake broker
+   * Ends the fixture: the group's run stops, so a position check still retrying ends, every held or later broker lookup rejects, and every node's fake broker
    * closes (see `buildFakeBroker`), a node still connecting included, without waiting for its
    * handshake: its connect is aborted, every request no answer reached is rejected, and nothing
    * queued runs on a later turn. The test's tracker runs it when the test ends, so a failed
@@ -1599,6 +1601,7 @@ const createFetchGroup = async ({
   const teardown = () =>
     (tearingDown ??= (async () => {
       tornDown = true
+      group?.idleWait.dispose()
       for (const holds of [...heldLookups.values()]) {
         for (const hold of [...holds]) hold.release()
       }
@@ -1804,7 +1807,7 @@ const createFetchGroup = async ({
     removeBroker: jest.fn(),
   })
 
-  const group = buildConsumerGroup({
+  group = buildConsumerGroup({
     cluster,
     partitions,
     checkCrcs,

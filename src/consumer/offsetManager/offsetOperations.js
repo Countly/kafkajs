@@ -1,4 +1,5 @@
 const CommittedOffsetRevisions = require('../../cluster/committedOffsetRevisions')
+const Long = require('../../utils/long')
 
 const NO_TOPICS = Object.freeze([])
 
@@ -326,10 +327,12 @@ class OffsetOperations {
    * @param {object|null} ticket the publishing mutation's ticket; null records no winner
    * @param {string} topic
    * @param {number|string} partition
-   * @param {string} offset
+   * @param {string|number|bigint|Long} committed the offset in any form a caller may commit; it is
+   *   kept as its decimal string, the form a position read from the cell is compared in
    * @returns {void}
    */
-  publish(ticket, topic, partition, offset) {
+  publish(ticket, topic, partition, committed) {
+    const offset = Long.fromValue(committed).toString()
     this.write(topic, partition, offset)
     const state = this.state(topic, partition)
     if (state && ticket?.mutation && ticket.intent >= (state.durable?.intent ?? 0)) {

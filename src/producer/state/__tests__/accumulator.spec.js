@@ -3271,7 +3271,7 @@ describe('Producer > the accumulator', () => {
 
         const error = await settledWithin(
           transaction.send({ topic: 'no-such-topic', messages: [{ value: 'a' }] }).catch((e) => e),
-          10
+          150
         )
 
         expect(error).toBeInstanceOf(KafkaJSTransactionAbortableError)

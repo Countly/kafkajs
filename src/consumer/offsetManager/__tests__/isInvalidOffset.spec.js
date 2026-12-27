@@ -16,6 +16,7 @@ describe('Consumer > OffsetMananger > isInvalidOffset', () => {
 
   it('returns false for positive offsets', () => {
     expect(isInvalidOffset(0)).toEqual(false)
+    expect(isInvalidOffset(0n)).toEqual(false)
     expect(isInvalidOffset(1)).toEqual(false)
     expect(isInvalidOffset('2')).toEqual(false)
     expect(isInvalidOffset('3')).toEqual(false)

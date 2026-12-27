@@ -640,8 +640,9 @@ module.exports = (params) => {
    * event, at most once per lifetime. A recreation of any selected topic is recorded, and owed a
    * reset on the partitions this consumer holds at that moment (`ResetObligations#owe`): a
    * subscribed name, a client-pattern match, an assigned topic, or a name a broker-side pattern
-   * resolved to. Called at construction and again from connect(), run() and
-   * start(), so a consumer reused after disconnect() - including the restart onCrash schedules,
+   * resolved to. A partition whose position returns with an id the topic had before, after a late
+   * answer of a broker that lags behind, owes nothing new. Called at construction and again from
+   * connect(), run() and start(), so a consumer reused after disconnect() - including the restart onCrash schedules,
    * which reaches start() alone - re-arms rather than running with the reset silently inert.
    *
    * The handler body is wrapped in try/catch: it runs synchronously inside the cluster's
@@ -657,7 +658,7 @@ module.exports = (params) => {
 
     owned.removeListener = cluster.onTopicRecreated(({ payload }) => {
       try {
-        const { topic, topicId } = payload
+        const { topic, topicId, previousTopicId } = payload
 
         // A broker-side pattern's matched names exist only as the targets it grew.
         if (
@@ -673,11 +674,16 @@ module.exports = (params) => {
         const assigned = manual
           ? manual.partitions.find((row) => row.topic === topic)?.partitions
           : consumerGroup?.readPartitions(topic)
-        owned.obligations.owe(topic, topicId, assigned)
+        const returning = consumerGroup?.offsetManager?.positionsLeftUnder(topic, topicId)
+        owned.obligations.owe(
+          topic,
+          topicId,
+          assigned?.filter((partition) => !returning?.has(partition))
+        )
         // The next discovery then does not take the same recreation for another one.
         if (declared.observed.has(topic)) declared.observed.set(topic, topicId)
         offsetOperations().touchTopic(topic)
-        consumerGroup && consumerGroup.invalidateTopic(topic)
+        consumerGroup && consumerGroup.invalidateTopic(topic, { previousTopicId, topicId })
       } catch (e) {
         logger.error(`Failed to handle topic recreation: ${e.message}`, {
           groupId,

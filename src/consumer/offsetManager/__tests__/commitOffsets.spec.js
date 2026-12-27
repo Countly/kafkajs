@@ -8,6 +8,10 @@ const {
   lookupOutcomeOf,
   markLookupOutcome,
 } = require('../../../errors')
+const Long = require('../../../utils/long')
+const {
+  events: { COMMIT_OFFSETS },
+} = require('../../instrumentationEvents')
 const { ON_WRITE, ON_DECODED } = require('../../../broker/privateOptions')
 const { withCoordinatorLeases } = require('../../../../testHelpers/coordinatorLeases')
 const NOT_COORDINATOR_FOR_GROUP_CODE = 16
@@ -111,6 +115,19 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
     })
   })
 
+  it('records the offsets it sent when a COMMIT_OFFSETS listener edits the reported Longs', async () => {
+    const edits = [9n, 'not an offset']
+    offsetManager.instrumentationEmitter.addListener(COMMIT_OFFSETS, ({ payload }) =>
+      payload.topics[0].partitions.forEach((cell, i) => (cell.offset.value = edits[i]))
+    )
+    const partitions = [0, 1].map((partition) => ({ partition, offset: Long.fromValue(7) }))
+
+    await offsetManager.commitOffsets({ topics: [{ topic: topic1, partitions }] })
+
+    expect(offsetManager.committedOffsets()[topic1]).toEqual({ 0: '7', 1: '7' })
+    expect(offsetManager.operations.openTickets).toEqual(0)
+  })
+
   it('commits only the selected partitions and sends nothing when none of them is uncommitted', async () => {
     offsetManager.resolveOffset({ topic: topic1, partition: 0, offset: '2' })
     offsetManager.resolveOffset({ topic: topic2, partition: 0, offset: '2' })
@@ -126,7 +143,7 @@ describe('Consumer > OffsetMananger > commitOffsets', () => {
   })
 
   it('commits any provided offsets', async () => {
-    const offset = Math.random().toString()
+    const offset = '42'
     const offsets = { topics: [{ topic: topic1, partitions: [{ partition: '0', offset }] }] }
     await offsetManager.commitOffsets(offsets)
 
