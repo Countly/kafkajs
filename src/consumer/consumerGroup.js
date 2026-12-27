@@ -1712,7 +1712,7 @@ module.exports = class ConsumerGroup {
       this.assignmentEpoch += 1
 
       this.consecutiveFetchErrors.clear()
-      this.positionValidator.clear()
+      this.positionValidator.clear(revoked)
     } else {
       this.offsetManager.updateAssignment({
         revoked,
@@ -5443,18 +5443,41 @@ module.exports = class ConsumerGroup {
     const attempts = topics.flatMap(({ entries }) => entries)
     const release = () => this.positionValidator.release(attempts)
     const unregister = fence.register(release)
-    const since = performance.now()
     let pending = topics
     let lastError = null
     let reported = false
+    let timer
+    const schedule = (entries) => {
+      const now = performance.now()
+      let next = Infinity
+      for (const { entry } of entries) {
+        entry.wait.since ??= now
+        entry.wait.reportAt ??= now + HELD_REPORT_AFTER
+        next = Math.min(next, entry.wait.reportAt)
+      }
+      timer = setTimeout(report, Math.max(0, Math.ceil(next - now)))
+    }
     const report = () => {
-      timer = setTimeout(report, HELD_REPORT_EVERY)
       const held = preparation?.guard() ? [] : this.stillAwaiting(pending, preparation)
       if (held.length === 0) return
+      const now = performance.now()
+      const due = []
+      let since = Infinity
+      for (const { topic, entries } of held) {
+        const waiting = entries.filter(({ entry: { wait } }) => {
+          if (wait.reportAt > now) return false
+          since = Math.min(since, wait.since)
+          wait.reportAt = now + HELD_REPORT_EVERY
+          return true
+        })
+        if (waiting.length) due.push({ topic, entries: waiting })
+      }
+      schedule(held.flatMap(({ entries }) => entries))
+      if (!due.length) return
       reported = true
-      this.reportHeldPositions(nodeId, held, performance.now() - since, lastError)
+      this.reportHeldPositions(nodeId, due, now - since, lastError)
     }
-    let timer = setTimeout(report, HELD_REPORT_AFTER)
+    schedule(attempts)
 
     try {
       await createRetry({ ...POSITION_CHECK_RETRY, retries: Infinity, fence })(async (bail) => {

@@ -51,6 +51,8 @@ module.exports = class PositionValidator {
   constructor({ logger }) {
     this.logger = logger.namespace('PositionValidator')
     this.entries = new Map()
+    /** Reporting follows an unconfirmed position across replacement requests and leader changes. */
+    this.waits = new Map()
     this.assignmentGeneration = 0
     /** @type {number} advances each time an admitting entry stops admitting */
     this.revision = 0
@@ -130,10 +132,16 @@ module.exports = class PositionValidator {
       return { action: 'validated', generation }
     }
 
+    let wait = this.waits.get(key)
+    if (!wait || wait.offset !== offset || wait.trackedEpoch !== trackedEpoch) {
+      wait = { offset, trackedEpoch }
+      this.waits.set(key, wait)
+    }
     this.#put(key, {
       validatedAgainst: undefined,
       admitted: false,
       pending: { offset, trackedEpoch, currentLeaderEpoch },
+      wait,
     })
 
     return { action: 'awaiting', generation }
@@ -163,7 +171,9 @@ module.exports = class PositionValidator {
       return false
     }
 
-    this.#put(this.getKey(topic, partition), {
+    const key = this.getKey(topic, partition)
+    this.waits.delete(key)
+    this.#put(key, {
       validatedAgainst: currentLeaderEpoch,
       admitted: true,
       pending: null,
@@ -258,6 +268,7 @@ module.exports = class PositionValidator {
       currentPosition.trackedEpoch !== pending.trackedEpoch
 
     if (seekQueued || positionMoved) {
+      this.waits.delete(key)
       entry.pending = null
       return this.discard(topic, partition, seekQueued ? 'seek queued' : 'position moved')
     }
@@ -320,6 +331,7 @@ module.exports = class PositionValidator {
       return
     }
     const prefix = topic === undefined ? '' : `${topic}|`
+    if (topic === undefined) this.waits.clear()
     for (const key of [...this.entries.keys()]) {
       if (key.startsWith(prefix)) this.#drop(key)
     }
@@ -373,7 +385,9 @@ module.exports = class PositionValidator {
    */
   forgetTopic(topic, partitions) {
     for (const partition of partitions || []) {
-      this.#drop(this.getKey(topic, partition))
+      const key = this.getKey(topic, partition)
+      this.waits.delete(key)
+      this.#drop(key)
     }
   }
 
@@ -392,9 +406,7 @@ module.exports = class PositionValidator {
    */
   forgetPartitions(topicPartitions) {
     for (const { topic, partitions } of topicPartitions) {
-      for (const partition of partitions) {
-        this.#drop(this.getKey(topic, partition))
-      }
+      this.forgetTopic(topic, partitions)
     }
   }
 
@@ -402,10 +414,13 @@ module.exports = class PositionValidator {
    * Drops every partition and stamps the next assignment generation. Called when the group syncs:
    * a partition that was revoked and reassigned must not keep counting as validated against an
    * epoch it no longer holds, and a reply to a request the previous assignment made must no longer
-   * be applied.
+   * be applied. Only the reporting deadlines of retained positions survive.
+   * @param {Array<{topic: string, partitions: number[]}>} [revoked] partitions that left
    * @returns {void}
    */
-  clear() {
+  clear(revoked) {
+    if (revoked) this.forgetPartitions(revoked)
+    else this.waits.clear()
     for (const entry of this.entries.values()) this.#end(entry)
     this.entries.clear()
     this.assignmentGeneration++

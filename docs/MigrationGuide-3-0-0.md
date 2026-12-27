@@ -896,7 +896,9 @@ says so, `groupProtocol: 'consumer'`.
   apart, until it is answered; it is not governed by your `retry` options. Other partitions fetched
   from the same broker wait at most one second for the check; partitions on other brokers are
   fetched throughout. A partition that waits longer than five seconds is reported by a warning and
-  by the event `consumer.events.POSITION_CHECK_DELAYED`, and again once a minute. In 3.0.0 a check
+  by the event `consumer.events.POSITION_CHECK_DELAYED`, and again once a minute. The clock keeps
+  running across leader changes and rebalances while this member keeps the partition at the same
+  position. In 3.0.0 a check
   that failed was given up and the partition was fetched without it (see
   [Known issues](#known-issues)). In practice this is a latency change measured in milliseconds, visible
   only around leader elections and at the first fetch of a new assignment. Each of its requests

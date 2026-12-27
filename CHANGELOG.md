@@ -14,7 +14,7 @@
 
 ### Added
 
-- The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. *What to do:* if you see it, check the broker it names.
+- The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance no longer restarts the clock for a partition the consumer keeps at the same position. *What to do:* if you see it, check the broker it names.
 
 ## 3.0.0 — 2026-12-24
 

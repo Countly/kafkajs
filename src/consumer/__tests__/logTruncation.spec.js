@@ -1004,6 +1004,73 @@ describe('Consumer > a partition whose position check fails', () => {
       expect(events).toHaveLength(2)
     })
 
+    test('the original wait after a leader change and a rebalance at the same position', async () => {
+      const { group, answer, events, installRouting, sync } = await silent()
+      const check = async () => {
+        const round = group.validatePositions([{ topic: TOPIC, partitions: [0] }])
+        await jest.advanceTimersByTimeAsync(1000)
+        await round
+        expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(true)
+      }
+      installRouting({ 0: 1 })
+      await check()
+      await sync()
+      group.offsetManager.committedOffsets()[TOPIC][0] = '10'
+      group.offsetManager.resolvedEpochs[TOPIC][0] = 4
+      await check()
+      await jest.advanceTimersByTimeAsync(2000)
+      expect(events.map(({ waitedMs }) => waitedMs)).toEqual([5000])
+      installRouting({ 0: NODE_ID })
+      await check()
+      await jest.advanceTimersByTimeAsync(59000)
+      expect(events.map(({ waitedMs }) => waitedMs)).toEqual([5000, 65000])
+      answer.resolve(offsetForLeaderEpochResponse([{ partition: 0, endOffset: '20' }]))
+      await immediate()
+      expect(group.positionValidator.isAwaiting(TOPIC, 0)).toBe(false)
+    })
+
+    test('a new position on the same leader gets its own five seconds', async () => {
+      const { group, answer, events, installRouting, offsetManager } = await silent()
+      installRouting()
+      offsetManager.resolveOffset({ topic: TOPIC, partition: 1, offset: '11', leaderEpoch: 4 })
+      const round = group.validatePositions([{ topic: TOPIC, partitions: [0, 1] }])
+      await jest.advanceTimersByTimeAsync(5000)
+      await round
+      expect(
+        events.map(({ partitions, waitedMs }) => [partitions[0].partitions, waitedMs])
+      ).toEqual([
+        [[0], 5000],
+        [[1], 5000],
+      ])
+      answer.resolve(
+        offsetForLeaderEpochResponse([
+          { partition: 0, endOffset: '20' },
+          { partition: 1, endOffset: '20' },
+        ])
+      )
+      await immediate()
+      expect(group.positionValidator.waits.size).toBe(0)
+    })
+
+    test('a pause and a seek made during the wait survive a late rewind', async () => {
+      const { group, answer, events, offsetManager } = await silent()
+      group.pause([{ topic: TOPIC, partitions: [0] }])
+      group.seek({ topic: TOPIC, partition: 1, offset: '50' })
+      answer.resolve(
+        offsetForLeaderEpochResponse([
+          { partition: 0, endOffset: '3' },
+          { partition: 1, endOffset: '3' },
+        ])
+      )
+      await immediate()
+      expect(group.isPaused(TOPIC, 0)).toBe(true)
+      expect(offsetManager.positionOf(TOPIC, 0)).toBe('3')
+      expect(offsetManager.positionOf(TOPIC, 1)).toBe('10')
+      expect(group.seekOffset.has(TOPIC, 1)).toBe(true)
+      await jest.advanceTimersByTimeAsync(5000)
+      expect(events).toEqual([])
+    })
+
     test('nothing after a stop, which ends the check at once', async () => {
       const { group, teardown, events, validationRequests } = await silent()
 
