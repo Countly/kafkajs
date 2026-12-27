@@ -6,23 +6,18 @@
 
 - **After an unclean leader election, the consumer no longer skips valid replacement records** in the three cases listed as a known issue of 3.0.0. A partition is now read only once its new leader has confirmed the consumer's position. A check that fails is repeated until it succeeds, for that partition only: the other partitions are read meanwhile, and one unexpected error code no longer ends the checks of all partitions. `resolveOffset` in `eachBatch` now accepts an offset in any spelling, such as `"006"` or a number.
 - **A batch is no longer delivered twice when its leader moves** while a handler works on it and the client then waits for new metadata. The group's committed offset no longer goes back because of it either.
-- **A recreated topic is no longer reset a second time when a broker that lags behind answers with the old topic id.** The consumer goes on where it was in the new topic, so it neither skips unread records nor reads records again.
+- **The consumer keeps its position in a recreated topic when a broker briefly reports the old topic id.** It no longer resets the partition again or commits a reset offset just because the new id returns. A record the handler was processing when the id changed can still be delivered again.
 - **A consumer follows a moved leader while another of its partitions has no leader,** for example a topic with one replica on a broker that is down. Its other partitions keep moving. If the client reloads the broker list during a pending fetch, the consumer keeps looking for the missing leader while metadata is unavailable. A warning names the partitions that are not read, after 5 seconds and then once a minute. `subscribe()` still fails when a topic it adds has a partition without a leader.
 - **A member that joins an eager group no longer crashes once** when the handler of another member runs longer than the rebalance timeout. It now waits up to 5 seconds longer than that timeout for the group's answer, so a join that gets no answer at all is also reported 5 seconds later.
 - **A consumer no longer crashes with `No broker available`** when it begins to fetch while the client has lost all brokers and starts again from your `brokers` list. It loads the brokers again and reads on.
 - **A consumer reads a broker that came back as soon as it knows about it.** Before, it first waited for a running fetch of another broker, up to `maxWaitTimeInMs`. While a partition has no leader, it also looks for one during such a fetch.
-
-### Added
-
-- The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance no longer restarts the clock for a partition the consumer keeps at the same position. *What to do:* if you see it, check the broker it names.
-
-## 3.0.1 (unreleased)
-
-### Bug fixes
-
 - **A consumer now tries a silent broker last when looking for a new group coordinator.** This lasts for 30 seconds after a request times out or until the broker answers, whichever comes first. After 30 seconds the consumer can try the same silent broker first again. This was a known issue of 3.0.0.
 - **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` recovers after all brokers were replaced with new addresses.** The other admin calls that look up a coordinator do too. This was a known issue of 3.0.0, and KafkaJS 2.2.4 does not recover either.
 - `connect()` of a producer or a consumer ends when you call `disconnect()` while the `brokers` function has not answered. It stayed pending for as long as the function did not answer. For an admin client only `disconnect({ timeout })` ends it, as in 3.0.0. A plain `admin.disconnect()` still waits for the function.
+
+### Added
+
+- The consumer event [`POSITION_CHECK_DELAYED`](docs/InstrumentationEvents.md#consumer) and a warning say when a partition is not read because its position is still unconfirmed: after 5 seconds, then once a minute. A change of leader or a rebalance keeps the original deadline for a partition the consumer retains at the same position. A partition that leaves and comes back gets a fresh 5 seconds. *What to do:* if you see it, check the broker it names.
 
 ## 3.0.0 — 2026-12-24
 
