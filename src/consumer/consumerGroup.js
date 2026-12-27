@@ -6056,7 +6056,8 @@ module.exports = class ConsumerGroup {
    * elected meanwhile is read without waiting for that Fetch. Asks only through
    * `refreshLeaderlessMetadata`, at its pace, and only while a partition still has no leader. The
    * first look comes an initial retry interval into the Fetch, because a Fetch answered before that
-   * is followed by the round's own refresh.
+   * is followed by the round's own refresh. If rebootstrap cleared the routing table, keep the
+   * same refresh schedule until a lookup confirms the leaders are back.
    * @private
    * @param {number} nodeId the broker the Fetch waits at
    * @param {Generation} fence the calling round's fetch authority
@@ -6066,7 +6067,15 @@ module.exports = class ConsumerGroup {
     let timer = null
     let ended = false
     const arm = () => {
-      if (ended || fence.closed || !this.routeNode(nodeId, fence).leaderless) return
+      if (ended || fence.closed) return
+      try {
+        if (!this.routeNode(nodeId, fence).leaderless) return
+      } catch (error) {
+        this.logger.debug('Could not check for missing leaders during Fetch', {
+          nodeId,
+          error: describeThrown(error),
+        })
+      }
       timer = setTimeout(
         look,
         Math.max(this.leaderlessRefreshInterval, this.leaderlessRefreshDue())

@@ -8268,6 +8268,7 @@
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader fetches the healthy sibling and requests no rejoin",
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader includes a partition in the round after its leader returns",
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader keeps an invalid metadata row an error rather than a missing leader",
+        "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader keeps looking during a Fetch when rebootstrap clears the metadata",
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader reads the healthy partitions while one without a leader has no offset, and resolves it later",
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader refreshes once for the response error and the missing leader together",
         "src/consumer/__tests__/fetchLeaderless.spec.js \u203a routing with an unavailable leader selects the eligible node with offline replicas [0,1]",

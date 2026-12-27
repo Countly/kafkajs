@@ -1,3 +1,4 @@
+const { KafkaJSTopicMetadataNotLoaded } = require('../../errors')
 const {
   TOPIC,
   NODE_ID,
@@ -267,6 +268,37 @@ describe('routing with an unavailable leader', () => {
     expect(batches.map(({ partition }) => partition).sort()).toEqual([0, 1])
     expect(harness.fetchRequestPartitions().sort()).toEqual([0, 1])
     expect(harness.requestRejoin).not.toHaveBeenCalled()
+  })
+
+  it('keeps looking during a Fetch when rebootstrap clears the metadata', async () => {
+    harness = await createFetchGroup({
+      partitions: [0, 1],
+      partitionLeaders: { 0: -1, 1: NODE_ID },
+      retry: { initialRetryTime: 300, retries: 0 },
+    })
+    jest.useFakeTimers({ doNotFake: ['setImmediate', 'nextTick'] })
+    const { cluster, group, installRouting } = harness
+    const answer = withheldAnswer()
+    harness.setResponse(() => answer.promise)
+    const lookup = cluster.findTopicPartitionMetadata
+    cluster.refreshMetadata
+      .mockImplementationOnce(async () => {
+        cluster.findTopicPartitionMetadata = () => {
+          throw new KafkaJSTopicMetadataNotLoaded('Rebootstrapping', { topic: TOPIC })
+        }
+      })
+      .mockImplementationOnce(async () => {
+        cluster.findTopicPartitionMetadata = lookup
+        installRouting({ 0: NODE_ID })
+      })
+
+    const round = group.fetch(NODE_ID)
+    await jest.advanceTimersByTimeAsync(3000)
+    expect(cluster.refreshMetadata).toHaveBeenCalledTimes(2)
+    expect(jest.getTimerCount()).toBe(0)
+    answer.resolve(fetchResponse([{ partition: 1, errorCode: 0, records: true }]))
+    expect(await round).toHaveLength(1)
+    expect(jest.getTimerCount()).toBe(0)
   })
 
   it('still rejoins when a subscribed topic gained partitions beside the missing leader', async () => {

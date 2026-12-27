@@ -2571,6 +2571,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   the healthy partitions stopped after about 100 to 130 seconds. With
   `retry: { initialRetryTime: 100, retries: 8 }` we measured no crash in two outages of three
   minutes, but pauses of up to 31 seconds; this is a measurement, not a guarantee. Fixed in 3.0.1.
+  During a long fetch, the consumer keeps looking for missing leaders even if it has to reload
+  the broker list and temporarily has no metadata.
   *What to do:* give topics with one replica more than one replica where you can, or
   give them a consumer of their own, in a group of its own.
 - **A batch can be delivered twice when a leader moves.** This is rare. It happens when the leader
