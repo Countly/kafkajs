@@ -165,7 +165,7 @@ describe('scripts/otelPackSmoke.sh', () => {
     const rootLock = JSON.parse(fs.readFileSync(path.join(ROOT, 'package-lock.json'), 'utf8'))
     expect(types.filter((arg) => !arg.startsWith('-'))).toEqual([
       'install',
-      `typescript@${rootLock.packages['node_modules/typescript'].version}`,
+      `typescript@${rootLock.packages['node_modules/@typescript/native'].version}`,
       expect.stringMatching(/^@types\/node@\^\d+$/),
     ])
     expect(types).toContain('--no-save')
