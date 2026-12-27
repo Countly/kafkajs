@@ -105,6 +105,9 @@ class ConnectionSetupPolicy {
 /** Unreferenced failure entries, and separately blackout entries, one cache keeps at most. */
 const UNREFERENCED_CAP = 256
 
+/** How long an address stays marked after a request it left unanswered, see `silent`. */
+const SILENT_MS = 30000
+
 /** @returns {number} monotonic milliseconds */
 const monotonic = () => Number(process.hrtime.bigint()) / 1e6
 
@@ -133,6 +136,8 @@ class NodeSetupStates {
     this.refs = new Map()
     /** @type {Map<string, Set<object>>} live setup tokens per address */
     this.live = new Map()
+    /** @type {Map<string, number>} when each `silent` mark ends */
+    this.unanswered = new Map()
     this.sequence = 0n
     this.timer = null
     this.timerAt = Infinity
@@ -159,6 +164,27 @@ class NodeSetupStates {
   /** @param {string} address endpoint @returns {boolean} whether a pool or token holds it */
   isProtected(address) {
     return this.refs.has(address) || this.live.has(address)
+  }
+
+  /**
+   * Marks an address whose broker let a request time out. A broker that stopped answering keeps
+   * its other connections open, so they alone do not show it. The mark only moves the broker to
+   * the end when any broker will do, and ends with its next answer.
+   * @param {string} address endpoint
+   * @returns {void}
+   */
+  silent(address) {
+    this.unanswered.set(address, this.now() + SILENT_MS)
+  }
+
+  /** Ends the `silent` mark: the broker answered. @param {string} address endpoint @returns {void} */
+  answered(address) {
+    if (this.unanswered.size > 0) this.unanswered.delete(address)
+  }
+
+  /** @param {string} address endpoint @returns {boolean} whether its `silent` mark still holds */
+  isSilent(address) {
+    return this.unanswered.size > 0 && this.unanswered.get(address) > this.now()
   }
 
   /**
@@ -270,6 +296,7 @@ class NodeSetupStates {
   clear() {
     this.entries.clear()
     this.blackouts.clear()
+    this.unanswered.clear()
     this.arm(Infinity)
   }
 
@@ -290,6 +317,9 @@ class NodeSetupStates {
     }
     for (const [address, { until }] of this.blackouts) {
       if (until <= now) this.blackouts.delete(address)
+    }
+    for (const address of this.unanswered.keys()) {
+      if (!this.isProtected(address)) this.unanswered.delete(address)
     }
     for (const address of this.entries.keys()) {
       if (unprotected <= UNREFERENCED_CAP) break

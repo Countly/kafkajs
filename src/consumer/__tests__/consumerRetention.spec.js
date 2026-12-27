@@ -151,7 +151,10 @@ const adminRegistry = (
   cluster.groupRegistry = GroupRegistry.forStores(offsets, operations)
   cluster.groupEntries = new Map()
   cluster.groupScopes = new Map()
-  cluster.brokerPool = { disconnect: jest.fn(async () => {}) }
+  cluster.brokerPool = {
+    disconnect: jest.fn(async () => {}),
+    hasConnectedBrokers: () => true,
+  }
   cluster.findTopicPartitionMetadata = () => [{ partitionId: 0 }]
   cluster.connect = async () => {}
   cluster.addTargetTopic = async () => {}
