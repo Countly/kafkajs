@@ -61,7 +61,7 @@ const loadFailure = (error) =>
  *   once, later ones after a pause that doubles up to `MAX_LEADER_PAUSE`;
  * - sends to a topic whose metadata is not loaded share its load (`load`), and after a failure the
  *   next one, on the same pace. Loads of different topics run one after another, and one that
- *   reached no broker answers for all that wait behind it.
+ *   reached no broker fails only the queued requests that still need metadata.
  * Every request but a load is best effort: its promise never rejects, and a request that failed
  * ends the wait for it like an answer.
  */
@@ -79,7 +79,7 @@ class MetadataRequests {
   /** @type {Map<string, { running: ?Promise<void>, pause: number, endedAt: number }>} by topics */
   #loads = new Map()
   #loading = false
-  /** @type {{ resolve: () => void, reject: (error: Error) => void }[]} the loads that wait */
+  /** @type {{ topics: string[], resolve: () => void, reject: (error: Error) => void }[]} the loads that wait */
   #waiting = []
 
   /**
@@ -170,7 +170,7 @@ class MetadataRequests {
     let unreachable
     try {
       if (this.#loading || !this.#isLoaded(topics)) {
-        await this.#turn()
+        await this.#turn(topics)
         queued = true
       }
       await this.#cluster.addMultipleTargetTopics(topics, ...this.#fenced())
@@ -205,19 +205,27 @@ class MetadataRequests {
   /**
    * The cluster loads one set of topics at a time, under a lock that gives up on a caller after
    * `requestTimeout`. Waiting here instead has no time limit but the send's own.
+   * @param {string[]} topics
    * @returns {Promise<void>} resolved when it is this load's turn
-   * @throws {Error} the failure of the load before it, when that one reached no broker
+   * @throws {Error} the failure of the load before it, when that one reached no broker and these
+   *   topics are not already loaded
    */
-  async #turn() {
+  async #turn(topics) {
     if (this.#loading) {
-      await new Promise((resolve, reject) => this.#waiting.push({ resolve, reject }))
+      await new Promise((resolve, reject) => this.#waiting.push({ topics, resolve, reject }))
     }
     this.#loading = true
   }
 
-  /** @param {Error} [unreachable] fails every waiting load */
+  /** @param {Error} [unreachable] fails waiting loads whose topics are not already loaded */
   #endTurn(unreachable) {
-    if (unreachable) this.#waiting.splice(0).forEach(({ reject }) => reject(unreachable))
+    if (unreachable) {
+      this.#waiting = this.#waiting.filter(({ topics, reject }) => {
+        if (this.#isLoaded(topics)) return true
+        reject(unreachable)
+        return false
+      })
+    }
     const next = this.#waiting.shift()
     if (next) next.resolve()
     else this.#loading = false

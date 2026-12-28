@@ -6,6 +6,11 @@
 
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
 
+### Fixed
+
+- Producer sends with an explicit `retry.retries` now start with a 300 ms retry delay and cap it at 5000 ms, giving brokers more time to elect a leader. Explicit delays still take precedence.
+- A failed metadata load no longer spends a retry of a waiting send whose topics are already loaded.
+
 ### Performance
 
 - The protocol encoder reuses the 16 bytes of each UUID string across clients and requests, including topic IDs in Produce and Fetch. It caches up to 4,096 distinct strings. The next new valid UUID string clears the entire cache and becomes its first entry. A separate shared buffer holds the 16 zero bytes for a null UUID.
