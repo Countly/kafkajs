@@ -30912,6 +30912,14 @@
         "prototype-topics"
       ],
       "titles": [
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers eachMessage can await stop and return",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers eachBatch can await disconnect and return",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers explicit commits preserve the supplied epoch on the broker",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers decimal partition strings pause and resume delivery",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers a leader move does not repeatedly fetch a record while its handler is busy",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers classic spaces out rejoins after repeated ListOffsets refusals",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers consumer spaces out rejoins after repeated ListOffsets refusals",
+        "src/consumer/__tests__/consumerSafety31Live.spec.js \u203a consumer safety with live brokers a real JoinGroup answer delivered just after the rebalance timeout still joins",
         "src/consumer/share/__tests__/shareCapability.spec.js \u203a share capability the recorded 4.4.0 broker is judged as its capture says, from the committed ranges and features",
         "src/consumer/share/__tests__/shareCapability.spec.js \u203a share capability the recorded 4.3.2 broker is judged as its capture says, from the committed ranges and features",
         "src/consumer/share/__tests__/shareHeartbeatSchedule.spec.js \u203a share heartbeat scheduling grows retry delay and resets it on success using the shared backoff",
