@@ -3720,6 +3720,118 @@ const boundedStopCase = async (scope) => {
   )
 }
 
+const ADDED_PARTITIONS_TITLE =
+  'fetches records from partitions added after the share consumer started'
+const ONE_SESSION_ON_RETURN_TITLE =
+  'keeps one broker session when a partition leaves and returns while a handler runs'
+
+/**
+ * Starts with one partition and one record. The second case injects only the assignment
+ * transition so the real broker sees the old final and the new open on a predictable schedule.
+ * @param {AbortSignal} scope Case budget.
+ * @param {boolean} restore Revoke and restore instead of growing the topic.
+ * @returns {Promise<void>}
+ */
+const routingCase = async (scope, restore) => {
+  const topic = shareTopicName('routing')
+  const groupId = `${SHARE_TOPIC_PREFIX}routing-${secureRandom()}`
+  const plain = (options = {}) =>
+    new Kafka({ brokers: plainTextBrokers(), logLevel: logLevel.NOTHING, ...options })
+  const admin = plain().admin()
+  const tap = new ShareWireTap()
+  const consumer = plain({
+    socketFactory: tap.wrap(defaultSocketFactory(), 'member'),
+  }).shareConsumer({ groupId, maxRecords: 1 })
+  const stack = new CleanupStack()
+  stack.add('disconnect admin', () => admin.disconnect())
+  await stack.run(
+    async () => {
+      await bounded(scope, STEP_MS, () => admin.connect())
+      stack.add('delete topic', (signal) => dropTopic(signal, admin, topic))
+      await bounded(scope, STEP_MS, () => createTopic({ topic, partitions: 1, replicas: 2 }))
+      stack.add('delete group', (signal) => dropGroup(signal, admin, groupId))
+      stack.add('reset group', (signal) =>
+        resetShareGroupConfigs(admin, groupId, ['share.auto.offset.reset'], { signal })
+      )
+      await bounded(scope, STEP_MS, () =>
+        setShareGroupConfigs(admin, groupId, { 'share.auto.offset.reset': 'earliest' })
+      )
+      const send = async (partitions) => {
+        const producer = plain().producer()
+        stack.add('disconnect producer', () => producer.disconnect())
+        await bounded(scope, STEP_MS, () => producer.connect())
+        await bounded(scope, STEP_MS, () =>
+          producer.send({
+            topic,
+            messages: partitions.map((partition) => ({ partition, value: 'v' })),
+          })
+        )
+      }
+      await send([0])
+      const assignments = jest.spyOn(ShareRun.prototype, 'assignmentChanged')
+      stack.add('restore assignment observer', () => assignments.mockRestore())
+      stack.add('disconnect member', () => consumer.disconnect({ timeout: 5000 }))
+      const gate = Promise.withResolvers()
+      stack.add('release handler', () => gate.resolve())
+      const delivered = []
+      const errors = []
+      consumer.on(consumer.events.CRASH, ({ payload }) => errors.push(payload))
+      consumer.on(consumer.events.SESSION_RESET, ({ payload }) => errors.push(payload))
+      await bounded(scope, STEP_MS, () => consumer.subscribe({ topics: [topic] }))
+      await bounded(scope, STEP_MS, () =>
+        consumer.run({
+          eachMessage: async ({ partition, message }) => {
+            delivered.push(`${partition}:${message.offset}`)
+            if (restore && delivered.length === 1) await gate.promise
+          },
+        })
+      )
+      const waitFor = (count) =>
+        pollUntil(scope, DELIVERY_MS, () => delivered.length >= count, {
+          delayMs: 50,
+          label: `${count} delivered records`,
+        })
+      await waitFor(1)
+      if (restore) {
+        const run = assignments.mock.contexts.at(-1)
+        const [snapshot] = assignments.mock.calls.at(-1)
+        run.assignmentChanged({ assignment: [] })
+        run.assignmentChanged(snapshot)
+        await send([0])
+        const beats = () => tap.requestsOf('member', shareHeartbeatWire.apiKey).length
+        const before = beats()
+        await pollUntil(scope, STEP_MS, () => beats() > before, {
+          delayMs: 50,
+          label: 'next heartbeat',
+        })
+        gate.resolve()
+        await waitFor(2)
+        const opens = tap
+          .requestsOf('member', API_SHARE_FETCH)
+          .filter((r) => tap.decodeRequest(r).epoch === 0)
+        const final = tap
+          .requestsOf('member', API_SHARE_ACKNOWLEDGE)
+          .find((r) => tap.decodeRequest(r).epoch === -1)
+        expect(opens).toHaveLength(2)
+        expect(final).toBeDefined()
+        const answer = tap.responseTo(final)
+        expect(answer).toBeDefined()
+        expect(tap.frames.indexOf(opens[1])).toBeGreaterThan(tap.frames.indexOf(answer))
+      } else {
+        await bounded(scope, STEP_MS, () =>
+          admin.createPartitions({ topicPartitions: [{ topic, count: 3 }] })
+        )
+        await send([1, 2])
+        await waitFor(3)
+      }
+      expect(errors).toEqual([])
+      await bounded(scope, STEP_MS, () => consumer.stop())
+      expect(delivered.sort()).toEqual(restore ? ['0:0', '0:1'] : ['0:0', '1:0', '2:0'])
+    },
+    { budgetMs: CLEANUP_MS }
+  )
+}
+
 /**
  * Installs the hooks every live case of this file shares: a clean-run check before the file and
  * after each case that was admitted.
@@ -3749,6 +3861,16 @@ enabled(`share session ${LIMIT ? 'limit' : 'recovery'} on a live broker`, () => 
     it(
       BOUNDED_STOP_TITLE,
       liveCase(SHARE_CASE_BUDGET_MS, boundedStopCase),
+      caseTimeout(SHARE_CASE_BUDGET_MS)
+    )
+    it(
+      ADDED_PARTITIONS_TITLE,
+      liveCase(SHARE_CASE_BUDGET_MS, (scope) => routingCase(scope, false)),
+      caseTimeout(SHARE_CASE_BUDGET_MS)
+    )
+    it(
+      ONE_SESSION_ON_RETURN_TITLE,
+      liveCase(SHARE_CASE_BUDGET_MS, (scope) => routingCase(scope, true)),
       caseTimeout(SHARE_CASE_BUDGET_MS)
     )
   }
