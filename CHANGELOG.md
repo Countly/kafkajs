@@ -4,6 +4,8 @@
 
 ### Added
 
+- After npm publication, the release workflow publishes a GitHub Release with the matching changelog, tarball checksums and comparison link. Dispatches need an authorized owner to create the protected version tag if GitHub blocks the workflow.
+
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
 
 ### Performance

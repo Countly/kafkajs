@@ -134,6 +134,7 @@ describe('release.yml', () => {
   test('declares nothing at the top level but its name, trigger and jobs', () => {
     expect(Object.keys(workflow).sort()).toEqual(['jobs', 'name', 'on'])
     expect(Object.keys(jobs).sort()).toEqual([
+      'github-release',
       'pack',
       'pack-otel',
       'publish',
@@ -144,6 +145,7 @@ describe('release.yml', () => {
 
   test('has no top-level permissions and each job has exactly its permissions', () => {
     expect(workflow.permissions).toBeUndefined()
+    expect(jobs['github-release'].permissions).toEqual({ contents: 'write' })
     expect(jobs.verify.permissions).toEqual({ contents: 'read', actions: 'read' })
     expect(jobs.pack.permissions).toEqual({ contents: 'read' })
     expect(jobs.publish.permissions).toEqual({ contents: 'read', 'id-token': 'write' })
@@ -404,7 +406,7 @@ describe('release.yml', () => {
 
   test('every checkout leaves no credentials behind', () => {
     const checkouts = stepsUsing('actions/checkout')
-    expect(checkouts).toHaveLength(3)
+    expect(checkouts).toHaveLength(4)
     for (const step of checkouts) expect(step.with['persist-credentials']).toBe(false)
   })
 
@@ -491,8 +493,9 @@ describe('the publish job check step', () => {
     const result = runCheck()
     expect(result.stderr).toBe('')
     expect(result.status).toBe(0)
-    expect(result.output).toBe('file=countly-kafkajs-3.0.0-rc.1.tgz\n')
     const file = path.join(result.dir, 'countly-kafkajs-3.0.0-rc.1.tgz')
+    const sha1 = crypto.createHash('sha1').update(fs.readFileSync(file)).digest('hex')
+    expect(result.output).toBe(`file=${MAIN_TGZ}\nintegrity=${sha512(file)}\nshasum=${sha1}\n`)
     expect(result.summary).toContain('countly-kafkajs-3.0.0-rc.1.tgz')
     expect(result.summary).toContain(sha512(file))
   })
@@ -636,5 +639,103 @@ describe('the publish-otel check step', () => {
         urls: result.urls,
       }).toEqual({ name, failed: true, output: '', urls: [] })
     }
+  })
+})
+
+describe('GitHub Release', () => {
+  const [checkout, , prepare, publish] = steps('github-release')
+  const run = (env = {}) =>
+    spawnSync(
+      'bash',
+      [
+        '-c',
+        `
+          git() {
+            if [ "$1" = show-ref ]; then return "$missing"; fi
+            echo "$target"
+          }
+          gh() {
+            echo "$*"
+            case "$*" in
+              "release view "*) return "$absent" ;;
+              "api "*) return "$denied" ;;
+            esac
+          }
+          ${publish.run}
+        `,
+      ],
+      {
+        encoding: 'utf8',
+        env: {
+          VERSION: '3.1.0',
+          DIST_TAG: 'latest',
+          VERIFIED_SHA: 'abc',
+          GITHUB_REPOSITORY: 'Countly/kafkajs',
+          GITHUB_EVENT_NAME: 'push',
+          RUNNER_TEMP: '/tmp',
+          target: 'abc',
+          missing: '0',
+          absent: '1',
+          denied: '0',
+          ...env,
+        },
+      }
+    )
+
+  test('uses the verified commit and published tarball after npm succeeds', () => {
+    expect(needsOf('github-release')).toEqual(['publish', 'verify'])
+    expect(jobs['github-release'].if).toBeUndefined()
+    expect(checkout.uses).toBe(steps('verify')[0].uses)
+    expect(checkout.with.ref).toBe(expr('needs.verify.outputs.sha'))
+    expect(checkout.with['fetch-depth']).toBe(0)
+    expect(prepare.run).toContain('git describe --tags')
+    expect(prepare.run).toContain('node scripts/release/notes.js')
+    for (const key of ['integrity', 'shasum']) {
+      expect(jobs.publish.outputs[key]).toBe(expr(`steps.tarball.outputs.${key}`))
+      expect(prepare.env[key.toUpperCase()]).toBe(expr(`needs.publish.outputs.${key}`))
+    }
+    expect(publish.env.DIST_TAG).toBe(expr('needs.verify.outputs.dist-tag'))
+    expect(publish.env.GH_TOKEN).toBe(expr('secrets.GITHUB_TOKEN'))
+    for (const step of [prepare, publish]) {
+      expect(step.env.VERIFIED_SHA).toBe(expr('needs.verify.outputs.sha'))
+      expect(step.env.VERSION).toBe(expr('needs.verify.outputs.version'))
+    }
+  })
+
+  test('only stable latest releases advance Latest', () => {
+    const stable = run()
+    expect(stable.status).toBe(0)
+    expect(stable.stdout).toContain('release create v3.1.0 --verify-tag')
+    expect(stable.stdout).toMatch(/notes.md --latest\n$/)
+    for (const env of [{ VERSION: '3.1.0-rc.1' }, { DIST_TAG: 'next' }]) {
+      const candidate = run(env)
+      expect(candidate.status).toBe(0)
+      expect(candidate.stdout).toMatch(/--prerelease --latest=false\n$/)
+    }
+  })
+
+  test('creates only missing dispatch tags and explains ruleset failures', () => {
+    const dispatch = { missing: '1', GITHUB_EVENT_NAME: 'workflow_dispatch' }
+    const allowed = run(dispatch)
+    expect(allowed.status).toBe(0)
+    expect(allowed.stdout).toContain(
+      'api repos/Countly/kafkajs/git/refs -f ref=refs/tags/v3.1.0 -f sha=abc'
+    )
+    expect(allowed.stdout).toContain('release create')
+    const blocked = run({ ...dispatch, denied: '1' })
+    expect(blocked.status).toBe(1)
+    expect(blocked.stdout).toContain('create v3.1.0 at abc')
+    expect(blocked.stdout).not.toContain('release create')
+  })
+
+  test('refuses a missing or mismatched pushed tag and preserves existing releases', () => {
+    for (const env of [{ missing: '1' }, { target: 'other' }]) {
+      const result = run(env)
+      expect(result.status).toBe(1)
+      expect(result.stdout).not.toMatch(/api |release create/)
+    }
+    const existing = run({ absent: '0' })
+    expect(existing.status).toBe(0)
+    expect(existing.stdout).not.toContain('release create')
   })
 })
