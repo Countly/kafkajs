@@ -774,4 +774,59 @@ describe('Admin > coordinator batching', () => {
       expect(f.live()).toEqual({ slots: 0, transports: 0 })
     })
   })
+
+  test('reuses an open coordinator transport across sequential fetchOffsets calls and closes it on disconnect', async () => {
+    const f = fixture()
+    await run(f, async () => {
+      await f.admin.fetchOffsets({ groupId: G })
+      const socketsAfterFirst = f.scripted.sockets().length
+      expect(f.live()).toEqual({ slots: 0, transports: 1 })
+
+      await f.admin.fetchOffsets({ groupId: H })
+      await f.admin.fetchOffsets({ groupId: G })
+
+      expect(f.scripted.sockets().length).toBe(socketsAfterFirst)
+      expect(f.live()).toEqual({ slots: 0, transports: 1 })
+      expect(f.sent('OffsetFetch')).toEqual([
+        [9092, G],
+        [9092, H],
+        [9092, G],
+      ])
+    })
+    expect(f.live()).toEqual({ slots: 0, transports: 0 })
+  })
+
+  test('bounds idle transports when the coordinator changes and clears them on reset', async () => {
+    let nodeId = 0
+    const f = fixture({ coordinator: () => ({ nodeId: ++nodeId, port: 9092 }) })
+    await run(f, async () => {
+      for (let i = 0; i < 33; i++) await f.admin.fetchOffsets({ groupId: G })
+      expect(f.live()).toEqual({ slots: 0, transports: 32 })
+      f.cluster.coordinatorRegistry.reset()
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
+    })
+  })
+
+  test('retires a broken coordinator transport on failure instead of keeping it idle', async () => {
+    const f = fixture({ retry: noRetry })
+    await run(f, async () => {
+      await f.admin.fetchOffsets({ groupId: G })
+      expect(f.live()).toEqual({ slots: 0, transports: 1 })
+      const socketsAfterFirst = f.scripted.sockets().length
+
+      const held = f.schedule.hold({ api: 'OffsetFetch', node: 1 })
+      const failing = settle(f.admin.fetchOffsets({ groupId: H }))
+      await held.arrived()
+      held.fail(Object.assign(new Error('socket reset'), { code: 'ECONNRESET' }))
+      const outcome = await failing
+
+      expect(outcome.error).toBeInstanceOf(KafkaJSConnectionError)
+      expect(f.live()).toEqual({ slots: 0, transports: 0 })
+
+      await f.admin.fetchOffsets({ groupId: H })
+      expect(f.scripted.sockets().length).toBeGreaterThan(socketsAfterFirst)
+      expect(f.live()).toEqual({ slots: 0, transports: 1 })
+    })
+    expect(f.live()).toEqual({ slots: 0, transports: 0 })
+  })
 })

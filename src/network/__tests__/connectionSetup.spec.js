@@ -692,7 +692,7 @@ it.each(['success', 'rejection', 'timeout'])(
         expect(socket.destroyed).toBe(true)
       } else {
         expect(result).toBe(outcome === 'success' ? true : failure)
-        expect(socket.destroyed).toBe(false)
+        expect(socket.destroyed).toBe(outcome === 'rejection')
       }
       expect(cluster.sockets()).toHaveLength(1)
       expect(cluster.requests().filter(({ api }) => api === 'ApiVersions')).toHaveLength(1)
@@ -702,3 +702,29 @@ it.each(['success', 'rejection', 'timeout'])(
     }
   }
 )
+
+test('closes the unauthenticated socket when a custom SASL provider throws KafkaJSConnectionError after handshake', async () => {
+  const providerError = new KafkaJSConnectionError('custom SASL provider connection failure', {
+    broker: '127.0.0.1:9092',
+  })
+  const sasl = {
+    mechanism: 'plain',
+    authenticationProvider: () => ({
+      authenticate: async () => {
+        throw providerError
+      },
+    }),
+  }
+  arrange({ connectionTimeout: 200, authenticationTimeout: 400, sasl })
+  const pending = broker.connect().catch((error) => error)
+  await jest.advanceTimersByTimeAsync(20)
+  const error = await pending
+
+  const connection = broker.connectionPool.pool[0]
+  expect(error).toBe(providerError)
+  expect(connection.isConnected()).toBe(false)
+  expect(connection.socket).toBeNull()
+  expect(connection.idleTimer).toBeNull()
+  expect(cluster.sockets()).toHaveLength(1)
+  expect(cluster.sockets()[0].destroyed).toBe(true)
+})

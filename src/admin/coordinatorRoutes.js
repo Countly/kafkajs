@@ -165,12 +165,12 @@ class CoordinatorRoutes {
    * Releases every lease of the call. Idempotent.
    * @returns {void}
    */
-  releaseAll() {
+  releaseAll({ keepIdle = false } = {}) {
     this.#bound.clear()
     this.#stale.clear()
     const leases = [...this.#leases.values()]
     this.#leases.clear()
-    for (const lease of leases) lease.release()
+    for (const lease of leases) lease.release({ keepIdle })
   }
 
   /**

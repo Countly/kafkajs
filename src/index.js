@@ -7,25 +7,18 @@ const {
 } = require('./loggers')
 const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('./errors')
 
-const InstrumentationEventEmitter = require('./instrumentation/emitter')
-const channels = require('./instrumentation/channels')
 const LoggerConsole = require('./loggers/console')
-const Cluster = require('./cluster')
 const BootstrapResolution = require('./cluster/bootstrapResolution')
 const { ConnectionSetupPolicy } = require('./network/connectionSetup')
-const createProducer = require('./producer')
 const RackPreference = require('./producer/partitioners/rackPreference')
 const { minimumRequestSize } = require('./producer/state/recordSize')
 const { MAX_DELAY } = require('./producer/deadline')
-const createConsumer = require('./consumer')
-const topicMetadataStatusReporter = require('./consumer/topicMetadataStatus')
 const {
   createShareConsumer,
   validateShareConsumerOptions,
   SHARE_CONSUMER,
   SHARE_CONSUMER_FIELDS,
 } = require('./consumer/share')
-const createAdmin = require('./admin')
 const ISOLATION_LEVEL = require('./protocol/isolationLevel')
 const defaultSocketFactory = require('./network/socketFactory')
 const {
@@ -33,6 +26,12 @@ const {
   DEFAULT_MAX_RESPONSE_SIZE,
   DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES,
 } = require('./constants')
+
+const createEmitter = (kind) => {
+  const InstrumentationEventEmitter = require('./instrumentation/emitter')
+  const channels = require('./instrumentation/channels')
+  return new InstrumentationEventEmitter({ channels: channels[kind] })
+}
 
 const PRIVATE = {
   CREATE_CLUSTER: Symbol('private:Kafka:createCluster'),
@@ -293,6 +292,7 @@ const resolveIdempotent = ({
  * @throws {KafkaJSInvalidConfigurationError} naming the option at fault
  */
 const resolveDelivery = ({ linger, batchSize, deliveryTimeout, maxTotalTime, requestTimeout }) => {
+  const createProducer = require('./producer')
   if (linger !== undefined && !(Number.isInteger(linger) && linger >= 0 && linger <= MAX_DELAY)) {
     throw new KafkaJSInvalidConfigurationError(
       `linger must be an integer >= 0 and <= ${MAX_DELAY}, got ${inspect(linger)}`
@@ -376,6 +376,7 @@ const validateBuffer = ({ bufferMemory, maxBlockMs }) => {
  * @throws {KafkaJSInvalidConfigurationError} naming the minimum
  */
 const validateMaxRequestSize = (maxRequestSize, clientId, transactionalId) => {
+  const createProducer = require('./producer')
   const value =
     maxRequestSize === undefined ? createProducer.defaults.maxRequestSize : maxRequestSize
   const minimum = minimumRequestSize(clientId, transactionalId)
@@ -461,6 +462,7 @@ module.exports = class Client {
    *   `bootstrapResolveTimeout`, a throwing option accessor, a non-boolean `enableMetricsPush` or an invalid `telemetryMaxBytes`
    */
   constructor(source) {
+    const Cluster = require('./cluster')
     const { options, config: telemetryConfig } = snapshotOptions(source, KAFKA_FIELDS)
     const {
       brokers,
@@ -610,6 +612,7 @@ module.exports = class Client {
    *   with an empty `rackId`, and for invalid telemetry options or a throwing option accessor
    */
   producer(source = {}) {
+    const createProducer = require('./producer')
     const { options, config: telemetryConfig } = snapshotOptions(
       source,
       PRODUCER_FIELDS,
@@ -671,7 +674,7 @@ module.exports = class Client {
       logger: this[PRIVATE.LOGGER],
     })
     telemetry.updateResources({ client_rack: rackId, transactional_id: transactionalId })
-    const instrumentationEmitter = new InstrumentationEventEmitter({ channels: channels.producer })
+    const instrumentationEmitter = createEmitter('producer')
     const cluster = this[PRIVATE.CREATE_CLUSTER]({
       telemetryMetrics: telemetry.metrics,
       metadataMaxAge,
@@ -744,6 +747,8 @@ module.exports = class Client {
    * @public
    */
   consumer(source = {}) {
+    const createConsumer = require('./consumer')
+    const topicMetadataStatusReporter = require('./consumer/topicMetadataStatus')
     const { options, config: telemetryConfig } = snapshotOptions(
       source,
       CONSUMER_FIELDS,
@@ -806,9 +811,7 @@ module.exports = class Client {
       group_id: groupId,
       group_instance_id: groupInstanceId,
     })
-    const instrumentationEmitter = new InstrumentationEventEmitter({
-      channels: channels.consumer,
-    })
+    const instrumentationEmitter = createEmitter('consumer')
     const cluster = this[PRIVATE.CREATE_CLUSTER]({
       telemetryMetrics: telemetry.metrics,
       metadataMaxAge,
@@ -890,9 +893,7 @@ module.exports = class Client {
       logger: this[PRIVATE.LOGGER],
     })
     telemetry.updateResources({ client_rack: options.rackId, group_id: options.groupId })
-    const instrumentationEmitter = new InstrumentationEventEmitter({
-      channels: channels.shareConsumer,
-    })
+    const instrumentationEmitter = createEmitter('shareConsumer')
     const cluster = this[PRIVATE.CREATE_CLUSTER]({
       telemetryMetrics: telemetry.metrics,
       metadataMaxAge: options.metadataMaxAge,
@@ -929,6 +930,7 @@ module.exports = class Client {
    *   or a throwing option accessor, before cluster creation
    */
   admin(source = {}) {
+    const createAdmin = require('./admin')
     const { options, config: telemetryConfig } = snapshotOptions(
       source,
       ADMIN_FIELDS,
@@ -941,9 +943,7 @@ module.exports = class Client {
       config: telemetryConfig,
       logger: this[PRIVATE.LOGGER],
     })
-    const instrumentationEmitter = new InstrumentationEventEmitter({
-      channels: channels.admin,
-    })
+    const instrumentationEmitter = createEmitter('admin')
     const cluster = this[PRIVATE.CREATE_CLUSTER]({
       telemetryMetrics: telemetry.metrics,
       allowAutoTopicCreation: false,

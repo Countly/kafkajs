@@ -1072,6 +1072,11 @@ module.exports = class Connection {
         if (!attempt) budget.ready()
       } catch (error) {
         budget.fail(error)
+        if (this.connectAttempt === epoch && this.socket === socket) {
+          try {
+            this.failGeneration(error)
+          } catch {}
+        }
         throw error
       } finally {
         if (epoch === this.connectAttempt) this.preparing -= 1

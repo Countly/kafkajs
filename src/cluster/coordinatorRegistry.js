@@ -21,6 +21,9 @@ const {
   spentLookup,
 } = require('../errors')
 
+/** Bound retained coordinator sockets even as groups move or advertised addresses change. */
+const MAX_IDLE_TRANSPORTS = 32
+
 const ABORTED = Symbol('private:CoordinatorRegistry:aborted')
 
 /**
@@ -138,8 +141,8 @@ const unwrapSeedTransportCause = (error) => {
  * `(roleSpace, nodeId, host, port, securityContext)` and logical coordinator slots keyed by
  * `(coordinatorType, key)`.
  *
- * Slots exist only while at least one lease is active; physical transports exist only while at
- * least one slot binding references them. Shared discovery and shared transport setup belong to
+ * Slots exist only while at least one lease is active; a successful offset fetch may keep a healthy
+ * transport open for the next lease. Shared discovery and shared transport setup belong to
  * the slot and transport respectively, while individual callers are fenced independently by
  * their own lease, binding, producer generation fence, guard, and deadline. Forced discovery
  * becomes authoritative after physical `FindCoordinator` transmission commits to the socket and
@@ -172,6 +175,7 @@ module.exports = class CoordinatorRegistry {
     this.slots = new Map()
     /** @type {Map<string, object>} `(roleSpace, nodeId, host, port, security)` -> CoordinatorTransport */
     this.transports = new Map()
+    this.idleTransports = new Set()
     /** @type {Map<object, Promise<void>>} draining transports awaited by disconnect() */
     this.draining = new Map()
   }
@@ -230,8 +234,8 @@ module.exports = class CoordinatorRegistry {
         }
         return slot.binding
       },
-      release() {
-        registry.releaseLease(lease)
+      release(options) {
+        registry.releaseLease(lease, options)
       },
     }
     slot.leases.add(lease)
@@ -245,7 +249,7 @@ module.exports = class CoordinatorRegistry {
    * @param {object} lease
    * @returns {void}
    */
-  releaseLease(lease) {
+  releaseLease(lease, { keepIdle = false } = {}) {
     if (!lease || !lease.active) return
     lease.active = false
     const { slot } = lease
@@ -254,7 +258,7 @@ module.exports = class CoordinatorRegistry {
       `Coordinator lease for ${slot.roleSpace} "${slot.key}" was released`
     )
     if (slot.leases.size === 0) {
-      this.closeSlot(slot, reason)
+      this.closeSlot(slot, reason, { keepIdle })
     }
     cancelWaiters(lease.waiters, reason)
   }
@@ -601,6 +605,7 @@ module.exports = class CoordinatorRegistry {
 
     const transports = [...this.transports.values()]
     this.transports.clear()
+    this.idleTransports.clear()
 
     const reservations = transports.map((transport) => this.reserveDrain(transport))
     try {
@@ -638,6 +643,7 @@ module.exports = class CoordinatorRegistry {
 
     const liveTransports = [...this.transports.values()]
     this.transports.clear()
+    this.idleTransports.clear()
 
     const targetTransports = new Set([...alreadyDraining, ...liveTransports])
     const reservations = liveTransports.map((transport) => this.reserveDrain(transport))
@@ -1250,6 +1256,7 @@ module.exports = class CoordinatorRegistry {
     const key = JSON.stringify([roleSpace, nodeId, host, port, this.securityContextKey])
     const existing = this.transports.get(key)
     if (existing && !existing.retired && existing.lifecycle === this.lifecycle) {
+      this.idleTransports.delete(existing)
       return existing
     }
 
@@ -1597,7 +1604,7 @@ module.exports = class CoordinatorRegistry {
   /**
    * Detaches one binding: marks it inactive, cancels waiters on it, revokes only its pending
    * requests on its physical transport, drops its transport reference, and retires the transport
-   * when its last reference is released.
+   * when its last reference is released unless a successful offset poll keeps it for reuse.
    * @private
    */
   detachBinding(binding, error, retireOptions) {
@@ -1608,6 +1615,13 @@ module.exports = class CoordinatorRegistry {
     transport.broker.revokePending(binding, error)
     transport.refs.delete(binding)
     if (transport.refs.size === 0 && !retireOptions?.deferRetire) {
+      if (retireOptions?.keepIdle && !transport.retired && transport.broker.isConnected()) {
+        this.idleTransports.add(transport)
+        if (this.idleTransports.size > MAX_IDLE_TRANSPORTS) {
+          this.retireTransport(this.idleTransports.values().next().value)
+        }
+        return
+      }
       this.retireTransport(transport, retireOptions)
     }
   }
@@ -1625,6 +1639,7 @@ module.exports = class CoordinatorRegistry {
    * @returns {void}
    */
   retireTransport(transport, options) {
+    this.idleTransports.delete(transport)
     if (transport.retired) {
       if (this.transports.get(transport.key) === transport) {
         this.transports.delete(transport.key)

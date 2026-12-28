@@ -314,8 +314,8 @@ const ROLES = {
     profile: 'default',
     fetchSlots: false,
     script: (scripted) => groupScript(scripted, { batches: 0 }),
-    /** A one-shot call keeps no coordinator once it settled. */
-    settled: (n) => n,
+    /** Offset polls release their group lease but keep the coordinator socket. */
+    settled: (n) => n + 1,
     start: async (cluster, scripted) => {
       const admin = owned(createAdmin({ cluster, logger: newLogger(), retry: RETRY }))
       await admin.connect()
@@ -324,17 +324,11 @@ const ROLES = {
       const call = fetchOffsets()
       await hold.executed()
       const during = wire(scripted)
-      const brokers = Object.keys(cluster.brokerPool.brokers).length
       hold.deliver()
       await call
-      const settledOpen = () => openSockets(scripted) === brokers
-      await eventually(settledOpen, () => traceOf(scripted))
       return {
         during,
-        repeat: async () => {
-          await fetchOffsets()
-          await eventually(settledOpen, () => traceOf(scripted))
-        },
+        repeat: fetchOffsets,
         close: () => admin.disconnect(),
       }
     },
@@ -408,25 +402,19 @@ describe('Endpoint ownership census', () => {
           negotiations: warm.negotiations + 1,
         })
       }
-      const firstCoordinators = work.during ? 1 : coordinators
       const steady = {
         open: settledFor(n),
-        opened: warm.opened + firstCoordinators,
-        negotiations: warm.negotiations + firstCoordinators,
+        opened: warm.opened + coordinators,
+        negotiations: warm.negotiations + coordinators,
       }
       expect(wire(scripted)).toEqual(steady)
 
       await work.repeat()
-      // A one-shot admin call opens its own coordinator each time; a lease kept by the
-      // consumer and the producer is reused with no handshake.
-      const repeated = work.during
-        ? { ...steady, opened: steady.opened + 1, negotiations: steady.negotiations + 1 }
-        : steady
-      expect(wire(scripted)).toEqual(repeated)
+      expect(wire(scripted)).toEqual(steady)
 
       await work.close()
       await eventually(allClosed, () => traceOf(scripted))
-      expect(wire(scripted)).toEqual({ ...repeated, open: 0 })
+      expect(wire(scripted)).toEqual({ ...steady, open: 0 })
       expect(cluster.coordinatorRegistry.transports.size).toBe(0)
       expect(cluster.brokerPool.draining.size).toBe(0)
       expectHandshakesPerSocket(scripted, sasl)
