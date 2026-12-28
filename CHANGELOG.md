@@ -8,6 +8,11 @@
 
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
 
+### Fixed
+
+- The internal share consumer now refreshes metadata when assigned partitions have no known leader, so it reads newly added partitions without a restart.
+- A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries.
+
 ### Performance
 
 - The protocol encoder reuses the 16 bytes of each UUID string across clients and requests, including topic IDs in Produce and Fetch. It caches up to 4,096 distinct strings. The next new valid UUID string clears the entire cache and becomes its first entry. A separate shared buffer holds the 16 zero bytes for a null UUID.

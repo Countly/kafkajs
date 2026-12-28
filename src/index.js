@@ -900,6 +900,10 @@ module.exports = class Client {
       maxInFlightRequests: options.maxInFlightRequests,
       isolationLevel: ISOLATION_LEVEL.READ_UNCOMMITTED,
       instrumentationEmitter,
+      onTopicMetadataStatus: topicMetadataStatusReporter({
+        groupId: options.groupId,
+        logger: this[PRIVATE.LOGGER].namespace('ShareConsumer'),
+      }),
     })
     telemetry.bind(cluster)
     return createShareConsumer({

@@ -14,7 +14,8 @@ const AVAILABLE = 'Subscribed topic metadata available again'
  * @param {object} options
  * @param {string|null|undefined} options.groupId the consumer's group, null without one
  * @param {import('../../types').Logger} options.logger the consumer's logger
- * @param {import('../instrumentation/emitter')} options.instrumentationEmitter the consumer's emitter
+ * @param {import('../instrumentation/emitter')} [options.instrumentationEmitter] the consumer's
+ *   emitter; a share consumer has no such event and gives none, so it only logs
  * @returns {(status: import('../cluster/brokerPool').TopicMetadataStatus) => void}
  */
 const topicMetadataStatusReporter =
@@ -25,7 +26,9 @@ const topicMetadataStatusReporter =
       if (status === 'unavailable') logger.warn(UNAVAILABLE, payload)
       else logger.info(AVAILABLE, payload)
     })
-    attempt(logger, topic, () => instrumentationEmitter.emit(events.TOPIC_METADATA_STATUS, payload))
+    attempt(logger, topic, () =>
+      instrumentationEmitter?.emit(events.TOPIC_METADATA_STATUS, payload)
+    )
   }
 
 /**
