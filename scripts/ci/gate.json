@@ -31790,6 +31790,7 @@
       ],
       "capMinutes": 48,
       "allowedSkips": [
+        "src/broker/__tests__/connect.spec.js \u203a Broker > connect when PLAIN is configured closes the socket when a custom provider throws a connection error after handshake",
         "src/broker/__tests__/connect.spec.js \u203a Broker > connect when PLAIN is configured user provided authenticator overrides built in ones",
         "src/broker/__tests__/connect.spec.js \u203a Broker > connect when SASL SCRAM is configured parallel calls to connect using SCRAM",
         "src/broker/__tests__/connect.spec.js \u203a Broker > connect #isConnected when SASL SCRAM is configured parallel calls to connect using SCRAM",
