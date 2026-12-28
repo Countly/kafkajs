@@ -19,7 +19,15 @@ This repository publishes two packages to npm.
 
 Pushing a `v*` tag on a commit of `master` or dispatching `.github/workflows/release.yml` on `master` starts the release workflow. The workflow checks the ref (rejecting `workflow_dispatch` on any branch other than `master`), verifies the CI and gate evidence for that exact commit, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
 
-Under `workflow_dispatch` on `master`, `verify` derives the target version (`v<package.json version>`) from `master`, checks that tag `v<version>` does not already exist on GitHub and `<version>` does not already exist on npm, and enforces the exact same Rules 1–13 as a `v*` tag push. After `publish` succeeds and the registry read-back passes, the release owner creates the GitHub Release (and its `v<version>` tag on the verified commit) in the GitHub UI: `GITHUB_TOKEN` is intentionally kept read-only (`contents: read`) and is not on the `release tags` ruleset bypass list.
+Under `workflow_dispatch` on `master`, `verify` derives the target version (`v<package.json version>`) from `master`, checks that tag `v<version>` does not already exist on GitHub and `<version>` does not already exist on npm, and enforces the exact same Rules 1–13 as a `v*` tag push.
+
+### GitHub Releases from 3.1.0 onward
+
+Prefer pushing the protected version tag at the approved commit. After npm succeeds, `github-release` checks out the verified SHA, checks the tag target and publishes the exact `## <version>` changelog section, install command, npm link, SHA-512 integrity, SHA-1 shasum, run URL and comparison with the previous reachable version tag. Only this job has `contents: write`. It has no OIDC permission. An existing release is left untouched. A stable version on npm’s `latest` becomes Latest. Any prerelease suffix or other dist-tag produces a GitHub prerelease and leaves Latest alone.
+
+On dispatch, the job attempts to create the missing tag at the verified SHA. The active [release tags ruleset](https://github.com/Countly/kafkajs/rules/30206992) restricts creation, updates, deletion and non-fast-forward changes for `refs/tags/v*`. Only organization admins and user ID 4216199 bypass it. The workflow token has no bypass. Expect the tag step to stop under this policy, even with write permission.
+
+If GitHub publication fails, **do not rerun npm publication**. Check the registry read-back against the published tarball. The job summary contains the prepared notes. For a missing tag, an authorized owner must create it at the SHA in the error. Cancel any new tag-triggered release run without approving another publish. If the tag points elsewhere, stop and investigate. Rerun only `github-release` in the original run and check the release, tag target and Latest status. No repository settings change is required for this recovery.
 
 Supported brokers: Apache Kafka 4.0–4.4.
 
@@ -52,6 +60,7 @@ git push origin v3.0.0   OR   workflow_dispatch on master
 | `pack` | Checks the checkout is the verified commit, runs `npm ci --ignore-scripts`, `npm pack` once and `scripts/assertCleanTarball.sh`, records the tarball's SRI (`sha512-…`) in the job summary and uploads artifact `release-tarball`. | Wrong commit, or the tarball is not clean. |
 | `pack-otel` | Every tag. Packs `otel/` once, runs `scripts/assertCleanOtelTarball.sh`, smokes it with `scripts/otelPackSmoke.sh` against the downloaded main tarball (never repacked), runs `verify.js --post-pack` (rules 9 and 10), writes the OTel SRI to the job summary and uploads artifact `otel-tarball`. | Any check fails. |
 | `publish` | Waits for approval of `npm-release`. Checks the tarball's name and version and npm 11.5.1 or newer, writes its SRI to the job summary ("Release tarball"), then publishes **that tarball** with `--provenance --ignore-scripts`. | Mismatch, old npm, or the approver rejects it. |
+| `github-release` | Runs after `verify` and `publish` on either trigger. | Invalid notes, a missing or mismatched tag, or GitHub API failure. npm publication stands. |
 | `publish-otel` | Only on `v3.0.0`. Waits for approval of `npm-release`. Checks the `otel-tarball` name, version and npm, writes its SRI ("OTel release tarball"), stops if that version is already on npm, then publishes that archive under `latest` with provenance. | Mismatch, old npm, the version already exists, or the approver rejects it. |
 
 The workflow has no npm token. It publishes through trusted publishing (OIDC). The file name `release.yml` is registered at npm for both packages: do not rename it.

@@ -820,7 +820,7 @@ describe('bounded share consumer stop', () => {
       await until(() => retry.restartOnFailure.mock.calls.length === 1, 'the pending verdict')
       expect(crashed.settled).toBe(false)
       expect(run.finished).toBe(true)
-      expect([run.nodes.size, run.detached.size, run.assignment.size]).toEqual([0, 0, 0])
+      expect([run.nodes.size, run.assignment.size]).toEqual([0, 0])
       expect(routing.size).toBe(listeners - 1)
       expect(run.runner.current).toBe(run)
       await rig.h.consumer[method]()
@@ -861,7 +861,7 @@ describe('bounded share consumer stop', () => {
     expect(stops).toBe(1)
     expect(crashed.settled).toBe(false)
     expect(run.finished).toBe(true)
-    expect([run.nodes.size, run.detached.size, run.assignment.size]).toEqual([0, 0, 0])
+    expect([run.nodes.size, run.assignment.size]).toEqual([0, 0])
     expect(run.runner.current).toBeNull()
     await rig.begin()
     expect(rig.runs).toHaveLength(2)
@@ -1060,9 +1060,9 @@ describe('bounded stop with a detached node record', () => {
 
   /**
    * Revokes the node's only partition, holds the final its drive then sends mid-run, and restores
-   * the partition, so the ended record is detached while a replacement record takes the node.
+   * the partition, so the ended record keeps the node until that final settled.
    * @param {object} [options] Fixture options.
-   * @param {boolean} [options.stopAtRestore=false] Stop as the replacement record is created.
+   * @param {boolean} [options.stopAtRestore=false] Stop as soon as the partition is restored.
    * @param {boolean} [options.holdLookup=false] Hold the replacement before it binds a socket.
    * @returns {Promise<{final: object, original: object, stopping: object|null, stoppedAt: number|null}>}
    *   The held final, its node record and any stop started at restore.
@@ -1073,19 +1073,6 @@ describe('bounded stop with a detached node record', () => {
     let stopping = null
     let stoppedAt = null
     let restoring = false
-    if (stopAtRestore) {
-      const startNode = ShareRun.prototype.startNode
-      jest.spyOn(ShareRun.prototype, 'startNode').mockImplementation(
-        /** @this {ShareRun} @param {...*} args Original node start arguments. @returns {void} */
-        function (...args) {
-          startNode.apply(this, args)
-          if (restoring && stopping === null) {
-            stoppedAt = performance.now()
-            stopping = track(rig.h.consumer.stop())
-          }
-        }
-      )
-    }
     if (holdLookup) {
       const lookup = rig.gate()
       const findBroker = Cluster.prototype.findBroker
@@ -1109,8 +1096,50 @@ describe('bounded stop with a detached node record', () => {
       () => change.next === null && rig.run.assignmentSnapshot()[0]?.partitions.includes(0),
       'the restored assignment'
     )
+    expect(rig.run.nodes.get(0)).toBe(original)
+    if (stopAtRestore) {
+      stoppedAt = performance.now()
+      stopping = track(rig.h.consumer.stop())
+    }
     return { final, original, stopping, stoppedAt }
   }
+
+  test('a node whose only partition returns while its handler runs starts nothing until that handler and its final settled', async () => {
+    rig = new BoundRig({ interval: 50 })
+    const change = scriptAssignment()
+    const resets = jest.fn()
+    rig.h.consumer.on(rig.h.consumer.events.SESSION_RESET, resets)
+    let offset = 0
+    rig.h.cluster.answer('ShareFetch', (fields) =>
+      fields.shareSessionEpoch === 0
+        ? fetchAnswer([acquire(0, offset, [`v${offset++}`])])
+        : echo('ShareFetch', fields)
+    )
+    const gates = [rig.gate(), rig.gate()]
+    const started = []
+    await rig.begin(async ({ message }) => {
+      started.push(message.offset)
+      await gates[message.offset].promise
+    })
+    await rig.advanceUntil(() => started.length === 1, 'the first handler')
+    change.next = 'revoke'
+    await rig.advanceUntil(() => rig.h.consumer.assignment().length === 0, 'the revocation')
+    change.next = 'restore'
+    await rig.advanceUntil(() => rig.h.consumer.assignment().length === 1, 'the restore')
+    for (let step = 0; step < 10; step++) await rig.clock.advance(50)
+    expect(started).toEqual(['0'])
+    gates[0].resolve()
+    await rig.advanceUntil(() => started.length === 2, 'the next handler')
+    gates[1].resolve()
+    await rig.advanceUntil(() => rig.acks.length === 2, 'both outcomes')
+    expect(rig.acks).toEqual([
+      [0, '0', '0', 'accept', null],
+      [0, '1', '1', 'accept', null],
+    ])
+    expect(resets).not.toHaveBeenCalled()
+    const [, reopened] = rig.h.frames(78).filter(({ fields }) => fields.shareSessionEpoch === 0)
+    expect(reopened.order).toBeGreaterThan(rig.finals()[0].answeredOrder)
+  })
 
   test('after revoke and restore with the old request held, stop ends within the request timeout', async () => {
     const { final, original } = await detachHeldFinal()
@@ -1128,7 +1157,6 @@ describe('bounded stop with a detached node record', () => {
 
   test('stop drains and closes the detached connection before the replacement binds', async () => {
     const { final, stopping, stoppedAt } = await detachHeldFinal({ stopAtRestore: true })
-    expect(stopping).not.toBeNull()
     const written = rig.h.frames(78).length
     await rig.clock.advance(stoppedAt + DRAIN - rig.now() - 1)
     expect(rig.closesOf(final.call)).toBe(0)
@@ -1138,19 +1166,18 @@ describe('bounded stop with a detached node record', () => {
     expect(rig.h.frames(78)).toHaveLength(written)
     expect(rig.finals()).toHaveLength(1)
     expect(rig.model.sessions()).toEqual([])
-    expect(rig.run.detached.size).toBe(0)
+    expect(rig.run.nodes.size).toBe(0)
   })
 
   test('stop without a leave closes a detached session whose final was refused after the restore', async () => {
     const { final, original } = await detachHeldFinal({ holdLookup: true })
-    expect(rig.run.nodes.get(0)).not.toBe(original)
-    expect(rig.run.nodes.get(0).session).toBeNull()
     const execute = jest.spyOn(rig.model, 'execute')
     const drive = track(original.drive)
     final.release({ errorCode: -1 })
     await until(() => drive.settled, 'the detached drive after the refused final')
     await flush()
-    expect(rig.run.detached.has(original)).toBe(false)
+    expect(rig.run.nodes.get(0)).not.toBe(original)
+    expect(rig.run.nodes.get(0).session).toBeNull()
     const refused = rig.frameOf(final.call)
     const index = execute.mock.calls.findIndex(([record]) => record === refused)
     expect(execute.mock.results[index]?.value).toMatchObject({ errorCode: -1 })
@@ -1168,19 +1195,23 @@ describe('bounded stop with a detached node record', () => {
   })
 
   test("a detached node record that shares the replacement's connection never closes it before the replacement's final", async () => {
-    const { final } = await detachHeldFinal()
-    await rig.advanceUntil(() => rig.established(0), 'the replacement session')
+    const { final, original } = await detachHeldFinal()
+    const openings = () => rig.h.frames(78).filter(({ fields }) => fields.shareSessionEpoch === 0)
+    expect(openings()).toHaveLength(1)
+    final.release()
+    await rig.advanceUntil(
+      () => rig.run.nodes.get(0) !== original && rig.established(0),
+      'the replacement session'
+    )
     await flush()
+    expect(openings()[1].order).toBeGreaterThan(rig.frameOf(final.call).answeredOrder)
     const execute = jest.spyOn(rig.model, 'execute')
     const stopping = track(rig.h.consumer.stop())
-    await rig.clock.advance(DRAIN - 1)
-    expect(rig.finals()).toHaveLength(1)
-    await rig.clock.advance(1)
-    await until(() => stopping.settled, 'the stop at the drain bound')
+    await rig.clock.advance(DRAIN)
+    await until(() => stopping.settled, 'the stop')
     const [, replacementFinal] = rig.finals()
     expect(rig.finals()).toHaveLength(2)
     expect(replacementFinal.generation).toBe(final.call.generation)
-    expect(final.call.executedOrder).toBeUndefined()
     const index = execute.mock.calls.findIndex(([record]) => record === replacementFinal)
     expect(execute.mock.results[index].value.errorCode).toBe(0)
     expect(replacementFinal.answeredOrder).toBeGreaterThan(replacementFinal.order)
@@ -1190,17 +1221,15 @@ describe('bounded stop with a detached node record', () => {
 
   test('a finished close episode keeps no node record, binding or connection', async () => {
     await detachHeldFinal()
-    await rig.advanceUntil(() => rig.established(0), 'the replacement session')
-    await flush()
     const stopping = track(rig.h.consumer.stop())
     const episode = rig.run.closing
-    expect(episode.records).toHaveLength(2)
+    expect(episode.records).toHaveLength(1)
     await rig.clock.advance(DRAIN)
     await until(() => stopping.settled, 'the stop')
     expect(episode.records).toBeNull()
     expect(episode.bindings.size).toBe(0)
     expect(episode.closedConnections.size).toBe(0)
-    expect([rig.run.nodes.size, rig.run.detached.size, rig.run.handlers.size]).toEqual([0, 0, 0])
+    expect([rig.run.nodes.size, rig.run.handlers.size]).toEqual([0, 0])
   })
 
   test("a detached node's late opening fetch on the replacement's connection is closed once after the replacement's final is refused", async () => {
@@ -1213,22 +1242,22 @@ describe('bounded stop with a detached node record', () => {
     change.next = 'revoke'
     await rig.advanceUntil(() => original.ended, 'the revocation')
     change.next = 'restore'
+    await rig.advanceUntil(() => change.next === null, 'the restored assignment')
+    await flush()
+    const openings = () => rig.h.frames(78).filter(({ fields }) => fields.shareSessionEpoch === 0)
+    expect(rig.run.nodes.get(0)).toBe(original)
+    expect(openings()).toHaveLength(0)
+    opening.release()
     await rig.advanceUntil(
       () => rig.run.nodes.get(0) !== original && rig.established(0),
       'the replacement session'
     )
-    await flush()
-    const openings = () => rig.h.frames(78).filter(({ fields }) => fields.shareSessionEpoch === 0)
-    expect(openings()).toHaveLength(1)
-    expect(rig.run.detached.has(original)).toBe(true)
-    expect(original.session.epoch).toBe(0)
-    opening.release()
-    await until(() => original.session.epoch === 1, 'the late opening answer')
     const opens = openings()
     expect(opens).toHaveLength(2)
-    const [replacementOpen, lateOpen] = opens
+    const [lateOpen, replacementOpen] = opens
     expect(lateOpen.generation).toBe(replacementOpen.generation)
-    expect(rig.model.executedAfter(lateOpen, replacementOpen)).toBe(true)
+    const [lateFinal] = rig.finals()
+    expect(replacementOpen.order).toBeGreaterThan(lateFinal.answeredOrder)
     const execute = jest.spyOn(rig.model, 'execute')
     const refused = rig.holdFinal()
     const stopping = track(rig.h.consumer.stop())
@@ -1242,7 +1271,7 @@ describe('bounded stop with a detached node record', () => {
     const index = execute.mock.calls.findIndex(([record]) => record === final)
     expect(execute.mock.results[index]?.value).toMatchObject({ errorCode: -1 })
     expect(final.answeredOrder).toBeGreaterThan(final.order)
-    expect(rig.finals()).toEqual([final])
+    expect(rig.finals()).toEqual([lateFinal, final])
     expect(rig.closesOf(lateOpen)).toBe(1)
     expect(rig.model.sessions()).toEqual([])
     expect(rig.run.openBindings.size).toBe(0)

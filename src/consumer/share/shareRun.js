@@ -13,6 +13,7 @@ const { ShareHandlerCall, countWithin } = require('./shareHandlerCall')
 const { ShareCloseEpisode } = require('./shareCloseEpisode')
 const { events } = require('./instrumentationEvents')
 const { KafkaJSNonRetriableError, KafkaJSShareGroupsNotSupportedError } = require('../../errors')
+const { isConnectionFailure } = require('../../network/connectionFailure')
 const describeThrown = require('../../network/describeThrown')
 
 const INITIAL_HEARTBEAT_MS = 1000
@@ -80,7 +81,6 @@ class ShareRun {
     this.closing = null
     this.refusalError = null
     this.nodes = new Map()
-    this.detached = new Set()
     this.openBindings = new Map()
     this.handlers = new Map()
     this.assignment = new Map()
@@ -97,6 +97,11 @@ class ShareRun {
     })
     this.waiters = new Set()
     this.lookups = new Set()
+    /** The metadata refresh in flight, an operation that a close retires, or null. */
+    this.routingRefresh = null
+    this.routingRefreshAt = -Infinity
+    /** Whether the coordinator answered the last heartbeat. */
+    this.answered = false
     this.firstJoin = deferred()
     this.membership = new ShareMembership({
       cluster: this.membershipCluster(),
@@ -349,6 +354,8 @@ class ShareRun {
       await this.membership.heartbeat({ guard })
     } catch (error) {
       this.tap = null
+      this.answered = false
+      this.routingRefresh?.retire()
       throw error
     } finally {
       this.applying--
@@ -375,6 +382,7 @@ class ShareRun {
       membership.memberEpoch === tap.response.memberEpoch &&
       !membership.closed
     ) {
+      this.answered = true
       const { memberEpoch, heartbeatIntervalMs } = tap.response
       batch.push([
         events.HEARTBEAT,
@@ -396,6 +404,55 @@ class ShareRun {
     batch.push(...this.committed.splice(0))
     for (const [name, payload] of batch) this.runner.emit(name, payload)
     this.syncNodes()
+    this.refreshRouting()
+  }
+
+  /**
+   * Keeps the routing metadata current, in the background. Reloads it while an assigned partition
+   * has no cached leader (added, or offline when the metadata was read) or a node's broker cannot
+   * be reached, and otherwise only past `metadataMaxAge`; the routing change it installs moves the
+   * partitions. It runs at the end of every heartbeat and at a node's connection failure, one at a
+   * time and at most once per initial retry interval, start to start. It never creates a topic.
+   * Nothing waits for it and its failure is only logged, so it never fails the run. It runs only
+   * while the coordinator answers, so in an outage it does not compete with the coordinator
+   * lookup for connections; a failed heartbeat and a close retire it.
+   * @private
+   * @returns {void}
+   */
+  refreshRouting() {
+    if (!this.answered || this.routingRefresh || this.closing || !this.isActive()) return
+    const { cluster, logger, retry } = this.options
+    const stale =
+      [...this.nodes.values()].some((node) => node.unreachable && !node.ended) ||
+      [...this.assignment.values()].some(({ topic, partitions }) =>
+        partitions.some((partition) => cluster.cachedLeader(topic, partition) < 0)
+      )
+    if (stale) {
+      const now = performance.now()
+      const interval = retry?.initialRetryTime ?? createRetry.defaults.initialRetryTime
+      if (now - this.routingRefreshAt < interval) return
+      this.routingRefreshAt = now
+    }
+    const fence = new ConsumerOperation({
+      guard: () =>
+        this.closing || !this.isActive()
+          ? new KafkaJSNonRetriableError('Share run is no longer current')
+          : null,
+    })
+    this.routingRefresh = fence
+    const options = { fence, allowLeaderless: true, allowAutoTopicCreation: false }
+    fence
+      .wait(() =>
+        stale ? cluster.refreshMetadata(options) : cluster.refreshMetadataIfNecessary(options)
+      )
+      .catch((error) => {
+        if (!fence.closed)
+          logger.debug('Share routing refresh failed', { error: describeThrown(error) })
+      })
+      .finally(() => {
+        fence.finish()
+        if (this.routingRefresh === fence) this.routingRefresh = null
+      })
   }
 
   /**
@@ -461,8 +518,12 @@ class ShareRun {
 
   /**
    * Routes the assignment to leader nodes: new nodes start their loop, existing nodes get their
-   * current wanted sets, and a node with nothing left ends. Moved partitions lose their old-node
-   * acquisitions synchronously; revoked partitions keep their handler completion/release policy.
+   * current wanted sets, and a node with nothing left ends. A node whose broker was replaced (it
+   * moved to another address) ends too, and a new one looks the broker up again. Moved partitions
+   * lose their old-node acquisitions synchronously; revoked partitions keep their handler
+   * completion/release policy.
+   * A node whose partitions return before its drive settled starts again only after it: the broker
+   * keys a session by group and member, so the old final would close a session opened before it.
    * Never runs while a close owns the run.
    * @private
    * @returns {void}
@@ -489,28 +550,13 @@ class ShareRun {
       for (const key of node.keys) if (!keys.has(key) && routed.has(key)) moved.push({ node, key })
       node.wanted = rows
       node.keys = keys
-      node.ended = rows.length === 0
+      node.ended = rows.length === 0 || node.broker?.retired === true
     }
     for (const { node, key } of moved) node.loop?.retireKey(key, 'session-lost')
     if (!this.admitting || this.retired || this.closing || this.stopRequested) return
     for (const [nodeId, rows] of wanted) {
-      const node = this.nodes.get(nodeId)
-      if (node?.ended) this.detach(node)
-      if (!node || node.ended) this.startNode(nodeId, rows)
+      if (!this.nodes.has(nodeId)) this.startNode(nodeId, rows)
     }
-  }
-
-  /**
-   * Takes an ended node record out of the map while its drive may still run its last request, and
-   * keeps it in `detached` until that drive settled, so a close still drains and disposes it.
-   * @private
-   * @param {object} node The ended node record.
-   * @returns {void}
-   */
-  detach(node) {
-    this.nodes.delete(node.id)
-    this.detached.add(node)
-    node.drive.then(() => this.detached.delete(node))
   }
 
   /**
@@ -527,6 +573,7 @@ class ShareRun {
       wanted: rows,
       keys: new Set(rows.map((row) => `${row.topicId}:${row.partition}`)),
       ended: false,
+      broker: null,
       loop: null,
       session: null,
       captured: null,
@@ -535,6 +582,7 @@ class ShareRun {
       dropped: 0,
       lockDuration: null,
       retryTime: null,
+      unreachable: false,
     }
     node.operation = new ConsumerOperation({ guard: () => this.ordinaryRefusal(issued) })
     node.pacing = new ConsumerOperation({ guard: () => this.ordinaryRefusal(issued) })
@@ -546,7 +594,8 @@ class ShareRun {
    * Finds the node's Broker under its own operation, builds its session and loop, and polls
    * until the node ends or loses authority. A failure that still has authority is terminal.
    * The leader comes from the routing cache, which outlives the broker table (a disconnect or
-   * rebootstrap empties it), so a node the table does not know loads metadata first.
+   * rebootstrap empties it), so a node the table does not know loads metadata first. An ended node
+   * leaves the map only after its final settled, and routing then runs again for what it held back.
    * @private
    * @param {object} node The node record.
    * @returns {Promise<void>} Never rejects.
@@ -564,6 +613,7 @@ class ShareRun {
         })
       }, retry)
       node.operation.check()
+      node.broker = broker
       node.session = new ShareSession({
         operation: node.operation,
         openBindings: this.openBindings,
@@ -579,9 +629,11 @@ class ShareRun {
         this.crash(error)
       }
     }
-    if (node.ended && node.loop && !this.closing) {
-      await node.loop.finishNode().catch(() => {})
-      if (this.nodes.get(node.id) === node) this.nodes.delete(node.id)
+    if (node.ended && !this.closing) {
+      await node.loop?.finishNode().catch(() => {})
+      if (this.nodes.get(node.id) !== node) return
+      this.nodes.delete(node.id)
+      this.syncNodes()
     }
   }
 
@@ -642,7 +694,8 @@ class ShareRun {
 
   /**
    * Publishes the fetch event of an answered fetching request and records its lock duration.
-   * Idle requests, resets and finals publish nothing.
+   * Idle requests, resets and finals publish nothing. A connection failure asks for the routing
+   * metadata: the partitions may have moved off a broker that is gone.
    * @private
    * @param {object} node The node record.
    * @param {number} epoch The session epoch the request carried.
@@ -650,6 +703,8 @@ class ShareRun {
    * @returns {void}
    */
   afterFetch(node, epoch, result) {
+    node.unreachable = result.error !== undefined && isConnectionFailure(result.error)
+    if (node.unreachable) this.refreshRouting()
     if (result.reset || result.closed || node.session.epoch === epoch) return
     if (result.lockDuration !== undefined) {
       node.lockDuration = result.lockDuration
@@ -1175,7 +1230,7 @@ class ShareRun {
    * wait and the drain. A zero timeout on a close in progress revokes the episode, which retires
    * its drain and traffic operations in the same tick: a final that was written and is unanswered
    * settles lost and its exact socket closes at once. The episode works on a snapshot of every
-   * current node record plus every detached record whose drive has not settled, taken here.
+   * current node record, ended ones whose drive has not settled included, taken here.
    * @param {'stop'|'disconnect'|'crash'|'fence'|'poll'} kind Why the run closes.
    * @param {number} [timeout] Validated disconnect timeout, when this call supplies one.
    * @param {number} [startedAt] Original public entry time of that call.
@@ -1211,7 +1266,7 @@ class ShareRun {
     episode = new ShareCloseEpisode({
       run: this,
       requestTimeout: this.options.requestTimeout,
-      records: [...this.nodes.values(), ...this.detached],
+      records: [...this.nodes.values()],
       logger: this.options.logger,
     })
     episode.kind = kind
@@ -1222,6 +1277,7 @@ class ShareRun {
     episode.done = done.promise
     this.closing = episode
     this.admitting = false
+    this.routingRefresh?.retire(new KafkaJSNonRetriableError('Share run is closing'))
     if (kind === 'disconnect') episode.disconnect(timeout, startedAt)
     for (const node of episode.records)
       node.pacing.retire(new KafkaJSNonRetriableError('Share run is closing'))
@@ -1377,9 +1433,8 @@ class ShareRun {
    * failure is kept as the raw thrown value, and read and logged only after every node retired, so
    * an error that throws when read cannot stop another node's capture or disposal.
    *
-   * It works on the episode's records. Only a record still current in the map captures a final;
-   * a detached record is disposed like the others. The run's open bindings, one per data
-   * connection, and the binding of every captured final move to the episode, keyed by connection.
+   * It works on the episode's records. The run's open bindings, one per data connection, and the
+   * binding of every captured final move to the episode, keyed by connection.
    * Disposal closes no socket, and each connection is then decided once: one carrying a captured
    * final waits for that final, and every other one is closed now. The calls the freeze closes
    * leave the poll view, except the expired calls a poll close captured, and no longer count for
@@ -1399,7 +1454,7 @@ class ShareRun {
       if (!node.loop) continue
       try {
         this.finalizeActive(node)
-        node.captured = this.nodes.get(node.id) === node ? node.loop.captureFinal() : null
+        node.captured = node.loop.captureFinal()
       } catch (error) {
         node.captured = null
         failures.push(['Share final capture failed', node.id, error])
@@ -1696,7 +1751,6 @@ class ShareRun {
       this.finishRun()
     } else if (recovery) {
       this.nodes.clear()
-      this.detached.clear()
       this.closing = null
       this.closed = false
       this.admitting = true
@@ -1740,7 +1794,6 @@ class ShareRun {
     this.operation.finish()
     this.assignment = new Map()
     this.nodes.clear()
-    this.detached.clear()
     this.handlers.clear()
     this.firstJoin.settled || this.firstJoin.resolve()
     if (release && this.runner.current === this) this.runner.current = null
