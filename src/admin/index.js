@@ -117,6 +117,7 @@ const eventKeys = keys(events)
  * @param {Object} [opts]
  * @param {boolean} [opts.allowAutoTopicCreation=false]
  * @param {boolean} [opts.waitForTopicPropagation=false] the topics were created by this call
+ * @param {boolean} [opts.immediate=false] makes the first try at once instead of after `delay`
  * @param {number} [opts.delay]
  * @param {number} [opts.maxWait]
  * @param {string} [opts.timeoutMessage]
@@ -695,6 +696,7 @@ module.exports = ({
   const instrumentationEmitter = rootInstrumentationEmitter || new InstrumentationEventEmitter()
   const shareGroups = createShareGroups({ cluster, retry })
   const offsetAdmin = new OffsetAdmin({ cluster, retry })
+  let metadataPropagationUntil = 0
 
   const lifecycle = new AdminLifecycle({
     cluster,
@@ -880,6 +882,7 @@ module.exports = ({
       )
     }
 
+    if (!validateOnly && outcome.created.size) metadataPropagationUntil = performance.now() + 50
     return everyTopicCreated
   }
   /**
@@ -923,6 +926,7 @@ module.exports = ({
             broker.createPartitions({ topicPartitions: pending, validateOnly, timeout })
           )
         )
+        if (!validateOnly) metadataPropagationUntil = performance.now() + 50
       } catch (e) {
         if (e.type === 'NOT_CONTROLLER') {
           logger.warn('Could not create topics', { error: e.message, retryCount, retryTime })
@@ -1354,7 +1358,7 @@ module.exports = ({
         )
       ))
     } finally {
-      routes.releaseAll()
+      routes.releaseAll({ keepIdle: consumerOffsets !== undefined })
     }
 
     if (resolveOffsets) {
@@ -1956,6 +1960,7 @@ module.exports = ({
           () => cluster.metadata({ topics, includeTopicAuthorizedOperations }),
           {
             allowAutoTopicCreation: cluster.allowAutoTopicCreation,
+            immediate: performance.now() >= metadataPropagationUntil,
           }
         )
       )

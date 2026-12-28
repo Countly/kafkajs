@@ -105,6 +105,27 @@ describe('Broker > connect', () => {
   })
 
   describeIfOauthbearerDisabled('when PLAIN is configured', () => {
+    test('closes the socket when a custom provider throws a connection error after handshake', async () => {
+      const failure = new KafkaJSConnectionError('provider failed', { broker: 'localhost:9094' })
+      let socket
+      connectionPool = createConnectionPool({
+        ...saslConnectionOpts(),
+        sasl: {
+          mechanism: 'PLAIN',
+          authenticationProvider: () => ({
+            authenticate: async () => {
+              socket = connectionPool.pool[0].socket
+              throw failure
+            },
+          }),
+        },
+      })
+      broker = new Broker({ connectionPool, logger: newLogger() })
+      await expect(broker.connect()).rejects.toBe(failure)
+      expect(socket.destroyed).toBe(true)
+      expect(connectionPool.pool[0].socket).toBeNull()
+    })
+
     test('user provided authenticator overrides built in ones', async () => {
       broker = new Broker({
         connectionPool: createConnectionPool(
