@@ -2437,7 +2437,7 @@ export interface OffsetsByTopicPartition {
 export interface CommitOffsetsPayload {
   topics: Array<{
     topic: string
-    partitions: Array<{ partition: number; offset: OffsetValue; leaderEpoch?: number }>
+    partitions: Array<{ partition: number; offset: OffsetValue; leaderEpoch?: number | null }>
   }>
 }
 

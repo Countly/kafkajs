@@ -324,12 +324,14 @@ describe('public share subscription and run lifecycle', () => {
       added: [{ topic: 'topic-a', partitions: [0] }],
       removed: [],
     })
+    await flush()
+    expect(handled).toEqual(['topic-a:a0'])
+    held.resolve()
     await until(() => handled.length === 2, 'the handler of the new identity')
     expect(
       h.frames(78).some(({ fields }) => fields.topics.some(({ topicId }) => topicId === B))
     ).toBe(true)
 
-    held.resolve()
     await until(() => acks.length === 3, 'the settled acknowledgements')
     expect(handled).toEqual(['topic-a:a0', 'topic-a:b0'])
     expect(outcomes(acks).sort((x, y) => Number(x[0]) - Number(y[0]))).toEqual([

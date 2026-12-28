@@ -230,6 +230,8 @@ eachMessage: async ({ message }) => {
 }
 ```
 
+To close the connection, call `disconnect()` directly. Calling `stop()` first retires the handler, so a subsequent `disconnect()` in that handler rejects with `CONSUMER_STOPPING` and leaves the consumer connected.
+
 With `autoCommit` on, the finished record is committed after the handler returns, before the consumer stops; if that commit fails, the record is delivered again. A dynamic member leaves the group, while a [static member](#static-membership) keeps its place until its session expires. Commit your own offsets before the call if you use manual commits. **Migration note:** because `await consumer.disconnect()` inside a handler resolves before the final commit and group leave complete, an application that calls `process.exit()` immediately after it inside the handler could process its last record again. Wait for the `consumer.events.DISCONNECT` event (or call `disconnect()` outside the handler) before exiting the process.
 
 When `eachMessage` or `eachBatch` fails with a recoverable loss or eager `REBALANCE_IN_PROGRESS` already queued, the consumer finishes recovering its assignment before processing independent handler errors. It holds them while retrying the join. A terminal membership failure takes precedence, and stopping ends the run.

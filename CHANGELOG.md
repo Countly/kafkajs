@@ -4,6 +4,7 @@
 
 ### Added
 
+- After npm publication, the release workflow publishes a GitHub Release with the matching changelog, tarball checksums and comparison link. Dispatches need an authorized owner to create the protected version tag if GitHub blocks the workflow.
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
 - `consumer.commitOffsets()` now accepts an optional `leaderEpoch` (integer from `-1` to `2147483647`, or `null` for `-1`) on each entry and forwards it on the wire so log-truncation validation still works after a restart.
 
@@ -13,6 +14,8 @@
 - A consumer no longer spins sending hundreds of Fetch requests per second to a partition's new leader while a handler is still processing a batch fetched from the old leader; the busy partition is omitted from fetches until the handler returns, then fetched immediately.
 - A consumer assigned a partition that its broker has not created yet now waits 150 ms before refreshing metadata and rejoining instead of rejoining in a tight loop.
 - Partition inputs given as whole-number strings (such as `'0'` from `uncommittedOffsets()`) are now normalized to numbers in `consumer.commitOffsets()`, `eachBatch`'s `commitOffsetsIfNecessary(offsets)`, `consumer.pause()` and `consumer.resume()`, and non-whole values such as `''`, `null`, `false`, `-1` or fractions are rejected with `KafkaJSNonRetriableError`.
+- The internal share consumer now refreshes metadata when assigned partitions have no known leader, so it reads newly added partitions without a restart.
+- A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries.
 
 ### Performance
 

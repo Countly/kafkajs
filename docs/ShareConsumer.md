@@ -46,6 +46,10 @@ The acquisition lock of an answer runs from the fetch, so records that wait for 
 
 `subscribe({ topics: ['a', 'b'] })` replaces the subscription while stopped. Names must be distinct, non-empty strings. A regex, `topic`, `regex`, `fromBeginning` or `offsetReset` in the subscription is rejected. To replace topics, use `await stop()`, then `subscribe`, then `run`. `subscription()` returns a fresh array, initially `[]`, and retains names after stop. `assignment()` returns fresh topic/partition snapshots, initially and after stop `[]`. `acquisitionLockTimeoutMs()` starts as `null` and then reports the latest broker lock duration, including a successful renew.
 
+After a successful heartbeat the client checks whether metadata is older than `metadataMaxAge`. An assigned partition without a known leader or a broker connection failure prompts an earlier background refresh. Only one refresh runs at a time. It never creates a topic. The client logs an unavailable subscribed topic once and continues reading the others.
+
+If a broker loses all its assigned partitions and gets work again, the new session waits for the previous handler and final acknowledgement on that broker to settle. This also applies when a topic is recreated under the same name. Other brokers can continue fetching.
+
 These options are rejected when their value is not `undefined`: `fromBeginning` (use group config `share.auto.offset.reset`), `readUncommitted` (use `share.isolation.level`), `groupInstanceId` (no static membership), `partitionAssigners`, `groupProtocol`, `groupRemoteAssignor` (the broker assigns), `sessionTimeout` and `rebalanceTimeout` (use `share.session.timeout.ms`), `heartbeatInterval` (use `share.heartbeat.interval.ms`), `maxBytesPerPartition` (the released share fetch has no per-partition limit), and `maxPrefetchBatches` (prefetch is not offered). There is no seek, position, commit, pause, resume, manual assignment, rebalance listener or running subscription replacement.
 
 ## Decisions and renewal

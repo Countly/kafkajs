@@ -138,6 +138,18 @@ test('a busy partition is omitted while its neighbour remains fetchable', async 
   expect(wake).toHaveBeenCalledTimes(1)
 })
 
+test('a partition released during leaderless metadata refresh prevents an idle wait', async () => {
+  const { group } = await createFetchGroup()
+  const round = group.captureFetchPreparation(0, group.authority, group.ownership.token())
+  round.leaderless = true
+  group.busySkippedPartitions.add(`${TOPIC}|0`)
+  group.refreshLeaderlessMetadata = async () => group.onPartitionReleased(TOPIC, 0)
+  const idle = group.idleFetchRound(round, group.idleWait)
+  await Promise.resolve()
+  expect(group.idleWait.waiters.size).toBe(0)
+  await idle
+})
+
 test('repeated missing partitions delay rejoin and closing cancels that delay', async () => {
   const { group, requestRejoin } = await createFetchGroup()
   const fence = new Generation()

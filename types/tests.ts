@@ -171,7 +171,7 @@ const runConsumer = async () => {
         topics: [
           {
             topic: 'topic-name',
-            partitions: [{ partition: 0, offset: '500' }],
+            partitions: [{ partition: 0, offset: '500', leaderEpoch: null }],
           },
         ],
       })

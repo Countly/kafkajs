@@ -454,6 +454,7 @@ module.exports = class ConsumerGroup {
     this.isPartitionBusy = null
     /** Partitions omitted from a Fetch because another fetcher still runs a handler for them. */
     this.busySkippedPartitions = new Set()
+    this.partitionReleaseVersion = 0
 
     /** Gates every coordinator request while a classic cooperative round joins (`JoinWindow`). */
     this.joinWindow = new JoinWindow({
@@ -3694,7 +3695,10 @@ module.exports = class ConsumerGroup {
     // fetcher's yield floor and a fresh snapshot is captured next round.
     await run.wait(
       prepared.idleDuration(this.maxWaitTime),
-      () => !prepared.fence.closed && prepared.isCurrent()
+      () =>
+        !prepared.fence.closed &&
+        prepared.isCurrent() &&
+        prepared.partitionReleaseVersion === this.partitionReleaseVersion
     )
     return []
   }
@@ -4584,6 +4588,8 @@ module.exports = class ConsumerGroup {
    */
   onPartitionReleased(topic, partition) {
     if (this.busySkippedPartitions.delete(`${topic}|${partition}`)) {
+      // A fetcher still refreshing metadata cannot receive the wake until it registers.
+      this.partitionReleaseVersion++
       this.idleWait?.wake()
     }
   }
