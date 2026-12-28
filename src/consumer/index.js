@@ -1,8 +1,8 @@
-const { assertPartitionId } = require('../utils/partitionId')
+const { assertPartitionId, parsePartitionId, tryParsePartitionId } = require('../utils/partitionId')
 const describeThrown = require('../network/describeThrown')
 const { failureSourceOf } = require('../broker/failureSource')
 const Long = require('../utils/long')
-const { parseOffset, parseCommitOffset } = require('../utils/offset')
+const { parseOffset, parseCommitOffset, parseLeaderEpoch } = require('../utils/offset')
 const dictionary = require('../utils/dictionary')
 const seq = require('../utils/seq')
 const { initialRetryTime } = require('../retry/defaults')
@@ -948,15 +948,16 @@ module.exports = (params) => {
   }
 
   /**
-   * Accepts a lifecycle request made from inside a rebalance callback. The cleanup keeps running
-   * and its failure is logged. The caller returns without awaiting it, so an async API settles on
-   * the next microtask instead of awaiting the round that is itself waiting for that callback.
-   * @param {Promise<void>} cleanup the shared cleanup the request started
-   * @returns {void}
+   * A callback cannot wait for its own run to drain. Other callers retain the full cleanup promise.
+   * @param {Promise<void>} cleanup
+   * @returns {Promise<void>|undefined} the pending cleanup for outside callers
    */
-  const acceptFromHook = (cleanup) => {
+  const awaitCleanup = (cleanup) => {
+    const hook = ownHook()
+    if (!hook && !handlerContext.isActive(ownHandler()?.runIdentity)) return cleanup
     cleanup.catch((e) => {
-      logger.error(`Caught error while stopping from a rebalance callback: ${e.message}`, {
+      const source = hook ? 'rebalance callback' : 'handler'
+      logger.error(`Caught error while stopping from a ${source}: ${e.message}`, {
         stack: e.stack,
         groupId,
       })
@@ -990,8 +991,7 @@ module.exports = (params) => {
     // Option getters are user code and may have retired the calling run meanwhile.
     refuseRetiredCaller()
     const cleanup = closeShared(parsed)
-    if (ownHook()) return acceptFromHook(cleanup)
-    return cleanup
+    return awaitCleanup(cleanup)
   }
 
   /**
@@ -1133,10 +1133,7 @@ module.exports = (params) => {
       return Promise.reject(error)
     }
     noteStop()
-    const cleanup = stopShared()
-    if (!ownHook()) return cleanup
-    acceptFromHook(cleanup)
-    return Promise.resolve()
+    return awaitCleanup(stopShared()) ?? Promise.resolve()
   }
 
   /**
@@ -1725,17 +1722,12 @@ module.exports = (params) => {
     requireGroup()
     refuseRetiredCaller()
     const commitsByTopic = topicPartitions.reduce(
-      (payload, { topic, partition, offset, metadata = null }) => {
+      (payload, { topic, partition, offset, metadata = null, leaderEpoch }) => {
         if (!topic) {
           throw new KafkaJSNonRetriableError(`Invalid topic ${topic}`)
         }
 
-        if (isNaN(partition)) {
-          throw new KafkaJSNonRetriableError(
-            `Invalid partition, expected a number received ${partition}`
-          )
-        }
-
+        const partitionId = parsePartitionId(partition)
         const commitOffset = parseCommitOffset(offset)
 
         if (metadata !== null && typeof metadata !== 'string') {
@@ -1744,9 +1736,15 @@ module.exports = (params) => {
           )
         }
 
-        const topicCommits = payload[topic] || []
+        const commitLeaderEpoch = parseLeaderEpoch(leaderEpoch)
 
-        topicCommits.push({ partition, offset: commitOffset, metadata })
+        const topicCommits = payload[topic] || []
+        const entry = { partition: partitionId, offset: commitOffset, metadata }
+        if (commitLeaderEpoch !== undefined) {
+          entry.leaderEpoch = commitLeaderEpoch
+        }
+
+        topicCommits.push(entry)
 
         return Object.assign(dictionary(), payload, { [topic]: topicCommits })
       },
@@ -1907,6 +1905,45 @@ module.exports = (params) => {
   }
 
   /**
+   * Validates and normalizes `pause`/`resume` topic-partition entries, converting valid decimal
+   * partition strings to numbers and refusing anything that is not a whole partition id.
+   * @param {Array<{ topic?: string, partitions?: Array<number|string> }>} topicPartitions
+   * @param {'pause'|'resume'} verb
+   * @returns {Array<{ topic: string, partitions?: number[] }>}
+   */
+  const normalizeFlowControl = (topicPartitions, verb) => {
+    const normalized = []
+    for (const topicPartition of topicPartitions) {
+      if (!topicPartition || !topicPartition.topic) {
+        throw new KafkaJSNonRetriableError(
+          `Invalid topic ${(topicPartition && topicPartition.topic) || topicPartition}`
+        )
+      }
+      if (typeof topicPartition.partitions !== 'undefined') {
+        if (!Array.isArray(topicPartition.partitions)) {
+          throw new KafkaJSNonRetriableError(
+            `Array of valid partitions required to ${verb} specific partitions instead of ${topicPartition.partitions}`
+          )
+        }
+        const partitions = []
+        for (const partition of topicPartition.partitions) {
+          const parsed = tryParsePartitionId(partition)
+          if (parsed === null) {
+            throw new KafkaJSNonRetriableError(
+              `Array of valid partitions required to ${verb} specific partitions instead of ${topicPartition.partitions}`
+            )
+          }
+          partitions.push(parsed)
+        }
+        normalized.push({ topic: topicPartition.topic, partitions })
+      } else {
+        normalized.push({ topic: topicPartition.topic })
+      }
+    }
+    return normalized
+  }
+
+  /**
    * @type {import("../../types").Consumer["pause"]}
    * @throws {Error} the refusal of a rebalance callback that has ended
    * @param topicPartitions
@@ -1914,22 +1951,8 @@ module.exports = (params) => {
    */
   const pause = (topicPartitions = []) => {
     refuseEndedCallback()
-    for (const topicPartition of topicPartitions) {
-      if (!topicPartition || !topicPartition.topic) {
-        throw new KafkaJSNonRetriableError(
-          `Invalid topic ${(topicPartition && topicPartition.topic) || topicPartition}`
-        )
-      } else if (
-        typeof topicPartition.partitions !== 'undefined' &&
-        (!Array.isArray(topicPartition.partitions) || topicPartition.partitions.some(isNaN))
-      ) {
-        throw new KafkaJSNonRetriableError(
-          `Array of valid partitions required to pause specific partitions instead of ${topicPartition.partitions}`
-        )
-      }
-    }
-
-    flowControlGroup()?.pause(topicPartitions)
+    const normalized = normalizeFlowControl(topicPartitions, 'pause')
+    flowControlGroup()?.pause(normalized)
   }
 
   /**
@@ -1953,22 +1976,8 @@ module.exports = (params) => {
    */
   const resume = (topicPartitions = []) => {
     refuseEndedCallback()
-    for (const topicPartition of topicPartitions) {
-      if (!topicPartition || !topicPartition.topic) {
-        throw new KafkaJSNonRetriableError(
-          `Invalid topic ${(topicPartition && topicPartition.topic) || topicPartition}`
-        )
-      } else if (
-        typeof topicPartition.partitions !== 'undefined' &&
-        (!Array.isArray(topicPartition.partitions) || topicPartition.partitions.some(isNaN))
-      ) {
-        throw new KafkaJSNonRetriableError(
-          `Array of valid partitions required to resume specific partitions instead of ${topicPartition.partitions}`
-        )
-      }
-    }
-
-    flowControlGroup()?.resume(topicPartitions)
+    const normalized = normalizeFlowControl(topicPartitions, 'resume')
+    flowControlGroup()?.resume(normalized)
   }
 
   /**
@@ -2186,8 +2195,7 @@ module.exports = (params) => {
         },
       })
     )
-    if (ownHook()) return acceptFromHook(cleanup)
-    return cleanup
+    return awaitCleanup(cleanup)
   }
 
   /**

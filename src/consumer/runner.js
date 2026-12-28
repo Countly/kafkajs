@@ -207,10 +207,14 @@ module.exports = class Runner extends EventEmitter {
       fetch: (nodeId) => this.fetch(nodeId),
       retryDelay: (error, nodeId) => this.fetchRetryDelay(error, nodeId),
       onRetire: (nodeId) => this.outages.fetch.end(nodeId),
+      onPartitionRelease: (topic, partition) =>
+        this.consumerGroup.onPartitionReleased?.(topic, partition),
       handler: (batch) => this.handleBatch(batch, true),
       concurrency,
     })
     consumerGroup.onNodesRouted = () => this.fetchManager.syncNodes()
+    consumerGroup.isPartitionBusy = (topic, partition) =>
+      this.fetchManager.isPartitionBusy(topic, partition)
 
     /**
      * The run's awaited rebalance callbacks, or null without a listener: every listener-only branch
@@ -2151,7 +2155,7 @@ module.exports = class Runner extends EventEmitter {
       this.admitWork()
       const { offset } = message
       try {
-        await this.eachMessage({
+        await handlerContext.invoke(identity?.runIdentity, this, this.eachMessage, {
           topic,
           partition,
           message,
@@ -2220,7 +2224,7 @@ module.exports = class Runner extends EventEmitter {
 
     this.admitWork()
     try {
-      await this.eachBatch({
+      await handlerContext.invoke(identity?.runIdentity, this, this.eachBatch, {
         batch,
         resolveOffset: (offset) => {
           parseOffset(offset)

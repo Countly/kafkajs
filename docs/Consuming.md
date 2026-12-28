@@ -219,18 +219,18 @@ A rebalance never interrupts a handler, but the group does not wait for it witho
 
 In all three cases, what the old handler resolves or commits after the partition was given up is not stored. Give long handlers their own timeout, below `maxPollInterval`.
 
-<a name="stop-in-handler"></a>**Do not await `stop()`, `disconnect()` or `unsubscribe()` inside `eachMessage` or `eachBatch`.** They wait for the running handler, and the handler then waits for them, so neither ever finishes. `stop()` and `disconnect()` behave the same in kafkajs 2.2.4. The member stops sending heartbeats, the group removes it when its session expires, static or not, and gives its partitions to another member. The record is not committed, so it is delivered again, and the process does not exit on its own. To stop from a handler, make one call without awaiting it, and return:
+<a name="stop-in-handler"></a>**Awaiting `stop()`, `disconnect()` or `unsubscribe()` inside `eachMessage` or `eachBatch` resolves once the stop is accepted.** Because the shutdown waits for running handlers to return before running the final commit, leaving the group and closing connections, awaiting it from the handler itself no longer deadlocks. The consumer stops delivering new records right away and finishes cleanup after the handler returns:
 
 ```javascript
 eachMessage: async ({ message }) => {
   await handle(message)
   if (isLast(message)) {
-    consumer.disconnect().catch((error) => console.error('Disconnect failed', error))
+    await consumer.disconnect()
   }
 }
 ```
 
-The consumer then delivers no more records. With `autoCommit` on, it commits the finished record before it stops; if that commit fails, the record is delivered again. A dynamic member leaves the group. A [static member](#static-membership) keeps its place until its session expires. Commit your own offsets before the call. Do not call `stop()` and then `disconnect()` in the same handler: the second call rejects with `CONSUMER_STOPPING` and the consumer stays connected. `await consumer.disconnect({ timeout })` in a handler does end, but only at the timeout, and the record being handled is not committed.
+With `autoCommit` on, the finished record is committed after the handler returns, before the consumer stops; if that commit fails, the record is delivered again. A dynamic member leaves the group, while a [static member](#static-membership) keeps its place until its session expires. Commit your own offsets before the call if you use manual commits. **Migration note:** because `await consumer.disconnect()` inside a handler resolves before the final commit and group leave complete, an application that calls `process.exit()` immediately after it inside the handler could process its last record again. Wait for the `consumer.events.DISCONNECT` event (or call `disconnect()` outside the handler) before exiting the process.
 
 When `eachMessage` or `eachBatch` fails with a recoverable loss or eager `REBALANCE_IN_PROGRESS` already queued, the consumer finishes recovering its assignment before processing independent handler errors. It holds them while retrying the join. A terminal membership failure takes precedence, and stopping ends the run.
 
@@ -282,10 +282,12 @@ await consumer.run({
 
 await consumer.commitOffsets([
   { topic: 'topic-A', partition: 0, offset: '1' },
-  { topic: 'topic-A', partition: 1, offset: '3' },
-  { topic: 'topic-B', partition: 0, offset: '2' }
+  { topic: 'topic-A', partition: 1, offset: '3', leaderEpoch: 4 },
+  { topic: 'topic-B', partition: 0, offset: '2' },
 ])
 ```
+
+Each entry may include an optional `leaderEpoch` (an integer from `-1` to `2147483647`, or `null` for `-1`) so the broker stores the committed leader epoch and log-truncation validation still works after a restart. Passing a `partition` as a whole-number decimal string (such as `'0'`, as `uncommittedOffsets()` returns) is normalized to a number; non-whole values such as `''`, `null`, `false`, `-1` or fractions are rejected with `KafkaJSNonRetriableError`.
 
 A consumer cannot commit after it has learned that its membership was lost. `consumer.commitOffsets()` and `eachBatch`'s explicit `commitOffsetsIfNecessary(offsets)` reject with `KafkaJSCommitFailedError`. Its `reason` is `membership-lost`, `poll-interval-exceeded`, or `stale-assignment`. A broker-reported loss keeps its original `type`, `code` and `cause`; synthetic poll expiry has type `POLL_INTERVAL_EXCEEDED` and no broker code, while a stale assignment has type `STALE_ASSIGNMENT` and no broker code. Test the error class and `reason` to recognize every refusal: `isLostMember` continues to match only broker codes 22, 25, 82 and 110.
 
@@ -324,7 +326,7 @@ If the partition's leader changes and the new leader's log diverges from what th
 
 <a name="log-truncation-exceptions"></a>In these cases the consumer can miss the divergence after an unclean leader election. It then skips valid replacement records and emits no `LOG_TRUNCATION`. Version 3.0.0 has [three more](MigrationGuide-3-0-0.md#known-issues):
 
-* The position has no leader epoch, as after `consumer.commitOffsets()` and a restart, or after a `seek`. The consumer then has nothing to check until it has consumed a record.
+* The position has no leader epoch, as after `consumer.commitOffsets()` without a `leaderEpoch` and a restart, or after a `seek`. The consumer then has nothing to check until it has consumed a record.
 * The leader does not support the request. The consumer then fetches from that broker without the check.
 
 Keep `unclean.leader.election.enable=false`, [Kafka's default](https://kafka.apache.org/43/configuration/topic-configs/), and do not force an unclean election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The setting does not stop a forced election.

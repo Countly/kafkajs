@@ -1,6 +1,32 @@
 const { AsyncLocalStorage } = require('node:async_hooks')
 
 const storage = new AsyncLocalStorage()
+const invocation = new AsyncLocalStorage()
+
+/**
+ * A single handler call can finish before its batch does. Its detached work keeps the ownership
+ * identity, but must no longer get early acceptance when asking the consumer to stop.
+ * @param {object} runIdentity
+ * @param {object} receiver
+ * @param {Function} handler
+ * @param {object} payload
+ * @returns {Promise<void>}
+ */
+const invoke = async (runIdentity, receiver, handler, payload) => {
+  const call = { runIdentity }
+  try {
+    await invocation.run(call, () => handler.call(receiver, payload))
+  } finally {
+    call.runIdentity = null
+  }
+}
+
+/**
+ * @param {object} runIdentity
+ * @returns {boolean} whether this handler call still holds up the run's shutdown
+ */
+const isActive = (runIdentity) =>
+  runIdentity != null && invocation.getStore()?.runIdentity === runIdentity
 
 /**
  * One partition acquisition of one run: the consumer group keeps one per owned partition and
@@ -77,4 +103,13 @@ const markStaleBatch = (error) => {
  */
 const isStaleBatch = (error) => error?.[STALE_BATCH] === true
 
-module.exports = { run, current, isSought, isSuperseded, markStaleBatch, isStaleBatch }
+module.exports = {
+  run,
+  current,
+  invoke,
+  isActive,
+  isSought,
+  isSuperseded,
+  markStaleBatch,
+  isStaleBatch,
+}

@@ -240,6 +240,12 @@ const runConsumer = async () => {
   await consumer.commitOffsets([
     { topic: 'topic-name', partition: 0, offset: '501', metadata: 'some-metadata' },
   ])
+  await consumer.commitOffsets([
+    { topic: 'topic-name', partition: 0, offset: '501', leaderEpoch: 4 },
+    { topic: 'topic-name', partition: 1, offset: '502', leaderEpoch: null },
+  ])
+  // @ts-expect-error a string is not a leaderEpoch
+  await consumer.commitOffsets([{ topic: 'topic-name', partition: 0, offset: '501', leaderEpoch: '4' }])
   const saved: kafkajs.TopicPartitionOffsetAndMetadata = { topic: 'topic-name', partition: 0, offset: '1' }
   const savedOffset: string = saved.offset
   savedOffset.length

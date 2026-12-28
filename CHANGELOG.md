@@ -5,6 +5,14 @@
 ### Added
 
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
+- `consumer.commitOffsets()` now accepts an optional `leaderEpoch` (integer from `-1` to `2147483647`, or `null` for `-1`) on each entry and forwards it on the wire so log-truncation validation still works after a restart.
+
+### Fixed
+
+- Awaiting `stop()`, `disconnect()` or `unsubscribe()` inside `eachMessage` or `eachBatch` (and `stop()` or `disconnect()` inside a share consumer handler) now resolves once the stop is accepted instead of hanging. Cleanup finishes after the handler returns; do not call `process.exit()` right after `await consumer.disconnect()` inside a handler if the last record must be committed first.
+- A consumer no longer spins sending hundreds of Fetch requests per second to a partition's new leader while a handler is still processing a batch fetched from the old leader; the busy partition is omitted from fetches until the handler returns, then fetched immediately.
+- A consumer assigned a partition that its broker has not created yet now waits 150 ms before refreshing metadata and rejoining instead of rejoining in a tight loop.
+- Partition inputs given as whole-number strings (such as `'0'` from `uncommittedOffsets()`) are now normalized to numbers in `consumer.commitOffsets()`, `eachBatch`'s `commitOffsetsIfNecessary(offsets)`, `consumer.pause()` and `consumer.resume()`, and non-whole values such as `''`, `null`, `false`, `-1` or fractions are rejected with `KafkaJSNonRetriableError`.
 
 ### Performance
 

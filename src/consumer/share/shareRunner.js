@@ -5,6 +5,7 @@ const { ConsumerOperation } = require('../groupProtocol/interface')
 const shareCapability = require('./shareCapability')
 const { capabilityRefusal } = require('./shareRefusal')
 const { ShareRun, handlerRunIdentity, outsideHandler } = require('./shareRun')
+const handlerContext = require('../handlerContext')
 const { ShareHandlerCall } = require('./shareHandlerCall')
 const { ShareCloseEpisode } = require('./shareCloseEpisode')
 const { events, wrap, unwrap } = require('./instrumentationEvents')
@@ -445,10 +446,27 @@ class ShareRunner {
   }
 
   /**
+   * @param {ShareRun|null} run
+   * @param {Promise<void>} cleanup
+   * @returns {Promise<void>} acceptance for a running handler, full cleanup otherwise
+   */
+  awaitCleanup(run, cleanup) {
+    if (!handlerContext.isActive(run?.identity) || handlerRunIdentity() !== run.identity)
+      return cleanup
+    cleanup.catch((error) => {
+      this.options.logger.error(`Caught error while stopping from a handler: ${error.message}`, {
+        stack: error.stack,
+        groupId: this.options.groupId,
+      })
+    })
+    return Promise.resolve()
+  }
+
+  /**
    * Stops the current run: running handlers finish, then captured finals and one leave go out.
-   * A handler must call this without awaiting it.
-   * @returns {Promise<void>} Resolves when the close ended, or at once without a run or from a
-   *   handler of an ended run.
+   * From inside a running handler, resolves once the stop is accepted so awaiting it does not hang.
+   * @returns {Promise<void>} Resolves when the close ended, once accepted from a running handler,
+   *   or at once without a run or from a handler of an ended run.
    */
   stop() {
     if (this.calledFromEndedRun()) return Promise.resolve()
@@ -456,7 +474,7 @@ class ShareRunner {
     if (!run) return Promise.resolve()
     this.stopGeneration++
     this.restartOperation?.retire(new KafkaJSNonRetriableError('Share client was stopped'))
-    return run.stop()
+    return this.awaitCleanup(run, run.stop())
   }
 
   /**
@@ -479,7 +497,7 @@ class ShareRunner {
     if (this.disconnecting) {
       const run = this.closingRun
       if (run !== null && !run.finished) run.beginClose('disconnect', timeout, enteredAt)
-      return this.disconnecting
+      return this.awaitCleanup(run, this.disconnecting)
     }
     const run = this.current
     let resolve, reject
@@ -510,7 +528,7 @@ class ShareRunner {
     } catch (error) {
       reject(error)
     }
-    return closing
+    return this.awaitCleanup(run, closing)
   }
 
   /**

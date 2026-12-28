@@ -1,11 +1,29 @@
 const Long = require('./long')
 const { KafkaJSNonRetriableError } = require('../errors')
-const { printable } = require('./partitionId')
+const { parsePartitionId, printable, MAX_PARTITION } = require('./partitionId')
 
 /** The highest offset Kafka can store: offsets are int64 on the wire. */
 const MAX_OFFSET = 2n ** 63n - 1n
 
 const DECIMAL_INTEGER = /^-?\d+$/
+
+/**
+ * Checks an optional committed leader epoch: `undefined` stays omitted, `null` normalizes to `-1`
+ * (unknown epoch on the wire), and any other value must be an integer from `-1` to `2^31 - 1`.
+ * @param {unknown} leaderEpoch
+ * @returns {number|undefined}
+ * @throws {KafkaJSNonRetriableError} when the value is not a valid leader epoch
+ */
+const parseLeaderEpoch = (leaderEpoch) => {
+  if (leaderEpoch === undefined) return undefined
+  if (leaderEpoch === null) return -1
+  if (!Number.isInteger(leaderEpoch) || leaderEpoch < -1 || leaderEpoch > MAX_PARTITION) {
+    throw new KafkaJSNonRetriableError(
+      `Invalid leaderEpoch, expected an integer from -1 to ${MAX_PARTITION}, received ${printable(leaderEpoch)}`
+    )
+  }
+  return leaderEpoch
+}
 
 /**
  * Reads an offset a caller supplied. Only a safe-integer number, a bigint, a `Long` (an object whose
@@ -69,11 +87,14 @@ const checkedCommitTopics = (topics) =>
     const copy = { ...entry }
     copy.partitions = (copy.partitions || []).map((cell) => {
       const fresh = { ...cell }
+      fresh.partition = parsePartitionId(fresh.partition)
       const parsed = parseCommitOffset(fresh.offset)
       if (typeof fresh.offset === 'object') fresh.offset = parsed
+      const epoch = parseLeaderEpoch(fresh.leaderEpoch)
+      if (epoch !== undefined) fresh.leaderEpoch = epoch
       return fresh
     })
     return copy
   })
 
-module.exports = { parseOffset, parseCommitOffset, checkedCommitTopics }
+module.exports = { parseOffset, parseCommitOffset, parseLeaderEpoch, checkedCommitTopics }

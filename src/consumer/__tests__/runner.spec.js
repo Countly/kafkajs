@@ -1688,6 +1688,7 @@ describe('Consumer > Runner', () => {
         'getNodeIds',
         'handler',
         'logger',
+        'onPartitionRelease',
         'onRetire',
         'retryDelay',
       ])
