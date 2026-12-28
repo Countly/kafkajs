@@ -8,8 +8,8 @@
 
 ### Fixed
 
-- The internal share consumer now refreshes metadata when assigned partitions have no known leader, so it reads newly added partitions without a restart (UJJ-355).
-- A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries (UJJ-385).
+- The internal share consumer now refreshes metadata when assigned partitions have no known leader, so it reads newly added partitions without a restart.
+- A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries.
 
 ### Performance
 
