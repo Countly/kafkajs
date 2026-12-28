@@ -255,6 +255,7 @@ describeDeadline('Producer > a lost Produce answer and the delivery deadline (li
         await producer.send({ topic, messages: [{ value: 'warm' }] })
         const { port } = await leaderOf(admin, topic)
         const drop = new ResponseDrop(sockets.chaos, { port, apiKey: apiKeys.Produce }).arm()
+        cleanup.add('response drop', () => drop.release())
         const sent = settle(producer.send({ topic, messages: [{ value: 'retry' }] }))
         const dropped = await waitForCondition(() => drop.dropped === 1, APPLIED_BUDGET)
         const started = performance.now()

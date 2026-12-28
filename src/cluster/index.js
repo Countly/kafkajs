@@ -1123,8 +1123,8 @@ module.exports = class Cluster {
 
   /**
    * Adds topics to the targets and refreshes metadata when that changed them. On a producer
-   * cluster, a topic this call adds that the broker refuses fails the call and is rolled back,
-   * while an earlier target it refuses affects only itself (see `BrokerPool#settleTopicErrors`).
+   * cluster, roll back additions on a failed refresh when cached targets can still be served.
+   * A broker refusal of an earlier target affects only that topic (see `BrokerPool#settleTopicErrors`).
    * A call whose topics are all targets already, with metadata loaded and the target lock neither
    * held nor awaited, only stamps them, without taking the lock: under the lock it would change
    * nothing else. Any other call takes the lock as before.
@@ -1170,6 +1170,7 @@ module.exports = class Cluster {
           fence?.check()
           checked(null)
           if (
+            (this.targetTopicState !== null && this.brokerPool.metadata != null) ||
             e.type === 'INVALID_TOPIC_EXCEPTION' ||
             e.type === 'UNKNOWN_TOPIC_OR_PARTITION' ||
             e.type === 'TOPIC_AUTHORIZATION_FAILED'

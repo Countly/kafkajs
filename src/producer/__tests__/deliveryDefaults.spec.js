@@ -440,14 +440,20 @@ describe('Producer > delivery defaults', () => {
     )
 
     test('explicit wait times override both defaults when retries are set', async () => {
-      const retry = { retries: 8, initialRetryTime: 50, maxRetryTime: 400 }
-      const { attempts, sent } = await failing({ producerOptions: { retry } })
+      for (const [overrides, first, cap] of [
+        [{ initialRetryTime: 50 }, 50, 5000],
+        [{ maxRetryTime: 400 }, 300, 400],
+        [{ initialRetryTime: 50, maxRetryTime: 400 }, 50, 400],
+      ]) {
+        const retry = { retries: 8, factor: 0, multiplier: 2, ...overrides }
+        const { attempts, sent } = await failing({ producerOptions: { retry } })
 
-      await jest.advanceTimersByTimeAsync(60000)
-      await sent
+        await jest.advanceTimersByTimeAsync(60000)
+        await sent
 
-      expect(gaps(attempts)[0]).toBeLessThanOrEqual(60)
-      expect(Math.max(...gaps(attempts))).toBe(400)
+        expect(gaps(attempts)[0]).toBe(first)
+        expect(Math.max(...gaps(attempts))).toBe(cap)
+      }
     })
 
     test('an explicit retry.retries stops the send after that many, whatever the deadline', async () => {
