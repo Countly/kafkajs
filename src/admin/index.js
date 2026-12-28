@@ -863,27 +863,31 @@ module.exports = ({
       outstanding = e
     }
 
-    const everyTopicCreated = outcome.finish(outstanding)
+    try {
+      const everyTopicCreated = outcome.finish(outstanding)
 
-    if (!validateOnly && waitForLeaders && outcome.created.size > 0) {
-      checked(
-        await waitOf(async () =>
-          retryOnLeaderNotAvailable(
-            async () => checked(await waitOf(async () => broker.metadata([...outcome.created]))),
-            {
-              delay: 100,
-              maxWait: timeout,
-              timeoutMessage: 'Timed out while waiting for topic leaders',
-              // a validateOnly request creates nothing, so no topic is on its way to the broker
-              waitForTopicPropagation: !validateOnly,
-            }
+      if (!validateOnly && waitForLeaders && outcome.created.size > 0) {
+        checked(
+          await waitOf(async () =>
+            retryOnLeaderNotAvailable(
+              async () => checked(await waitOf(async () => broker.metadata([...outcome.created]))),
+              {
+                delay: 100,
+                maxWait: timeout,
+                timeoutMessage: 'Timed out while waiting for topic leaders',
+                // a validateOnly request creates nothing, so no topic is on its way to the broker
+                waitForTopicPropagation: !validateOnly,
+              }
+            )
           )
         )
-      )
-    }
+      }
 
-    if (!validateOnly && outcome.created.size) metadataPropagationUntil = performance.now() + 50
-    return everyTopicCreated
+      return everyTopicCreated
+    } finally {
+      // A topic can be created even if another failed or the leader wait timed out.
+      if (!validateOnly && outcome.created.size) metadataPropagationUntil = performance.now() + 50
+    }
   }
   /**
    * @param {array} topicPartitions

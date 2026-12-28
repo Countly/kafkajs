@@ -167,6 +167,7 @@
         "src/network/requestQueue/scopeRelease.spec.js \u203a Network > RequestQueue > timer release destroys idempotently and rearms one interval for a reconnected queue",
         "src/network/requestQueue/scopeRelease.spec.js \u203a Network > RequestQueue > timer release keeps its field layout when timeout enforcement is disabled",
         "src/network/__tests__/connectionAttempt.spec.js \u203a Network > Connection > the ordering of requests belongs to one connection attempt an old encoder settling cannot reset a replacement attempt queue",
+        "src/utils/waitFor.spec.js \u203a Utils > waitFor leaves no timeout when the immediate check throws synchronously",
         "src/utils/waitFor.spec.js \u203a Utils > waitFor makes the first try at once with `immediate`, and waits before the next one",
         "testHelpers/__tests__/harnessGuard.spec.js \u203a harness guard disposes a round its test abandoned and restores the real clocks",
         "testHelpers/__tests__/harnessGuard.spec.js \u203a harness guard does not dispose a round that disposed itself",

@@ -20,6 +20,20 @@ describe('Utils > waitFor', () => {
     expect(condition.mock.calls).toEqual([[0], [1]])
   })
 
+  it('leaves no timeout when the immediate check throws synchronously', async () => {
+    jest.useFakeTimers()
+    try {
+      const error = new Error('check failed')
+      const check = () => {
+        throw error
+      }
+      await expect(waitFor(check, { immediate: true })).rejects.toBe(error)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('rejects the promise if the callback fail', async () => {
     await expect(
       waitFor(

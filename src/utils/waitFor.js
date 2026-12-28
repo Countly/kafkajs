@@ -42,7 +42,7 @@ module.exports = (
   return new Promise((resolve, reject) => {
     checkCondition(resolve, reject, immediate)
 
-    if (ignoreTimeout) {
+    if (ignoreTimeout || fulfilled) {
       return
     }
 

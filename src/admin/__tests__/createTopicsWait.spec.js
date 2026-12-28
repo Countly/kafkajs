@@ -1,4 +1,5 @@
 const createAdmin = require('../index')
+const createTopicsResponse = require('../../protocol/requests/createTopics/v7/response')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSTimeout } = require('../../errors')
 const { newLogger } = require('testHelpers')
@@ -165,6 +166,18 @@ describe('Admin > fetchTopicMetadata > UNKNOWN_TOPIC_OR_PARTITION', () => {
       await fetch(50)
       await fetch(0)
       await admin.createPartitions({ topicPartitions: [{ topic: 't', count: 2 }] })
+      await fetch(50)
+      broker.createTopics.mockImplementationOnce(() =>
+        createTopicsResponse.parse({
+          topicErrors: [
+            { topic: 'created', errorCode: 0 },
+            { topic: 'denied', errorCode: TOPIC_AUTHORIZATION_FAILED },
+          ],
+        })
+      )
+      await expect(
+        admin.createTopics({ topics: [{ topic: 'created' }, { topic: 'denied' }] })
+      ).rejects.toThrow('Topic creation errors')
       await fetch(50)
     } finally {
       jest.useRealTimers()
