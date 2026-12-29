@@ -848,7 +848,7 @@ describe('scripts/mutants/generate.js', () => {
         'share runner: the default restart verdict of a crash',
         'src/consumer/share/shareRunner.js',
         'async superviseCrash(',
-        "      error.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause(error).retriable === true",
+        "      (error.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause(error).retriable === true)",
         'constant',
         [
           `${SHARE}/shareConsumerConnect.spec.js`,
