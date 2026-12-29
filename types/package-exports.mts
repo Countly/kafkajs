@@ -6,7 +6,10 @@ const producer = kafka.producer({ telemetryMaxBytes: 1 })
 const id: Promise<string> = producer.clientInstanceId()
 const sameType: typeof named.KafkaJSTelemetryError = alias.KafkaJSTelemetryError
 const error: named.KafkaJSTelemetryError = new sameType('x', { reason: 'limit' })
-const share: named.ShareConsumer = kafka.shareConsumer({ groupId: 'package-exports', enableMetricsPush: true })
+const share: named.ShareConsumer = kafka.shareConsumer({
+  groupId: 'package-exports',
+  enableMetricsPush: true,
+})
 const shareId: Promise<string> = share.clientInstanceId({ timeout: 0 })
 share.registerMetricForSubscription({ name: 'com.example.share', type: 'gauge', value: 1 })
 share.unregisterMetricFromSubscription({ name: 'com.example.share' })

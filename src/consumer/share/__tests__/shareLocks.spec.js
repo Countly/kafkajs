@@ -365,6 +365,90 @@ describe('public share lock contract', () => {
     }
   }
 
+  test.each(['eachMessage', 'eachBatch'])(
+    'sizes fetches for healthy slow %s handlers and preserves callback order',
+    async (handlerName) => {
+      await start({ share: { maxRecords: 5 } })
+      h.script('ShareFetch', [
+        lock(1000, ['a', 'b', 'c', 'd']),
+        fetchAnswer([acquire(0, 4, ['e', 'f'])], { acquisitionLockTimeoutMs: 1000 }),
+        fetchAnswer([acquire(0, 6, ['g', 'h'])], { acquisitionLockTimeoutMs: 1000 }),
+      ])
+      const calls = []
+      await h.consumer.run({
+        [handlerName]: async ({ message, batch: delivered }) => {
+          const offsets = message
+            ? [message.offset]
+            : delivered.messages.map(({ offset }) => offset)
+          calls.push(['start', ...offsets])
+          await flush()
+          if (Number(offsets[0]) < 6) now += 200 * offsets.length
+          calls.push(['end', ...offsets])
+        },
+      })
+      await until(() => h.frames(78).length >= 4, 'the fetch after the fast handlers')
+      expect(
+        h
+          .frames(78)
+          .slice(0, 4)
+          .map(({ fields }) => [fields.maxRecords, fields.batchSize])
+      ).toEqual([
+        [5, 5],
+        [2, 2],
+        [2, 2],
+        [5, 5],
+      ])
+      const groups =
+        handlerName === 'eachMessage'
+          ? [['0'], ['1'], ['2'], ['3'], ['4'], ['5'], ['6'], ['7']]
+          : [
+              ['0', '1', '2', '3'],
+              ['4', '5'],
+              ['6', '7'],
+            ]
+      expect(calls).toEqual(
+        groups.flatMap((offsets) => [
+          ['start', ...offsets],
+          ['end', ...offsets],
+        ])
+      )
+      expect(h.events.locks).toEqual([])
+    }
+  )
+
+  test.each(['eachMessage', 'eachBatch'])(
+    'keeps at least one record available to very slow %s handlers',
+    async (handlerName) => {
+      await start({ share: { maxRecords: 5 } })
+      h.script('ShareFetch', [
+        lock(1000, ['a']),
+        fetchAnswer([acquire(0, 1, ['b'])], { acquisitionLockTimeoutMs: 1000 }),
+      ])
+      const offsets = []
+      await h.consumer.run({
+        [handlerName]: async ({ message, batch: delivered }) => {
+          offsets.push(
+            ...(message ? [message.offset] : delivered.messages.map((record) => record.offset))
+          )
+          now += 900
+        },
+      })
+      await until(() => h.frames(78).length >= 3, 'the fetch after two slow handlers')
+      expect(
+        h
+          .frames(78)
+          .slice(0, 3)
+          .map(({ fields }) => [fields.maxRecords, fields.batchSize])
+      ).toEqual([
+        [5, 5],
+        [1, 1],
+        [1, 1],
+      ])
+      expect(offsets).toEqual(['0', '1'])
+      expect(h.events.locks).toEqual([])
+    }
+  )
+
   test('starts just before a deadline and drops at the deadline', async () => {
     await start()
     h.script('ShareFetch', [lock(1000, ['a', 'b', 'c'])])

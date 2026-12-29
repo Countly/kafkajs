@@ -406,6 +406,41 @@ describe('bounded share consumer stop', () => {
     expect(rig.model.sessions()).toEqual([])
   })
 
+  test('a connection lost under a flush with the next fetch queued behind it reopens the session without a crash', async () => {
+    rig = new BoundRig({ nodes: 2 })
+    const crashed = jest.fn()
+    rig.h.consumer.on(rig.h.consumer.events.CRASH, crashed)
+    rig.serve()
+    const held = rig.gate()
+    const other = rig.gate()
+    const started = []
+    await rig.begin(async ({ partition }) => {
+      started.push(partition)
+      await (partition === 0 ? held : other).promise
+    })
+    await rig.advanceUntil(() => started.length === 2, 'both handlers')
+    const otherOpen = rig.run.nodes.get(1).session.token
+    await rig.clock.advance(8000)
+    const flushed = rig.h.hold({
+      api: 'ShareAcknowledge',
+      node: 0,
+      match: ({ fields }) => fields.shareSessionEpoch > 0,
+    })
+    const { session } = rig.run.nodes.get(0)
+    held.resolve()
+    await flushed.arrived()
+    await until(() => session.queue.length === 1, 'the fetch queued behind the flush')
+    flushed.fail(Object.assign(new Error('Connection lost'), { code: 'ECONNRESET' }))
+    await rig.advanceUntil(() => rig.acks.length === 1, 'the lost outcome')
+    await rig.advanceUntil(() => rig.established(0), 'the reopened session')
+    expect(rig.run.nodes.get(1).session.token).toBe(otherOpen)
+    expect(started.sort()).toEqual([0, 1])
+    expect(crashed).not.toHaveBeenCalled()
+    expect(rig.joins()).toHaveLength(1)
+    expect(rig.run.nodes.get(0).session).toBe(session)
+    expect(rig.acks).toEqual([[0, '0', '0', 'accept', 'session-lost']])
+  })
+
   test('stop freezes at once when every node is idle', async () => {
     rig = new BoundRig({ nodes: 2 })
     await rig.begin()
