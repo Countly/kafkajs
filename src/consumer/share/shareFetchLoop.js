@@ -9,6 +9,7 @@ const {
   KafkaJSInvariantViolation,
   KafkaJSNonRetriableError,
 } = require('../../errors')
+const { isConnectionLoss } = require('../../network/connectionFailure')
 const { ShareAckLedger, validateAcknowledgements, lockDeadline } = require('./shareAckLedger')
 const { ShareRecordWalk } = require('./shareRecordWalk')
 const { ShareSession, ShareSessionStaleError } = require('./shareSession')
@@ -28,6 +29,11 @@ const EMPTY_ROUND_MS = 50
 const SESSION_LIMIT_DELAY_MS = 250
 /** Floor for every other paced error, so a zero retry configuration cannot spin. */
 const ERROR_DELAY_MS = 50
+/**
+ * Consecutive unusable ShareAcknowledge answers that end the client. Each one costs its records a
+ * delivery, so it stays below the broker's default delivery count limit of 5.
+ */
+const MAX_UNUSABLE_ACKNOWLEDGEMENTS = 3
 const NOOP_LOGGER = { error() {}, warn() {}, info() {}, debug() {} }
 const DUPLICATE = Symbol('duplicate-partition')
 const IMPLEMENTED = {
@@ -260,6 +266,11 @@ class ShareFetchLoop {
     this.remainder = null
     this.schedule = createRetry.backoff(retry)
     this.retryTime = null
+    /**
+     * Unusable ShareAcknowledge answers since the last successful one. Fetch answers, session
+     * resets and lost connections leave it alone; a new loop starts at zero.
+     */
+    this.unusableAcknowledgements = 0
     this.cohorts = new Map()
     this.exchanges = new Set()
     this.renewals = new Set()
@@ -386,6 +397,7 @@ class ShareFetchLoop {
    *   settled, before the handlers. A reset or final answer skips the handlers. When a data
    *   session reset or its socket was lost before or during handlers or awaited metadata, the old
    *   open's effects are discarded and the round still ends with its pacing delay, so the next round reopens.
+   *   So does a fetch that a reset rejected while it waited behind a flush.
    * @throws {Error} The original request, handler or operation failure; a node whose operation was
    *   retired, or a closed or retired session, rejects with its original refusal.
    */
@@ -393,7 +405,16 @@ class ShareFetchLoop {
     if (this.running) return this.running
     const token = this.session.token
     const task = async () => {
-      const result = await this.session.enqueue(fetch)
+      let entered = false
+      const enter = (open) => {
+        entered = true
+        return fetch(open)
+      }
+      const result = await this.session.enqueue(enter).catch((error) => {
+        if (entered || !this.reopenable(token)) throw error
+        // The acknowledgement still owns the queue and its own retry delay.
+        return this.resultOf(undefined, this.now(), { reset: true, error })
+      })
       try {
         if (!result.reset && !result.closed) {
           const refused = this.session.refusal(token)
@@ -413,7 +434,7 @@ class ShareFetchLoop {
       } finally {
         for (const row of result.reply) this.dropDecoded(row)
       }
-      await this.pace(result)
+      if (entered) await this.pace(result)
       return result
     }
     this.running = task().finally(() => {
@@ -1013,11 +1034,21 @@ class ShareFetchLoop {
    * A request the guard saw written, or whose bound socket was lost, is an unknown outcome: the
    * session resets and its acquisitions settle session-lost, never accepted or resent. A request
    * that never reached the wire settles its tickets not sent. Finals never reopen.
+   * A written fetch that failed on anything but a lost connection got an answer this client cannot
+   * use: its codec is missing, its frame is above `maxResponseSize`, its fields do not decode.
+   * Asking again gets the same records with a higher delivery count, until the broker archives
+   * them unseen, so that error is terminal and does not restart the client by default.
+   * A ShareAcknowledge that got such an answer closes its data socket, because the broker keeps the
+   * old session's locks while that socket is open, and resets like a lost connection. The
+   * `MAX_UNUSABLE_ACKNOWLEDGEMENTS`th in a row is terminal in the same way as a fetch, and
+   * `onFatal` is told, since nobody awaits a flush. The closed socket leaves the run's open
+   * bindings, so a close that follows does not close it again.
    * @private
    * @param {Exchange} exchange The request.
    * @param {Error} error What building, transport or answer authorization threw.
    * @returns {object} A paced result for a retired open, transport loss or retriable pre-write failure.
-   * @throws {Error} For node retirement, a closed session or any other non-retriable failure.
+   * @throws {Error} For node retirement, a closed session, an unusable fetch answer, too many
+   *   unusable acknowledgement answers in a row or any other non-retriable failure.
    */
   failExchange(exchange, error) {
     this.exchanges.delete(exchange)
@@ -1029,9 +1060,26 @@ class ShareFetchLoop {
     }
     if (exchange.stale || session.token !== exchange.open) throw error
     const written = exchange.sentAt !== undefined
+    const unusable = written && !isConnectionLoss(error)
+    const acknowledging = exchange.apiKey === apiKeys.ShareAcknowledge
+    if (unusable && acknowledging && !ShareSession.bindingLost(exchange.binding)) {
+      const { connection } = exchange.binding
+      session.openBindings.delete(connection)
+      this.closeSocket(connection)
+    }
     if (exchange.kind === 'final') {
       this.settleAll(exchange.prepared, written ? 'session-lost' : 'not-sent', error)
       return this.resultOf(exchange, this.now(), { closed: true, error })
+    }
+    if (unusable && acknowledging) this.unusableAcknowledgements += 1
+    if (
+      unusable &&
+      (!acknowledging || this.unusableAcknowledgements >= MAX_UNUSABLE_ACKNOWLEDGEMENTS)
+    ) {
+      this.settleAll(exchange.prepared, 'session-lost', error)
+      this.unusableAnswer = error
+      if (acknowledging) this.notify(this.onFatal, error)
+      throw error
     }
     if (written || session.connectionLost(exchange.open))
       return this.loseConnection(exchange, error)
@@ -1118,7 +1166,10 @@ class ShareFetchLoop {
     const lock = response.acquisitionLockTimeoutMs
     result.lockDuration = lock > 0 ? lock : undefined
     if (exchange.apiKey === apiKeys.ShareFetch) this.applyPartitions(exchange, response, result)
-    else result.empty = settled.every((outcome) => !outcome.error)
+    else {
+      this.unusableAcknowledgements = 0
+      result.empty = settled.every((outcome) => !outcome.error)
+    }
     return result
   }
 

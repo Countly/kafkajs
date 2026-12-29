@@ -1,5 +1,4 @@
 const { Kafka, logLevel } = require('../../../index')
-require('../../../testHelpers/shareConsumerAccess')
 const {
   createScriptedCluster,
   groupScript,

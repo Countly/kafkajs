@@ -1,6 +1,6 @@
 # Share consumer
 
-> **Not in 3.0.0.** The published package has no `kafka.shareConsumer()`. It was in the release candidates and was taken out because it could lose records. It is planned for 3.1, with the fixes. This page describes code that is still in development and is kept here for its maintainers. The [admin calls for share groups](Admin.md#describe-share-groups) are available.
+This guide describes the 3.1.0 candidate. See also the [admin calls for share groups](Admin.md#describe-share-groups).
 
 Share groups require Kafka 4.2 or later with share groups enabled. Use `kafka.shareConsumer({ groupId })`. This is a separate client from `kafka.consumer()`; existing consumer, producer and admin behavior is unchanged. Import from `@countly/kafkajs` in CommonJS or ESM. Internal source paths are not public exports.
 
@@ -11,12 +11,13 @@ const share = kafka.shareConsumer({ groupId: 'orders' })
 await share.connect()
 await share.subscribe({ topics: ['orders'] })
 await share.run({
-  eachMessage: async ({ message, acknowledge, renew, isRunning }) => {
-    if (message.deliveryCount >= 4) return acknowledge('reject')
+  eachMessage: async ({ message }) => {
     await handleOrder(message)
   },
 })
 ```
+
+**Delivery risk with slow handlers.** The broker counts acquisitions, including records still waiting for a handler. With the default `maxRecords` of 500, repeated lock expiry can exhaust the delivery limit and archive a record before your handler sees it. Never reject a record on delivery count alone. For serial work, start with `maxRecords: 1` in `record_limit` mode and size the lock for the work. Acknowledgement does not make an external write atomic.
 
 `connect()` checks the advertised API versions and finalized share feature before any share traffic. A cluster with missing APIs, preview-only ShareFetch v1, a finalized disabled share feature or a runtime refusal rejects with `KafkaJSShareGroupsNotSupportedError`. Its `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` (what the broker advertised for that API, or `null`) and `clientRange` (what this client implements) explain the refusal, and its message names the API and both ranges. A runtime refusal (`refused-by-broker`, a broker that answered `UNSUPPORTED_VERSION` after advertising the API) carries both ranges too: `brokerRange` is what that broker advertised at connect, the range its answer contradicted. Kafka 4.0 and 4.1 cannot run this client's share consumer. Feature information with epoch −1 leaves the decision to the runtime response.
 
@@ -89,6 +90,10 @@ Every acquisition increases delivery count. The default `share.delivery.count.li
 After the handlers, a close lets requests already in flight finish for up to half of `requestTimeout` (never past the handler boundary of a `disconnect({ timeout })`), then captures every node at once. From the end of the handler wait, all finals and leave together have a finite local `requestTimeout` cap, including when transport timeout enforcement is disabled. A node still busy at the capture skips its final and closes its data socket. After the close, the client may retain data sockets whose sessions the broker confirmed closed. The client closes each other captured data socket at most once, including when a reset or a refused final left its session open. Closing the socket starts broker cleanup. If release is unconfirmed, locks can persist until the broker processes cleanup or the locks expire. A handler that throws during a stop sends no separate release: the release goes into the final. A lost or failed final result remains failed or remotely unknown; local decisions alone do not prove broker acceptance or release. No acknowledgement is resent after uncertain application. The close captures original membership, sessions, connections and terminal ranges; it cannot reconnect a replacement generation or clear a later run.
 
 A broker fence or crash immediately retires old work, including during a stop that is waiting for handlers. A stop or disconnect that arrives while a fence or poll-expiry recovery is closing ends the run once that cleanup is done. The heartbeat chain is suspended for the length of a recovery close, so no join overlaps its final traffic. After a crash, the run releases its resources before passing the exact terminal error to `retry.restartOnFailure`. A callback rejection is logged and defaults to restart as for the ordinary consumer. Configuration, SASL authentication, authorization, broker refusal, `INVALID_REQUEST` (42), `GROUP_ID_NOT_FOUND` (69), `GROUP_MAX_SIZE_REACHED` (81) and explicit omission force `restart: false`. Stop or disconnect while supervision is pending cancels the restart and lets the application start a new run. Poll expiry tracks every active node handler's own start; progress on a fast node cannot conceal a slow one. Idle members do not expire for lack of records. Rejoin waits for captured expired calls to finish or be abandoned and for their close episode to end.
+
+An acknowledgement answer the client cannot decode, or one above `maxResponseSize`, closes that broker connection and resets its session. Its outcomes fail with reason `session-lost`, waiting records are dropped, and the client reopens the session, so records can be delivered again with a higher delivery count. The third such answer in a row from one broker crashes the consumer with `restart: false`; only a successful `ShareAcknowledge` answer from that broker restarts the count, not a successful fetch. An unusable fetch answer crashes it at once in the same way. `retry.restartOnFailure` can still choose to restart.
+
+When a close skips the group leave, as after an abrupt disconnect or a timeout, the broker keeps the old member until its group session timeout (45 seconds by default). Records assigned to it can be held back for that long.
 
 ## Broker client telemetry
 

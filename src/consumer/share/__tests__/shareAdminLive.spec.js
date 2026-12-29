@@ -15,7 +15,6 @@ const {
   KafkaJSNonRetriableError,
   logLevel,
 } = require('../../../../index')
-require('../../../../testHelpers/shareConsumerAccess')
 const Broker = require('../../../broker')
 const apiKeys = require('../../../protocol/requests/apiKeys')
 const { requests, selectVersion } = require('../../../protocol/requests')

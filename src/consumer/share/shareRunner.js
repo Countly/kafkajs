@@ -568,7 +568,8 @@ class ShareRunner {
       stack: error.stack,
     })
     let restart =
-      error.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause(error).retriable === true
+      run.unusableAnswer !== error &&
+      (error.name === 'KafkaJSNumberOfRetriesExceeded' || originalCause(error).retriable === true)
     if (retry.restartOnFailure) {
       try {
         restart = await retry.restartOnFailure(error)

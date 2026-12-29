@@ -1808,7 +1808,6 @@ class PublicTelemetryRound {
     beforeConnect = null,
   } = {}) {
     const { Kafka } = require('../index')
-    require('./shareConsumerAccess')
     const { TelemetryFactory } = require('../src/telemetry/factory')
     const scripted = require('./scriptedCluster')
     const round = this

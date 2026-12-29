@@ -10,7 +10,6 @@ const {
   KafkaJSServerDoesNotSupportApiKey,
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../../../index')
-require('../../../../testHelpers/shareConsumerAccess')
 const {
   createTopic,
   execInKafka1,

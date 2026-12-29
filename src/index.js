@@ -16,7 +16,6 @@ const { MAX_DELAY } = require('./producer/deadline')
 const {
   createShareConsumer,
   validateShareConsumerOptions,
-  SHARE_CONSUMER,
   SHARE_CONSUMER_FIELDS,
 } = require('./consumer/share')
 const ISOLATION_LEVEL = require('./protocol/isolationLevel')
@@ -862,15 +861,15 @@ module.exports = class Client {
    * Creates an independent share-group client with no ordinary-consumer state. Options are
    * validated before a Cluster or an emitter exists, so an invalid configuration leaves nothing
    * behind. Share groups need Kafka 4.2 or later; `connect()` checks that.
-   * Not part of the public API yet: only this repository's tests and tools reach it.
-   * @param {object} config Required group and share options.
-   * @returns {object} The additive run-based share client.
+   * @public
+   * @param {import('../types').ShareConsumerConfig} config Required group and share options.
+   * @returns {import('../types').ShareConsumer} The additive run-based share client.
    * @throws {KafkaJSInvalidConfigurationError} Before client state, for invalid share options,
    *   invalid telemetry options or a throwing known option accessor, or a root `requestTimeout` that
    *   is not an integer from 1 to 2147483647.
    * @throws {KafkaJSNonRetriableError} For invalid `maxInFlightRequests`, as for `consumer()`.
    */
-  [SHARE_CONSUMER](config) {
+  shareConsumer(config) {
     const topicMetadataStatusReporter = require('./consumer/topicMetadataStatus')
     const isOptions = config && typeof config === 'object' && !Array.isArray(config)
     const snapshot = isOptions

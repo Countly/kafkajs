@@ -1,6 +1,5 @@
 const diagnosticsChannel = require('node:diagnostics_channel')
 const { Kafka, logLevel } = require('../../../index')
-require('../../../testHelpers/shareConsumerAccess')
 const { createTopic, plainTextBrokers, secureRandom, writeEvidence } = require('testHelpers')
 const { waitForCondition } = require('../../consumer/__tests__/fixtures/liveScenario')
 const { runRecipe } = require('./fixtures/metricsRecipe')

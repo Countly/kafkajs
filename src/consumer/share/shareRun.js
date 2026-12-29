@@ -626,6 +626,7 @@ class ShareRun {
       }
     } catch (error) {
       if (this.ordinaryRefusal(node.issued) === null && !node.ended && !this.closing) {
+        if (node.loop?.unusableAnswer === error) this.unusableAnswer = error
         logger.error('Share node failed', { nodeId: node.id, error: error.message })
         this.crash(error)
       }
@@ -663,8 +664,23 @@ class ShareRun {
       wanted: () => node.wanted,
       onResults: (results, cohort) => this.onResults(node, results, cohort),
       onMove: (move) => this.onMove(node, move),
-      onFatal: (error) => this.crash(error),
-      onReset: (open, reason) => this.onSessionReset(node, reason),
+      onFatal: (error) => {
+        if (node.loop.unusableAnswer === error) {
+          if (this.closing) {
+            if (!node.session.closed) node.session.reset('connection', error)
+            return
+          }
+          this.unusableAnswer = error
+        }
+        this.crash(error)
+      },
+      onReset: (open, reason, error) => {
+        this.onSessionReset(node, reason)
+        if (reason === 'connection' && isConnectionFailure(error)) {
+          node.unreachable = true
+          this.refreshRouting()
+        }
+      },
       dispatch: (cohorts) => this.dispatch(node, cohorts),
       admitting: () => this.ordinaryRefusal(node.issued) === null && !this.stopRequested,
       authority: { membershipToken: node.issued },
@@ -689,7 +705,12 @@ class ShareRun {
         this.afterFetch(node, epoch, result)
         return result
       },
-      (cohorts) => loop.dispatchCohorts(cohorts)
+      async (cohorts) => {
+        node.started = 0
+        node.handlerTime = 0
+        await loop.dispatchCohorts(cohorts)
+        this.sizeNextFetch(node)
+      }
     )
   }
 
@@ -810,6 +831,21 @@ class ShareRun {
       node.queue = null
       node.active = null
     }
+  }
+
+  /**
+   * Limits the node's next fetch to the records its handlers can start within half a lock, at the
+   * pace of the answer just handled. Every record that waits past its lock is dropped and loses
+   * one of its deliveries, so without this a slow handler can use them all up before a record ever
+   * reaches it. `maxRecords` stays the upper bound, and a faster handler raises the limit again.
+   * @private
+   * @param {object} node The node record.
+   * @returns {void}
+   */
+  sizeNextFetch(node) {
+    if (!node.started || !node.lockDuration) return
+    const fit = Math.floor((node.lockDuration / 2) * (node.started / node.handlerTime))
+    node.loop.maxRecords = Math.max(1, Math.min(this.options.maxRecords, fit))
   }
 
   /**
@@ -1027,6 +1063,7 @@ class ShareRun {
    * @throws {Error} The explicit-omission verdict.
    */
   async invoke(node, cohort, call, payload) {
+    const began = performance.now()
     const pollCall = this.poll.begin(call)
     this.handlers.set(call, node.issued)
     let failed = false
@@ -1040,6 +1077,8 @@ class ShareRun {
         failed = true
         thrown = error
       } finally {
+        node.started += call.size
+        node.handlerTime += performance.now() - began
         this.poll.finish(pollCall)
       }
       if (!call.open || !call.authority.current()) {
