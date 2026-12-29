@@ -50,6 +50,7 @@ const differs = (wanted, current) => {
  * @param {import('./worker').Handler<T>} options.handler
  * @param {number} [options.concurrency]
  * @returns {object} manager lifecycle methods and the active fetchers; construction starts no work
+ * @param {(topic: string, partition: number) => void} [options.onPartitionRelease] wakes a waiting fetcher
  * @template T
  */
 const createFetchManager = ({
@@ -58,6 +59,7 @@ const createFetchManager = ({
   fetch,
   retryDelay,
   onRetire,
+  onPartitionRelease,
   handler,
   concurrency = 1,
 }) => {
@@ -175,6 +177,7 @@ const createFetchManager = ({
       partitionAssignments,
       fetch: round,
       retryDelay,
+      onPartitionRelease,
       logger,
     })
     /** @type {FetcherRun} */
@@ -289,7 +292,15 @@ const createFetchManager = ({
     }
   }
 
-  return { start, stop, syncNodes, getFetchers }
+  /**
+   * Whether a partition currently has a batch queued or executing in a worker.
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {boolean}
+   */
+  const isPartitionBusy = (topic, partition) => partitionAssignments.has(`${topic}|${partition}`)
+
+  return { start, stop, syncNodes, getFetchers, isPartitionBusy }
 }
 
 module.exports = createFetchManager

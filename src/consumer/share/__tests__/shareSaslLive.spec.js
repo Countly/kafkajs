@@ -1,5 +1,7 @@
 const { Kafka, logLevel, KafkaJSSASLAuthenticationError } = require('../../../../index')
 require('../../../../testHelpers/shareConsumerAccess')
+const SASLAuthenticator = require('../../../broker/saslAuthenticator')
+const { KafkaJSConnectionError } = require('../../../errors')
 const defaultSocketFactory = require('../../../network/socketFactory')
 const { createChaosSocketFactory } = require('../../../../testHelpers/chaosSocket')
 const { SaslAuthenticate } = require('../../../protocol/requests/apiKeys')
@@ -106,27 +108,47 @@ live('Share consumer over SASL PLAIN', () => {
 
   test('a member whose login is reset while it reconnects resumes delivery', async () => {
     await startAndDeliver()
+    // Setup can report the socket close before the authenticator rejects, even on a
+    // metadata connection whose failure never reaches the share consumer.
+    let dropped
+    const { authenticate } = SASLAuthenticator.prototype
+    const login = jest
+      .spyOn(SASLAuthenticator.prototype, 'authenticate')
+      .mockImplementation(function () {
+        const socket = this.connection.socket
+        const result = authenticate.call(this)
+        result.catch((error) => {
+          if (socket.closeAfterDrop) dropped = { socket, error }
+        })
+        return result
+      })
     const open = new Set(chaos.sockets)
-    let armed = null
+    // Reconnects race. Drop the first login answer across new sockets, even if the first
+    // socket opened is still handshaking or closes before authentication.
+    const rule = { count: 1, apiKey: SaslAuthenticate, thenClose: true }
     const disarm = chaos.arm({}, (socket) => {
-      if (armed || open.has(socket)) return
-      armed = socket
-      socket.dropResponses(1, { apiKey: SaslAuthenticate, thenClose: true })
+      if (!open.has(socket)) socket.responseRule = rule
     })
     try {
-      resetOpenSockets()
+      expect(resetOpenSockets().length).toBeGreaterThan(0)
+      await until(
+        () => dropped?.socket.destroyed,
+        30000,
+        'the reconnecting socket to close after dropping a SASL login response'
+      )
       await producer.send({ topic, messages: [{ value: 'after' }] })
 
       await until(() => delivered.includes('after'), 60000, 'the record sent after the reset')
     } finally {
       disarm()
+      login.mockRestore()
     }
 
-    expect(armed).not.toBeNull()
-    expect(armed.responseRule.count).toBe(0)
-    expect(crashes.filter(({ error }) => error instanceof KafkaJSSASLAuthenticationError)).toEqual(
-      []
-    )
+    expect(rule.count).toBe(0)
+    expect(chaos.sockets.filter((socket) => socket.closeAfterDrop)).toHaveLength(1)
+    expect(dropped.error).toBeInstanceOf(KafkaJSConnectionError)
+    expect(dropped.error.retriable).toBe(true)
+    expect(crashes).toHaveLength(0)
   }, 150000)
 
   test('a member whose password is revoked stops without restarting even when restartOnFailure asks to', async () => {

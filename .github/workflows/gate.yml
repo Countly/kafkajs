@@ -209,7 +209,8 @@ jobs:
             throw new Error(`Invalid javaClientsVersion: ${check.javaClientsVersion}`)
           }
           fs.writeFileSync(`${process.env.RUNNER_TEMP}/check.json`, JSON.stringify(check))
-          fs.appendFileSync(process.env.GITHUB_OUTPUT, `check=${JSON.stringify(check)}\n`)
+          const { kind, compose, needs, javaClientsVersion, jest, jestScript, nodeTest, evidence } = check
+          fs.appendFileSync(process.env.GITHUB_OUTPUT, `check=${JSON.stringify({ kind, compose, needs, javaClientsVersion, jest, jestScript, nodeTest, evidence })}\n`)
           fs.appendFileSync(process.env.GITHUB_ENV, `COMPOSE_FILE=${check.compose || 'docker-compose.yml'}\n`)
           fs.appendFileSync(process.env.GITHUB_ENV, `KAFKA_VERSION=${check.kafkaVersion || process.env.DEFAULT_KAFKA_VERSION}\n`)
           NODE

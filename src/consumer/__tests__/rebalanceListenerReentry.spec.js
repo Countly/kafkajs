@@ -463,6 +463,14 @@ describe('public re-entry from a rebalance callback', () => {
       }
     )
 
+    it('refuses a string partition after topic recreation', async () => {
+      const named = [{ topic: TOPIC, partition: '0', offset: '3' }]
+      expect(await commitFromAssigned(CHANGES.incarnation, named)).toMatchObject({
+        name: 'KafkaJSCommitFailedError',
+        reason: 'stale-assignment',
+      })
+    })
+
     it('accepts the same commit while every cell is unchanged', async () => {
       expect(await commitFromAssigned(null)).toBe('accepted')
       expect(rig.spies.commitOffsets).toHaveBeenCalledTimes(1)

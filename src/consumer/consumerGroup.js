@@ -219,6 +219,9 @@ const JOIN_ANSWER_ALLOWANCE = 5000
 /** The longest pause between two metadata refreshes for a partition without a leader, in ms. */
 const LEADERLESS_REFRESH_MAX = 2000
 
+/** Pause before a missing partition triggers another metadata refresh and group join, in ms. */
+const MISSING_PARTITION_BACKOFF = 150
+
 /**
  * @param {Error} error a failed broker lookup
  * @returns {boolean} whether connecting again cannot help, as after a refused login; a lookup that
@@ -447,6 +450,11 @@ module.exports = class ConsumerGroup {
     this.discovered = null
     this.notifiedRevision = null
     this.maxPrefetchBatches = maxPrefetchBatches
+    /** @type {((topic: string, partition: number) => boolean)|null} */
+    this.isPartitionBusy = null
+    /** Partitions omitted from a Fetch because another fetcher still runs a handler for them. */
+    this.busySkippedPartitions = new Set()
+    this.partitionReleaseVersion = 0
 
     /** Gates every coordinator request while a classic cooperative round joins (`JoinWindow`). */
     this.joinWindow = new JoinWindow({
@@ -3687,7 +3695,10 @@ module.exports = class ConsumerGroup {
     // fetcher's yield floor and a fresh snapshot is captured next round.
     await run.wait(
       prepared.idleDuration(this.maxWaitTime),
-      () => !prepared.fence.closed && prepared.isCurrent()
+      () =>
+        !prepared.fence.closed &&
+        prepared.isCurrent() &&
+        prepared.partitionReleaseVersion === this.partitionReleaseVersion
     )
     return []
   }
@@ -4003,6 +4014,10 @@ module.exports = class ConsumerGroup {
             state.isPaused(topic, partition) ||
             state.isHeld(topic, partition)
           ) {
+            return requests
+          }
+          if (this.isPartitionBusy?.(topic, partition)) {
+            this.busySkippedPartitions.add(`${topic}|${partition}`)
             return requests
           }
           const admittedUnder = this.admissionEntry(topic, partition)
@@ -4564,6 +4579,22 @@ module.exports = class ConsumerGroup {
   }
 
   /**
+   * Called by the fetch manager when a worker finishes a batch for `topic|partition`. Wakes any
+   * idle fetcher that previously omitted this partition while its handler was blocked on another
+   * node (e.g. after a leader move), so the new leader fetches it immediately.
+   * @param {string} topic
+   * @param {number} partition
+   * @returns {void}
+   */
+  onPartitionReleased(topic, partition) {
+    if (this.busySkippedPartitions.delete(`${topic}|${partition}`)) {
+      // A fetcher still refreshing metadata cannot receive the wake until it registers.
+      this.partitionReleaseVersion++
+      this.idleWait?.wake()
+    }
+  }
+
+  /**
    * Recovers from an error thrown by a fetch round, or rethrows it.
    * @param {Error} e
    * @param {import('../producer/generation')} [fence] the run that failed: its refreshes are bound
@@ -4582,6 +4613,10 @@ module.exports = class ConsumerGroup {
       })
       fence?.check()
 
+      if (e.type === 'UNKNOWN_TOPIC_OR_PARTITION' && fence) {
+        await fencedDelay(fence, MISSING_PARTITION_BACKOFF)
+        fence.check()
+      }
       await this.refreshCluster({ fence })
       fence?.check()
       this.requestResync(e)

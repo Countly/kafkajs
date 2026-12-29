@@ -407,7 +407,8 @@ describe('Consumer > a fatal heartbeat answer while a handler runs', () => {
 
     await jest.advanceTimersByTimeAsync(outcome.at + 3999 - Date.now())
 
-    expect(outcome.disconnect.done).toBe(false)
+    expect(outcome.disconnect).toEqual({ done: true, value: undefined })
+    expect(count(run, 'DISCONNECT')).toBe(0)
     expect(run.crashes).toEqual([])
 
     await advanceUntil(() => outcome.disconnect.done && run.crashes.length > 0, 100)

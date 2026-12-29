@@ -44,6 +44,7 @@ class FetchPreparation {
     this.ownershipToken = ownershipToken
     this.leaderless = leaderless
     this.routingVersion = group.routingVersion
+    this.partitionReleaseVersion = group.partitionReleaseVersion
     this.preparationEpoch = group.preparationEpoch
     this.manager = group.offsetManager
     this.assignmentEpoch = group.assignmentEpoch
