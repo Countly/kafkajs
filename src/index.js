@@ -871,6 +871,7 @@ module.exports = class Client {
    * @throws {KafkaJSNonRetriableError} For invalid `maxInFlightRequests`, as for `consumer()`.
    */
   [SHARE_CONSUMER](config) {
+    const topicMetadataStatusReporter = require('./consumer/topicMetadataStatus')
     const isOptions = config && typeof config === 'object' && !Array.isArray(config)
     const snapshot = isOptions
       ? snapshotOptions(config, SHARE_CONSUMER_FIELDS, this[PRIVATE.TELEMETRY])
