@@ -16,6 +16,18 @@ describe('Client', () => {
   // The factories are automocks shared by every case: calls must not leak from one to the next.
   beforeEach(() => jest.clearAllMocks())
 
+  it('loads client implementations only when their factories are used', () => {
+    const { execFileSync } = require('node:child_process')
+    const loaded = execFileSync(process.execPath, [
+      '-e',
+      `require('.')
+       for (const path of ['./src/producer', './src/consumer', './src/admin', './src/consumer/share/shareRunner']) {
+         if (require.cache[require.resolve(path)]) console.log(path)
+       }`,
+    ])
+    expect(loaded.toString()).toBe('')
+  })
+
   it('preserves zero client retries when consumer retry is omitted', () => {
     new Client({ brokers: [], retry: { retries: 0 } }).consumer({})
     expect(createConsumer.mock.calls[0][0].retry.retries).toBe(0)

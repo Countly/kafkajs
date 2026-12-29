@@ -20,6 +20,14 @@
 ### Performance
 
 - The protocol encoder reuses the 16 bytes of each UUID string across clients and requests, including topic IDs in Produce and Fetch. It caches up to 4,096 distinct strings. The next new valid UUID string clears the entire cache and becomes its first entry. A separate shared buffer holds the 16 zero bytes for a null UUID.
+- `admin.fetchTopicMetadata()` sends its first request immediately. It keeps the previous 50 ms wait for reads within 50 ms of creating topics or adding partitions on the same admin client.
+- Repeated `admin.fetchOffsets()` calls reuse healthy coordinator connections across groups on the same broker. An admin client keeps at most 32 idle coordinator connections.
+- Loading KafkaJS uses fewer V8 object transitions by deferring client implementations until their factories run.
+
+### Fixed
+
+- Failed SASL authentication closes the affected socket, including when a custom provider throws a connection error.
+- Error classification now lives on each error in a private field. A burst of errors no longer leaves a peak-sized classification table behind.
 
 ## 3.0.1 — 2026-12-27
 

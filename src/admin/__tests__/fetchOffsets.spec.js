@@ -39,6 +39,16 @@ describe('Admin', () => {
   })
 
   describe('fetchOffsets', () => {
+    test('reuses the same coordinator connection across offset polls', async () => {
+      await admin.fetchOffsets({ groupId })
+      const [transport] = cluster.coordinatorRegistry.transports.values()
+      expect(transport).toBeDefined()
+      const generation = transport.pool.generation
+      await admin.fetchOffsets({ groupId })
+      expect(cluster.coordinatorRegistry.transports.get(transport.key)).toBe(transport)
+      expect(transport.pool.generation).toBe(generation)
+    })
+
     test('throws an error if the groupId is invalid', async () => {
       await expect(admin.fetchOffsets({ groupId: null })).rejects.toThrow(
         KafkaJSNonRetriableError,
