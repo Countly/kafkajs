@@ -14,6 +14,19 @@ describe('errorMetadata', () => {
     }
   )
 
+  test('classifies errors without growing a shared weak table or exposing the stamp', () => {
+    const error = new Error('test')
+    const set = jest.spyOn(WeakMap.prototype, 'set')
+    try {
+      setConstructedCategory(error, 'retriable')
+      expect(set.mock.calls.some(([key]) => key === error)).toBe(false)
+    } finally {
+      set.mockRestore()
+    }
+    expect(Object.getOwnPropertySymbols(error)).toHaveLength(0)
+    expect(constructedClassificationOf(new Proxy(error, {}))).toBeUndefined()
+  })
+
   test('records a category, keeps earlier flags when it is restamped, and adds new ones', () => {
     const error = new Error('x')
 

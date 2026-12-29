@@ -12,6 +12,28 @@ describe('Utils > waitFor', () => {
     await expect(waitFor(() => conditionValid, { delay: 5 })).resolves.toBe(true)
   })
 
+  it('makes the first try at once with `immediate`, and waits before the next one', async () => {
+    const condition = jest.fn().mockReturnValueOnce(false).mockReturnValue(true)
+    const pending = waitFor(condition, { delay: 1, immediate: true })
+    expect(condition.mock.calls).toEqual([[0]])
+    await expect(pending).resolves.toBe(true)
+    expect(condition.mock.calls).toEqual([[0], [1]])
+  })
+
+  it('leaves no timeout when the immediate check throws synchronously', async () => {
+    jest.useFakeTimers()
+    try {
+      const error = new Error('check failed')
+      const check = () => {
+        throw error
+      }
+      await expect(waitFor(check, { immediate: true })).rejects.toBe(error)
+      expect(jest.getTimerCount()).toBe(0)
+    } finally {
+      jest.useRealTimers()
+    }
+  })
+
   it('rejects the promise if the callback fail', async () => {
     await expect(
       waitFor(

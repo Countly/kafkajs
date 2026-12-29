@@ -1,4 +1,5 @@
 const createAdmin = require('../index')
+const createTopicsResponse = require('../../protocol/requests/createTopics/v7/response')
 const { createErrorFromCode } = require('../../protocol/error')
 const { KafkaJSTimeout } = require('../../errors')
 const { newLogger } = require('testHelpers')
@@ -139,5 +140,47 @@ describe('Admin > fetchTopicMetadata > UNKNOWN_TOPIC_OR_PARTITION', () => {
     })
 
     expect(metadata).toHaveBeenCalledTimes(2)
+  })
+
+  it('sends metadata immediately except during propagation after a topic change', async () => {
+    jest.useFakeTimers()
+    try {
+      const broker = { createTopics: jest.fn(), createPartitions: jest.fn() }
+      const metadata = jest.fn().mockResolvedValue({ topicMetadata: [] })
+      const admin = adminOver({
+        metadata,
+        refreshMetadata: jest.fn(),
+        findControllerBroker: async () => broker,
+      })
+      const fetch = async (delay) => {
+        metadata.mockClear()
+        const pending = admin.fetchTopicMetadata()
+        await jest.advanceTimersByTimeAsync(0)
+        expect(metadata).toHaveBeenCalledTimes(delay ? 0 : 1)
+        await jest.advanceTimersByTimeAsync(delay)
+        await pending
+        expect(metadata).toHaveBeenCalledTimes(1)
+      }
+      await fetch(0)
+      await admin.createTopics({ topics: [{ topic: 't' }], waitForLeaders: false })
+      await fetch(50)
+      await fetch(0)
+      await admin.createPartitions({ topicPartitions: [{ topic: 't', count: 2 }] })
+      await fetch(50)
+      broker.createTopics.mockImplementationOnce(() =>
+        createTopicsResponse.parse({
+          topicErrors: [
+            { topic: 'created', errorCode: 0 },
+            { topic: 'denied', errorCode: TOPIC_AUTHORIZATION_FAILED },
+          ],
+        })
+      )
+      await expect(
+        admin.createTopics({ topics: [{ topic: 'created' }, { topic: 'denied' }] })
+      ).rejects.toThrow('Topic creation errors')
+      await fetch(50)
+    } finally {
+      jest.useRealTimers()
+    }
   })
 })

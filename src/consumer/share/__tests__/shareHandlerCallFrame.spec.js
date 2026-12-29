@@ -24,7 +24,9 @@ describe('handler call construction', () => {
           },
         }
       })
-      const { SharePollView } = require('../shareMembership')
+      const membership = jest.requireActual('../shareMembership')
+      jest.doMock('../shareMembership', () => membership)
+      const { SharePollView } = membership
       const begin = SharePollView.prototype.begin
       jest.spyOn(SharePollView.prototype, 'begin').mockImplementation(function (call) {
         const tracked = begin.call(this, call)
@@ -38,6 +40,7 @@ describe('handler call construction', () => {
   afterAll(() => {
     jest.restoreAllMocks()
     jest.dontMock('../shareHandlerCall')
+    jest.dontMock('../shareMembership')
   })
 
   beforeEach(() => {
