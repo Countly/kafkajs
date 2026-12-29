@@ -1,5 +1,7 @@
 const { Kafka } = require('../../../index')
 const Cluster = require('../../cluster')
+const { KafkaJSConnectionError, KafkaJSNumberOfRetriesExceeded } = require('../../errors')
+const MetadataRequests = require('../metadataRequests')
 const createRetry = require('../../retry')
 const Generation = require('../generation')
 const { createScriptedCluster, producerScript } = require('../../../testHelpers/scriptedCluster')
@@ -200,10 +202,53 @@ describe('Producer > sends on metadata that is only past metadataMaxAge', () => 
     jest.restoreAllMocks()
   })
 
+  it('shares an unreachable load with an overlapping batch missing the same topic', async () => {
+    const captured = captureCluster()
+    producer = (await warmProducer()).producer
+    const cluster = captured()
+    const requests = new MetadataRequests({ cluster, logger: newLogger(), isOpen: () => true })
+    const error = new KafkaJSConnectionError('unreachable')
+    const refresh = jest.spyOn(cluster.brokerPool, 'refreshMetadata').mockRejectedValue(error)
+
+    const first = requests.load(['new-topic'])
+    const overlapping = requests.load([TOPIC, 'new-topic'])
+    await expect(first).rejects.toBe(error)
+    await expect(overlapping).rejects.toBe(error)
+    expect(refresh).toHaveBeenCalledTimes(1)
+    expect(cluster.findTopicPartitionMetadata('new-topic')).toEqual([])
+  })
+
   describe.each([
     ['an idempotent producer', true],
     ['a non-idempotent producer', false],
   ])('%s', (_name, idempotent) => {
+    it('sends on cached metadata after a new topic fails to load', async () => {
+      const captured = captureCluster()
+      const setup = await warmProducer({ idempotent, retry: { ...RETRY, retries: 1 } })
+      producer = setup.producer
+      const cluster = captured()
+      const held = hold()
+      const cause = new KafkaJSConnectionError('unreachable')
+      const refresh = jest
+        .spyOn(cluster.brokerPool, 'refreshMetadata')
+        .mockImplementation(async () => {
+          await held.promise
+          throw new KafkaJSNumberOfRetriesExceeded(cause, { retryCount: 1, retryTime: 100 })
+        })
+
+      const failed = producer.send({ topic: 'new-topic', messages: [{ value: 'new' }] })
+      await turns()
+      const loaded = send(producer, 1)
+      await turns()
+      held.release()
+      const [first, second] = await Promise.allSettled([failed, loaded])
+
+      expect(first.reason).toMatchObject({ retryCount: 1, cause })
+      expect(second.status).toBe('fulfilled')
+      expect(cluster.targetTopics).toEqual(new Set([TOPIC]))
+      expect(refresh).toHaveBeenCalledTimes(2)
+    })
+
     it('completes sends on the cached leaders while one refresh that never answers is in flight', async () => {
       const setup = await warmProducer({ idempotent })
       producer = setup.producer
