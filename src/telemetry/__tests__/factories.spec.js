@@ -4,7 +4,6 @@ const {
   KafkaJSTelemetryError,
   KafkaJSInvalidConfigurationError,
 } = require('../../..')
-require('../../../testHelpers/shareConsumerAccess')
 const Cluster = require('../../cluster')
 const ConnectionPool = require('../../network/connectionPool')
 const BrokerPool = require('../../cluster/brokerPool')

@@ -22,7 +22,6 @@ const { spawn } = require('child_process')
 const { isDeepStrictEqual } = require('util')
 const { runInNewContext } = require('vm')
 const { Kafka, logLevel } = require('../../../../index')
-require('../../../../testHelpers/shareConsumerAccess')
 const { readLog, endOffsets } = require('../../../../testHelpers/rawLog')
 const {
   SHARE_TOPIC_PREFIX,
@@ -666,7 +665,6 @@ const { ShareFetchLoop } = require(process.env.SHARE_LIVE_ROOT + '/src/consumer/
 const AcknowledgementTrace = ${AcknowledgementTrace.toString()}
 const AcquisitionTrace = ${AcquisitionTrace.toString()}
 const { Kafka, logLevel } = require(process.env.SHARE_LIVE_ROOT + '/index')
-require(process.env.SHARE_LIVE_ROOT + '/testHelpers/shareConsumerAccess')
 const { KafkaJSNonRetriableError } = require(process.env.SHARE_LIVE_ROOT + '/src/errors')
 const { ShareHandlerCall } = require(process.env.SHARE_LIVE_ROOT + '/src/consumer/share/shareHandlerCall')
 const RENEW_MS = ${RENEW_MS}

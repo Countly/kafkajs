@@ -8,7 +8,6 @@ const {
 const net = require('net')
 const { EventEmitter } = require('events')
 const { Kafka, logLevel, ConfigResourceTypes } = require('../../../../index')
-require('../../../../testHelpers/shareConsumerAccess')
 const {
   createTopic,
   plainTextBrokers,

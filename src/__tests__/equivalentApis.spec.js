@@ -1221,6 +1221,10 @@ const RESET_OFFSETS = {
   at: { 0: '11', 1: '9007199254740994' },
 }
 const SHARE_GUIDE = fs.readFileSync(path.join(__dirname, '../../docs/ShareConsumer.md'), 'utf8')
+const MIGRATION_GUIDE = fs.readFileSync(
+  path.join(__dirname, '../../docs/MigrationGuide-3-0-0.md'),
+  'utf8'
+)
 
 /**
  * Starts a public share consumer over the scripted share cluster, subscribed, with every
@@ -2071,7 +2075,8 @@ it('R1§E:commitSync', async () => {
     error: null,
   })
   expect(h.frames(79)).toHaveLength(0)
-  expect(SHARE_GUIDE).toContain('There is no callable synchronous flush-and-wait')
+  for (const guide of [SHARE_GUIDE, MIGRATION_GUIDE])
+    expect(guide).toContain('There is no callable synchronous flush-and-wait')
 })
 
 it('R1§E:unsubscribe', async () => {
@@ -2098,7 +2103,8 @@ it('R1§E:unsubscribe', async () => {
   expect(joins).toHaveLength(2)
   expect(secondJoinTopics).toEqual(['a', 'b'])
   expect(joins[1].fields.memberId).not.toBe(joins[0].fields.memberId)
-  expect(SHARE_GUIDE).toContain('stop retains the subscribed names')
+  for (const guide of [SHARE_GUIDE, MIGRATION_GUIDE])
+    expect(guide).toContain('stop retains the subscribed names')
 })
 
 it('R1§E:resubscribe', async () => {
@@ -2136,5 +2142,6 @@ it('R1§E:resubscribe', async () => {
   expect(handled).toEqual(['a:first'])
   expect(consumer.subscription()).toEqual(['c'])
   expect(joinsOf()).toHaveLength(2)
-  expect(SHARE_GUIDE).toContain('This sequence does not preserve running-replacement semantics.')
+  for (const guide of [SHARE_GUIDE, MIGRATION_GUIDE])
+    expect(guide).toContain('This sequence does not preserve running-replacement semantics.')
 })

@@ -26,7 +26,7 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
-**Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0, your Node.js is older than 22, or you need a share consumer (Kafka's queues).
+**Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
 
 ## Requirements
 
@@ -137,7 +137,7 @@ Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted ma
 
 ## Known limits
 
-- There is no share consumer (Kafka's queues). It is planned for 3.1. The admin calls for share groups are included.
+- [Share groups (Kafka 4.2+)](docs/ShareConsumer.md) require share groups enabled on the broker. See the guide for compact acknowledgement outcomes, offset-reset recipes and explicit API boundaries.
 - A consumer has at most one fetch request in flight per broker, and does not prefetch.
 - [3.0.1](./CHANGELOG.md#301--2026-12-27) fixes several cases where a consumer could skip records after an unclean leader election or a topic recreation. See the remaining [limits of position checks](./docs/Consuming.md#log-truncation-exceptions) and [precautions for topic recreation](./docs/Consuming.md#topic-recreation). The [known issues in 3.0.0](./docs/MigrationGuide-3-0-0.md#known-issues) list fixes and workarounds.
 

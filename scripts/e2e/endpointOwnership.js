@@ -39,7 +39,6 @@ const {
   AlterConfigOpTypes,
   KafkaJSShareGroupsNotSupportedError,
 } = require('../../index')
-require('../../testHelpers/shareConsumerAccess')
 const Connection = require('../../src/network/connection')
 const defaultSocketFactory = require('../../src/network/socketFactory')
 const FindCoordinator = require('../../src/protocol/requests/findCoordinator')
