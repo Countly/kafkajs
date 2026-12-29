@@ -5,7 +5,6 @@
 ### Added
 
 - `kafka.shareConsumer({ groupId })` is available on Kafka 4.2+ with share groups enabled. See the [share consumer guide](docs/ShareConsumer.md) for handler acknowledgements, renewal and shutdown.
-
 - After npm publication, the release workflow publishes a GitHub Release with the matching changelog, tarball checksums and comparison link. Dispatches need an authorized owner to create the protected version tag if GitHub blocks the workflow.
 - `.github/workflows/release.yml` now supports `workflow_dispatch` on `master` alongside pushed `v*` tags, so future npm releases can be triggered directly from GitHub Actions without local git tag scripts.
 - `consumer.commitOffsets()` now accepts an optional `leaderEpoch` (integer from `-1` to `2147483647`, or `null` for `-1`) on each entry and forwards it on the wire so log-truncation validation still works after a restart.
@@ -20,7 +19,6 @@
 - A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries.
 - Producer sends with an explicit `retry.retries` now start with a 300 ms retry delay and cap it at 5000 ms, giving brokers more time to elect a leader. Explicit delays still take precedence.
 - A failed metadata load no longer spends a retry of a waiting send whose topics are already loaded.
-
 - Failed SASL authentication closes the affected socket, including when a custom provider throws a connection error.
 - Error classification now lives on each error in a private field. A burst of errors no longer leaves a peak-sized classification table behind.
 
