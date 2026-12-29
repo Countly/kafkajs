@@ -232,4 +232,41 @@ describeDeadline('Producer > a lost Produce answer and the delivery deadline (li
     }),
     caseTimeout(CASE_BUDGET_MS)
   )
+
+  test(
+    'a counted retry waits for the delivery backoff after a lost answer',
+    liveCase(CASE_BUDGET_MS, async () => {
+      const topic = `counted-retry-${secureRandom()}`
+      const brokers = plainTextBrokers()
+      const sockets = createLiveSockets()
+      const admin = new Kafka({ brokers, logLevel: logLevel.NOTHING }).admin()
+      const producer = new Kafka({
+        brokers,
+        logLevel: logLevel.NOTHING,
+        socketFactory: sockets.socketFactory,
+      }).producer({ retry: { retries: 8 } })
+      const cleanup = new CleanupStack()
+      await cleanup.run(async () => {
+        await createTopic({ topic, partitions: 1, replicas: 3, warmUp: true })
+        await admin.connect()
+        cleanup.add('admin', () => admin.disconnect())
+        await producer.connect()
+        cleanup.add('producer', () => producer.disconnect({ timeout: DISCONNECT_BUDGET_MS }))
+        await producer.send({ topic, messages: [{ value: 'warm' }] })
+        const { port } = await leaderOf(admin, topic)
+        const drop = new ResponseDrop(sockets.chaos, { port, apiKey: apiKeys.Produce }).arm()
+        cleanup.add('response drop', () => drop.release())
+        const sent = settle(producer.send({ topic, messages: [{ value: 'retry' }] }))
+        const dropped = await waitForCondition(() => drop.dropped === 1, APPLIED_BUDGET)
+        const started = performance.now()
+        drop.release()
+        expect(dropped).toBe(true)
+        expect((await sent).error).toBeNull()
+        expect(performance.now() - started).toBeGreaterThanOrEqual(239)
+        const records = dataRecords(await readLog({ brokers, topic }))
+        expect(records.filter(({ value }) => String(value) === 'retry')).toHaveLength(1)
+      })
+    }),
+    caseTimeout(CASE_BUDGET_MS)
+  )
 })

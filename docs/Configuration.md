@@ -661,7 +661,7 @@ new Kafka({
 })
 ```
 
-When you set `retries`, also set `maxRetryTime`. Without it, a producer waits at most 1 second between the retries of a send, so 8 retries end after about 5.5 seconds. When a broker fails, Kafka can need longer than that to choose new leaders, and the sends in flight then fail. A producer needs no `retries`: without it, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
+When you set `retries`, producer sends default to an `initialRetryTime` of 300 ms and a `maxRetryTime` of 5000 ms. A producer needs no `retries`: without it, a send is retried until its [delivery deadline](Producing.md#delivery-timeout).
 
 ### `restartOnFailure`
 

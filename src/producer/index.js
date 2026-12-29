@@ -140,6 +140,9 @@ const DELIVERY_RETRY = Object.freeze({
   retries: 2147483647,
 })
 
+/** Give a finite retry count time for leader elections while limiting the wait after recovery. */
+const COUNTED_RETRY = Object.freeze({ initialRetryTime: 300, maxRetryTime: 5000 })
+
 /**
  * @param {object} options
  * @returns {object} a copy without the keys whose value is `undefined`, which a retrier would take
@@ -301,7 +304,11 @@ const createProducer = ({
   // protocol retry with these and the retrier's defaults.
   const retryOptions = definedKeys(Object.assign({}, cluster.retry, retry))
   // The retry options of a send's delivery: the delivery defaults under each key given.
-  const deliveryRetry = { ...DELIVERY_RETRY, ...retryOptions }
+  const deliveryRetry = {
+    ...DELIVERY_RETRY,
+    ...(retryOptions.retries === undefined ? {} : COUNTED_RETRY),
+    ...retryOptions,
+  }
   const budget = deliveryTimeout ?? deliveryRetry.maxTotalTime
   const retrier = createRetry(
     budget === undefined
