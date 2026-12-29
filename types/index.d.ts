@@ -2834,7 +2834,8 @@ export interface EachShareMessagePayload {
   topic: string
   partition: number
   message: ShareMessage
-  /** The last call before the handler returns decides; a call after it returned throws. Without a type: `'accept'`. */
+  /** The last call before the handler returns decides; a call after it returned throws. Without a type: `'accept'`.
+   * A forced close sends the decision already made, so call it only after the work is finished. */
   acknowledge(type?: ShareAcknowledgeType): void
   /** Extends the lock; resolves with the lock duration the broker applied, in ms. Needs Kafka 4.2+. */
   renew(): Promise<number>
@@ -2843,7 +2844,8 @@ export interface EachShareMessagePayload {
 
 export interface EachShareBatchPayload {
   batch: ShareBatch
-  /** The last call per message before the handler returns decides; a message of another batch throws. */
+  /** The last call per message before the handler returns decides; a message of another batch throws.
+   * A forced close sends the decision already made, so call it only after the work is finished. */
   acknowledge(message: ShareMessage | { offset: string }, type?: ShareAcknowledgeType): void
   renew(messages?: Array<ShareMessage | { offset: string }>): Promise<number>
   isRunning(): boolean

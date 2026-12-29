@@ -1,6 +1,6 @@
 # Share consumer
 
-Available from 3.1.0. See also the [admin calls for share groups](Admin.md#describe-share-groups).
+This guide describes the 3.1.0 candidate. See also the [admin calls for share groups](Admin.md#describe-share-groups).
 
 Share groups require Kafka 4.2 or later with share groups enabled. Use `kafka.shareConsumer({ groupId })`. This is a separate client from `kafka.consumer()`; existing consumer, producer and admin behavior is unchanged. Import from `@countly/kafkajs` in CommonJS or ESM. Internal source paths are not public exports.
 
@@ -11,12 +11,13 @@ const share = kafka.shareConsumer({ groupId: 'orders' })
 await share.connect()
 await share.subscribe({ topics: ['orders'] })
 await share.run({
-  eachMessage: async ({ message, acknowledge, renew, isRunning }) => {
-    if (message.deliveryCount >= 4) return acknowledge('reject')
+  eachMessage: async ({ message }) => {
     await handleOrder(message)
   },
 })
 ```
+
+**Delivery risk with slow handlers.** The broker counts acquisitions, including records still waiting for a handler. With the default `maxRecords` of 500, repeated lock expiry can exhaust the delivery limit and archive a record before your handler sees it. Never reject a record on delivery count alone. For serial work, start with `maxRecords: 1` in `record_limit` mode and size the lock for the work. Acknowledgement does not make an external write atomic.
 
 `connect()` checks the advertised API versions and finalized share feature before any share traffic. A cluster with missing APIs, preview-only ShareFetch v1, a finalized disabled share feature or a runtime refusal rejects with `KafkaJSShareGroupsNotSupportedError`. Its `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` (what the broker advertised for that API, or `null`) and `clientRange` (what this client implements) explain the refusal, and its message names the API and both ranges. A runtime refusal (`refused-by-broker`, a broker that answered `UNSUPPORTED_VERSION` after advertising the API) carries both ranges too: `brokerRange` is what that broker advertised at connect, the range its answer contradicted. Kafka 4.0 and 4.1 cannot run this client's share consumer. Feature information with epoch −1 leaves the decision to the runtime response.
 
