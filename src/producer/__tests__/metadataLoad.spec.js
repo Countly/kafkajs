@@ -252,4 +252,44 @@ describe.each([
     expect(sent.result).toBe('sent')
     expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
   })
+
+  test('a failed load of a new topic does not fail a waiting send to a loaded topic', async () => {
+    await start({ retry: { retries: 1, initialRetryTime: 1000, maxRetryTime: 1000 } })
+    cluster.brokerPool = { metadata: {} }
+    cluster.targetTopics.add('loaded-topic')
+
+    const loadCalls = []
+    cluster.addMultipleTargetTopics.mockImplementation(async (topics) => {
+      loadCalls.push([...topics])
+      if (topics.every((topic) => cluster.targetTopics.has(topic))) return
+      await new Promise((resolve) => setTimeout(resolve, 500))
+      throw spent(unreachable)
+    })
+
+    cluster.broker.produce.mockImplementationOnce(async () => {
+      throw new KafkaJSConnectionClosedError('Closed connection', { host: 'h', port: 1 })
+    })
+
+    const failingNew = send('new-topic')
+    const waitingUnloaded = send('other-new-topic')
+    const waitingLoaded = send('loaded-topic')
+
+    await jest.advanceTimersByTimeAsync(500)
+    expect(loadCalls).toContainEqual(['loaded-topic'])
+    expect(loadCalls).not.toContainEqual(['other-new-topic'])
+
+    await jest.advanceTimersByTimeAsync(2000)
+    expect(waitingLoaded.result).toBe('sent')
+    expect(failingNew.result).toMatchObject({
+      name: 'KafkaJSNumberOfRetriesExceeded',
+      retryCount: 1,
+      cause: unreachable,
+    })
+    expect(waitingUnloaded.result).toMatchObject({
+      name: 'KafkaJSNumberOfRetriesExceeded',
+      retryCount: 1,
+      cause: unreachable,
+    })
+    expect(cluster.broker.produce).toHaveBeenCalledTimes(2)
+  })
 })

@@ -16,6 +16,8 @@
 - Partition inputs given as whole-number strings (such as `'0'` from `uncommittedOffsets()`) are now normalized to numbers in `consumer.commitOffsets()`, `eachBatch`'s `commitOffsetsIfNecessary(offsets)`, `consumer.pause()` and `consumer.resume()`, and non-whole values such as `''`, `null`, `false`, `-1` or fractions are rejected with `KafkaJSNonRetriableError`.
 - The internal share consumer now refreshes metadata when assigned partitions have no known leader, so it reads newly added partitions without a restart.
 - A returning partition waits for the previous session on its broker to close. This prevents a late close from ending the replacement session and causing duplicate deliveries.
+- Producer sends with an explicit `retry.retries` now start with a 300 ms retry delay and cap it at 5000 ms, giving brokers more time to elect a leader. Explicit delays still take precedence.
+- A failed metadata load no longer spends a retry of a waiting send whose topics are already loaded.
 
 ### Performance
 
