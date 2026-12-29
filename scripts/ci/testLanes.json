@@ -73,6 +73,7 @@
     "src/consumer/__tests__/commitOffsets.spec.js",
     "src/consumer/__tests__/connection.spec.js",
     "src/consumer/__tests__/consumeMessages.spec.js",
+    "src/consumer/__tests__/consumerSafety31Live.spec.js",
     "src/consumer/__tests__/consumerTopicLifecycleLive.spec.js",
     "src/consumer/__tests__/controlBatches.spec.js",
     "src/consumer/__tests__/coordinatorRecovery.spec.js",

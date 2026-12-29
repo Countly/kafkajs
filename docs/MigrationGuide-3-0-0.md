@@ -852,8 +852,8 @@ says so, `groupProtocol: 'consumer'`.
   is what makes the truncation check ("Log truncation is detected and acted on.") possible after a
   restart. Offsets committed by an older client have no epoch, so the first assignment after
   upgrading validates nothing; from the first commit onwards it does. An offset you commit yourself
-  through `consumer.commitOffsets(offsets)` still carries no epoch, because the API takes a topic, a
-  partition and an offset, and the client does not guess which epoch you meant. The same holds for
+  through `consumer.commitOffsets(offsets)` carries no epoch in 3.0. Starting in 3.1, supply
+  `leaderEpoch` on each entry to preserve the epoch after a restart. The same holds for
   an offset resolved to a position with no record behind it, such as one reached by a seek or by a
   log-compacted advance. *What to do:* nothing with automatic commits; if you commit with
   `consumer.commitOffsets()`, see [Known issues](#known-issues).
@@ -1843,7 +1843,8 @@ now logged.
   epoch is unknown) alongside `partition` and `offset`, and the entries returned by
   `uncommittedOffsets()` in `eachBatch` gain the same key. A commit of
   offsets you pass, with `consumer.commitOffsets(offsets)` or `commitOffsetsIfNecessary(offsets)`,
-  adds no `leaderEpoch`. Every key
+  adds no `leaderEpoch` in 3.0. In 3.1 explicit commits report numeric partition IDs and
+  include the epoch when supplied. Every key
   those payloads already had is unchanged, so only code that deep-equality-compares a whole payload
   is affected — the same kind of additive change
   `groupInstanceId` was ("The `COMMIT_OFFSETS` event's payload gains `groupInstanceId`.").
@@ -2548,9 +2549,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
     `Positions cannot be validated, continuing without validation`. *What to do:* restart the
     consumer when you see that warning.
 
-  One more case is not part of the fix for 3.0.1. An offset that you committed with
-  `consumer.commitOffsets()` carries no leader epoch, so after a restart or a rebalance the consumer
-  has nothing to check it with. *What to do:* use automatic commits, or
+  In 3.0.x, `consumer.commitOffsets()` stores no leader epoch. Starting in 3.1, supply
+  `leaderEpoch` on each entry so the consumer can check for truncation after a restart or rebalance. *What to do:* use automatic commits, or
   `commitOffsetsIfNecessary(uncommittedOffsets())` in `eachBatch`; both store the epoch. Without an
   argument, `commitOffsetsIfNecessary()` commits only when `autoCommitInterval` or
   `autoCommitThreshold` is set and reached.
@@ -2558,10 +2558,11 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   Keep `unclean.leader.election.enable=false`, Kafka's default, and do not force an unclean
   election by hand (for example, `kafka-leader-election` with `--election-type unclean`). The
   setting does not stop a forced election.
-- **A handler that awaits `stop()`, `disconnect()` or `unsubscribe()` never finishes.** The call
-  waits for the handler and the handler waits for the call. `stop()` and `disconnect()` behave the
-  same in 2.2.4. A fix is planned for 3.1. *What to do:* call it in the handler without `await`,
-  and return. See [the example](Consuming.md#stop-in-handler).
+- **Waiting for shutdown inside a handler changed in 3.1.** In 3.0, call `stop()`,
+  `disconnect()` or `unsubscribe()` without awaiting it and return to avoid a deadlock.
+  In 3.1, awaiting one of these calls in a handler confirms acceptance. Cleanup still waits
+  for the handler to return. Exiting immediately can cause the last record to be delivered
+  again. See [stopping from a handler](Consuming.md#stop-in-handler).
 - **A consumer does not follow a moved leader while another of its partitions has no leader.** This
   happens when a broker is down and one of the subscribed topics has a partition whose only replica
   is on it. A partition of another topic whose leader moved to a living broker is then not read

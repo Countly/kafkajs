@@ -15,6 +15,7 @@ const EventEmitter = require('events')
  * @param {import('../../types').Logger} options.logger
  * @param {(error: Error, nodeId: number) => number|undefined} [options.retryDelay] called with a failed `fetch`'s
  *   error: the milliseconds to wait before fetching again, or undefined to fail the fetcher
+ * @param {(topic: string, partition: number) => void} [options.onPartitionRelease] wakes a waiting fetcher
  * @template T
  */
 const createFetcher = ({
@@ -23,6 +24,7 @@ const createFetcher = ({
   partitionAssignments,
   fetch,
   retryDelay,
+  onPartitionRelease,
   logger: rootLogger,
 }) => {
   const logger = rootLogger.namespace(`Fetcher ${nodeId}`)
@@ -35,7 +37,10 @@ const createFetcher = ({
   const assignmentKey = ({ topic, partition }) => `${topic}|${partition}`
   const getAssignedFetcher = (batch) => partitionAssignments.get(assignmentKey(batch))
   const assignTopicPartition = (batch) => partitionAssignments.set(assignmentKey(batch), nodeId)
-  const unassignTopicPartition = (batch) => partitionAssignments.delete(assignmentKey(batch))
+  const unassignTopicPartition = (batch) => {
+    partitionAssignments.delete(assignmentKey(batch))
+    onPartitionRelease?.(batch.topic, batch.partition)
+  }
   const filterUnassignedBatches = (batches) =>
     batches.filter((batch) => {
       const assignedFetcher = getAssignedFetcher(batch)

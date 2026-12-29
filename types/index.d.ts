@@ -2089,6 +2089,7 @@ export type OffsetValue = string | number | bigint
 export type CommitOffsetEntry = TopicPartition & {
   offset: OffsetValue
   metadata?: string | null
+  leaderEpoch?: number | null
 }
 
 export type TopicPartitionOffset = TopicPartition & {
@@ -2244,7 +2245,7 @@ export type ConsumerCommitOffsetsEvent = InstrumentationEvent<{
     partitions: Array<{
       /**
        * A string for an automatic commit and for `commitOffsetsIfNecessary()` without offsets, as in
-       * kafkajs 2.2.4; as given for `commitOffsets(offsets)`. Convert it with `Number(partition)`.
+       * kafkajs 2.2.4. Explicit commits report a number. Convert either with `Number(partition)`.
        */
       partition: number | string
       /**
@@ -2444,7 +2445,7 @@ export interface OffsetsByTopicPartition {
 export interface CommitOffsetsPayload {
   topics: Array<{
     topic: string
-    partitions: Array<{ partition: number; offset: OffsetValue; leaderEpoch?: number }>
+    partitions: Array<{ partition: number; offset: OffsetValue; leaderEpoch?: number | null }>
   }>
 }
 
@@ -2560,8 +2561,7 @@ export type Consumer = ClientTelemetry & {
    * Concurrent closes retain the first close's timeout and leave choice.
    * A transmitted commit can still apply after the local deadline.
    * @throws KafkaJSInvalidConfigurationError for an invalid timeout
-   * Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so without a
-   * `timeout` neither ever finishes. Call it there without `await`, and return.
+   * Inside a handler, resolves on acceptance. Return from the handler to let cleanup finish.
    * @throws KafkaJSNonRetriableError for an invalid leaveGroup value
    */
   disconnect(options?: { leaveGroup?: boolean; timeout?: number }): Promise<void>
@@ -2571,8 +2571,7 @@ export type Consumer = ClientTelemetry & {
   ): Promise<void>
   /**
    * Stops fetching, waits for running handlers, commits what auto-commit still owes and leaves the
-   * group (a static member keeps its place). Do not await it inside `eachMessage` or `eachBatch`:
-   * it waits for that handler, so neither ever finishes. Call it there without `await`, and return.
+   * group (a static member keeps its place). Inside a handler, resolves on acceptance.
    */
   stop(): Promise<void>
   run(config?: ConsumerRunConfig): Promise<void>
@@ -2617,9 +2616,7 @@ export type Consumer = ClientTelemetry & {
   assign(topicPartitions: TopicPartitions[], options?: ConsumerAssignOptions): Promise<void>
   /**
    * Stops first, then clears subscription/manual intent while keeping the connection.
-   * Do not await it inside `eachMessage` or `eachBatch`: it waits for that handler, so neither ever
-   * finishes.
-   * @returns completion after stop and retirement; a failed stop propagates
+   * @returns acceptance inside a handler, otherwise completion after stop and retirement
    */
   unsubscribe(): Promise<void>
   /** @returns sorted defensive acquired assignment; empty before join or after stop */

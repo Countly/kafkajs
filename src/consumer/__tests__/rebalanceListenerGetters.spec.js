@@ -248,6 +248,7 @@ describe('position and committed inside awaited rebalance callbacks', () => {
     })
     await until(() => stopping !== undefined, 'a handler stop request')
     await stopping
+    await until(() => seen.committed !== undefined, 'the close-time committed read')
 
     expect(seen.position).toBe('1')
     expect(seen.committed).toEqual([{ ...from, offset: null, metadata: null }])

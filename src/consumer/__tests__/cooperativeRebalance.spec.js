@@ -1026,6 +1026,7 @@ describe('Consumer > cooperative rebalance apply', () => {
 
       const eachBatch = jest.fn(async ({ commitOffsetsIfNecessary, uncommittedOffsets }) => {
         const offsets = uncommittedOffsets()
+        expect(offsets.topics[0].partitions.map(({ partition }) => partition)).toEqual(['0', '1'])
         await applyCooperative(group, { [TOPIC_A]: [0] })
         await commitOffsetsIfNecessary(offsets)
       })
@@ -1035,7 +1036,7 @@ describe('Consumer > cooperative rebalance apply', () => {
 
       const committed = commitOffsets.mock.calls.find(([offsets]) => offsets && offsets.topics)
       expect(committed[0].topics).toEqual([
-        { topic: TOPIC_A, partitions: [expect.objectContaining({ partition: '0', offset: '5' })] },
+        { topic: TOPIC_A, partitions: [expect.objectContaining({ partition: 0, offset: '5' })] },
       ])
     })
 

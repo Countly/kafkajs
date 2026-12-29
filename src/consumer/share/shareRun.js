@@ -1,5 +1,6 @@
 const { AsyncLocalStorage } = require('node:async_hooks')
 const createRetry = require('../../retry')
+const handlerContext = require('../handlerContext')
 const apiKeys = require('../../protocol/requests/apiKeys')
 const { ConsumerOperation } = require('../groupProtocol/interface')
 const { MEMBER_STATES } = require('../groupProtocol/memberState')
@@ -1034,7 +1035,7 @@ class ShareRun {
     try {
       try {
         if (pollCall === null) throw new KafkaJSNonRetriableError('Share run is no longer polling')
-        await this.handler(payload)
+        await handlerContext.invoke(this.identity, this, this.handler, payload)
       } catch (error) {
         failed = true
         thrown = error
