@@ -2954,7 +2954,7 @@ export type ShareConsumer = ClientTelemetry & {
    * `timeout` bounds the whole shutdown, in ms (an integer from 0 to 2147483647); an argument
    * that is not an options object is ignored, so `process.on('SIGTERM', consumer.disconnect)`
    * compiles. The signature without parameters comes last so `Parameters<ShareConsumer['disconnect']>` is `[]`.
-   * Do not await it inside a handler: it waits for that handler.
+   * Inside a handler, resolves on acceptance. Return from the handler to let cleanup finish.
    */
   disconnect(options?: { timeout?: number }): Promise<void>
   disconnect(): Promise<void>
@@ -2964,7 +2964,7 @@ export type ShareConsumer = ClientTelemetry & {
   /** What the broker has assigned this member now; `[]` before the first join and after `stop()`. */
   assignment(): TopicPartitions[]
   run(config: ShareConsumerRunConfig): Promise<void>
-  /** Waits for running handlers. Do not await it inside a handler: it waits for that handler. */
+  /** Waits for running handlers. Inside a handler, resolves on acceptance. */
   stop(): Promise<void>
   /** Latest broker lock duration from a fetch or a successful renew, in ms; `null` until one arrives. */
   acquisitionLockTimeoutMs(): number | null

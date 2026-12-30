@@ -1,8 +1,8 @@
 # Share consumer
 
-This guide describes the 3.1.0 candidate. See also the [admin calls for share groups](Admin.md#describe-share-groups).
+This guide covers the share consumer, available from 3.1.0. See also the [admin calls for share groups](Admin.md#describe-share-groups).
 
-Share groups require Kafka 4.2 or later with share groups enabled. Use `kafka.shareConsumer({ groupId })`. This is a separate client from `kafka.consumer()`; existing consumer, producer and admin behavior is unchanged. Import from `@countly/kafkajs` in CommonJS or ESM. Internal source paths are not public exports.
+Share groups require Kafka 4.2 or later with share groups [enabled on the cluster](#broker-setup). Use `kafka.shareConsumer({ groupId })`. This is a separate client from `kafka.consumer()`; existing consumer, producer and admin behavior is unchanged. Import from `@countly/kafkajs` in CommonJS or ESM. Internal source paths are not public exports.
 
 ```js
 const { Kafka } = require('@countly/kafkajs')
@@ -22,6 +22,16 @@ await share.run({
 `connect()` checks the advertised API versions and finalized share feature before any share traffic. A cluster with missing APIs, preview-only ShareFetch v1, a finalized disabled share feature or a runtime refusal rejects with `KafkaJSShareGroupsNotSupportedError`. Its `reason`, `apiKey`, `apiName`, `shareVersion`, `brokerRange` (what the broker advertised for that API, or `null`) and `clientRange` (what this client implements) explain the refusal, and its message names the API and both ranges. A runtime refusal (`refused-by-broker`, a broker that answered `UNSUPPORTED_VERSION` after advertising the API) carries both ranges too: `brokerRange` is what that broker advertised at connect, the range its answer contradicted. Kafka 4.0 and 4.1 cannot run this client's share consumer. Feature information with epoch −1 leaves the decision to the runtime response.
 
 `run()` resolves after the first accepted group join. Fatal join errors reject it. Retriable coordinator failures keep it pending until a join or stop. Later terminal failures emit `crash`. Run exactly one `eachMessage` or `eachBatch` handler. Nodes run in parallel; one node invokes one handler at a time and does not prefetch another acquisition while handlers still own its records. There is no ordering guarantee across consumers.
+
+## Broker setup
+
+The cluster feature `share.version` must be finalized at 1 or higher. `admin.describeFeatures()` shows the finalized level. If it is missing or 0, for example after an upgrade from an older Kafka version, enable it once all brokers run Kafka 4.2 or later:
+
+```sh
+bin/kafka-features.sh --bootstrap-server localhost:9092 upgrade --feature share.version=1
+```
+
+Kafka keeps share-group state in an internal topic with three replicas by default. On a cluster with fewer than three brokers, set `share.coordinator.state.topic.replication.factor` and `share.coordinator.state.topic.min.isr` to 1 in the broker configuration before you first use a share group. See the [Kafka upgrade notes](https://kafka.apache.org/42/getting-started/upgrade/).
 
 ## Options and snapshots
 
