@@ -1,5 +1,16 @@
 # Changelog
 
+## 3.1.1 — 2026-12-30
+
+This release changes documentation only. The client code is the same as in 3.1.0.
+
+### Fixed
+
+- The [share consumer guide](docs/ShareConsumer.md) no longer calls 3.1.0 a candidate. It now explains how to enable share groups on the brokers, and the README lists the share consumer with the other features.
+- The type documentation of the share consumer's `stop()` and `disconnect()` now says that you can await them inside a handler, as 3.1.0 allows.
+- The README and the [migration guide](docs/MigrationGuide-3-0-0.md) now give the retry waits that 3.1.0 uses when you set `retry.retries`: from 300 ms up to 5 seconds.
+- The [known issues](docs/MigrationGuide-3-0-0.md#known-issues) in the migration guide now say which of them 3.1.0 fixed.
+
 ## 3.1.0 — 2026-12-29
 
 ### Added

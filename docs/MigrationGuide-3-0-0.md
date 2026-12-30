@@ -84,11 +84,12 @@ versions can work in one consumer group and use the same topics.
    [Producer](#producer).
 3. **Check `retry.retries` on `new Kafka()` and `producer()`.** Remove it, so that the
    [delivery deadline](Producing.md#delivery-timeout) decides when a send gives up, or set
-   `retry.maxRetryTime` next to it. A producer now waits at most 1 second between the retries of a
-   send, unless you set `maxRetryTime`; 2.2.4 waited up to 30 seconds. The same number of retries
-   therefore ends much sooner: 8 retries end after about 5.5 seconds. When a broker fails, Kafka can
-   need longer than that to choose new leaders, and the sends in flight then fail. Consumers and
-   admin calls keep the 2.2.4 defaults for these waits.
+   `retry.maxRetryTime` next to it. With `retries` set, a producer now waits at most 5 seconds
+   between the retries of a send, unless you set `maxRetryTime`; 2.2.4 waited up to 30 seconds. The
+   same number of retries therefore ends sooner: 8 retries end after about 24 seconds, or about 5.5
+   seconds before 3.1.0, where the limit was 1 second. When a broker fails, Kafka can need longer
+   than that to choose new leaders, and the sends in flight then fail. Consumers and admin calls
+   keep the 2.2.4 defaults for these waits.
 4. **Replace the consumers one at a time.** Both versions must use the same partition assigner; their
    default is the same one. Committed offsets and their metadata work in both directions. Set
    `rebalanceTimeout: 60000` on the 3.0.0 consumers while 2.2.4 members remain (see "The rebalance
@@ -113,7 +114,7 @@ record that was handled but not committed can be delivered again.
 - Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread (no native module), in short slices that yield to the event loop: about 100 MiB/s to decode, 40 MiB/s to encode
 - **Delivery deadlines also settle requests that are already on the wire.** `send()` and `sendBatch()` reject at the deadline instead of waiting for a late broker answer. Later work is fenced, and a late answer cannot resolve that send. There is no configuration escape. If the error says `outcome: 'unknown'`, the broker may already have the records and an application resend may duplicate them; `outcome: 'unsent'` is the positive evidence that no attempt carrying those records could have been written. With `enforceRequestTimeout: false`, an outstanding request can still retain its records until its answer or connection failure after the send has rejected.
 - If you relied on a send failing soon after a broker problem (the five default attempts nominally accumulate about 9 seconds of backoff, request time on top), set `deliveryTimeout` (at least `linger + requestTimeout`) or `retry: { retries: n }`. Code that matched `KafkaJSNumberOfRetriesExceeded` on a send now also sees `KafkaJSDeliveryTimeout`: match `e.type` or `e.cause`. The general retry defaults, which admin calls use, are unchanged. A consumer now follows the client's `retry.retries` (see [Consumer](#consumer)). A transaction's own requests (InitProducerId at connect and at a transaction's start, `sendOffsets`, `commit` and `abort`) now use the `retry` options you give `new Kafka()` and `producer()`. kafkajs 2.2.4 ignored them there: it retried InitProducerId with the built-in defaults (5 retries, starting at 300 ms), sent `EndTxn` once, and rejected at the first answer to most coordinator errors in `sendOffsets`. If you set a small `retry.retries` on a transactional producer, leave enough attempts for a coordinator that answers `CONCURRENT_TRANSACTIONS` while it finishes the previous transaction: with `retries: 1`, `connect()` gives up after two
-- **A send waits less between its retries.** The producer's backoff now starts at 100 ms and is capped at 1 second; in 2.2.4 it started at 300 ms and was capped at 30 seconds. With the default `retries` there is nothing to do: a send is retried until `deliveryTimeout`. If you set `retry.retries` on `new Kafka()` or `producer()`, the same number now covers a much shorter outage: 8 retries last about 5.5 seconds, where they lasted about a minute in 2.2.4. Kafka can need longer than that to choose a new leader after a broker fails. *What to do:* remove `retries` and let `deliveryTimeout` bound the send, or keep the old waits with `retry: { retries: 8, initialRetryTime: 300, maxRetryTime: 30000 }`
+- **A send waits less between its retries.** The producer's backoff now starts at 100 ms and is capped at 1 second; in 2.2.4 it started at 300 ms and was capped at 30 seconds. With the default `retries` there is nothing to do: a send is retried until `deliveryTimeout`. If you set `retry.retries` on `new Kafka()` or `producer()`, the backoff starts at 300 ms and is capped at 5 seconds, so the same number now covers a shorter outage: 8 retries last about 24 seconds, where they lasted about a minute in 2.2.4. Before 3.1.0 the 100 ms and 1 second values applied here too, and 8 retries lasted about 5.5 seconds. Kafka can need longer than that to choose a new leader after a broker fails. *What to do:* remove `retries` and let `deliveryTimeout` bound the send, or keep the old waits with `retry: { retries: 8, initialRetryTime: 300, maxRetryTime: 30000 }`
 - A producer that sends faster than the cluster accepts used to grow without bound; it now rejects with a retriable error you can back off on. Raise `bufferMemory` (up to `Number.MAX_SAFE_INTEGER`) or `maxBlockMs` if your bursts are larger (with `idempotent: false`, keep `bufferMemory` at or below 128 MiB: see the [request queue limit](#limited-request-queue)). A single `send()` holding more than `bufferMemory` is rejected: split it. Admitted sends are charged at most `bufferMemory`, waiting sends (which keep their records) at most the same again, and each live batch a further 1 024 bytes on top (about 13.6× in the worst case of one empty record per batch, about 3× for records of 1 KiB or more); the bound is a charge, not RSS. **In a transaction, a refused `send()` means the transaction can no longer commit: catch it, `abort()`, and start a new transaction**
 - Do not rely on mutating a record you already passed to `send()`. Mutating the bytes of an uncopied `Buffer` still affects what is sent, as in 2.2.4. A view over a resizable `ArrayBuffer` or a growable `SharedArrayBuffer`, and a view over a backing store larger than 16 KiB and more than 16 times the view's length, are copied during the call, once every record of the send has been read; all such views of one send share one copy. Treat records and Buffer bytes as immutable after passing them; pass a separate Buffer containing the same bytes if you need to change your original Buffer.
 - A `send()` over about 1 MiB used to travel as one request and fail at the broker or close the connection; it is now split. A rejected split send may have written some of its records: resending it whole can duplicate those. Raise `maxRequestSize` to match the broker's `message.max.bytes` if you raised that. **Inside a transaction a size rejection now makes the transaction abort-only** (as Java's producer does for an `ApiException` from `send`): abort and begin a new one
@@ -2607,7 +2608,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
 - **With only `retry.retries` set, a send can give up before Kafka has chosen a new leader.** Its
   waits start at 100 ms and stop growing at 1 second, so 8 retries end after about 5.5 seconds;
-  kafkajs 2.2.4 waited up to 30 seconds. A change is planned for 3.1. *What to do:* leave `retries`
+  kafkajs 2.2.4 waited up to 30 seconds. Changed in 3.1.0: the waits start at 300 ms and stop
+  growing at 5 seconds, so 8 retries end after about 24 seconds. *What to do:* leave `retries`
   unset, so that the [delivery deadline](Producing.md#delivery-timeout) decides, or also set
   `initialRetryTime: 300` and `maxRetryTime: 30000`.
 - **While no broker can be reached, a send can fail long before its delivery deadline.** After a
@@ -2648,8 +2650,9 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   time, for example when many sends fail during an outage. The errors are freed, but the table does
   not shrink. It stays at 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 4 MiB after
   100,000 and 32 MiB after a million. More errors make it larger only when more of them are in
-  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 still has it. *What to
-  do:* nothing in most cases. To keep it small, wait for earlier sends before you start more, so
+  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 still has it. Fixed in
+  3.1.0, which keeps this information on each error. *What to do:* upgrade to 3.1.0. On 3.0.x,
+  nothing in most cases. To keep the table small, wait for earlier sends before you start more, so
   that fewer can fail at once.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
@@ -2728,9 +2731,10 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   broker down. These measurements are examples, not limits. The repeated fetches cost bandwidth,
   CPU time and broker work. They do not lose records.
   Each dropped answer logs `Filtering out batch due to partition already being processed by another
-  fetcher` at level `INFO`. *What to do:* keep handlers short. Around long work, call the handler's
-  `pause()` and then the function it returns: a paused partition is not fetched. See [Pause &
-  Resume](Consuming.md#pause-resume).
+  fetcher` at level `INFO`. Fixed in 3.1.0, which does not fetch the partition again until the
+  handler returns. *What to do:* upgrade to 3.1.0. On 3.0.x, keep handlers short. Around long work,
+  call the handler's `pause()` and then the function it returns: a paused partition is not fetched.
+  See [Pause & Resume](Consuming.md#pause-resume).
 - **A consumer can wait twice for a broker that stopped answering without closing its connections.**
   If that broker was the group's coordinator, a request to it first has to time out. The client then
   asks a broker for the new coordinator, in random order, and can pick the same silent broker, whose
@@ -2747,19 +2751,22 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   new consumer protocol. With the new protocol these joins stay inside the client: the broker gets
   more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
   consumer reads as soon as the partition exists. kafkajs 2.2.4 does the same, with 1,305 to 1,873
-  joins in the same test. In 3.0.1 the consumer still retries immediately. *What to do:* nothing;
-  or start the consumer a few seconds after the topic is created.
+  joins in the same test. In 3.0.1 the consumer still retries immediately. Fixed in 3.1.0, which
+  waits 150 ms before each new attempt. *What to do:* upgrade to 3.1.0. On 3.0.x, nothing; or start
+  the consumer a few seconds after the topic is created.
 - **`consumer.pause()` and `consumer.resume()` ignore a partition given as text.** They accept
   `partitions: ['0']` without an error, but compare it with the number `0`, so nothing is paused or
   resumed. kafkajs 2.2.4 does the same. The types allow only numbers, but plain JavaScript code can
   pass text by accident, for example with a `partition` from `uncommittedOffsets()`, which is text.
-  This also affects 3.0.1. *What to do:* pass numbers, for example `Number(partition)`.
+  This also affects 3.0.1. Fixed in 3.1.0, which accepts whole numbers given as text and rejects
+  other values that are not partition numbers with `KafkaJSNonRetriableError`. *What to do:* upgrade
+  to 3.1.0. On 3.0.x, pass numbers, for example `Number(partition)`.
 - **A custom login that throws an error can leave its connection open.** This concerns only your own
   `sasl.authenticationProvider`. When its `authenticate()` throws an error, the call fails, but the
   connection can stay open without a login. The next login attempt uses it again, so such
   connections do not add up. It closes when you disconnect the client or when the broker closes it.
-  *What to do:* call `disconnect()` on the client when its login has failed and you do not try
-  again.
+  Fixed in 3.1.0, which closes the connection when the login fails. *What to do:* upgrade to 3.1.0.
+  On 3.0.x, call `disconnect()` on the client when its login has failed and you do not try again.
 - **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
   awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
   in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs

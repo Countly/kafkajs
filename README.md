@@ -94,6 +94,7 @@ TypeScript types are included. The [examples](./examples) folder has longer prog
 
 - **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline and a memory limit. Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
 - **[Consumer](./docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
+- **[Share consumer](./docs/ShareConsumer.md):** Kafka 4.2+ share groups, where several consumers read the same partition and acknowledge, release or reject each record.
 - **[Admin client](./docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.
 - **[Security](./docs/Configuration.md#sasl):** TLS, and SASL with PLAIN, SCRAM, OAUTHBEARER ([helpers](./docs/OAuth.md)), AWS IAM and Kerberos.
 - **Observability:** [events](./docs/InstrumentationEvents.md), [metrics sent to the broker](./docs/ClientTelemetry.md) and [OpenTelemetry instrumentation](./otel) in a package of its own.
@@ -104,7 +105,7 @@ This package is the preserved API plus documented semantic differences. To move:
 
 1. Upgrade the brokers to Kafka 4.0 or later and Node.js to 22 or later.
 2. Install `@countly/kafkajs`, remove `kafkajs`, and change the package name in every `require` and `import`.
-3. If you set `retry.retries`, check it: a send now waits at most 1 second between retries, so the same number ends much sooner.
+3. If you set `retry.retries`, check it: a send now waits at most 5 seconds between retries, so the same number ends sooner.
 4. Replace your consumers one at a time. Both versions can work in the same group if they use the same partition assigner, as they do by default. Until the last 2.2.4 consumer is gone, set `rebalanceTimeout: 60000` on the new ones, or the value you already set in 2.2.4. Without it, one slow handler can stop the whole group for up to 5 minutes.
 
 Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. It lists every changed default, and how to [roll out and roll back](./docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
@@ -146,7 +147,7 @@ Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted ma
 | Topic | Pages |
 |---|---|
 | Start | [Getting started](./docs/GettingStarted.md) · [Introduction to Kafka](./docs/KafkaIntro.md) · [FAQ](./docs/FAQ.md) |
-| Use | [Configuration](./docs/Configuration.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
+| Use | [Configuration](./docs/Configuration.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
 | Operate | [Retries](./docs/RetryDetailed.md) · [Events](./docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](./docs/CustomLogger.md) |
 | Log in | [OAuth](./docs/OAuth.md) · [Custom authentication](./docs/CustomAuthenticationMechanism.md) |
 | Upgrade | [Migration guide](./docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](./docs/PreReleases.md) |
