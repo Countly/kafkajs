@@ -65,13 +65,31 @@ const MEMORY_PROTOCOLS = Object.freeze([
 ])
 
 /**
- * Loads the same finite core/telemetry wire and production modules before either mode constructs
- * a client. The discovery fallback's v0 response is a separate lazy production import.
+ * The modules `src/index.js` and the share consumer import on first use. An arm loads the
+ * implementations of every kind up front, so none of them is counted as memory of the client it
+ * measures.
+ */
+const DEFERRED_MODULES = Object.freeze([
+  'cluster/index.js',
+  'instrumentation/emitter.js',
+  'instrumentation/channels.js',
+  'producer/index.js',
+  'consumer/index.js',
+  'consumer/topicMetadataStatus.js',
+  'consumer/share/shareRunner.js',
+  'admin/index.js',
+])
+
+/**
+ * Loads the deferred client modules and the same finite core/telemetry wire and production modules
+ * before either mode constructs a client. The discovery fallback's v0 response is a separate lazy
+ * production import.
  * @param {(file: string) => *} [load] module loader, replaceable for a catalogue unit test
  * @returns {void} all modules are loaded, without invoking protocol or native operations
  * @throws {Error} when a declared module cannot load; a missing fixture cannot certify a run
  */
 const preloadProtocols = (load = require) => {
+  for (const file of DEFERRED_MODULES) load(path.join(ROOT, 'src', file))
   for (const [api, version] of MEMORY_PROTOCOLS) {
     for (const direction of ['request', 'response'])
       load(path.join(ROOT, 'src', 'protocol', 'requests', api, `v${version}`, `${direction}.js`))

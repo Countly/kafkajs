@@ -615,6 +615,17 @@ describe('memory fixture module loading', () => {
       )
     }
     expect(load.mock.calls.every(([file]) => !file.endsWith('.spec.js'))).toBe(true)
+
+    for (const entry of ['index.js', 'consumer/share/index.js']) {
+      const file = path.join(__dirname, '../../src', entry)
+      const source = fs.readFileSync(file, 'utf8')
+      const names = [...source.matchAll(/^ +.*\brequire\('(\.[^']+)'\)/gm)].map(([, name]) => name)
+      expect(names).not.toEqual([])
+      for (const name of names) {
+        const target = require.resolve(path.join(path.dirname(file), name))
+        expect(load).toHaveBeenCalledWith(target)
+      }
+    }
   })
 })
 
