@@ -20,10 +20,10 @@ const FrameBuffer = require('./frameBuffer')
 const getEnv = require('../env')
 const RequestQueue = require('./requestQueue')
 const { CONNECTION_STATUS, CONNECTED_STATUS } = require('./connectionStatus')
+const loadDeferred = require('../utils/loadDeferred')
 const sharedPromiseTo = require('../utils/sharedPromiseTo')
 const Long = require('../utils/long')
 const { ConnectionSetupPolicy, SetupAttempt } = require('./connectionSetup')
-const SASLAuthenticator = require('../broker/saslAuthenticator')
 const { attachResponseSource } = require('../broker/failureSource')
 const apiKeys = require('../protocol/requests/apiKeys')
 const { responseHeaderVersion, RESPONSE_HEADER_V1 } = require('../protocol/headers')
@@ -1058,6 +1058,7 @@ module.exports = class Connection {
       })
     episode.promise = (async () => {
       try {
+        const SASLAuthenticator = loadDeferred(() => require('../broker/saslAuthenticator'))
         const authenticator = new SASLAuthenticator(this, this.logger, this.versions, guard)
         await budget.guard(
           this.authenticationOwner

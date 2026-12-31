@@ -1,6 +1,6 @@
 const { KafkaJSNonRetriableError, KafkaJSInvalidConfigurationError } = require('../errors')
 const TelemetryPayload = require('./payload')
-const MAX_TIMER = 2147483647
+const { MAX_TIMER, waitTimeout } = require('./validation')
 /** What a request returns when it stops before writing because its bootstrap address was left. */
 const LEFT = Symbol('left')
 const UUID =
@@ -11,25 +11,6 @@ const CLOCK = {
   random: Math.random,
   setTimeout: (...args) => setTimeout(...args),
   clearTimeout: (timer) => clearTimeout(timer),
-}
-
-/**
- * Validates the public getter options once, reading the timeout property a single time.
- * @param {{timeout?:number}|undefined} options caller options; omitted or empty selects 60000
- * @returns {number} integer milliseconds from 0 to 2147483647
- * @throws {KafkaJSInvalidConfigurationError} fixed text for any invalid shape, including a throwing accessor
- */
-const waitTimeout = (options) => {
-  try {
-    if (options === undefined) return 60000
-    if (options === null || typeof options !== 'object' || Array.isArray(options)) throw Error()
-    const value = options.timeout
-    const timeout = value === undefined ? 60000 : value
-    if (!Number.isInteger(timeout) || timeout < 0 || timeout > MAX_TIMER) throw Error()
-    return timeout
-  } catch {
-    throw new KafkaJSInvalidConfigurationError('Invalid telemetry timeout')
-  }
 }
 
 /** Owns one bounded subscription loop. Foreground operations never await this class. */
@@ -78,15 +59,6 @@ module.exports = class ClientTelemetry {
       if (this.connected && this.state === 'DORMANT') this.resume()
       else this.reattach()
     })
-  }
-
-  /**
-   * @param {{timeout?:number}|undefined} options public getter options
-   * @returns {number} validated timeout in milliseconds
-   * @throws {KafkaJSInvalidConfigurationError} invalid options; used by a client that owns no machine
-   */
-  static waitTimeout(options) {
-    return waitTimeout(options)
   }
 
   /** @returns {bigint} non-reused local issuance, including across reopen */
