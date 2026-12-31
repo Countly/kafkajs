@@ -26,6 +26,9 @@ const MAX_ARRAY_COUNT = 1000000
  */
 const isBudgetValue = (value) => typeof value === 'number' && value >= 0
 
+/** Shared result for a record without headers, so the common case costs no array. */
+const NO_HEADERS = Object.freeze([])
+
 /** Largest tagged-field count accepted in one tag section. */
 const MAX_TAGGED_FIELDS = 10000
 
@@ -235,8 +238,7 @@ module.exports = class Decoder {
     }
 
     this.ensureReadable(byteLength, 'readVarIntString')
-    const stringBuffer = this.buffer.slice(this.offset, this.offset + byteLength)
-    const value = stringBuffer.toString('utf8')
+    const value = this.buffer.toString('utf8', this.offset, this.offset + byteLength)
     this.offset += byteLength
     return value
   }
@@ -377,9 +379,10 @@ module.exports = class Decoder {
 
   /**
    * Signed-varint-counted record headers, bounded by the bytes left in this decoder and by the
-   * headers left in the batch's budget, which every record of the batch draws on. A count of -1
-   * reads as an empty array. The result grows as entries decode, without preallocating from the
-   * untrusted count; the count is debited from the budget once all of them have decoded.
+   * headers left in the batch's budget, which every record of the batch draws on. A count of 0 or
+   * -1 reads as a shared, frozen empty array. Any other result grows as entries decode, without
+   * preallocating from the untrusted count; the count is debited from the budget once all of them
+   * have decoded.
    * @param {(decoder: Decoder) => *} reader reads one header
    * @param {{ remaining: number, limit: number }} budget the headers the batch may still decode,
    *   and the batch's header ceiling
@@ -397,8 +400,8 @@ module.exports = class Decoder {
 
     const length = this.readVarInt()
 
-    if (length === -1) {
-      return []
+    if (length === 0 || length === -1) {
+      return NO_HEADERS
     }
 
     this.ensureReadable(length, 'readVarIntArrayBytesBounded')
@@ -609,14 +612,22 @@ module.exports = class Decoder {
   }
 
   /**
-   * Reads a signed INT64 varint (ZigZag), as a record writes its timestamp delta.
+   * Reads a signed INT64 varint (ZigZag) as a `Long`, see {@link readVarLongValue}.
    * @returns {Long}
+   */
+  readVarLong() {
+    return Long.fromValue(this.readVarLongValue())
+  }
+
+  /**
+   * Reads a signed INT64 varint (ZigZag), as a record writes its timestamp delta.
+   * @returns {number|bigint} a safe integer for a varint of at most 7 bytes, else a bigint
    * @throws {KafkaJSInvalidLongError} when the tenth byte still has its continuation bit, or is
    *         above 0x01 and so carries bits beyond 64: `Long` is not wrapped to 64 bits, so the value
    *         would leave the INT64 range
    * @throws {KafkaJSPartialMessageError} when the buffer ends inside the varint
    */
-  readVarLong() {
+  readVarLongValue() {
     let currentByte
     let i = 0
 
@@ -630,7 +641,7 @@ module.exports = class Decoder {
     } while (currentByte >= MOST_SIGNIFICANT_BIT && i < 49)
 
     if (currentByte < MOST_SIGNIFICANT_BIT) {
-      return new Long(BigInt(small % 2 === 0 ? small / 2 : -(small + 1) / 2))
+      return small % 2 === 0 ? small / 2 : -(small + 1) / 2
     }
 
     let result = BigInt(small)
@@ -650,7 +661,7 @@ module.exports = class Decoder {
     }
 
     // zigzag
-    return new Long((result >> 1n) ^ -(result & 1n))
+    return (result >> 1n) ^ -(result & 1n)
   }
 
   slice(size) {

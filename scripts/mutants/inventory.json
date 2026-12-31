@@ -3565,14 +3565,14 @@
       "id": "J/J20",
       "area": "J",
       "target": "src/protocol/recordBatch/v0/decoder.js",
-      "line": 150,
+      "line": 153,
       "operator": "patch",
       "original": "  if (remaining < LOG_OVERHEAD + length) {",
       "mutated": "  if (false) {",
       "spec": "src/consumer/__tests__/fetchRound.spec.js",
       "title": "a Fetch response with a cut trailing batch delivers the complete batches before it and halts nothing",
       "commandClass": "unit",
-      "patchSha": "100a0d6fda464143cfdab5526c13903a1d4c37c2b5c7f3ae89557a090f3e3531"
+      "patchSha": "e2ce74bcce5284b1cbe99856b15c230578f768f459066e478bf8cd48a05f3bc9"
     },
     {
       "id": "J/J21",

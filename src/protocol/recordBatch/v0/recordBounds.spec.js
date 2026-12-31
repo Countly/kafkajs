@@ -1,3 +1,4 @@
+const zlib = require('zlib')
 const Decoder = require('../../decoder')
 const { RECORD_CEILING_BYTES, HEADER_CEILING_BYTES } = require('./decoder')
 const { ExpansionBudget } = require('../../message/compression/expansionBudget')
@@ -11,7 +12,11 @@ const {
   record,
   varint,
 } = require('../../requests/fetch/__tests__/fixtures/recordBatchBytes')
-const { recordsField, decodeField } = require('../../message/compression/fixtures/compressedBatch')
+const {
+  compressedBatch,
+  recordsField,
+  decodeField,
+} = require('../../message/compression/fixtures/compressedBatch')
 
 const MIN_RECORD_BYTES = 7
 const BIG_TIMEOUT = 60000
@@ -235,6 +240,128 @@ describe('Protocol > RecordBatch > v0 > bounds inside a record batch', () => {
       expect(expansion.limit - expansion.recordsRemaining).toBe(
         2 * RECORD_CEILING_BYTES + 4 * HEADER_CEILING_BYTES
       )
+    })
+  })
+
+  describe('records read in place', () => {
+    /** @returns {Buffer} the body fields up to the value: attributes, zero deltas and a null key */
+    const upToValue = () => Buffer.concat([Buffer.from([0]), varint(0), varint(0), varint(-1)])
+
+    /** @param {...Buffer} parts a record's body @returns {Buffer} the record, its length first */
+    const framed = (...parts) => {
+      const body = Buffer.concat(parts)
+      return Buffer.concat([varint(body.length), body])
+    }
+
+    test.each(['none', 'gzip'])(
+      'null, empty, short and long fields side by side keep their own bytes under codec %s',
+      async (codec) => {
+        const long = 'x'.repeat(300)
+        const fields = [
+          { key: null, value: null, headers: [] },
+          { key: '', value: '', headers: [['', '']] },
+          { key: 'k', value: long, headers: [[long, 'h']] },
+          { key: long, value: null, headers: [['n', null]] },
+          { key: 'last', value: 'v', headers: [] },
+        ]
+        const plain = Buffer.concat(
+          fields.map((field, offsetDelta) =>
+            record({ ...field, offsetDelta, timestampDelta: offsetDelta * 1000 })
+          )
+        )
+
+        const { messages, corruption } = await decodeField(
+          recordsField(
+            await compressedBatch({
+              codec,
+              records: fields.length,
+              body: codec === 'none' ? plain : zlib.gzipSync(plain),
+            })
+          )
+        )
+
+        const bytes = (content) => (content === null ? null : Buffer.from(content))
+        expect(corruption).toBeUndefined()
+        expect(
+          messages.map(({ offset, timestamp, key, value, headers }) => ({
+            offset,
+            timestamp,
+            key,
+            value,
+            headers,
+          }))
+        ).toEqual(
+          fields.map(({ key, value, headers }, n) => ({
+            offset: String(n),
+            timestamp: String(n * 1000),
+            key: bytes(key),
+            value: bytes(value),
+            headers: Object.fromEntries(headers.map(([name, content]) => [name, bytes(content)])),
+          }))
+        )
+      }
+    )
+
+    test('a value that runs into the next record is corrupt, located inside its own record', async () => {
+      const overrun = framed(upToValue(), varint(3), Buffer.from('ab'))
+
+      const { messages, corruption } = await decodeRecords([
+        record({ value: 'before' }),
+        overrun,
+        record({ offsetDelta: 2, value: 'the bytes it would steal' }),
+      ])
+
+      expect(messages).toEqual([])
+      expect(corruption).toMatchObject({ reason: 'length', offset: '0' })
+      expect(corruption.error.cause).toBeInstanceOf(KafkaJSPartialMessageError)
+      expect(corruption.error.cause.message).toBe(
+        'Tried to read 3 byte(s) with readVarIntBytes at offset 5, but only 2 byte(s) remain'
+      )
+    })
+
+    test('a varint that ends with its record is corrupt although more bytes follow', async () => {
+      const { messages, corruption } = await decodeRecords([
+        framed(upToValue(), Buffer.from([0x80])),
+        record({ offsetDelta: 1, value: 'v' }),
+      ])
+
+      expect(messages).toEqual([])
+      expect(corruption).toMatchObject({ reason: 'length', offset: '0' })
+      expect(corruption.error.cause.message).toBe(
+        'Tried to read 1 byte(s) with readVarInt at offset 5, but only 0 byte(s) remain'
+      )
+    })
+
+    test('a record length past the end of the batch is corrupt', async () => {
+      const { messages, corruption } = await decodeRecords([
+        record({ value: 'v' }),
+        Buffer.concat([varint(9), Buffer.alloc(8)]),
+      ])
+
+      expect(messages).toEqual([])
+      expect(corruption).toMatchObject({ reason: 'length', offset: '0' })
+      expect(corruption.error.cause).toBeInstanceOf(KafkaJSPartialMessageError)
+    })
+
+    test('bytes a record holds after its headers are skipped', async () => {
+      const { messages, corruption } = await decodeRecords([
+        framed(upToValue(), varint(1), Buffer.from('a'), varint(0), Buffer.from('spare')),
+        record({ offsetDelta: 1, value: 'b' }),
+      ])
+
+      expect(corruption).toBeUndefined()
+      expect(messages.map(({ offset, value }) => [offset, String(value)])).toEqual([
+        ['0', 'a'],
+        ['1', 'b'],
+      ])
+    })
+
+    test('records without headers do not share their headers object', async () => {
+      const { messages } = await decodeRecords([record(), record({ offsetDelta: 1 })])
+
+      messages[0].headers.added = 'by a handler'
+
+      expect(messages[1].headers).toEqual({})
     })
   })
 

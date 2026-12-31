@@ -9,7 +9,7 @@ const {
   decodeField,
 } = require('../../message/compression/fixtures/compressedBatch')
 
-const { HEADER_CEILING_BYTES, RECORD_CEILING_BYTES } = recordBatchDecoder
+const { CUT_TAIL, HEADER_CEILING_BYTES, RECORD_CEILING_BYTES } = recordBatchDecoder
 
 describe('Protocol > RecordBatch > v0', () => {
   test('decodes', async () => {
@@ -30,6 +30,18 @@ describe('Protocol > RecordBatch > v0', () => {
       timestampType: 1,
       records: expect.any(Object),
     })
+  })
+
+  test('resolves to the cut-tail marker for a batch cut anywhere, with nothing read', async () => {
+    const whole = batch({ records: [record({ key: 'k', value: 'v' })] })
+
+    for (let bytes = 0; bytes < whole.length; bytes++) {
+      const decoder = new Decoder(whole.subarray(0, bytes))
+
+      expect([bytes, await recordBatchDecoder(decoder)]).toEqual([bytes, CUT_TAIL])
+      expect(decoder.offset).toBe(0)
+    }
+    expect((await recordBatchDecoder(new Decoder(whole))).records).toHaveLength(1)
   })
 
   describe('header ceiling', () => {
