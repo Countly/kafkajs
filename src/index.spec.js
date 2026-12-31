@@ -239,6 +239,7 @@ describe('Client', () => {
       ...options,
       cluster: Cluster.mock.instances[0],
       telemetry: expect.any(TelemetryFactory),
+      maxInFlightPerPartition: 1,
       linger: 0,
       batchSize: 16384,
       deliveryTimeout: 120000,

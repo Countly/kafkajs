@@ -54,6 +54,13 @@ describe('Network > SocketRequest', () => {
       expect(request.sendRequest).toBeNull()
     })
 
+    it('lets go of the guard, whose scope may hold the frame, once sent', () => {
+      const guarded = createSocketRequest({ send: sendRequest, guard: () => null })
+      expect(guarded.refusal()).toBeNull()
+      guarded.send()
+      expect(guarded.guard).toBeNull()
+    })
+
     it('lets go of the send closure when rejected unsent', () => {
       request.rejected(new Error('refused'))
       expect(request.sendRequest).toBeNull()

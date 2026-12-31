@@ -162,8 +162,8 @@ const settle = () => new Promise((resolve) => setImmediate(resolve))
 
 /**
  * Builds every manager of the enclosing block with room for several batches of one partition in
- * flight: states that cannot occur at the production limit of one batch per partition, kept for a
- * future per-partition pipelining.
+ * flight: states that cannot occur at the default limit of one batch per partition, only with a
+ * higher `maxInFlightPerPartition`.
  */
 const withSeveralBatchesInFlight = () => {
   beforeEach(() => {
@@ -547,6 +547,33 @@ describe('Producer > state > ProducerStateManager', () => {
       expect(manager.producerEpoch).toEqual(1)
       expect(manager.sequencer.entry(TOPIC, 0)).toBeNull()
       expect(manager.sequencer.entry(TOPIC, 1)).toMatchObject({ stale: true, inFlight: [other] })
+    })
+
+    test('idempotent-only, with a later batch in flight: the epoch is bumped only once that batch is out of sequence', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+
+      expect(manager.fail(a, failure(INVALID_RECORD))).toEqual('FAIL_BATCH_AND_REBASE')
+
+      expect(manager.producerEpoch).toEqual(0)
+      expect(b.firstSequence).toEqual(5)
+      expect(manager.fail(b, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('BUMP_EPOCH')
+      expect(manager.producerEpoch).toEqual(1)
+      expect(b.firstSequence).toEqual(0)
+    })
+
+    test('idempotent-only, with a later batch in flight the broker already has: the epoch is kept', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+      manager.fail(a, failure(INVALID_RECORD))
+
+      expect(manager.fail(b, failure(DUPLICATE_SEQUENCE_NUMBER))).toEqual('COMPLETE_AS_DUPLICATE')
+      manager.complete(b, { duplicate: true })
+      const [next] = send(manager, createBatch())
+
+      expect(next).toMatchObject({ firstSequence: 10, producerEpoch: 0 })
     })
 
     test('with its attempts spent it reassigns nothing', async () => {

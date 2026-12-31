@@ -1,5 +1,6 @@
 const Encoder = require('../../protocol/encoder')
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { captureEntries, OWNED_RECORDS } = require('../../protocol/recordBatch/entries')
 const { KafkaJSProtocolError } = require('../../errors')
 const { createGroupApiBroker } = require('./fixtures/groupApiHarness')
 const produceV11 = require('../../../testHelpers/wire/produceV11')
@@ -396,6 +397,29 @@ describe('Broker > produce > records taken over during the call', () => {
         ],
       },
     ])
+  })
+
+  test('entries the producer took over are taken from its topic data, which then holds none of them', async () => {
+    const harness = createGroupApiBroker({
+      versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 11 } },
+      respond: () =>
+        responseFor([{ partition: 0, errorCode: 0, baseOffset: 0, logStartOffset: 0 }]),
+    })
+    harnesses.push(harness)
+    const messages = [{ value: 'kept' }]
+    const partition = { partition: 0, firstSequence: 0, messages }
+    partition[OWNED_RECORDS] = captureEntries(messages, { now: 1700000000000 })
+
+    const produced = harness.broker.produce({
+      acks: -1,
+      timeout: 30000,
+      topicData: [{ topic: 'test-topic', partitions: [partition] }],
+      perPartitionResults: true,
+    })
+
+    expect(partition[OWNED_RECORDS]).toBeNull()
+    await expect(produced).resolves.toEqual([expect.objectContaining({ error: null })])
+    expect(harness.requests[0].body.includes(Buffer.from('kept'))).toBe(true)
   })
 
   test('an uncompressed v13 request drops its records once written, before its answer', async () => {

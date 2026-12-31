@@ -315,6 +315,8 @@ const captureOffsets = (request) => {
  *   and the transaction coordinator lookup of a begin and of InitProducerId)
  * @param {number} [options.deliveryRetries] how many times a batch is sent again; `retry.retries`
  *   when absent
+ * @param {number} [options.maxInFlightPerPartition=1] how many batches of one partition may be
+ *   unacknowledged at once; above 1 only when not `transactional`
  * @param {() => (import('../generation')|undefined)} [options.getGeneration] the producer's current
  *   lifecycle. Each operation reads it once, when it starts, and never again after an await: its
  *   retries stop, and it opens no socket and changes no state, once that lifecycle is closed.
@@ -334,6 +336,7 @@ const createEosManager = ({
   transactionalId,
   retry = cluster.retry,
   deliveryRetries,
+  maxInFlightPerPartition,
   getGeneration = () => undefined,
   onFenced,
   now,
@@ -545,6 +548,7 @@ const createEosManager = ({
     transactionTimeout,
     retry,
     deliveryRetries,
+    maxInFlightPerPartition,
     // Asks for no metadata first, as the Java producer: a non-transactional InitProducerId goes to
     // any connected broker, and a transactional one to its coordinator.
     findBroker: (generation) =>

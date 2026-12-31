@@ -730,6 +730,9 @@ regexConsumer.on(regexConsumer.events.REBALANCING, e => {
 // the retrier's deadline; every 2.2.4 form still compiles.
 kafka.producer({ idempotent: true, maxInFlightRequests: 5 })
 kafka.producer({ idempotent: false, transactionalId: 'tx', transactionTimeout: 30000 })
+kafka.producer({ maxInFlightPerPartition: 5 })
+// @ts-expect-error maxInFlightPerPartition is a number of batches
+kafka.producer({ maxInFlightPerPartition: '5' })
 kafka.producer({ linger: 5, batchSize: 16384, deliveryTimeout: 120000 })
 kafka.producer({ linger: 0 })
 kafka.producer({ retry: { retries: 5, maxTotalTime: 60000 } })

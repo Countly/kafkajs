@@ -196,7 +196,8 @@ const leadersOfPartitions = (cluster, topic, partitions) => {
 /**
  * The topic data of one Produce request: the drained batches by topic, each partition carrying
  * the sequence its batch was numbered with, under `OWNED_RECORDS` the entries the producer took
- * its records over as, and, given `codecOf`, the codec factory that compresses that batch alone.
+ * its records over as, which the broker takes from there, and, given `codecOf`, the codec factory
+ * that compresses that batch alone.
  * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
  * @param {Map<object, import('../protocol/recordBatch/entries').RecordEntries>} owned by batch
  * @param {(batch: object) => ?Function} [codecOf]
@@ -213,7 +214,7 @@ const topicDataOf = (batches, owned, codecOf) => {
     }
     const data = { partition, messages }
     if (firstSequence !== undefined) data.firstSequence = firstSequence
-    Object.defineProperty(data, OWNED_RECORDS, { value: owned.get(batch) })
+    Object.defineProperty(data, OWNED_RECORDS, { value: owned.get(batch), writable: true })
     if (codecOf) data.compressionCodec = codecOf(batch)
     entry.partitions.push(data)
   }
@@ -494,6 +495,8 @@ class ProduceAttempt {
     this.revoked = null
     // One per custom compressor still running: a request's partitions compress concurrently
     this.cancelCodecs = new Set()
+    /** the batches the drain loop took back unwritten while this attempt carried them */
+    this.withdrawn = new Set()
     for (const delivery of this.deliveries) delivery.currentAttempt = this
   }
 
@@ -900,11 +903,14 @@ const deliveryOf = (batch) => batch.settlers[batch.settlers.length - 1]
 /**
  * The most Produce requests the loop keeps outstanding to one broker - Java's
  * `max.in.flight.requests.per.connection` for an idempotent producer. Each request carries at most
- * one batch per partition, and the manager holds a partition's next batch until the one before it
- * was answered.
+ * one batch per partition, and the manager holds a partition's next batch until fewer than
+ * `maxInFlightPerPartition` (1 by default) are unanswered.
  * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
  */
 const MAX_REQUESTS_PER_BROKER = 5
+
+/** @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/common/protocol/Errors.java */
+const OUT_OF_ORDER_SEQUENCE_NUMBER = 45
 
 const RESOLVED = Promise.resolve()
 const ignore = () => {}
@@ -918,8 +924,11 @@ const ignore = () => {}
  * nothing left for it, or until the broker holds `MAX_REQUESTS_PER_BROKER` requests of this loop
  * without an answer - Java's `client.ready(node)` - so the batches of different partitions go out
  * pipelined while the rest wait in their partition's queue, unnumbered. Within one partition the
- * manager drains a new batch only once the one before it was answered, so no batch can reach the
- * broker ahead of an earlier one of its partition, whatever happens to a request on its way.
+ * manager by default drains a new batch only once the one before it was answered, so no batch can
+ * reach the broker ahead of an earlier one of its partition, whatever happens to a request on its
+ * way. With `maxInFlightPerPartition` above 1 several are on their way at once: the write guard
+ * refuses one whose earlier batch was not written yet, so when a batch never written loses its
+ * sequence, none numbered after it was written either, and they are all taken back (`#withdraw`).
  * Requests reach each broker in the order they were drained. Each response settles its batches:
  * a success completes the batch, a failure goes to the manager, whose verdict re-queues the batch
  * with the retrier's backoff or rejects it. Between passes the loop sleeps until a response, a new
@@ -1508,6 +1517,7 @@ class DrainLoop {
     while (this.#expiryHead && now >= this.#expiryHead.deadline) this.#expire(this.#expiryHead)
     const manager = this.#eosManager.stateManager
     for (const { batch, error, transmitted } of this.#expired.splice(0)) {
+      if (!transmitted) this.#withdraw(manager, manager.sequencer.restoreUnsentAfter(batch))
       manager.fail(batch, error, { transmitted })
       const delivery = deliveryOf(batch)
       if (!delivery.dispatched) delivery.retire()
@@ -1724,7 +1734,8 @@ class DrainLoop {
         },
         (error) => {
           attempt.end()
-          this.#rejected(nodeId, batches, error)
+          const own = batches.filter((batch) => !attempt.withdrawn.has(batch))
+          this.#rejected(nodeId, own, error)
         }
       )
       .catch(this.#fault)
@@ -1763,6 +1774,8 @@ class DrainLoop {
       owned,
       batchCodecs(codec, compression, attempt, this.#callbacks)
     )
+    // `#dispatch` holds the map until the answer: the request alone keeps the entries.
+    owned.clear()
     const transactional = this.#eosManager.isTransactional()
     const request = hintedRequestOf(this.#cluster, topicData)
 
@@ -1876,7 +1889,8 @@ class DrainLoop {
    * `CodecFailure` fails only its own batch, with the caller's error; the request's other batches
    * go back unwritten, as for any private refusal, and are sent again in their order.
    * @param {string} nodeId
-   * @param {import('./state/partitionSequencer').PartitionBatch[]} batches
+   * @param {import('./state/partitionSequencer').PartitionBatch[]} batches the request's batches
+   *   but those withdrawn from it meanwhile (`#withdraw`)
    * @param {Error} error
    * @returns {void}
    */
@@ -1945,7 +1959,7 @@ class DrainLoop {
       batches.forEach((batch, index) => {
         batch.child = parts[index < half ? 0 : 1]
         if (deliveryOf(batch).everWritten) manager.sequencer.requeue(batch, 0, { counted: false })
-        else manager.sequencer.restoreUnsent(batch)
+        else this.#withdraw(manager, manager.sequencer.restoreUnsent(batch))
       })
     } else if (!deliveryOf(batches[0]).everWritten && batches[0].messages.length > 1) {
       this.#cut(manager, batches[0])
@@ -1965,7 +1979,7 @@ class DrainLoop {
    * @returns {void}
    */
   #cut(manager, batch) {
-    manager.sequencer.restoreUnsent(batch)
+    this.#withdraw(manager, manager.sequencer.restoreUnsent(batch))
     const own = deliveryOf(batch)
     const [first, second] = Accumulator.cut(
       { ...batch, settlers: batch.settlers.slice(0, -1) },
@@ -2066,8 +2080,53 @@ class DrainLoop {
    */
   #failUnwritten(manager, batch) {
     if (deliveryOf(batch).everWritten) manager.sequencer.markUnresolved(batch)
-    else if (batch.firstSequence !== null) manager.sequencer.rebase(batch)
+    else if (batch.firstSequence !== null) {
+      this.#withdraw(manager, manager.sequencer.restoreUnsentAfter(batch))
+      manager.sequencer.rebase(batch)
+    }
     manager.sequencer.fail(batch)
+  }
+
+  /**
+   * Takes batches the sequencer put back unnumbered away from the requests carrying them, so no
+   * frame with the sequences they gave back is written, and lets the next drain have them. Runs in
+   * the turn that put them back. The requests' other batches go back as for any refusal, with
+   * their sequences.
+   * @param {import('./state')} manager
+   * @param {import('./state/partitionSequencer').PartitionBatch[]} batches never written
+   * @returns {void}
+   */
+  #withdraw(manager, batches) {
+    for (const batch of batches) {
+      const delivery = deliveryOf(batch)
+      const attempt = delivery.currentAttempt
+      if (attempt !== null) {
+        attempt.withdrawn.add(batch)
+        attempt.revoke()
+      }
+      delivery.dispatched = false
+      if (delivery.settled) {
+        manager.sequencer.fail(batch)
+        delivery.retire()
+      }
+    }
+  }
+
+  /**
+   * Withdraws the batches of a restarted partition never written: their requests carry the
+   * sequences and the epoch from before the restart.
+   * @param {import('./state')} manager
+   * @param {import('./state/partitionSequencer').PartitionBatch} restarted the batch whose failure
+   *   restarted its partition
+   * @returns {void}
+   */
+  #withdrawUnwritten(manager, restarted) {
+    const queue = this.#queueOf(restarted.topic, restarted.partition)
+    for (const { batch, settled, everWritten } of queue) {
+      if (batch === restarted || settled || everWritten || batch.firstSequence === null) continue
+      this.#withdraw(manager, [batch, ...manager.sequencer.restoreUnsent(batch)])
+      return
+    }
   }
 
   /**
@@ -2096,7 +2155,9 @@ class DrainLoop {
    * delivery has not settled, and the manager's verdict settles none: a caller that waits between
    * its settled check and this call would requeue a settled batch. A re-sent batch keeps the
    * answer's occurrence with its error, for a deadline that ends it; a batch that fails for good
-   * passes it on only when it rejects with the answer itself.
+   * passes it on only when it rejects with the answer itself. A batch out of sequence behind one of
+   * its partition not settled yet is sent again once it is the first, without spending a re-send:
+   * the earlier batch's failure caused its own.
    * @param {import('./state')} manager
    * @param {import('./state/partitionSequencer').PartitionBatch} batch
    * @param {Error} error
@@ -2116,7 +2177,12 @@ class DrainLoop {
       case 'RETRY_IN_ORDER':
       case 'BUMP_EPOCH':
         delivery.recordFailure(error, occurrence)
-        manager.sequencer.requeue(batch, performance.now() + this.#nextRetryTime(delivery))
+        if (verdict === 'BUMP_EPOCH') this.#withdrawUnwritten(manager, batch)
+        if (error.code === OUT_OF_ORDER_SEQUENCE_NUMBER && manager.sequencer.isBehind(batch)) {
+          manager.sequencer.requeue(batch, 0, { counted: false })
+        } else {
+          manager.sequencer.requeue(batch, performance.now() + this.#nextRetryTime(delivery))
+        }
         return
       default: {
         const delivered = this.#inTransaction(

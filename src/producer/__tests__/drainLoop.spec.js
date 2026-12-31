@@ -5,6 +5,7 @@ const createProducer = require('../index')
 const Idempotence = require('../idempotence')
 const Accumulator = require('../state/accumulator')
 const PartitionSequencer = require('../state/partitionSequencer')
+const { RequestBudget } = require('../state/recordSize')
 const createRetry = require('../../retry')
 const Generation = require('../generation')
 const Broker = require('../../broker')
@@ -67,8 +68,8 @@ const OTHER_TOPIC = 'topic-b'
 const WRITE = { disconnects: 0, recoveries: 0, revision: 0 }
 const RETRY = { retries: 3, initialRetryTime: 10, maxRetryTime: 40, factor: 0, multiplier: 2 }
 /**
- * Seeds of the randomized case. With several batches of a partition allowed in flight, each of
- * them reorders a partition.
+ * Seeds of the randomized cases. With several batches of a partition allowed in flight and nothing
+ * else to keep their order, each of them reorders a partition.
  */
 const FUZZ_SEEDS = [12, 14, 37, 47, 50, 58]
 
@@ -453,6 +454,8 @@ const createUnreliableCluster = (random, log) => {
  * @param {object} [options.retry]
  * @param {number} [options.deliveryTimeout]
  * @param {Function} [options.partitioner]
+ * @param {number} [options.maxInFlightPerPartition]
+ * @param {RequestBudget} [options.budget]
  * @param {Generation} [options.generation] the producer lifecycle every send runs under
  * @param {() => number} [options.now] the state manager's clock; `performance.now()` when absent
  */
@@ -463,6 +466,8 @@ const createHarness = ({
   retry = RETRY,
   deliveryTimeout,
   partitioner = byMessage,
+  maxInFlightPerPartition,
+  budget,
   generation,
   now,
 } = {}) => {
@@ -525,6 +530,7 @@ const createHarness = ({
     transactional,
     transactionalId: transactional ? 'transactional-a' : undefined,
     retry,
+    maxInFlightPerPartition,
     now,
   })
   let status = CONNECTION_STATUS.CONNECTED
@@ -537,6 +543,7 @@ const createHarness = ({
     idempotence: new Idempotence({ enabled: true, explicit: false, logger }),
     retry,
     deliveryTimeout,
+    budget,
     getConnectionStatus: () => status,
     ...(generation ? { getGeneration: () => generation } : {}),
   })
@@ -3283,57 +3290,284 @@ describe('Producer > the idempotent drain loop', () => {
       ])
     })
 
+    /** Sends 200 times to 4 partitions of an unreliable cluster: every record lands in order. */
+    const deliverUnderFaults = async (seed, options) => {
+      const random = seededRandom(seed)
+      const log = createPartitionLog()
+      const unreliable = createUnreliableCluster(random, log)
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1, 1: 1, 2: 2, 3: 2 } },
+        retry: { retries: 1000, initialRetryTime: 1, maxRetryTime: 5, factor: 0, multiplier: 2 },
+        answer: unreliable.answer,
+        ...options,
+      })
+      await harness.start()
+      jest.useFakeTimers({ now: 0 })
+
+      const expected = [[], [], [], []]
+      const outcomes = []
+      let at = 0
+      for (let index = 0; index < 200; index += 1) {
+        const partitions = [0, 1, 2, 3].filter(() => random() < 0.5)
+        if (partitions.length === 0) {
+          partitions.push(Math.floor(random() * 4))
+        }
+        const messages = partitions.map((partition) => ({ partition, value: `${index}` }))
+        partitions.forEach((partition) => expected[partition].push(`${index}`))
+        at += Math.floor(random() * 3)
+        setTimeout(() => {
+          outcomes.push(
+            harness.send([{ topic: TOPIC, messages }]).then(
+              () => 'sent',
+              (e) => e.message
+            )
+          )
+        }, at)
+      }
+      await jest.advanceTimersByTimeAsync(at + 1)
+      const settled = settledFlag(Promise.all(outcomes))
+      for (let step = 0; step < 10000 && !settled(); step += 1) {
+        await jest.advanceTimersByTimeAsync(10)
+      }
+
+      const written = [[], [], [], []]
+      for (const entry of log.written) {
+        const [key, values] = entry.split(':')
+        written[Number(key.split('/')[1])].push(...values.split('+'))
+      }
+      expect((await Promise.all(outcomes)).filter((outcome) => outcome !== 'sent')).toEqual([])
+      expect(written).toEqual(expected)
+      expect(unreliable.maxOutstanding()).toBeLessThanOrEqual(5)
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+    }
+
     test.each(FUZZ_SEEDS)(
       'with lost connections, refusals and lost answers, every record is written once and in order (seed %i)',
-      async (seed) => {
-        const random = seededRandom(seed)
-        const log = createPartitionLog()
-        const unreliable = createUnreliableCluster(random, log)
+      (seed) => deliverUnderFaults(seed)
+    )
+
+    test.each(FUZZ_SEEDS)(
+      'with 5 batches per partition in flight, lost connections, refusals and lost answers, every record is written once and in order (seed %i)',
+      (seed) => deliverUnderFaults(seed, { maxInFlightPerPartition: 5 })
+    )
+  })
+
+  describe('several batches of a partition in flight', () => {
+    /** One batch for partition 0, created `age` ms ago. */
+    const batchOf = (values, age = 0) => ({
+      topic: TOPIC,
+      partition: 0,
+      messages: owned(values.map((value) => ({ value }))),
+      createdAt: performance.now() - age,
+    })
+    const sendBatches = (harness, ...batches) =>
+      harness.sendMessages.sendPartitioned({ acks: -1, timeout: 30000, compression: 0, batches })
+    const valuesOf = (request) =>
+      request.topicData[0].partitions[0].messages.map(({ value }) => String(value)).join('+')
+
+    /**
+     * A 5-deep harness whose partition 0 is established, over a broker that holds the first request
+     * for each value of `held` before its write until `release(value)`, checks each write as
+     * `frameLength(value)` bytes, and appends what is written to `log`.
+     */
+    const heldHarness = async ({ held, frameLength = () => 100, ...options }) => {
+      const log = createPartitionLog()
+      const gates = new Map(held.map((value) => [value, deferred()]))
+      const waiting = new Map(gates)
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        maxInFlightPerPartition: 5,
+        ...options,
+      })
+      const broker = {
+        nodeId: 1,
+        produce: jest.fn(async (request) => {
+          const value = valuesOf(request)
+          const [{ firstSequence, messages }] = request.topicData[0].partitions
+          const gate = waiting.get(value)
+          waiting.delete(value)
+          await gate?.promise
+          const refusal = request.guard(frameLength(value))
+          if (refusal) throw refusal
+          request[ON_WRITE]?.()
+          const written = `${value}@${firstSequence}`
+          const count = messages.length
+          const code = log.append('0', request.producerEpoch, firstSequence, count, written)
+          return respond(request, 1, code === 0 ? {} : { [`${TOPIC}/0`]: code })
+        }),
+      }
+      harness.cluster.findBroker.mockImplementation(async () => broker)
+      await harness.start()
+      await sendBatches(harness, batchOf(['warm']))
+      return { harness, broker, log, release: (value) => gates.get(value).resolve() }
+    }
+
+    test.each([
+      ['by default', undefined, 1],
+      ['with maxInFlightPerPartition: 5', 5, 5],
+    ])(
+      '%s, an established partition has that many requests unanswered, in sequence order',
+      async (_, maxInFlightPerPartition, depth) => {
+        const answers = []
         const harness = createHarness({
-          layout: { [TOPIC]: { 0: 1, 1: 1, 2: 2, 3: 2 } },
-          retry: { retries: 1000, initialRetryTime: 1, maxRetryTime: 5, factor: 0, multiplier: 2 },
-          answer: unreliable.answer,
+          layout: { [TOPIC]: { 0: 1 } },
+          maxInFlightPerPartition,
+          answer: (request, nodeId) => {
+            const held = deferred()
+            answers.push(() => held.resolve(respond(request, nodeId)))
+            return held.promise
+          },
         })
         await harness.start()
-        jest.useFakeTimers({ now: 0 })
+        const sent = sendBatches(harness, ...Array.from({ length: 8 }, () => batchOf(['v'])))
+        await settle()
+        expect(harness.produced).toHaveLength(1)
 
-        const expected = [[], [], [], []]
-        const outcomes = []
-        let at = 0
-        for (let index = 0; index < 200; index += 1) {
-          const partitions = [0, 1, 2, 3].filter(() => random() < 0.5)
-          if (partitions.length === 0) {
-            partitions.push(Math.floor(random() * 4))
-          }
-          const messages = partitions.map((partition) => ({ partition, value: `${index}` }))
-          partitions.forEach((partition) => expected[partition].push(`${index}`))
-          at += Math.floor(random() * 3)
-          setTimeout(() => {
-            outcomes.push(
-              harness.send([{ topic: TOPIC, messages }]).then(
-                () => 'sent',
-                (e) => e.message
-              )
-            )
-          }, at)
-        }
-        await jest.advanceTimersByTimeAsync(at + 1)
-        const settled = settledFlag(Promise.all(outcomes))
-        for (let step = 0; step < 10000 && !settled(); step += 1) {
-          await jest.advanceTimersByTimeAsync(10)
-        }
+        answers.shift()()
+        await settle()
+        expect(harness.produced).toHaveLength(1 + depth)
 
-        const written = [[], [], [], []]
-        for (const entry of log.written) {
-          const [key, values] = entry.split(':')
-          written[Number(key.split('/')[1])].push(...values.split('+'))
+        while (answers.length > 0) {
+          answers.shift()()
+          await settle()
         }
-        expect((await Promise.all(outcomes)).filter((outcome) => outcome !== 'sent')).toEqual([])
-        expect(written).toEqual(expected)
-        expect(unreliable.maxOutstanding()).toBeLessThanOrEqual(5)
-        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+        await expect(sent).resolves.toHaveLength(8)
+        expect(harness.sent().flatMap(({ partitions }) => partitions)).toEqual(
+          Array.from({ length: 8 }, (_, sequence) => `topic-a/0@${sequence}`)
+        )
       }
     )
+
+    test('a connection drop with several batches unanswered re-sends them in order, each written once', async () => {
+      const log = createPartitionLog()
+      const dropping = createDroppingBroker(log)
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        maxInFlightPerPartition: 5,
+      })
+      harness.cluster.findBroker.mockImplementation(async () => dropping.broker)
+      await harness.start()
+      const warm = sendBatches(harness, batchOf(['warm']))
+      await until(() => dropping.written() === 1)
+      dropping.answer()
+      await warm
+
+      const sent = sendBatches(harness, ...['a', 'b', 'c', 'd'].map((value) => batchOf([value])))
+      await until(() => dropping.written() === 5)
+      dropping.drop()
+      const settled = settledFlag(sent)
+      while (!settled()) {
+        await new Promise((done) => setTimeout(done, 5))
+        dropping.answer()
+      }
+      await dropping.destroy()
+
+      await expect(sent).resolves.toHaveLength(4)
+      expect(log.written).toEqual([0, 1, 2, 3, 4].map((sequence) => `topic-a/0:${sequence}@e0`))
+    })
+
+    test('a batch cut before its write takes the batch behind it back, which is then sent once, after both halves', async () => {
+      const { harness, broker, log, release } = await heldHarness({
+        held: ['a+b', 'c'],
+        budget: new RequestBudget({ maxRequestSize: 1024 * 1024 }),
+        frameLength: (value) => (value === 'a+b' ? 2 * 1024 * 1024 : 100),
+      })
+      const sent = sendBatches(harness, batchOf(['a', 'b']), batchOf(['c']))
+      await settle()
+      expect(broker.produce).toHaveBeenCalledTimes(3)
+
+      release('a+b')
+      await sent
+      release('c')
+      await settle()
+
+      expect(log.written).toEqual(['0:warm@0', '0:a@1', '0:b@2', '0:c@3'])
+      expect(harness.manager.producerEpoch).toBe(0)
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+    })
+
+    test('a batch that expires before its write gives its sequence to the batch behind it, without an epoch bump', async () => {
+      const { harness, log, release } = await heldHarness({
+        held: ['late', 'next'],
+        deliveryTimeout: 5000,
+      })
+      const late = sendBatches(harness, batchOf(['late'], 4900)).catch((e) => e)
+      const next = sendBatches(harness, batchOf(['next']))
+
+      expect(await late).toMatchObject({ name: 'KafkaJSDeliveryTimeout', outcome: 'unsent' })
+      release('late')
+      await next
+      release('next')
+      await settle()
+
+      expect(log.written).toEqual(['0:warm@0', '0:next@1'])
+      expect(harness.manager.producerEpoch).toBe(0)
+      expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+    })
+
+    test('an epoch bump takes back a batch not written yet, which is sent under the new epoch', async () => {
+      const found = deferred()
+      let answered = 0
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        maxInFlightPerPartition: 5,
+        answer: (request, nodeId) => {
+          answered += 1
+          return respond(request, nodeId, {
+            'topic-a/0': answered === 2 ? OUT_OF_ORDER_SEQUENCE_NUMBER : 0,
+          })
+        },
+      })
+      await harness.start()
+      await sendBatches(harness, batchOf(['warm']))
+      const findBroker = harness.cluster.findBroker.getMockImplementation()
+      harness.cluster.findBroker
+        .mockImplementationOnce(findBroker)
+        .mockImplementationOnce(async (node) => {
+          await found.promise
+          return findBroker(node)
+        })
+
+      const sent = sendBatches(harness, batchOf(['a']), batchOf(['b']))
+      await settle()
+      expect(harness.manager.producerEpoch).toBe(1)
+      found.resolve()
+      await sent
+
+      expect(harness.sent().map(({ epoch, partitions: [at] }) => `${at} e${epoch}`)).toEqual([
+        'topic-a/0@0 e0',
+        'topic-a/0@1 e0',
+        'topic-a/0@0 e1',
+        'topic-a/0@1 e1',
+      ])
+    })
+
+    test('a batch out of sequence only because the one before it failed keeps its re-sends', async () => {
+      const codes = {
+        a: [NOT_LEADER_OR_FOLLOWER],
+        b: [OUT_OF_ORDER_SEQUENCE_NUMBER, REQUEST_TIMED_OUT],
+      }
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1 } },
+        maxInFlightPerPartition: 5,
+        retry: { ...RETRY, retries: 1 },
+        answer: (request, nodeId) =>
+          respond(request, nodeId, { 'topic-a/0': codes[valuesOf(request)]?.shift() ?? 0 }),
+      })
+      await harness.start()
+      await sendBatches(harness, batchOf(['warm']))
+
+      await expect(sendBatches(harness, batchOf(['a']), batchOf(['b']))).resolves.toHaveLength(2)
+
+      expect(harness.produced.map(({ request }) => valuesOf(request))).toEqual([
+        'warm',
+        'a',
+        'b',
+        'a',
+        'b',
+        'b',
+      ])
+    })
   })
 
   describe('a fatal producer writes nothing more, whichever identity or send path drained the request', () => {

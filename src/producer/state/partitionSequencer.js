@@ -215,6 +215,7 @@ class PartitionSequencer {
   #size = 0
   #now
   #maxInFlightPerPartition
+  #requireEstablished
   /** @type {Map<string, Map<number, PartitionEntry>>} */
   #topics = new Map()
   /** @type {Set<PartitionEntry>} */
@@ -227,13 +228,22 @@ class PartitionSequencer {
    * @param {number} [options.maxInFlightPerPartition=1] how many batches of one partition may be
    *   numbered and unacknowledged at once. One keeps a partition in order whatever happens to a
    *   request on its way to the broker: a later batch is numbered only once the one before it was
-   *   answered, so it can never reach the broker first.
+   *   answered, so it can never reach the broker first. Above one, the caller must refuse to write
+   *   a batch ahead of an earlier one of its partition never written.
+   * @param {boolean} [options.requireEstablished=false] whether a partition numbers one batch at a
+   *   time while the broker's sequence check cannot be relied on (see `#limitOf`)
    * @param {() => number} [options.now] the clock that stamps a new entry's `usedAt`; the drain
    *   stamps a numbered batch's entry with its gate's `now`
    */
-  constructor({ logger, maxInFlightPerPartition = 1, now = () => performance.now() }) {
+  constructor({
+    logger,
+    maxInFlightPerPartition = 1,
+    requireEstablished = false,
+    now = () => performance.now(),
+  }) {
     this.#logger = logger
     this.#maxInFlightPerPartition = maxInFlightPerPartition
+    this.#requireEstablished = requireEstablished
     this.#now = now
   }
 
@@ -257,8 +267,8 @@ class PartitionSequencer {
    * A partition is skipped - and the rest of the pass goes on - while its head batch waits out a
    * backoff, while it is not yet in the transaction, and while one of these holds:
    * - no producer id is held (no partition is drained at all);
-   * - the head batch was never sent, and the partition already has `maxInFlightPerPartition`
-   *   batches in flight, has an unresolved sequence, or is stale with batches still in flight. A
+   * - the head batch was never sent, and the partition already has as many batches in flight as it
+   *   may (`#limitOf`), has an unresolved sequence, or is stale with batches still in flight. A
    *   stale partition with nothing in flight restarts at 0 first;
    * - the head batch is a re-send that is not the partition's first batch in flight, the
    *   earliest numbered.
@@ -307,7 +317,7 @@ class PartitionSequencer {
 
         if (head.firstSequence === null) {
           if (
-            entry.inFlight.length >= this.#maxInFlightPerPartition ||
+            entry.inFlight.length >= this.#limitOf(entry, head) ||
             entry.unresolvedNextSequence !== null ||
             (entry.stale && entry.inFlight.length > 0)
           ) {
@@ -440,6 +450,9 @@ class PartitionSequencer {
    *   not the partition's next sequence; when it is - or while a sequence is unresolved -
    *   `FAIL_BATCH` (transactional) or `BUMP_EPOCH` (idempotent-only, only for the batch at the
    *   unresolved sequence, otherwise a re-send).
+   * - 45 or 59, with attempts left, for a batch of an idempotent-only producer sent behind one of
+   *   its partition not settled yet: `RETRY_IN_ORDER`. The earlier batch's failure explains it, and
+   *   a bump would renumber that batch while the broker may hold it.
    * - 45 or 59 with no attempts left: `FAIL_BATCH` (transactional) or `FAIL_BATCH_AND_BUMP`. Java's
    *   `UnknownProducerIdException` is an `OutOfOrderSequenceException`, and an idempotent-only
    *   producer bumps its epoch for either.
@@ -475,6 +488,9 @@ class PartitionSequencer {
       if (!canRetry) {
         return transactional ? 'FAIL_BATCH' : 'FAIL_BATCH_AND_BUMP'
       }
+      if (!transactional && this.isBehind(batch)) {
+        return 'RETRY_IN_ORDER'
+      }
 
       return code === UNKNOWN_PRODUCER_ID
         ? this.#unknownProducerId(batch, logStartOffset, transactional)
@@ -486,6 +502,26 @@ class PartitionSequencer {
     }
 
     return RETRIABLE_CATEGORIES.has(category) ? 'RETRY_IN_ORDER' : 'FAIL_BATCH_AND_REBASE'
+  }
+
+  /**
+   * Whether a batch in flight was numbered after another of its partition that is not settled.
+   * @param {PartitionBatch} batch
+   * @returns {boolean}
+   */
+  isBehind(batch) {
+    const entry = this.#lookup(batch.topic, batch.partition)
+    return entry !== undefined && entry.inFlight.indexOf(batch) > 0
+  }
+
+  /**
+   * Whether a batch's partition has any other batch in flight.
+   * @param {PartitionBatch} batch
+   * @returns {boolean}
+   */
+  hasOthersInFlight(batch) {
+    const entry = this.#lookup(batch.topic, batch.partition)
+    return entry !== undefined && entry.inFlight.some((other) => other !== batch)
   }
 
   /**
@@ -561,27 +597,65 @@ class PartitionSequencer {
 
   /**
    * Puts a batch whose current attempt was refused before anything of it was written back at the
-   * head of its partition's queue, unnumbered, for the drain to number afresh: a numbered batch
-   * gives its range back first, as `rebase` does (one batch in flight per partition leaves none
-   * numbered after it), so no sequence is skipped or used twice. A batch the sequencer does not
-   * hold yet - the second half of a cut batch - is only queued.
+   * head of its partition's batches never sent, unnumbered, for the drain to number afresh: a
+   * numbered batch gives its range back first, as `rebase` does, after every batch numbered behind
+   * it was put back the same way (`restoreUnsentAfter`), so no sequence is skipped or used twice.
+   * Re-sends numbered before it stay ahead. A batch the sequencer does not hold yet - the first
+   * half of a cut batch - is only queued.
    * @param {PartitionBatch} batch a batch never written
-   * @returns {void}
+   * @returns {PartitionBatch[]} the later batches put back, in order; the caller must keep their
+   *   current attempts from being written
    */
   restoreUnsent(batch) {
     const entry = this.#entryFor(batch.topic, batch.partition)
+    const later = this.restoreUnsentAfter(batch)
     const position = entry.inFlight.indexOf(batch)
     if (position >= 0) {
       this.#giveBack(entry, batch, position)
     } else {
       this.#remove(entry, batch)
     }
+    this.#queueUnsent(entry, batch)
+    return later
+  }
+
+  /**
+   * Puts every batch numbered after a batch never written back among its partition's batches never
+   * sent, in order and unnumbered. None of them was written either: a partition's batches are
+   * written in order.
+   * @param {PartitionBatch} batch a batch never written
+   * @returns {PartitionBatch[]} the batches put back, in order; the caller must keep their current
+   *   attempts from being written
+   */
+  restoreUnsentAfter(batch) {
+    const entry = this.#lookup(batch.topic, batch.partition)
+    const position = entry === undefined ? -1 : entry.inFlight.indexOf(batch)
+    if (position < 0) return []
+    const later = entry.inFlight.slice(position + 1)
+    for (const item of later.toReversed()) {
+      entry.nextSequence = item.firstSequence
+      this.#remove(entry, item)
+      this.#queueUnsent(entry, item)
+    }
+    return later
+  }
+
+  /**
+   * Queues a batch that holds no sequence any more ahead of the partition's other batches never
+   * sent, and behind its re-sends.
+   * @param {PartitionEntry} entry
+   * @param {PartitionBatch} batch
+   * @returns {void}
+   */
+  #queueUnsent(entry, batch) {
     batch.firstSequence = null
     batch.producerId = null
     batch.producerEpoch = null
     batch.entry = undefined
     batch.incarnation = undefined
-    entry.queued.insertAt(0, batch)
+    let index = 0
+    while (index < entry.queued.size && entry.queued.at(index).firstSequence !== null) index += 1
+    entry.queued.insertAt(index, batch)
   }
 
   /**
@@ -943,6 +1017,26 @@ class PartitionSequencer {
       inFlight: [...entry.inFlight],
       queued: [...entry.queued],
     }
+  }
+
+  /**
+   * How many batches a partition may have in flight for its first queued batch, never sent, to be
+   * numbered. With `requireEstablished` it is one until the partition's first batch is
+   * acknowledged - a broker that holds no state for the producer takes any first sequence, so a
+   * later batch reaching it alone would be accepted - and while a part of a refused request, or a
+   * re-send, is in flight or next.
+   * @param {PartitionEntry} entry
+   * @param {PartitionBatch} head
+   * @returns {number}
+   */
+  #limitOf(entry, head) {
+    if (!this.#requireEstablished) return this.#maxInFlightPerPartition
+    const [first] = entry.inFlight
+    return entry.lastAckedSequence === NO_SEQUENCE ||
+      head.child != null ||
+      (first !== undefined && (first.attempt > 0 || first.child != null))
+      ? 1
+      : this.#maxInFlightPerPartition
   }
 
   /**

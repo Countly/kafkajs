@@ -169,6 +169,8 @@ const definedKeys = (options) =>
  *   or `acks` an error instead of a reason to turn idempotence off with a warning
  * @param {string} [params.transactionalId]
  * @param {number} [params.transactionTimeout]
+ * @param {number} [params.maxInFlightPerPartition=1] how many batches of one partition the
+ *   idempotent sends may have unacknowledged at once; a transaction's sends keep one
  * @param {number} [params.linger=0] ms a batch waits for more records; 0 sends it at once
  * @param {number} [params.batchSize=16384] bytes of keys and values at which a batch is sent
  * @param {{ gzip?: number, zstd?: number }} [params.compressionLevels] per-codec levels
@@ -202,6 +204,7 @@ const createProducer = ({
   idempotent,
   transactionalId,
   transactionTimeout,
+  maxInFlightPerPartition = 1,
   linger = DEFAULTS.linger,
   batchSize = DEFAULTS.batchSize,
   deliveryTimeout,
@@ -360,6 +363,7 @@ const createProducer = ({
     transactionalId,
     retry: retryOptions,
     deliveryRetries: deliveryRetry.retries,
+    maxInFlightPerPartition,
     getGeneration,
     onFenced: fence,
   })

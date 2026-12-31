@@ -92,6 +92,7 @@ const PRODUCER_FIELDS = [
   'transactionalId',
   'transactionTimeout',
   'maxInFlightRequests',
+  'maxInFlightPerPartition',
   'linger',
   'batchSize',
   'deliveryTimeout',
@@ -143,6 +144,41 @@ const validateMaxInFlightRequests = (value) => {
   throw new KafkaJSNonRetriableError(
     `maxInFlightRequests must be null (unbounded) or an integer >= 1, got ${inspect(value)}`
   )
+}
+
+/**
+ * Accept the documented values for maxInFlightPerPartition: an integer from 1 to 5, the batches a
+ * broker remembers of each producer and partition to recognize a duplicate. Above 1 the producer
+ * must be idempotent and not transactional, and a connection must carry that many requests.
+ * @param {object} options
+ * @param {number} options.maxInFlightPerPartition
+ * @param {number|null} options.maxInFlightRequests
+ * @param {boolean} [options.idempotent]
+ * @param {string} [options.transactionalId]
+ * @returns {number}
+ * @throws {KafkaJSInvalidConfigurationError} on anything else, naming the option
+ */
+const validateMaxInFlightPerPartition = ({
+  maxInFlightPerPartition: value,
+  maxInFlightRequests,
+  idempotent,
+  transactionalId,
+}) => {
+  const refuse = (reason) => {
+    throw new KafkaJSInvalidConfigurationError(
+      `maxInFlightPerPartition ${reason}, got ${inspect(value)}`
+    )
+  }
+  if (!Number.isInteger(value) || value < 1 || value > MAX_IN_FLIGHT_REQUESTS_FOR_IDEMPOTENCE) {
+    refuse(`must be an integer from 1 to ${MAX_IN_FLIGHT_REQUESTS_FOR_IDEMPOTENCE}`)
+  }
+  if (value === 1) return value
+  if (transactionalId) refuse('must be 1 for a producer with a transactionalId')
+  if (idempotent != null && !idempotent) refuse('must be 1 with idempotent: false')
+  if (maxInFlightRequests !== null && value > maxInFlightRequests) {
+    refuse(`must not be above maxInFlightRequests (${maxInFlightRequests})`)
+  }
+  return value
 }
 
 /**
@@ -584,6 +620,9 @@ module.exports = class Client {
    * `idempotent: true` or a `transactionalId` asked for it.
    * @public
    * @param {object} [options]
+   * @param {number} [options.maxInFlightPerPartition=1] unacknowledged batches per partition, 1..5
+   *   and at most `maxInFlightRequests`; above 1 it asks for idempotence as `idempotent: true`
+   *   does, and is refused with `idempotent: false` or a `transactionalId`
    * @param {number} [options.linger=0] ms a batch waits for more records; 0 sends it at once
    * @param {number} [options.batchSize=16384] bytes of keys and values at which a batch is sent
    * @param {number} [options.deliveryTimeout] ms bounding the waiting and the retries of one send,
@@ -623,10 +662,11 @@ module.exports = class Client {
       metadataMaxAge = DEFAULT_METADATA_MAX_AGE,
       metadataMaxIdle = 300000,
       allowAutoTopicCreation,
-      idempotent,
+      idempotent: requestedIdempotent,
       transactionalId,
       transactionTimeout,
       maxInFlightRequests,
+      maxInFlightPerPartition = 1,
       linger,
       batchSize,
       deliveryTimeout,
@@ -661,6 +701,13 @@ module.exports = class Client {
     const inFlight = validateMaxInFlightRequests(
       maxInFlightRequests === undefined ? DEFAULT_MAX_IN_FLIGHT_REQUESTS : maxInFlightRequests
     )
+    const inFlightPerPartition = validateMaxInFlightPerPartition({
+      maxInFlightPerPartition,
+      maxInFlightRequests: inFlight,
+      idempotent: requestedIdempotent,
+      transactionalId,
+    })
+    const idempotent = inFlightPerPartition > 1 ? true : requestedIdempotent
     const resolvedIdempotent = resolveIdempotent({
       idempotent,
       transactionalId,
@@ -704,6 +751,7 @@ module.exports = class Client {
       idempotent: resolvedIdempotent,
       transactionalId,
       transactionTimeout,
+      maxInFlightPerPartition: inFlightPerPartition,
       linger: delivery.linger,
       batchSize: delivery.batchSize,
       deliveryTimeout: delivery.deliveryTimeout,
