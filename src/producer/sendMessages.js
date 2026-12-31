@@ -1145,6 +1145,7 @@ class DrainLoop {
           producerId: null,
           producerEpoch: null,
           attempt: 0,
+          resent: false,
           settlers: [...settlers, delivery],
           backoffUntil: 0,
           createdAt,

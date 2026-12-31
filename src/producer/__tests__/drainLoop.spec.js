@@ -3568,6 +3568,75 @@ describe('Producer > the idempotent drain loop', () => {
         'b',
       ])
     })
+
+    test('nothing new follows a batch sent again without spending a retry, while other partitions go on', async () => {
+      const held = deferred()
+      const codes = { a: [NOT_LEADER_OR_FOLLOWER], b: [OUT_OF_ORDER_SEQUENCE_NUMBER] }
+      const harness = createHarness({
+        layout: { [TOPIC]: { 0: 1, 1: 1 } },
+        maxInFlightPerPartition: 5,
+        answer: async (request, nodeId) => {
+          const value = valuesOf(request)
+          if (value === 'b' && codes.b.length === 0) await held.promise
+          return respond(request, nodeId, { 'topic-a/0': codes[value]?.shift() ?? 0 })
+        },
+      })
+      const values = () => harness.produced.map(({ request }) => valuesOf(request))
+      await harness.start()
+      await sendBatches(harness, batchOf(['warm']))
+      const sent = sendBatches(harness, batchOf(['a']), batchOf(['b']))
+      await settle()
+      const fresh = sendBatches(harness, batchOf(['c']))
+      await until(() => values().length === 5)
+      await sendBatches(harness, { ...batchOf(['other']), partition: 1 })
+
+      expect(values()).toEqual(['warm', 'a', 'b', 'a', 'b', 'other'])
+      expect(harness.manager.sequencer.entry(TOPIC, 0).queued[0].firstSequence).toBeNull()
+      held.resolve()
+      await Promise.all([sent, fresh])
+      expect(values().slice(6)).toEqual(['c'])
+    })
+
+    test.each([
+      ['never reached the log', false, ['warm@0 e0', 'b@0 e1', 'd@1 e1']],
+      ['is in the log, its answer lost', true, ['warm@0 e0', 'a@1 e0', 'b@2 e0', 'd@0 e1']],
+    ])(
+      'a batch between two that fail for good, which %s, is written once, and the next one after it',
+      async (_, logged, written) => {
+        const log = createPartitionLog()
+        const codes = {
+          a: logged ? [REQUEST_TIMED_OUT, INVALID_RECORD] : [INVALID_RECORD],
+          b: [REQUEST_TIMED_OUT],
+          c: [INVALID_RECORD],
+        }
+        const harness = createHarness({
+          layout: { [TOPIC]: { 0: 1 } },
+          maxInFlightPerPartition: 5,
+          answer: (request, nodeId) => {
+            const value = valuesOf(request)
+            const scripted = codes[value]?.shift()
+            const [{ firstSequence }] = request.topicData[0].partitions
+            const epoch = request.producerEpoch
+            const entry = `${value}@${firstSequence} e${epoch}`
+            const appends = scripted === undefined || (logged && scripted === REQUEST_TIMED_OUT)
+            const code = appends ? log.append('0', epoch, firstSequence, 1, entry) : scripted
+            const answered = code === 'duplicate' ? DUPLICATE_SEQUENCE_NUMBER : scripted || code
+            return respond(request, nodeId, { 'topic-a/0': answered })
+          },
+        })
+        await harness.start()
+        await sendBatches(harness, batchOf(['warm']))
+
+        const failed = sendBatches(harness, ...['a', 'b', 'c'].map((value) => batchOf([value])))
+        const outcome = failed.catch((e) => e)
+        await settle()
+        await sendBatches(harness, batchOf(['d']))
+
+        expect(await outcome).toMatchObject({ code: INVALID_RECORD })
+        expect(log.written).toEqual(written.map((entry) => `0:${entry}`))
+        expect(harness.manager.sequencer.hasInFlight()).toBe(false)
+      }
+    )
   })
 
   describe('a fatal producer writes nothing more, whichever identity or send path drained the request', () => {

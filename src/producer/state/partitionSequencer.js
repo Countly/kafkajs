@@ -17,6 +17,7 @@ const NO_STATE = Object.freeze({
   lastAckedSequence: NO_SEQUENCE,
   lastAckedOffset: NO_OFFSET,
   unresolvedNextSequence: null,
+  inFlight: Object.freeze([]),
 })
 
 /** Returned by `resolveUnresolved()` when no partition is marked; never mutated. */
@@ -155,7 +156,8 @@ const isIdle = (entry, idleBefore) =>
  * @property {number|null} producerEpoch the epoch that goes with `producerId`
  * @property {PartitionEntry} [entry] captured when numbered; disposal never creates a replacement
  * @property {number} [incarnation] entry stamp captured when numbered
- * @property {number} attempt 0 before the first re-send; one more per `requeue()`
+ * @property {number} attempt 0 before the first re-send; one more per counted `requeue()`
+ * @property {boolean} [resent] whether it was requeued, counted or not, with its sequence
  * @property {Array<{ resolve: Function, reject: Function }>} settlers
  * @property {number} backoffUntil 0, or the time before which the batch may not be re-sent
  * @property {number} createdAt
@@ -421,6 +423,7 @@ class PartitionSequencer {
   requeue(batch, backoffUntil, { counted = true } = {}) {
     const { queued, inFlight } = this.#entryFor(batch.topic, batch.partition)
     if (counted) batch.attempt += 1
+    batch.resent = true
     batch.backoffUntil = backoffUntil
 
     const rank = inFlight.indexOf(batch)
@@ -448,8 +451,8 @@ class PartitionSequencer {
    *   acknowledged offset; otherwise `FAIL_BATCH` (transactional) or `BUMP_EPOCH`.
    * - `OUT_OF_ORDER_SEQUENCE_NUMBER` (45), with attempts left: `RETRY_IN_ORDER` when the batch is
    *   not the partition's next sequence; when it is - or while a sequence is unresolved -
-   *   `FAIL_BATCH` (transactional) or `BUMP_EPOCH` (idempotent-only, only for the batch at the
-   *   unresolved sequence, otherwise a re-send).
+   *   `FAIL_BATCH` (transactional) or `BUMP_EPOCH` (idempotent-only, only for the partition's first
+   *   batch in flight with nothing after it acknowledged, otherwise a re-send).
    * - 45 or 59, with attempts left, for a batch of an idempotent-only producer sent behind one of
    *   its partition not settled yet: `RETRY_IN_ORDER`. The earlier batch's failure explains it, and
    *   a bump would renumber that batch while the broker may hold it.
@@ -653,6 +656,7 @@ class PartitionSequencer {
     batch.producerEpoch = null
     batch.entry = undefined
     batch.incarnation = undefined
+    batch.resent = false
     let index = 0
     while (index < entry.queued.size && entry.queued.at(index).firstSequence !== null) index += 1
     entry.queued.insertAt(index, batch)
@@ -853,7 +857,7 @@ class PartitionSequencer {
   /**
    * Records that a numbered batch with transmission history expired without a definitive answer, so the broker may hold sequences the client cannot account for. Until the
    * partition has nothing in flight and `resolveUnresolved()` settles it, the drain numbers
-   * nothing new there, and a 45 for the batch at the unresolved sequence counts as the next one.
+   * nothing new there, and a 45 for the partition's first batch in flight counts as the next one.
    * The caller establishes transmission history; an unstamped pending restart can mark its live entry despite its old incarnation, but a stamped obsolete attempt cannot.
    * The mark only moves forward, across the wrap too.
    * @see https://github.com/apache/kafka/blob/4.3/clients/src/main/java/org/apache/kafka/clients/producer/internals/Sender.java
@@ -1034,7 +1038,7 @@ class PartitionSequencer {
     const [first] = entry.inFlight
     return entry.lastAckedSequence === NO_SEQUENCE ||
       head.child != null ||
-      (first !== undefined && (first.attempt > 0 || first.child != null))
+      (first !== undefined && (first.resent || first.child != null))
       ? 1
       : this.#maxInFlightPerPartition
   }
@@ -1142,7 +1146,8 @@ class PartitionSequencer {
    * Reads the acknowledged and unresolved state of a batch's partition without creating an entry.
    * @param {PartitionBatch} batch
    * @returns {{ lastAckedSequence: number, lastAckedOffset: number,
-   *   unresolvedNextSequence: number|null }} the batch's partition, or what one with no state reads as
+   *   unresolvedNextSequence: number|null, inFlight: ReadonlyArray<PartitionBatch> }} the batch's
+   *   partition, or what one with no state reads as
    */
   #stateOf(batch) {
     return this.#lookup(batch.topic, batch.partition) || NO_STATE
@@ -1216,13 +1221,18 @@ class PartitionSequencer {
 
   /**
    * Picks the verdict for an `OUT_OF_ORDER_SEQUENCE_NUMBER` (45) with attempts left.
+   *
+   * While a sequence is unresolved, a 45 for the first batch in flight of an idempotent-only
+   * producer proves the broker holds neither it nor any batch numbered after it, so a bump may
+   * renumber them all, wherever the unresolved sequence is: several failed batches leave one mark,
+   * past the last of them. Not when a later batch was acknowledged: then the broker has this one.
    * @param {PartitionBatch} batch
    * @param {boolean} transactional
    * @returns {Verdict}
    */
   #outOfOrder(batch, transactional) {
-    const { unresolvedNextSequence: unresolved, lastAckedSequence } = this.#stateOf(batch)
-    if (unresolved === null) {
+    const { unresolvedNextSequence, lastAckedSequence, inFlight } = this.#stateOf(batch)
+    if (unresolvedNextSequence === null) {
       const next = !batch.sequenceReset && batch.firstSequence === addSequence(lastAckedSequence, 1)
       if (!next) {
         return 'RETRY_IN_ORDER'
@@ -1235,7 +1245,11 @@ class PartitionSequencer {
       return 'FAIL_BATCH'
     }
 
-    return batch.firstSequence === unresolved ? 'BUMP_EPOCH' : 'RETRY_IN_ORDER'
+    const absent =
+      inFlight[0] === batch &&
+      !batch.sequenceReset &&
+      !isForward(lastAckedSequence, batch.firstSequence)
+    return absent ? 'BUMP_EPOCH' : 'RETRY_IN_ORDER'
   }
 }
 

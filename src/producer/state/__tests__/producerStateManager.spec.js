@@ -576,6 +576,44 @@ describe('Producer > state > ProducerStateManager', () => {
       expect(next).toMatchObject({ firstSequence: 10, producerEpoch: 0 })
     })
 
+    test('idempotent-only, two of three batches fail: the one between them is out of sequence once, then it and the next batch go out under the new epoch', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+      const [c] = send(manager, createBatch())
+      manager.fail(a, failure(INVALID_RECORD))
+      manager.fail(b, failure(REQUEST_TIMED_OUT))
+      manager.sequencer.requeue(b, 0)
+      manager.fail(c, failure(INVALID_RECORD))
+      expect(manager.drain(NODE, LEADERS)).toEqual([b])
+
+      expect(manager.fail(b, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('BUMP_EPOCH')
+      manager.sequencer.requeue(b, 0)
+      expect(manager.drain(NODE, LEADERS)).toEqual([b])
+      expect(b).toMatchObject({ firstSequence: 0, producerEpoch: 1 })
+      manager.complete(b, { baseOffset: '0' })
+      const [next] = send(manager, createBatch())
+
+      expect(next).toMatchObject({ firstSequence: 5, producerEpoch: 1 })
+    })
+
+    test('idempotent-only, a batch whose answer was lost is never renumbered once a later one is acknowledged', async () => {
+      const manager = await idempotentManager()
+      const [lost] = send(manager, createBatch())
+      const [acked] = send(manager, createBatch())
+      const [failed] = send(manager, createBatch())
+      manager.fail(lost, failure(REQUEST_TIMED_OUT))
+      manager.sequencer.requeue(lost, 0)
+      manager.complete(acked, { baseOffset: '5' })
+      manager.fail(failed, failure(INVALID_RECORD))
+      manager.drain(NODE, LEADERS)
+
+      expect(manager.fail(lost, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('RETRY_IN_ORDER')
+
+      expect(lost.firstSequence).toEqual(0)
+      expect(manager.producerEpoch).toEqual(0)
+    })
+
     test('with its attempts spent it reassigns nothing', async () => {
       const manager = await transactionalManager()
       const [a] = send(manager, createBatch())
