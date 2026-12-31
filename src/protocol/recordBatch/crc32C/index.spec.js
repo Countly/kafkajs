@@ -38,6 +38,46 @@ describe('Protocol > RecordBatch > crc32C', () => {
     expect(crc32C(Buffer.from('123456789'))).toEqual(0xe3069283)
   })
 
+  // RFC 3720 appendix B.4.
+  test.each([
+    ['32 bytes of zeroes', Buffer.alloc(32), 0x8a9136aa],
+    ['32 bytes of ones', Buffer.alloc(32, 0xff), 0x62a8ab43],
+    ['32 incrementing bytes', Buffer.from(Array.from({ length: 32 }, (_, i) => i)), 0x46dd794e],
+    [
+      '32 decrementing bytes',
+      Buffer.from(Array.from({ length: 32 }, (_, i) => 31 - i)),
+      0x113fdb5c,
+    ],
+    [
+      'an iSCSI read command',
+      Buffer.from(
+        '01c0000000000000000000000000000014000000000004000000001400000018' +
+          '28000000000000000200000000000000',
+        'hex'
+      ),
+      0xd9963a56,
+    ],
+  ])('the RFC 3720 vector of %s', (_, buffer, expected) => {
+    expect([crc32C(buffer), createCrc32C(true)(buffer), createCrc32C(false)(buffer)]).toEqual([
+      expected,
+      expected,
+      expected,
+    ])
+  })
+
+  test('the unsigned checksum reads back from the wire as the signed int32 the decoder compares', () => {
+    for (const [input, signed] of [
+      ['123456789', -486108541],
+      ['', 0],
+      [Buffer.alloc(32, 0xff), 1655221059],
+    ]) {
+      const checksum = crc32C(Buffer.from(input))
+      const wire = Buffer.alloc(4)
+      wire.writeUInt32BE(checksum)
+      expect([checksum | 0, wire.readInt32BE()]).toEqual([signed, signed])
+    }
+  })
+
   // Computed with a bit-at-a-time reference over the reflected Castagnoli polynomial 0x82F63B78.
   const BY_LENGTH = [
     0x00000000, 0x86b737ba, 0x8d10d7a1, 0x765a7c83, 0x65f1c5dc, 0x5d2e4463, 0x63c6d8d2, 0x5110a112,
@@ -119,6 +159,23 @@ describe('Protocol > RecordBatch > crc32C', () => {
       ])
     })
 
+    test('bytes outside an unaligned view never change its checksum', () => {
+      for (const length of [0, 1, 63, 64, 65, 255, 256, 257, 271, 272, 273, 1024, 7000]) {
+        for (let offset = 0; offset < 4; offset++) {
+          const store = Buffer.from(pool.subarray(0, offset + length + 3))
+          const view = store.subarray(offset, offset + length)
+          const expected = reference(view)
+          store.fill(0xa5, 0, offset)
+          store.fill(0x5a, offset + length)
+          expect([crc32C(view), nativeOrder(view), byteOrderIndependent(view)]).toEqual([
+            expected,
+            expected,
+            expected,
+          ])
+        }
+      }
+    })
+
     test('a buffer ending at the end of its store, at a length that is not a multiple of 4, matches a byte-at-a-time reference', () => {
       for (let length = 64; length < 80; length++) {
         const store = new ArrayBuffer(length)
@@ -135,6 +192,46 @@ describe('Protocol > RecordBatch > crc32C', () => {
       const buffer = Buffer.from(new SharedArrayBuffer(1024), 1, 1001)
       buffer.set(pool.subarray(0, 1001))
       expect([crc32C(buffer), nativeOrder(buffer)]).toEqual([reference(buffer), reference(buffer)])
+    })
+  })
+
+  describe('the built-in of node:zlib', () => {
+    afterEach(() => {
+      jest.dontMock('zlib')
+      jest.resetModules()
+    })
+
+    /** Loads the module on a Node whose `zlib.crc32c` is the one given, or that has none. */
+    const loadWith = (builtIn) => {
+      let loaded
+      jest.doMock('zlib', () => ({ ...jest.requireActual('zlib'), crc32c: builtIn }))
+      jest.isolateModules(() => {
+        loaded = require('./index')
+      })
+      return loaded
+    }
+
+    test('is given the buffer alone and its answer is returned unsigned', () => {
+      const builtIn = jest.fn(() => 0xe3069283)
+      const buffer = Buffer.from('abc')
+      expect(loadWith(builtIn)(buffer)).toBe(0xe3069283)
+      expect(builtIn.mock.calls).toEqual([[buffer]])
+      expect(builtIn.mock.calls[0][0]).toBe(buffer)
+    })
+
+    test('is not given a view over shared memory', () => {
+      const builtIn = jest.fn()
+      const buffer = Buffer.from(new SharedArrayBuffer(9))
+      buffer.write('123456789')
+      expect(loadWith(builtIn)(buffer)).toBe(0xe3069283)
+      expect(builtIn).not.toHaveBeenCalled()
+    })
+
+    test('is replaced by the JavaScript implementation on a Node without it', () => {
+      const fallback = loadWith(undefined)
+      expect(fallback(Buffer.from('123456789'))).toBe(0xe3069283)
+      expect(fallback(Buffer.alloc(0))).toBe(0)
+      expect(fallback(bytes(100003))).toBe(0xd351be60)
     })
   })
 })

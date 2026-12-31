@@ -1,13 +1,15 @@
 /**
- * CRC32C (Castagnoli) checksum, computed with the "slicing-by-8" technique: eight bytes are
- * folded per loop iteration against eight precomputed lookup tables, instead of one byte against
- * one table. Same polynomial and bit-reflection as the classic byte-at-a-time table implementation
- * this replaces (measured ~2.3x faster at the 64 KB batch size that dominates real fetch traffic;
- * see the CHANGELOG for the benchmark).
+ * CRC32C (Castagnoli) checksum: Node's own `zlib.crc32c` where it exists (26.14 and later), else
+ * computed here with the "slicing-by-8" technique: eight bytes are folded per loop iteration
+ * against eight precomputed lookup tables, instead of one byte against one table. Same polynomial
+ * and bit-reflection as the classic byte-at-a-time table implementation this replaces (measured
+ * ~2.3x faster at the 64 KB batch size that dominates real fetch traffic; see the CHANGELOG for the
+ * benchmark).
  * @see https://github.com/ashi009/node-fast-crc32c/blob/master/impls/js_crc32c.js (reference byte-at-a-time table)
  */
 
 const os = require('os')
+const zlib = require('zlib')
 const { isSharedArrayBuffer } = require('util').types
 
 const REVERSED_POLYNOMIAL = 0x82f63b78
@@ -142,10 +144,18 @@ const createCrc32C = (littleEndian) => (buffer) => {
   return (crc ^ 0xffffffff) >>> 0
 }
 
+const portableCrc32C = createCrc32C(os.endianness() === 'LE')
+const builtInCrc32C = zlib.crc32c
+
 /**
- * Computes the CRC32C (Castagnoli) checksum of a buffer.
+ * Computes the CRC32C (Castagnoli) checksum of a buffer. Views over shared memory, which can
+ * change under the read, are always read byte by byte in JavaScript.
  * @type {(buffer: Uint8Array) => number} returns the unsigned 32-bit checksum
  */
-const crc32C = createCrc32C(os.endianness() === 'LE')
+const crc32C =
+  typeof builtInCrc32C === 'function'
+    ? (buffer) =>
+        isSharedArrayBuffer(buffer.buffer) ? portableCrc32C(buffer) : builtInCrc32C(buffer)
+    : portableCrc32C
 
 module.exports = { crc32C, createCrc32C }
