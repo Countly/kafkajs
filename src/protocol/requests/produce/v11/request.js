@@ -4,6 +4,13 @@ const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
 const buildBatches = require('../buildBatches')
+const { writeBody, encodeUncompressed, compactStringSize } = require('../flexibleBody')
+
+/** A topic is keyed by its name. */
+const TOPIC_KEY = {
+  size: compactStringSize,
+  write: (encoder, name) => encoder.writeUVarIntString(name),
+}
 
 /**
  * ProduceRequest (Version: 11) — flexible (KIP-482), request header v2
@@ -65,25 +72,20 @@ module.exports = ({
     // Everything is written straight into this one encoder, sized for it, so each record batch is
     // copied once.
     const encoder = new Encoder(sizeBound)
-      .writeUVarIntString(transactionalId)
-      .writeInt16(acks)
-      .writeInt32(timeout)
-      .writeUVarInt(topics.length + 1)
-
-    for (const { key, batches } of topics) {
-      encoder.writeUVarIntString(key).writeUVarInt(batches.length + 1)
-      for (const { partition, recordBatch } of batches) {
-        encoder
-          .writeInt32(partition)
-          .writeUVarInt(recordBatch.size() + 1)
-          .writeEncoder(recordBatch)
-          .writeTaggedFields()
-      }
-      encoder.writeTaggedFields()
-    }
-
-    return encoder.writeTaggedFields()
+    writeBody(encoder, { transactionalId, acks, timeout, topics }, TOPIC_KEY, ({ recordBatch }) => {
+      encoder.writeUVarInt(recordBatch.size() + 1).writeEncoder(recordBatch)
+    })
+    return encoder
   },
+  encodeFramed:
+    compression === Types.None
+      ? (header) =>
+          encodeUncompressed(
+            header,
+            { acks, timeout, transactionalId, producerId, producerEpoch, topicData },
+            { ...TOPIC_KEY, of: (topic) => topic }
+          )
+      : undefined,
 })
 
 const partitionsEncoder =

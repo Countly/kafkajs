@@ -397,4 +397,73 @@ describe('Broker > produce > records taken over during the call', () => {
       },
     ])
   })
+
+  test('an uncompressed v13 request drops its records once written, before its answer', async () => {
+    const harness = createGroupApiBroker({
+      versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 13 } },
+      respond: () => null,
+    })
+    harnesses.push(harness)
+    const built = []
+    const lookup = harness.broker.lookupRequestWithMax.bind(harness.broker)
+    jest.spyOn(harness.broker, 'lookupRequestWithMax').mockImplementation((...args) => {
+      const build = lookup(...args)
+      return (options) => {
+        built.push(options)
+        return build(options)
+      }
+    })
+
+    const produced = harness.broker.produce({
+      acks: -1,
+      timeout: 30000,
+      topicData,
+      topicIds: new Map([['test-topic', TOPIC_ID]]),
+      perPartitionResults: true,
+    })
+    while (harness.requests.length === 0) await new Promise(setImmediate)
+
+    expect(harness.requests[0].apiVersion).toBe(13)
+    expect(built[0].topicData[0].partitions.map(({ messages }) => messages)).toEqual([null, null])
+    await harness.release(MIXED_BY_ID)
+    await expect(produced).resolves.toHaveLength(2)
+  })
+
+  test.each([
+    [11, 1],
+    [12, 2],
+  ])(
+    'an uncompressed transactional v%i request drops its records once written, before its answer',
+    async (version, transactionVersion) => {
+      const harness = createGroupApiBroker({
+        versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 13 } },
+        respond: () => null,
+      })
+      harnesses.push(harness)
+      const built = []
+      const lookup = harness.broker.lookupRequestWithMax.bind(harness.broker)
+      jest.spyOn(harness.broker, 'lookupRequestWithMax').mockImplementation((...args) => {
+        const build = lookup(...args)
+        return (options) => {
+          built.push(options)
+          return build(options)
+        }
+      })
+
+      const produced = harness.broker.produce({
+        acks: -1,
+        timeout: 30000,
+        topicData,
+        transactionalId: 'tx',
+        transactionVersion,
+        perPartitionResults: true,
+      })
+      while (harness.requests.length === 0) await new Promise(setImmediate)
+
+      expect(harness.requests[0].apiVersion).toBe(version)
+      expect(built[0].topicData[0].partitions.map(({ messages }) => messages)).toEqual([null, null])
+      await harness.release(MIXED)
+      await expect(produced).resolves.toHaveLength(2)
+    }
+  )
 })
