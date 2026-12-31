@@ -4,7 +4,7 @@
 
 ### Added
 
-- `kafka.producer({ maxInFlightPerPartition })` lets an idempotent producer have up to 5 batches of one partition unacknowledged at once, still written once and in order. It accepts an integer from 1 to 5, at most `maxInFlightRequests`. The default is 1, which sends as before. A value above 1 asks for idempotence as `idempotent: true` does, and throws with `idempotent: false` or a `transactionalId`. It raises the throughput of a busy partition and uses more memory: see [the producing guide](docs/Producing.md#partition-throughput).
+- `kafka.producer({ maxInFlightPerPartition })` lets an idempotent producer have up to 5 batches of one partition unacknowledged at once, still written once and in order. It accepts an integer from 1 to 5. The default is 1, which sends as before. A value above 1 asks for idempotence as `idempotent: true` does, needs `maxInFlightRequests` between that value and 5 (not `null`), and throws with `idempotent: false` or a `transactionalId`. It raises the throughput of a busy partition and uses more memory: see [the producing guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Producing.md#partition-throughput).
 
 ### Performance
 

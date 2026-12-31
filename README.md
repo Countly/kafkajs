@@ -92,7 +92,7 @@ TypeScript types are included. The [examples](./examples) folder has longer prog
 
 ## Features
 
-- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline, a memory limit and optional [pipelining within a partition](./docs/Producing.md#partition-throughput). Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
+- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline, a memory limit and optional [pipelining within a partition](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Producing.md#partition-throughput). Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
 - **[Consumer](./docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
 - **[Share consumer](./docs/ShareConsumer.md):** Kafka 4.2+ share groups, where several consumers read the same partition and acknowledge, release or reject each record.
 - **[Admin client](./docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.

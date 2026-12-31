@@ -270,10 +270,11 @@ export interface ProducerConfig extends ClientTelemetryConfig {
    */
   maxInFlightRequests?: number | null
   /**
-   * Batches of one partition an idempotent producer may have unacknowledged at once: 1 to 5, at
-   * most `maxInFlightRequests`; defaults to 1. Above 1 raises the throughput of a
-   * busy partition over a long round trip, for more memory, and asks for idempotence as
-   * `idempotent: true` does; `idempotent: false` or a `transactionalId` with it throws.
+   * Batches of one partition an idempotent producer may have unacknowledged at once: 1 to 5;
+   * defaults to 1. Above 1 raises the throughput of a busy partition over a long round trip, for
+   * more memory, and asks for idempotence as `idempotent: true` does. It then needs
+   * `maxInFlightRequests` between this value and 5 (not null), and throws with
+   * `idempotent: false` or a `transactionalId`.
    */
   maxInFlightPerPartition?: 1 | 2 | 3 | 4 | 5
   /**
