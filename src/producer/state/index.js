@@ -121,6 +121,8 @@ class ProducerStateManager {
    *   options for the requests this class makes on the send path - AddPartitionsToTxn, and a
    *   producer id lost to the epoch ceiling
    * @param {number} [options.deliveryRetries=retry.retries] how many times a batch is sent again
+   * @param {number} [options.maxInFlightPerPartition=1] how many batches of one partition may be
+   *   unacknowledged at once; above 1 only for an idempotent-only manager
    * @param {(lifecycle?: import('../generation')) => Promise<import('./producerIdAndEpoch').InitProducerIdTarget>} options.findBroker
    *   what an InitProducerId goes to, asked again for every request with the producer lifecycle
    *   the operation captured
@@ -139,6 +141,7 @@ class ProducerStateManager {
     transactionTimeout,
     retry = {},
     deliveryRetries = retry.retries,
+    maxInFlightPerPartition = 1,
     findBroker,
     addPartitionsToTxn,
     getGeneration = () => undefined,
@@ -154,7 +157,12 @@ class ProducerStateManager {
     this.#addPartitionsToTxn = addPartitionsToTxn
     this.#now = now
     this.#checkedAt = now()
-    this.#sequencer = new PartitionSequencer({ logger, now })
+    this.#sequencer = new PartitionSequencer({
+      logger,
+      maxInFlightPerPartition,
+      requireEstablished: maxInFlightPerPartition > 1,
+      now,
+    })
     this.#transaction = new TransactionState()
     this.#version = new TransactionVersion()
     this.#offsets = new TransactionOffsets(logger)
@@ -511,6 +519,9 @@ class ProducerStateManager {
    *   instead and the verdict is `FAIL_BATCH`: nothing is drained once armed.
    * - `FAIL_BATCH`, `FAIL_BATCH_AND_REBASE`, `FAIL_BATCH_AND_BUMP`: the batch has left the
    *   sequencer - with its sequences given back, or the epoch bumped - and the caller rejects it.
+   *   While an idempotent-only producer has other batches of the partition in flight, the bump
+   *   waits: the sequence is left unresolved, and the bump comes once the broker's answers show
+   *   that it holds none of the batches it would renumber.
    *   `FAIL_BATCH` arms `ABORTABLE_ERROR` for a transactional `UNKNOWN_PRODUCER_ID` or
    *   `OUT_OF_ORDER_SEQUENCE_NUMBER` and for an expired batch inside a transaction, and
    *   `FATAL_ERROR` for `INVALID_PRODUCER_ID_MAPPING`; an expired batch, and a re-sent one
@@ -579,15 +590,31 @@ class ProducerStateManager {
         if (this.#transactional) {
           this.sequencer.rebase(batch)
         } else {
-          this.sequencer.fail(batch)
-          this.#bump(topic, partition)
+          this.#failAndBump(batch)
         }
         return verdict
       case 'FAIL_BATCH_AND_BUMP':
-        this.sequencer.fail(batch)
-        this.#bump(topic, partition)
+        this.#failAndBump(batch)
         return verdict
     }
+  }
+
+  /**
+   * Settles a batch of an idempotent-only producer that failed for good and bumps the epoch: at
+   * once when nothing else of its partition is in flight, otherwise when its unresolved sequence
+   * is settled. A bump renumbers the batches in flight, and one whose answer was lost may already
+   * be in the log.
+   * @param {PartitionBatch} batch
+   * @returns {void}
+   */
+  #failAndBump(batch) {
+    if (this.sequencer.hasOthersInFlight(batch)) {
+      this.sequencer.markUnresolved(batch)
+      this.sequencer.fail(batch)
+      return
+    }
+    this.sequencer.fail(batch)
+    this.#bump(batch.topic, batch.partition)
   }
 
   /**

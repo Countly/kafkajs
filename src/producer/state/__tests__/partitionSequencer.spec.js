@@ -62,14 +62,14 @@ const createGate = (overrides = {}) => ({
 
 /**
  * A sequencer with no partition state.
- * @param {{ maxInFlightPerPartition?: number }} [options] `PIPELINED` raises the production
+ * @param {{ maxInFlightPerPartition?: number }} [options] `PIPELINED` raises the default
  *   limit of one batch in flight per partition
  */
 const build = (options = {}) => new PartitionSequencer({ logger: newLogger(), ...options })
 
 /**
  * The limit of the cases with several batches of one partition in flight: states that cannot occur
- * at the production limit of one batch per partition, kept for a future per-partition pipelining.
+ * at the default limit of one batch per partition, only with a higher `maxInFlightPerPartition`.
  */
 const PIPELINED = { maxInFlightPerPartition: 5 }
 
@@ -1833,5 +1833,86 @@ describe('PartitionSequencer reclaim()', () => {
     sequencer.resetAll()
     expect(sequencer.entriesCreated()).toEqual(5)
     expect(sequencer.entryCount()).toEqual(1)
+  })
+})
+
+describe('PartitionSequencer with several batches of an established partition in flight', () => {
+  /** A partition whose first batch, records 0-4, is acknowledged. */
+  const established = () => {
+    const sequencer = build({ ...PIPELINED, requireEstablished: true })
+    const [warm] = send(sequencer, createBatch())
+    sequencer.complete(warm, { baseOffset: '0' })
+    return sequencer
+  }
+  /** Drains until the sequencer has nothing left to give. */
+  const drainAll = (sequencer) => {
+    const drained = []
+    for (let next = drain(sequencer); next.length > 0; next = drain(sequencer)) {
+      drained.push(...next)
+    }
+    return drained
+  }
+
+  test('a partition numbers one batch until its first is acknowledged, then up to the limit', () => {
+    const sequencer = build({ ...PIPELINED, requireEstablished: true })
+    const batches = Array.from({ length: 7 }, () => createBatch())
+    sequencer.enqueue(batches)
+
+    expect(drainAll(sequencer)).toEqual([batches[0]])
+    sequencer.complete(batches[0], { baseOffset: '0' })
+
+    expect(drainAll(sequencer)).toEqual(batches.slice(1, 6))
+    expect(sequencesOf(batches)).toEqual([0, 5, 10, 15, 20, 25, null])
+  })
+
+  test('nothing new is numbered while the first batch in flight is a re-send', () => {
+    const sequencer = established()
+    const [first, second, fresh] = [createBatch(), createBatch(), createBatch()]
+    sequencer.enqueue([first, second])
+    drainAll(sequencer)
+    sequencer.enqueue([fresh])
+    sequencer.requeue(first, 0)
+
+    expect(drainAll(sequencer)).toEqual([first])
+    sequencer.complete(first, { baseOffset: '5' })
+
+    expect(drainAll(sequencer)).toEqual([fresh])
+    expect(fresh.firstSequence).toBe(15)
+  })
+
+  test('a batch never written goes back with those numbered after it, behind an earlier re-send', () => {
+    const sequencer = established()
+    const [resent, refused, second, third] = Array.from({ length: 4 }, () => createBatch())
+    sequencer.enqueue([resent, refused, second, third])
+    drainAll(sequencer)
+    sequencer.requeue(resent, 0)
+    sequencer.requeue(third, 0, { counted: false })
+
+    expect(sequencer.restoreUnsent(refused)).toEqual([second, third])
+
+    expect(sequencer.entry(TOPIC, 0)).toMatchObject({
+      nextSequence: 10,
+      inFlight: [resent],
+      queued: [resent, refused, second, third],
+    })
+    expect(sequencesOf([refused, second, third])).toEqual([null, null, null])
+    expect(drainAll(sequencer)).toEqual([resent])
+    sequencer.complete(resent, { baseOffset: '5' })
+    expect(drainAll(sequencer)).toEqual([refused, second, third])
+    expect(sequencesOf([refused, second, third])).toEqual([10, 15, 20])
+  })
+
+  test('an OUT_OF_ORDER_SEQUENCE_NUMBER behind an unsettled batch is re-sent, and bumps only once it is first', () => {
+    const sequencer = established()
+    const [first, expired, last] = [createBatch(), createBatch(), createBatch()]
+    sequencer.enqueue([first, expired, last])
+    drainAll(sequencer)
+    sequencer.markUnresolved(expired)
+    sequencer.fail(expired)
+    const outOfOrder = failure({ category: 'abortable', code: OUT_OF_ORDER_SEQUENCE_NUMBER })
+
+    expect(sequencer.verdict(last, outOfOrder)).toEqual('RETRY_IN_ORDER')
+    sequencer.complete(first, { baseOffset: '5' })
+    expect(sequencer.verdict(last, outOfOrder)).toEqual('BUMP_EPOCH')
   })
 })
