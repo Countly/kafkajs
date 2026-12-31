@@ -121,6 +121,69 @@ const outputLength = (output) => {
 }
 
 /**
+ * A batch ready to be written: its records and its header fields, each converted once.
+ * @param {object} options as `writeRecordBatch` takes them
+ * @returns {{ entries: import('../entries').RecordEntries, attributes: number, id: Long,
+ *   epoch: number, sequence: number, records: RecordsSection }}
+ */
+const prepareBatch = ({
+  entries,
+  compression = Compression.None,
+  producerId = -1,
+  producerEpoch = 0,
+  firstSequence = 0,
+  transactional = false,
+}) => ({
+  entries,
+  attributes: (compression & COMPRESSION_CODEC_MASK) | (transactional ? TRANSACTIONAL_MASK : 0),
+  id: Long.fromValue(producerId),
+  epoch: +producerEpoch,
+  sequence: +firstSequence,
+  records: new RecordsSection(entries),
+})
+
+/**
+ * Writes the header of a batch whose records are already in place, the CRC32C last.
+ * @param {Buffer} target exactly the batch's bytes
+ * @param {ReturnType<typeof prepareBatch>} batch
+ * @returns {void}
+ */
+const writeHeader = (target, { entries, attributes, id, epoch, sequence }) => {
+  target.fill(0, 0, 8)
+  target.writeInt32BE(target.length - 12, 8)
+  target.writeInt32BE(0, 12)
+  target.writeInt8(MAGIC_BYTE, 16)
+  target.writeInt16BE(attributes, CRC_START)
+  target.writeInt32BE(entries.count - 1, 23)
+  writeTimestamp(target, 27, entries.first)
+  writeTimestamp(target, 35, entries.max)
+  target.writeInt32BE(id.getHighBits(), 43)
+  target.writeInt32BE(id.getLowBits(), 47)
+  target.writeInt16BE(epoch, 51)
+  target.writeInt32BE(sequence, 53)
+  target.writeInt32BE(entries.count, 57)
+  target.writeUInt32BE(crc32C(target.subarray(CRC_START)), 17)
+}
+
+/**
+ * @param {ReturnType<typeof prepareBatch>} batch
+ * @returns {number} the bytes of the batch when it is not compressed
+ */
+const uncompressedSize = ({ records }) => BATCH_OVERHEAD + records.size()
+
+/**
+ * Writes an uncompressed batch in place.
+ * @param {Buffer} target exactly `uncompressedSize(batch)` bytes
+ * @param {ReturnType<typeof prepareBatch>} batch
+ * @returns {void}
+ * @throws {import('../../../errors').KafkaJSInvariantViolation} when the records do not fill it
+ */
+const writeUncompressed = (target, batch) => {
+  assertWritten(target, batch.records.write(target, BATCH_OVERHEAD))
+  writeHeader(target, batch)
+}
+
+/**
  * Writes one magic-2 record batch from owned entries into a buffer of exactly its size: sizes
  * first, one allocation, every field in place, the CRC32C computed over the buffer itself. Its
  * bytes are those the `RecordBatch` and `Record` encoders write for the same records. The first
@@ -140,47 +203,26 @@ const outputLength = (output) => {
  * @returns {Promise<Buffer>} the batch, from its first offset to its last record
  * @throws {Error} what the codec throws, and a `TypeError` for a compression with no codec
  */
-const writeRecordBatch = async ({
-  entries,
-  compression = Compression.None,
-  compressionLevel,
-  compressionCodec,
-  producerId = -1,
-  producerEpoch = 0,
-  firstSequence = 0,
-  transactional = false,
-}) => {
-  const attributes =
-    (compression & COMPRESSION_CODEC_MASK) | (transactional ? TRANSACTIONAL_MASK : 0)
-  const id = Long.fromValue(producerId)
-  const epoch = +producerEpoch
-  const sequence = +firstSequence
-  const records = new RecordsSection(entries)
-  let batch
+const writeRecordBatch = async (options) => {
+  const { compression = Compression.None, compressionLevel, compressionCodec } = options
+  const batch = prepareBatch(options)
   if (compression === Compression.None) {
-    batch = Buffer.allocUnsafeSlow(BATCH_OVERHEAD + records.size())
-    assertWritten(batch, records.write(batch, BATCH_OVERHEAD))
-  } else {
-    const output = await compress(compression, compressionLevel, compressionCodec, records)
-    batch = Buffer.allocUnsafeSlow(BATCH_OVERHEAD + outputLength(output))
-    batch.set(output, BATCH_OVERHEAD)
+    const target = Buffer.allocUnsafeSlow(uncompressedSize(batch))
+    writeUncompressed(target, batch)
+    return target
   }
 
-  batch.fill(0, 0, 8)
-  batch.writeInt32BE(batch.length - 12, 8)
-  batch.writeInt32BE(0, 12)
-  batch.writeInt8(MAGIC_BYTE, 16)
-  batch.writeInt16BE(attributes, CRC_START)
-  batch.writeInt32BE(entries.count - 1, 23)
-  writeTimestamp(batch, 27, entries.first)
-  writeTimestamp(batch, 35, entries.max)
-  batch.writeInt32BE(id.getHighBits(), 43)
-  batch.writeInt32BE(id.getLowBits(), 47)
-  batch.writeInt16BE(epoch, 51)
-  batch.writeInt32BE(sequence, 53)
-  batch.writeInt32BE(entries.count, 57)
-  batch.writeUInt32BE(crc32C(batch.subarray(CRC_START)), 17)
-  return batch
+  const output = await compress(compression, compressionLevel, compressionCodec, batch.records)
+  const target = Buffer.allocUnsafeSlow(BATCH_OVERHEAD + outputLength(output))
+  target.set(output, BATCH_OVERHEAD)
+  writeHeader(target, batch)
+  return target
 }
 
-module.exports = { writeRecordBatch, BATCH_OVERHEAD }
+module.exports = {
+  writeRecordBatch,
+  prepareBatch,
+  uncompressedSize,
+  writeUncompressed,
+  BATCH_OVERHEAD,
+}

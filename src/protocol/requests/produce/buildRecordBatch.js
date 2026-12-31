@@ -3,6 +3,13 @@ const { captureEntries, RecordEntries } = require('../../recordBatch/entries')
 const { writeRecordBatch } = require('../../recordBatch/v0/writer')
 
 /**
+ * @param {object[]|RecordEntries} messages
+ * @returns {RecordEntries} entries already captured as they are, plain messages captured now
+ */
+const entriesOf = (messages) =>
+  RecordEntries.is(messages) ? messages : captureEntries(messages, { now: Date.now() })
+
+/**
  * Builds the record batch for one partition's messages. Identical across every Produce request
  * version — only the outer framing differs (classic INT32-length `BYTES` vs flexible
  * `COMPACT_NULLABLE_RECORDS`), which each version's own `partitionsEncoder` applies to the
@@ -39,11 +46,8 @@ module.exports = async ({
   producerId,
   producerEpoch,
 }) => {
-  const entries = RecordEntries.is(messages)
-    ? messages
-    : captureEntries(messages, { now: Date.now() })
   const batch = await writeRecordBatch({
-    entries,
+    entries: entriesOf(messages),
     compression,
     compressionLevel,
     compressionCodec,
@@ -54,3 +58,5 @@ module.exports = async ({
   })
   return Encoder.wrap(batch)
 }
+
+module.exports.entriesOf = entriesOf

@@ -4,7 +4,18 @@ const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
 const buildBatches = require('../buildBatches')
+const { assertWritten } = require('../../../recordBatch/entries')
+const { uvarintSize } = require('../../../recordBatch/varint')
+const {
+  prepareBatch,
+  uncompressedSize,
+  writeUncompressed,
+} = require('../../../recordBatch/v0/writer')
 const { KafkaJSInvariantViolation } = require('../../../../errors')
+
+const { entriesOf } = buildRecordBatch
+
+const UUID_SIZE = 16
 
 /**
  * ProduceRequest (Version: 13) - flexible, request header v2, topic ids (KIP-516)
@@ -58,26 +69,105 @@ module.exports = ({
     // Everything is written straight into this one encoder, sized for it, so each record batch is
     // copied once.
     const encoder = new Encoder(sizeBound)
-      .writeUVarIntString(transactionalId)
-      .writeInt16(acks)
-      .writeInt32(timeout)
-      .writeUVarInt(topics.length + 1)
+    writeBody(encoder, { transactionalId, acks, timeout, topics }, ({ recordBatch }) => {
+      encoder.writeUVarInt(recordBatch.size() + 1).writeEncoder(recordBatch)
+    })
+    return encoder
+  },
+  // Only an uncompressed request: the sizes of its batches are known before any is written.
+  encodeFramed:
+    compression === Types.None
+      ? (header) =>
+          encodeUncompressed(header, {
+            acks,
+            timeout,
+            transactionalId,
+            producerId,
+            producerEpoch,
+            topicData,
+            topicIds,
+          })
+      : undefined,
+})
 
-    for (const { key, batches } of topics) {
-      encoder.writeUuid(key).writeUVarInt(batches.length + 1)
-      for (const { partition, recordBatch } of batches) {
-        encoder
-          .writeInt32(partition)
-          .writeUVarInt(recordBatch.size() + 1)
-          .writeEncoder(recordBatch)
-          .writeTaggedFields()
-      }
+/**
+ * Writes the request's body, the one definition of its layout.
+ * @param {Encoder} encoder
+ * @param {object} body
+ * @param {?string} body.transactionalId
+ * @param {number} body.acks
+ * @param {number} body.timeout
+ * @param {{ key: string, batches: { partition: number }[] }[]} body.topics
+ * @param {(batch: object) => void} writeRecords writes a batch's compact length and its bytes
+ * @returns {void}
+ */
+const writeBody = (encoder, { transactionalId, acks, timeout, topics }, writeRecords) => {
+  encoder
+    .writeUVarIntString(transactionalId)
+    .writeInt16(acks)
+    .writeInt32(timeout)
+    .writeUVarInt(topics.length + 1)
+
+  for (const { key, batches } of topics) {
+    encoder.writeUuid(key).writeUVarInt(batches.length + 1)
+    for (const batch of batches) {
+      encoder.writeInt32(batch.partition)
+      writeRecords(batch)
       encoder.writeTaggedFields()
     }
+    encoder.writeTaggedFields()
+  }
 
-    return encoder.writeTaggedFields()
-  },
-})
+  encoder.writeTaggedFields()
+}
+
+/**
+ * Encodes an uncompressed request after `header` in one buffer of exactly their size: every size
+ * is taken first, then each record batch is written in its place.
+ * @param {Buffer} header the frame's bytes before the body
+ * @param {object} request the fields of the request, as the codec takes them
+ * @returns {Encoder} the header and the body
+ * @throws {Error} what `encode` throws for the same request
+ */
+const encodeUncompressed = (
+  header,
+  { acks, timeout, transactionalId, producerId, producerEpoch, topicData, topicIds }
+) => {
+  const idLength = Buffer.byteLength(transactionalId ?? '')
+  let size = header.length + uvarintSize(idLength + 1) + idLength
+  size += 2 + 4 + uvarintSize(topicData.length + 1) + 1
+
+  const topics = []
+  for (const { topic, partitions } of topicData) {
+    const batches = []
+    for (const { partition, messages, firstSequence } of partitions) {
+      const batch = prepareBatch({
+        entries: entriesOf(messages),
+        producerId,
+        producerEpoch,
+        firstSequence,
+        transactional: !!transactionalId,
+      })
+      const batchSize = uncompressedSize(batch)
+      size += 4 + uvarintSize(batchSize + 1) + batchSize + 1
+      batches.push({ partition, batch, batchSize })
+    }
+    size += UUID_SIZE + uvarintSize(batches.length + 1) + 1
+    topics.push({ key: requireTopicId(topicIds, topic), batches })
+  }
+
+  const frame = Buffer.allocUnsafe(size)
+  const encoder = Encoder.wrap(frame)
+  encoder.offset = header.copy(frame)
+  writeBody(encoder, { transactionalId, acks, timeout, topics }, ({ batch, batchSize }) => {
+    encoder.writeUVarInt(batchSize + 1)
+    const end = encoder.offset + batchSize
+    writeUncompressed(frame.subarray(encoder.offset, end), batch)
+    encoder.offset = end
+  })
+  assertWritten(frame, encoder.offset)
+  return encoder
+}
 
 /**
  * @param {Map<string, string>} topicIds

@@ -1261,14 +1261,16 @@ module.exports = class Broker {
     if (onWrite) protocolRequest.onWrite = onWrite
     if (onQueued) protocolRequest.onQueued = onQueued
     // The request lives until its answer arrives; its records are not needed after the encoding.
-    const { encode } = protocolRequest.request
-    protocolRequest.request.encode = async () => {
+    const releasing = (encode) => async (header) => {
       try {
-        return await encode()
+        return await encode(header)
       } finally {
         releaseRecords(captured)
       }
     }
+    const { request } = protocolRequest
+    request.encode = releasing(request.encode)
+    if (request.encodeFramed) request.encodeFramed = releasing(request.encodeFramed)
 
     if (!perPartitionResults) {
       return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)
