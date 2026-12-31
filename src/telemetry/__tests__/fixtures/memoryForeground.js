@@ -65,9 +65,9 @@ const MEMORY_PROTOCOLS = Object.freeze([
 ])
 
 /**
- * The modules `src/index.js` and the share consumer import on first use. An arm loads the
- * implementations of every kind up front, so none of them is counted as memory of the client it
- * measures.
+ * The modules `src/index.js`, the share consumer, the telemetry factory, the connection and the
+ * SASL authenticator import on first use. An arm loads the implementations of every kind up front,
+ * so none of them is counted as memory of the client it measures.
  */
 const DEFERRED_MODULES = Object.freeze([
   'cluster/index.js',
@@ -78,6 +78,15 @@ const DEFERRED_MODULES = Object.freeze([
   'consumer/topicMetadataStatus.js',
   'consumer/share/shareRunner.js',
   'admin/index.js',
+  'telemetry/metrics.js',
+  'telemetry/client.js',
+  'broker/saslAuthenticator/index.js',
+  'broker/saslAuthenticator/plain.js',
+  'broker/saslAuthenticator/scram256.js',
+  'broker/saslAuthenticator/scram512.js',
+  'broker/saslAuthenticator/awsIam.js',
+  'broker/saslAuthenticator/oauthBearer.js',
+  'broker/saslAuthenticator/gssapi.js',
 ])
 
 /**

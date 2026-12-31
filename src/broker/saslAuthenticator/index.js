@@ -1,20 +1,16 @@
 const { requests, lookup } = require('../../protocol/requests')
 const apiKeys = require('../../protocol/requests/apiKeys')
-const plainAuthenticatorProvider = require('./plain')
-const scram256AuthenticatorProvider = require('./scram256')
-const scram512AuthenticatorProvider = require('./scram512')
-const awsIAMAuthenticatorProvider = require('./awsIam')
-const oauthBearerAuthenticatorProvider = require('./oauthBearer')
-const gssapiAuthenticatorProvider = require('./gssapi')
 const { KafkaJSSASLAuthenticationError } = require('../../errors')
+const loadDeferred = require('../../utils/loadDeferred')
 
+/** Loads the provider of each built-in mechanism, on the first login that uses it. */
 const BUILT_IN_AUTHENTICATION_PROVIDERS = {
-  AWS: awsIAMAuthenticatorProvider,
-  GSSAPI: gssapiAuthenticatorProvider,
-  PLAIN: plainAuthenticatorProvider,
-  OAUTHBEARER: oauthBearerAuthenticatorProvider,
-  'SCRAM-SHA-256': scram256AuthenticatorProvider,
-  'SCRAM-SHA-512': scram512AuthenticatorProvider,
+  AWS: () => require('./awsIam'),
+  GSSAPI: () => require('./gssapi'),
+  PLAIN: () => require('./plain'),
+  OAUTHBEARER: () => require('./oauthBearer'),
+  'SCRAM-SHA-256': () => require('./scram256'),
+  'SCRAM-SHA-512': () => require('./scram512'),
 }
 
 /** Every credential property of the `sasl` object that a built-in provider reads. */
@@ -177,7 +173,7 @@ module.exports = class SASLAuthenticator {
     // A built-in provider is not stored on `sasl`: the object is the user's, and a copy of it with
     // other credentials would carry the provider along and log in with these.
     const createProvider = builtIn
-      ? BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism](credentials)
+      ? loadDeferred(BUILT_IN_AUTHENTICATION_PROVIDERS[mechanism])(credentials)
       : (args) => sasl.authenticationProvider(args)
     this.check()
     const provider = createProvider({
