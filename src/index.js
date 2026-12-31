@@ -617,7 +617,7 @@ module.exports = class Client {
    * Creates a producer. It is idempotent unless `idempotent: false` is passed; a setting that
    * does not allow idempotence - `maxInFlightRequests` above 5 or `null` here, `retry.retries` of
    * 0, or `acks` other than -1 on a send - turns it off with a warning, or is refused when
-   * `idempotent: true` or a `transactionalId` asked for it.
+   * `idempotent: true`, a `transactionalId` or a `maxInFlightPerPartition` above 1 asked for it.
    * @public
    * @param {object} [options]
    * @param {number} [options.maxInFlightPerPartition=1] unacknowledged batches per partition, 1..5

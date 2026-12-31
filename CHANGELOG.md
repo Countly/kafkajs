@@ -1,5 +1,18 @@
 # Changelog
 
+## 3.2.0 — 2027-01-01
+
+### Added
+
+- `kafka.producer({ maxInFlightPerPartition })` lets an idempotent producer have up to 5 batches of one partition unacknowledged at once, still written once and in order. It accepts an integer from 1 to 5, at most `maxInFlightRequests`. The default is 1, which sends as before. A value above 1 asks for idempotence as `idempotent: true` does, and throws with `idempotent: false` or a `transactionalId`. It raises the throughput of a busy partition and uses more memory: see [the producing guide](docs/Producing.md#partition-throughput).
+
+### Performance
+
+- An uncompressed Produce request of version 11 to 13 is written into one buffer of its exact size, so its record batches are no longer copied into the request. With 50 records of 10 KiB per send and version 13, the producer used about 19% less CPU per record.
+- The consumer decodes the records of a batch in place, without a buffer view and a decoder for each record. Decoding used 2% to 19% less CPU per record on Node.js 24 and 26, most with small records.
+- On Node.js 26.14 and later, the CRC32C checksum of record batches uses the built-in `zlib.crc32c`. Earlier versions keep the JavaScript implementation.
+- The client telemetry and SASL modules load on first use, so a client that uses neither does not load them at startup.
+
 ## 3.1.1 — 2026-12-30
 
 This release changes documentation only. The client code is the same as in 3.1.0.

@@ -258,7 +258,7 @@ export interface ProducerConfig extends ClientTelemetryConfig {
    * true from 3.0.0; `false` runs without idempotence (ignored with a `transactionalId`). A
    * setting idempotence does not allow (`acks` other than -1 on a send, `maxInFlightRequests`
    * above 5 or null, `retry.retries` of 0) turns it off with a warning, or throws when
-   * `idempotent: true` or a `transactionalId` asked for it.
+   * `idempotent: true`, a `transactionalId` or a `maxInFlightPerPartition` above 1 asked for it.
    */
   idempotent?: boolean
   transactionalId?: string
