@@ -3,6 +3,7 @@ const {
   KafkaJSInvalidConfigurationError,
   KafkaJSNonRetriableError,
 } = require('../errors')
+const { descriptor, waitTimeout } = require('./validation')
 
 // Globals are read per call so fake timers installed after load drive the default clock.
 const CLOCK = {
@@ -259,8 +260,7 @@ class TelemetryFactory {
    */
   async clientInstanceId(options) {
     if (this.machine) return this.machine.clientInstanceId(options)
-    const ClientTelemetry = require('./client')
-    ClientTelemetry.waitTimeout(options)
+    waitTimeout(options)
     throw this.error(
       this.config.enableMetricsPush ? (this.failed ? 'stopped' : 'not-connected') : 'disabled'
     )
@@ -295,7 +295,7 @@ class TelemetryFactory {
    */
   unregisterMetricFromSubscription(identity) {
     if (this.metrics) this.metrics.unregister(identity)
-    else require('./metrics').validateIdentity(identity)
+    else descriptor(identity, false)
   }
 
   /** @returns {object} the three additive public methods, bound to this binding only */
