@@ -15,11 +15,18 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 
 ## <a name="summary"></a> Summary
 
+**Built for large batches.** `eachBatch` hands you everything a fetch returned for a partition, with no limit on the number of records.
+
+- On Node.js 24, one process handled **964,271 records of 256 bytes per second** from a constant backlog, with a median of **3,824 records per callback** at 1 MiB per partition.
+- On backlogs of 256-byte and 1 KiB records it was **3.2 to 9.0 times** as fast as Confluent with the same fetch sizes and Confluent's default fetch queue pause. With that pause cut to 10 ms, it was **2.0 to 5.1 times** as fast as the native API, and 2.5 to 9.7 times as fast as the compatible API.
+- It passed **45 of 45** fault trials on three brokers, the same as Confluent. Platformatic passed 37 with its default settings and 45 with `recoverFetchErrors: true`.
+- **Platformatic led every small-record backlog test, and Confluent led with 100 KiB records.**
+
 | Question | Answer |
 | --- | --- |
-| Reading 256-byte and 1 KiB records from a backlog | 3.2 to 9 times as many records per second as Confluent with its default fetch settings. **Platformatic was faster**: Countly reached 59% to 96% of its rate |
+| Reading 256-byte and 1 KiB records from a backlog | 3.2 to 9 times as many records per second as Confluent with its default `fetch.queue.backoff.ms` of 1,000. **Platformatic was faster**: Countly reached 59% to 96% of its rate |
 | Reading 100 KiB records | **Countly was the slowest**: 56% to 71% of Confluent and 76% to 86% of Platformatic, with more CPU per record than both |
-| Catching up after falling behind | Countly and Platformatic needed at most 10 seconds for a 10-second backlog. Confluent needed 40 seconds or more with its default settings, and at most 10 with one setting changed |
+| Catching up after falling behind | Countly and Platformatic needed at most 10 seconds for a 10-second backlog. Confluent needed 40 seconds or more with its default `fetch.queue.backoff.ms` of 1,000. With 10, its native API and its compatible API with 1,000 records per batch needed at most 10 seconds; 32 per batch was not tried |
 | Faults | Countly passed all 45 trials. So did Confluent, and Platformatic with `recoverFetchErrors: true`. With its default settings, Platformatic passed 37 |
 | Sending | **Both other clients were faster**, in every test |
 | Compared with 3.1.1 | Up to 25% faster with a constant backlog, and no slower beyond the noise of the test. Reading 1 KiB records from a preloaded backlog on Node.js 24 used [17% more memory](Performance.md#results) |
@@ -47,7 +54,7 @@ A separate producer kept unread records in every partition, so the consumer was 
 
 ### Records per second
 
-Median of 8 runs.
+Median of 8 runs, except Platformatic with 256 B on Node.js 26: 7 runs, because [one was left out](#excluded).
 
 | Workload | Countly 3.2.0 | Countly 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --: | --: | --: | --: | --: | --: |
@@ -58,7 +65,7 @@ Median of 8 runs.
 
 ### Countly 3.2.0 divided by the other client
 
-Median of the ratios of the 8 paired rounds, so a value can differ a little from dividing two medians. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: treat differences of less than about 5% as noise.
+Median of the ratios of the paired rounds, so a value can differ a little from dividing two medians. There are 8 pairs, except 7 for Platformatic with 256 B on Node.js 26. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: treat differences of less than about 5% as noise.
 
 | Workload | Measure | 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --- | --: | --: | --: | --: | --: |
@@ -162,9 +169,9 @@ One pause of 45 seconds about every 100 seconds in each partition, for 15 minute
 
 ## <a name="faults"></a> Broker and application faults
 
-Three brokers, replication factor 3, `min.insync.replicas` 2, 15,000 records of 1 KiB per second. Five trials of each fault per client, three on Node.js 24 and two on Node.js 26: 315 trials in all. A trial passed when every acknowledged record was handled, no offset was committed past the first unhandled record, and every partition was read again within 60 seconds without a restart by hand.
+Three brokers, replication factor 3, `min.insync.replicas` 2, 15,000 records of 1 KiB per second. Five trials of each fault per client, three on Node.js 24 and two on Node.js 26: 315 trials in all. The totals below count both versions together: 27 trials on Node.js 24 and 18 on Node.js 26 per configuration. A trial passed when every acknowledged record was handled, no offset was committed past the first unhandled record, and every partition was read again within 60 seconds without a restart by hand.
 
-![Bar chart. Countly 3.2.0, both Confluent APIs and Platformatic with recovery turned on passed 45 of 45 fault trials. Platformatic with default settings passed 37. Loading the package takes 37 ms for Countly 3.2.0, 96 ms for Platformatic and 20 ms for Confluent.](./assets/bench-faults-and-startup.svg)
+![Bar chart. Countly 3.2.0, both Confluent APIs and Platformatic with recovery turned on passed 45 of 45 fault trials, 27 on Node.js 24 and 18 on Node.js 26. Platformatic with default settings passed 37. Loading the package takes 37 ms for Countly 3.2.0, 96 ms for Platformatic and 20 ms for Confluent.](./assets/bench-faults-and-startup.svg)
 
 | Fault | Countly 3.2.0 | Countly 3.1.1 | Platformatic, default | Platformatic, `recoverFetchErrors: true` | Confluent, all three |
 | --- | --: | --: | --: | --: | --: |
@@ -199,9 +206,9 @@ What a passed trial can still cost, as medians:
 
 These numbers come from a separate benchmark with other machines, so do not compare them with the reading tables. One producer, one partition, idempotent, `acks: -1`, `linger: 0` and no compression. Median of 12 paired rounds.
 
-![Bar chart of batched sending on Node.js 24. 10 KiB records: Countly 3.2.0 sends 24,328 per second, 3.1.1 19,773, Platformatic 31,320, Confluent compatible 29,098 and Confluent native 30,502. 100 KiB records: 2,548, 2,327, 3,264, 3,805 and 3,608.](./assets/bench-produce-batched.svg)
+![Bar chart of batched sending on Node.js 24. 10 KiB records: Countly 3.2.0 sends 24,328 per second, Platformatic 31,320, Confluent compatible 29,098 and Confluent native 30,502. 100 KiB records: 2,548, 3,264, 3,805 and 3,608.](./assets/bench-produce-batched.svg)
 
-![Bar chart of 16 senders to one partition on Node.js 24. Countly 3.2.0 sends 9,691 records per second with 5 batches in flight and 2,529 by default, 3.1.1 2,467, Platformatic 14,838, Confluent compatible 24,576 and Confluent native 26,109.](./assets/bench-produce-concurrent.svg)
+![Bar chart of 16 senders to one partition on Node.js 24. Countly 3.2.0 sends 9,691 records per second with 5 batches in flight and 2,529 by default, Platformatic 14,838, Confluent compatible 24,576 and Confluent native 26,109.](./assets/bench-produce-concurrent.svg)
 
 ### 10 KiB records, 50 per send
 
@@ -287,18 +294,18 @@ Measured on 22 December 2026 on one GitHub-hosted machine with three Kafka 4.4.0
 | Node.js | 24.24.0 and 26.15.1 | 24.24.0 and 26.15.1 |
 | Kafka | 4.4.0, one broker, log in memory. Faults: three brokers | 4.4.0, one broker, log in memory |
 | Machines | Google Cloud virtual machines, Intel Xeon Platinum 8581C: 4 virtual CPUs for the client, 8 for the broker | The same processor, 4 virtual CPUs each |
-| Rounds | 8 paired rounds with a backlog, 5 at a steady rate, 5 trials per fault | 12 paired rounds, 20 for loading |
+| Rounds planned | 8 paired rounds with a backlog, 5 at a steady rate, 5 trials per fault | 12 paired rounds, 20 for loading |
 
 - **Same settings for every consumer:** 1 MiB per partition and 10 MiB per fetch, a wait of at most 100 ms, checksums checked, read committed, a session timeout of 30 seconds, a heartbeat every 3 seconds, the classic group protocol and 12 partitions. Platformatic and Confluent do not check checksums by default. The settings in force for Confluent were read back from the library.
-- **Defaults for the rest,** such as how much each library fetches ahead.
+- **Defaults for the rest,** such as how much each library fetches ahead, and Confluent's `fetch.queue.backoff.ms` of 1,000 unless a table says 10.
 - **Load:** the Kafka Java producer, never a client under test.
 - **Order:** a new process, topic and group for every run, and a different order of clients in each round.
 - **Checks:** every consumer run checked the offset of every record. That work is part of the CPU numbers.
 
-Changes to the plan and excluded runs:
+<a name="excluded"></a>Changes to the plan and excluded runs:
 
 - The virtual machines could be reclaimed at any time, which interrupted the reading tests about six times. Interrupted runs were repeated. Four runs failed for this reason and passed when repeated: one fault trial and one backlog run of Platformatic, one slow-handler run of Confluent compatible, and one steady-rate run of Countly 3.1.1.
-- One backlog run of Platformatic on Node.js 26 was left out, because it read faster than the producer could write.
+- One backlog run of Platformatic on Node.js 26 was left out, because it read faster than the producer could write. That leaves 7 of the 8 planned runs for 256 B.
 - The test with the shorter Confluent fetch pause, the late start and the repeated hour were added after the first results.
 
 ## <a name="limits"></a> Limits
