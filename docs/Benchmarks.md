@@ -20,7 +20,7 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 - On Node.js 26, one process handled 893,012 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback at 1 MiB per partition.
 - On backlogs of 256-byte and 1 KiB records, the rate of Countly 3.2.0 was 3.3 to 8.4 times that of the two Confluent APIs, with the same fetch sizes and Confluent's default `fetch.queue.backoff.ms` of 1,000 ms. In a separate test with that option at 10 ms, it was 1.87 to 4.60 times the rate of the native API, and 2.55 to 8.79 times that of the compatible API.
 - In one of three scheduled runs with a [slow handler](#slow-handler), Countly 3.2.0 read in bursts about 45 seconds apart after about 8 minutes, and did not catch up before the 15 measured minutes ended. It handled 6,965,089 records, against about 10.55 to 10.56 million in every other run. The cause is not proven. Three later runs did not show it.
-- In the [fault trials](#faults) on three brokers, Countly 3.2.0 passed 45 of 45, as did Confluent native and Confluent compatible with 32 records per batch. Confluent compatible with 1,000 passed 44, and [one trial is not scored](#unresolved). Platformatic passed 35 with its default settings and 45 with `recoverFetchErrors: true`.
+- In the [fault trials](#faults) on three brokers, Countly 3.2.0 passed all 40 trials of eight faults in the first run, as did Confluent native and Confluent compatible with either batch size. Platformatic passed 30 of 40 with its default settings and all 40 with `recoverFetchErrors: true`. The first check of a ninth fault was faulty, so that fault has [a later repeat](#member-removal) with a stricter check. Every client passed 5 of 5 there.
 - Platformatic had the highest median rate in every backlog test of 256-byte and 1 KiB records, and Confluent in the one of 100 KiB records. For JSON parsing, the difference between Platformatic and Countly is within the noise of the test.
 
 | Question | Answer |
@@ -29,11 +29,11 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 | Reading 100 KiB records | **Countly had the lowest median of the three packages**: 62% to 63% of Confluent and 86% of Platformatic, with more CPU per record than both |
 | Catching up after falling behind | In a test that started with a 10-second backlog, Countly and Platformatic were less than 1,000 records behind at the first reading, 10 seconds after [the clock started](#catch-up). With its default `fetch.queue.backoff.ms` of 1,000 ms, Confluent compatible got there at 30 seconds with 1,000 records per batch, and with 32 at 110 seconds in one round and not within 180 in the other. Confluent native did not within 180 seconds. With 10 ms, the native API and the compatible API with 1,000 records per batch were there at the first reading; 32 per batch was not tried |
 | A slow handler | One of three scheduled runs of Countly 3.2.0 did not catch up. At the last sample, 3,834,875 records were still unhandled. After shutdown, 19,913 handled records remained uncommitted, and could be replayed if the group resumed from its commits. No other client showed this in its three runs |
-| Faults | Passed of 45: Countly 45, Confluent native 45, Confluent compatible 45 with 32 records per batch, and 44 with 1,000, with one trial not scored. Platformatic 35 with its default settings and 45 with `recoverFetchErrors: true` |
+| Faults | Passed of 40 in the first run, with eight faults: Countly 40, Confluent native 40, Confluent compatible 40 with 32 and with 1,000 records per batch. Platformatic 30 with its default settings and 40 with `recoverFetchErrors: true`. In [a later repeat](#member-removal) of a ninth fault, with a stricter check, each passed 5 of 5 |
 | Sending | **Both other clients had higher median rates** in all three tests, and used less CPU per record |
 | Compared with 3.1.1 | 13% to 25% faster with a constant backlog, and 22% and 30% faster when sending 50 records of 10 KiB and 8 records of 100 KiB per call. With 16 senders to one partition, the default was not clearly faster. On Node.js 26, reading 1 KiB records from a preloaded backlog used [less memory](Performance.md#memory) with the default settings and more with a smaller young generation |
 
-No fault trial committed an offset past an unhandled record. Records can stay unread in Kafka, or reach the handler more than once: see [the fault results](#faults).
+No commit past an unhandled record was seen in any fault trial. Records can stay unread in Kafka, or reach the handler more than once: see [the fault results](#faults).
 
 The names in the tables:
 
@@ -195,17 +195,19 @@ No run recorded a skipped or repeated record, or a second join of the group.
 
 ## <a name="faults"></a> Broker and application faults
 
-Three brokers, replication factor 3, `min.insync.replicas` 2, 15,000 records of 1 KiB per second. Five trials of each of nine faults for seven client settings on Node.js 26.15.1: 315 trials in all.
+Three brokers, replication factor 3, `min.insync.replicas` 2, 15,000 records of 1 KiB per second. Five trials of each of nine faults for seven client settings on Node.js 26.15.1. The trials of eight faults are from the first run, 280 in all. The 35 trials in which a second member is killed are from [a later repeat](#member-removal) with a stricter check.
 
-A trial passed when it met all of these conditions:
+A trial of the first run passed when it met all of these conditions. The repeat has [its own conditions](#member-removal).
 
 - Every acknowledged record was handled by the end of the trial.
-- No offset was committed past the first unhandled record.
-- Every partition recovered within 60 seconds, without a restart by hand. A partition counted as recovered when a handled record reached the last offset acknowledged by the time the fault was over.
+- No commit past the first unhandled record was seen.
+- Every partition recovered within 60 seconds, without a restart by hand. A partition counted as recovered when, after the fault was over, a record at or past its target was handled. The target was the last acknowledged offset, requested once the fault was over. If that request failed or took more than 10 seconds, the test used the latest sample it already had, which could be older. The results do not record whether this happened.
 
-Handling a record more than once, or leaving handled records uncommitted, did not fail a trial. By these conditions the test recorded 304 passes: 10 trials of Platformatic did not pass, and [one trial](#unresolved) is not scored.
+The checks of the commits were separate from that target. In the first run, the test waited 500 ms between its checks of the commits, and read them once more at the end. It skipped these checks while the client network was cut or all brokers were held down, and other reads could fail or time out. A short violation could therefore have been missed.
 
-![Bar chart, Node.js 26, fault trials passed of 45. Countly 3.2.0 45, Confluent compatible with 32 records per batch 45, with 1,000 records per batch 44 and 1 not scored, Confluent native 45, Platformatic with recovery turned on 45, Platformatic with default settings 35, where reading stopped in 10. Loading the package takes 35 ms for Countly 3.2.0, 82 ms for Platformatic, and 19 and 20 ms for the two Confluent APIs.](./assets/bench-faults-and-startup.svg)
+Handling a record more than once, or leaving handled records uncommitted, did not fail a trial. In the first run, 270 of the 280 trials shown here passed, and the other 10 were of Platformatic with its default settings. In the repeat, all 35 passed.
+
+![Bar chart, Node.js 26, fault trials passed. In the first run, with eight faults: Countly 3.2.0 40 of 40, Confluent compatible 40 with 32 records per batch and 40 with 1,000, Confluent native 40, Platformatic with recovery turned on 40, Platformatic with default settings 30, where reading stopped in the other 10. In a later repeat of a ninth fault, with a stricter check, each passed 5 of 5. Loading the package takes 35 ms for Countly 3.2.0, 82 ms for Platformatic, and 19 and 20 ms for the two Confluent APIs.](./assets/bench-faults-and-startup.svg)
 
 | Fault | Countly 3.2.0 | Countly 3.1.1 | Platformatic, default | Platformatic, `recoverFetchErrors: true` | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --: | --: | --: | --: | --: | --: | --: |
@@ -214,20 +216,34 @@ Handling a record more than once, or leaving handled records uncommitted, did no
 | All brokers down for 30 s | 5/5 | 5/5 | **0/5** | 5/5 | 5/5 | 5/5 | 5/5 |
 | Client network cut for 10 s | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | Client network cut for 60 s | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
-| A second member joins and is killed (provisional †) | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | **4/5, 1 not scored †** | 5/5 |
+| A second member joins and is killed † | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | The handler throws in the middle of a batch | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | Disconnect while batches are handled | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
 | One handler call waits 75 s, with a 30 s poll or rebalance timeout | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 | 5/5 |
-| **Total** | **45/45** | **45/45** | **35/45** | **45/45** | **45/45** | **44/45, 1 not scored †** | **45/45** |
+| **First run, eight faults** | **40/40** | **40/40** | **30/40** | **40/40** | **40/40** | **40/40** | **40/40** |
+| **Repeat, one fault †** | **5/5** | **5/5** | **5/5** | **5/5** | **5/5** | **5/5** | **5/5** |
 
-<a name="unresolved"></a>**† One trial of Confluent compatible with 1,000 records per batch is not scored.** The test recorded it as not passed, but it shows neither that the client failed nor that it recovered. When it ended, 40,668 records had not been handled, and 37,032 handled records had not been committed. The recovery check had counted every partition as recovered at the moment of the kill, so the test may have stopped before the remaining member could take over.
+<a name="member-removal"></a>**† The row in which a second member is killed comes from a later repeat.** The check in the first run could count the last records of the killed member as a recovery. All 35 trials of this fault were therefore run again, for every client. It was decided before the repeat that it would replace the row, whatever it showed.
 
-The check does not look at which member handled a record, so it can count the last records of the killed member. That it did so here is inferred, because the results do not record it. In six other trials of this row, of Countly 3.2.0, 3.1.1 and Platformatic, some partitions of the killed member probably counted too early as well. Those six trials handled every record by the end. The row is therefore provisional, and no recovery times are given for it.
+| In the repeat | Result for each of the seven client settings |
+| --- | --: |
+| Trials planned, each run once | 5 |
+| Two working members before the kill, and the second one seen to exit from a kill signal | 5 of 5 |
+| Within 60 seconds of the kill signal, the remaining member reached or passed the last acknowledged offset on all 12 partitions. Those offsets were read once, just after the signal | 5 of 5 |
+| Clean end: every acknowledged record handled, no commit past an unhandled record seen, and the remaining member ran until it was told to stop | 5 of 5 |
+
+- For recovery, only records that the remaining member handled after the test had seen the other one exit counted. The test sent the signal, but the exit itself does not show who sent it. In the repeat, commits were read about twice a second, so a shorter violation could have been missed.
+- The signal was always sent about 30 seconds after the second member was started, and the clients ran in the same order on every pair of machines. Recovery times and repeated deliveries are not listed for this row. Five passes do not show that a failure cannot happen.
+- **Interruption of the repeat:** the broker machine of one of the five pairs was lost between two trials. The next trial, of Platformatic with its default settings, had been recorded as planned, but the saved records show that it had not started. That record expired while the pair was being replaced. It was kept, and a new one was made just before the trial ran, once and alone, with a new broker machine and a fresh setup on the same client machine. The other 34 ran in rounds of up to five at the same time, one per pair.
+- **Missing records:** the broker and load generator logs of the six trials already finished on the lost machine are gone. After the last of them, of Platformatic with recovery on, the check that the brokers had deleted its data could not be made, and its checkpoint is missing. The files saved by these trials themselves are complete.
+- **First trials:** the plan asked for a person to check the raw files of the first trial on each pair before the next one. Instead, the process that ran the trials checked them automatically. No person checked them independently at the time.
+
+**The first 35 trials** are not in the table. 34 were recorded as passed. One, of Confluent compatible with 1,000 records per batch, was recorded as not passed, but shows neither that the client failed nor that it recovered. When it ended, 40,668 records had not been handled, and 37,032 handled records had not been committed. The check had counted every partition as recovered at the moment of the kill, so the test may have stopped before the remaining member could take over. In six other trials, of Countly 3.2.0, 3.1.1 and Platformatic, some partitions probably counted too early as well. Those six handled every record by the end. That the killed member's records caused this is inferred, because the first results do not record who handled them.
 
 Recovery, skipped records and repeated delivery are different results:
 
 - **Recovery:** in the 10 trials that Platformatic did not pass with its default settings, its stream ended after four failed fetches, and the application would have had to start it again.
-- **Skipped records:** no trial committed an offset past an unhandled record. In those 10 trials, 1.7 to 1.9 million records each were still unhandled when the trial ended, and none of them was below a committed offset.
+- **Skipped records:** no commit past an unhandled record was seen in any trial. In those 10 trials, 1.7 to 1.9 million records each were still unhandled when the trial ended, and none of them was below a committed offset.
 - **Repeated delivery:** a passed trial can still hand records to your handler more than once, as the table below shows.
 
 What two of the faults cost, as medians of five trials. Recovery is the time until the slowest partition had recovered. With all brokers down, it counts from the moment the brokers were allowed to start again, so it includes their start. Repeated deliveries are all handler deliveries beyond the first of each record:
@@ -241,7 +257,7 @@ What two of the faults cost, as medians of five trials. Recovery is the time unt
 
 - After the 60 s network cut, single trials of Platformatic repeated up to 27,916 records with its default settings and up to 7,952 with recovery on.
 - With all brokers down, the consumer of Countly 3.2.0 stopped with an error and restarted itself in all 5 trials, and that of 3.1.1 in 4 of 5. No manual restart was needed in these trials. Keep watching the [`CRASH` event](InstrumentationEvents.md#consumer): with `restart: false` the consumer stays stopped. A [`restartOnFailure`](Configuration.md#restartonfailure) callback lets you decide that yourself in most cases.
-- Make handlers safe to repeat. Every client repeated records after a member was killed. Those counts are not listed, because the test always killed the member about 30 seconds after starting it, so they may mostly reflect the time since the last commit.
+- Make handlers safe to repeat. In the first run, every client repeated records after a member was killed. Those counts are not listed, because the test always killed the member about 30 seconds after starting it, so they may mostly reflect the time since the last commit.
 - For Confluent native and Platformatic, the test program itself retried the rest of a batch whose handler threw, from the first unfinished record. The libraries leave that to you.
 - In the test with a 75 s handler call, the limit was set with the option each client has: `maxPollInterval` in Countly 3.2.0, `rebalanceTimeout` in 3.1.1, Platformatic and Confluent compatible, and `max.poll.interval.ms` in Confluent native. New records stopped arriving about 3 seconds after the call began and started again after it ended.
 
@@ -308,7 +324,7 @@ Median of the ratios of the 12 paired rounds, so a value can differ a little fro
 - **Platformatic and both Confluent APIs had a higher median rate and used less CPU per record in all three tests.** The distance is largest with 16 senders.
 - **The default with 16 senders is not clearly faster than 3.1.1.** It was faster in 9 of 12 rounds, and the [interval](#method) of the median ratio, 0.99 to 1.15, includes no change.
 - **Limit 5 helped only with 16 senders:** 4.36 times the rate of the default. In the other two tests, where one sender waits for each group, it was 0.97 and 1.00 times the default.
-- In a separate 2-second check of Countly alone, limit 5 reached 5 requests in flight with 16 senders. In every other case only 1 was seen. The check has a resolution of 1 ms, so it can miss a short overlap.
+- In a separate check of Countly alone, which started sends for 2 seconds in each case, limit 5 reached 5 requests in flight with 16 senders. In every other case only 1 was seen. The check has a resolution of 1 ms, so it can miss a short overlap. It is not part of the timed results above, and its [Node.js version](#method) was recorded differently.
 - **Noise in the rate:** 3.1.1 against itself gave median ratios of 0.99 with 10 KiB records, 50 per send, 1.01 with 100 KiB records, 8 per send, and 0.96 with 16 senders.
 - **CPU of the default with 16 senders:** the ratio to 3.1.1 was 0.83, with an interval from 0.79 to 0.92. 3.1.1 against itself had an interval from 0.83 to 1.22, so this is too noisy to call a gain.
 - **Time per send of the default with 16 senders:** the 99th percentile was lower than that of 3.1.1 in 10 of 12 rounds, with a ratio of 0.92 and an interval from 0.89 to 0.99. 3.1.1 against itself gave 1.01, with an interval from 0.95 to 1.07. The two intervals overlap, so take this as an observation of this test only.
@@ -406,13 +422,13 @@ The comparison with `kafkajs` 2.2.4 has its own method, [described with its resu
 
 | | Reading and faults | Sending and loading |
 | --- | --- | --- |
-| Date | 1 January 2027 | 1 January 2027 |
-| Countly 3.2.0 | Packed from commit `a044388b7` with a constant backlog and at a steady rate, and from `f75340000` in the other reading tests and the faults. Both have the same client code | Set up with a package built from commit `c3215918c`, which has the same client code |
+| Date, UTC | 1 January 2027, also for both the first run and the repeat of the faults | 1 January 2027 |
+| Countly 3.2.0 | Packed from commit `a044388b7` with a constant backlog and at a steady rate, and from `f75340000` in the other reading tests and both runs of the faults. Both have the same client code. For the evidence and its limit, see "Builds" below | Set up with a package built from commit `c3215918c`, which has the same client code |
 | Other clients | `@countly/kafkajs` 3.1.1, packed from commit `eb1dfa462` and identical to the npm package, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same versions. 3.1.1 was set up with a package built from commit `eb1dfa462` |
 | Node.js | 26.15.1 | 26.15.1 |
 | Kafka | 4.4.0, one broker, log in memory. Faults: three brokers | 4.4.0, one broker, log in memory |
-| Machines | Google Cloud virtual machines, Intel Xeon Platinum 8581C: 4 virtual CPUs for the client, 8 for the broker | The same processor, 4 virtual CPUs each |
-| Rounds planned | 8 paired rounds with a backlog, 2 at a steady rate, 3 with the shorter `fetch.queue.backoff.ms`, 2 for the late start, 4 with the new group protocol, 1 of one hour, 3 with a slow handler, 5 trials per fault | 12 paired rounds, 20 for loading |
+| Machines | Google Cloud virtual machines: 4 virtual CPUs for the client, 8 for the broker. Client processor in the reading tests and the first run of the faults: Intel Xeon Platinum 8581C. The exact processor is not recorded for the broker machines, or for any machine of the [repeat of one fault](#member-removal), including the replacement | Google Cloud virtual machines, 4 virtual CPUs each, client and broker: Intel Xeon Platinum 8581C |
+| Rounds planned | 8 paired rounds with a backlog, 2 at a steady rate, 3 with the shorter `fetch.queue.backoff.ms`, 2 for the late start, 4 with the new group protocol, 1 of one hour, 3 with a slow handler, 5 trials per fault, and 5 more in the repeat of one fault | 12 paired rounds, 20 for loading |
 
 - <a name="sizes"></a>**Record sizes:** every size on this page is that of the value. The encoded record is larger, because Kafka adds its own framing, and the encoded size was not recorded. Reading and fault tests: JSON text and a key of 8 bytes, and "256 B to 10 KiB" means about equal shares of 256 B, 1 KiB, 4 KiB and 10 KiB. Sending tests: random bytes and a key of 8 bytes. Loading test: 100 bytes, no key. Comparison with `kafkajs` 2.2.4: JSON-like text, no key and no headers.
 - **CPU and memory:** CPU per record is the user and system CPU time of the client process in the measured time, divided by the records handled or acknowledged in that time. Highest memory is the highest resident memory since the process started, including the warm-up. The comparison with 2.2.4 [measures memory differently](#upgrade).
@@ -422,18 +438,18 @@ The comparison with `kafkajs` 2.2.4 has its own method, [described with its resu
 - **Intervals for sending:** the third lowest and the third highest of the 12 paired ratios, which is about a 95% interval of the median.
 - **Load for reading and faults:** the Kafka Java producer, never a client under test. For a constant backlog it aimed to stay 262,144 records of 256 B, 65,536 of 1 KiB or 640 of 100 KiB ahead of the consumer in every partition. The other reading tests and the faults had a fixed rate.
 - **First record read:** the loading test used a new group to read one topic with one partition and ten records, written beforehand. The time stops at the first delivery. This test did not check every offset, and not all the consumer settings above apply to it.
-- **Order:** a new process for every run, and a different order of clients in each round. In the one-hour and slow-handler tests, each client ran on its own pair of machines instead, so those runs are not paired. The reading and fault tests also used a new topic and group for every run.
+- **Order:** a new process for every run, and a different order of clients in each round. In the one-hour and slow-handler tests, each client ran on its own pair of machines instead, so those runs are not paired. The [repeat of one fault](#member-removal) used one fixed order. The reading and fault tests also used a new topic and group for every run.
 - **Checks:** every consumer run of the reading and fault tests checked the offset of every record. That work is part of the CPU numbers.
-- **Node.js version:** every run of the reading and sending tests recorded 26.15.1 in its own result, and every client process of the comparison with 2.2.4 in a trace of its own. The loading test recorded no version: the Node.js program was checked on its machine before and after. Every fault trial recorded only the major version, 26. Its patch version comes from a check on each machine, including those used after an interruption, and all had the same Node.js program. So no single loading run or fault trial has its own record of the patch version. Results collected later must [record the full version in every run](../scripts/benchmarks/peers/README.md#published-figures).
-- **Builds:** the staging records of the sending, loading and [producer memory](Performance.md#memory) tests name `c3215918c` as the source of 3.2.0. The exact installed archive was not checked separately. All packages of 3.2.0 were built before the release, and the later merged release candidate was not benchmarked.
+- **Node.js version:** every timed reading and sending result reported here has its own record of 26.15.1, and every client process of the comparison with 2.2.4 has one in its trace. The separate check of [requests in flight](#sending) was a single process with nine observations, and none of them recorded a version. The Node.js program that ran it reported 26.15.1 immediately before. The loading test recorded no version: the Node.js program was checked on its machine before and after. In the [repeat of one fault](#member-removal), the test program and both consumers of every trial recorded 26.15.1. The fault trials of the first run recorded only the major version they asked for, 26. Their patch version comes from a check on each machine, including those used after an interruption, and all had the same Node.js program. So no observation of requests in flight, loading run or fault trial of the first run has its own record of the patch version. Results collected later must [record the full version in every run](../scripts/benchmarks/peers/README.md#published-figures).
+- **Builds:** the staging records of the sending, loading and [producer memory](Performance.md#memory) tests name `c3215918c` as the source of 3.2.0. The exact installed archive was not checked separately. The tests with a constant backlog and at a steady rate used the package from `a044388b7`. The shorter `fetch.queue.backoff.ms`, the late start, the one-hour run, the slow handler, the new group protocol and both runs of the faults used one later bundle of installed packages. The checksum of 3.2.0 in the lockfile of that bundle matches the saved checksums of the package from `f75340000`. The client code of the two packages is identical. The installed files were not checked separately on every machine. All packages of 3.2.0 were built before the release, and the later merged release candidate was not benchmarked.
 
 <a name="excluded"></a>Changes to the plan and excluded runs:
 
-- The virtual machines could be reclaimed at any time, which interrupted several tests. Interrupted runs were repeated, and finished runs and trials were kept. One set of fault trials was therefore completed on other machines. In the 5 ms wait test with the shorter `fetch.queue.backoff.ms`, the broker was lost during round 2. That partial round was discarded, and rounds 2 and 3 were run in full with a new broker and the same client machine, so each paired ratio compares runs on the same machines. Of the runs on this page, one failed and passed when repeated: a steady-rate run of Countly 3.1.1.
+- The virtual machines could be reclaimed at any time, which interrupted several tests. Interrupted runs were repeated, and finished runs and trials were kept. In the first run of the faults, one pair of machines was replaced: its 14 finished trials were kept, and its other 49 ran on the new pair. Those 49 include its trials of the first member removal, which are not in the table. The [repeat](#member-removal) had a separate interruption. In the 5 ms wait test with the shorter `fetch.queue.backoff.ms`, the broker was lost during round 2. That partial round was discarded, and rounds 2 and 3 were run in full with a new broker and the same client machine, so each paired ratio compares runs on the same machines. Of the runs on this page, one failed and passed when repeated: a steady-rate run of Countly 3.1.1.
 - One backlog run of Platformatic was left out, because it read faster than the producer could write. That leaves 7 of the 8 planned runs for 256 B.
 - The tests with the shorter `fetch.queue.backoff.ms` and the late start were added after the first results.
 - Three more slow-handler runs of Countly 3.2.0 were made after one of its scheduled runs did not catch up. They are [reported separately](#slow-handler).
-- The fault trial that is not scored was kept as recorded and not replaced.
+- All 35 trials in which a second member is killed were replaced by [a repeat](#member-removal), not only the one without a clear result. The other 280 fault trials are unchanged.
 
 ## <a name="limits"></a> Limits
 

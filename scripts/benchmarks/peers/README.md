@@ -190,7 +190,7 @@ These rules are for every run you collect from now on:
 - Do not pool unrelated runs from different machines, dates or setups, and do not compare their rates. If a machine is lost, you can go on with a replacement as long as all clients of a round ran on the same machines. Repeat an interrupted round in full. Trials that are not paired, such as faults, can be finished on the replacement. Say so with the figures.
 - Leave out figures from mixed or unverified versions.
 
-The figures of 3.2.0 were collected before the rule about recording the version was written. Their loading runs and fault trials do not have the full version in each result. The [method](../../../docs/Benchmarks.md#method) says what was checked instead.
+Most figures of 3.2.0 were collected before the rule about recording the version was written. Their loading runs, and the fault trials of the first run, do not have the full version in each result. The [method](../../../docs/Benchmarks.md#method) says what was checked instead.
 
 ## Benchmarks of the other clients
 
