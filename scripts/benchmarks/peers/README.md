@@ -8,7 +8,7 @@ The code here was written for this repository, under its [license](../../../LICE
 
 - Linux, and Node.js 22.22 or later, or 24.6 or later. npm 12 itself needs Node.js 22.22.2, 24.15 or 26, or later. Use Node.js 26 for [figures you publish](#published-figures).
 - A Kafka 4.0+ broker. The benchmark creates and deletes its own topics, with replication factor 1. Use a test broker, with its log in memory if the disk is slow.
-- For the load generator, a JDK 17 or later that has the `jdk.compiler` module, because `java` compiles the source file when it starts. A Java runtime without a compiler, such as the one in the `apache/kafka` image, does not work. It also needs the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
+- For the load generator, a JDK 17 or later that has the `jdk.compiler` module, because `java` compiles the source file when it starts. It was tested with Temurin JDK 21. The Java in the `apache/kafka:4.4.0` image has no compiler and does not work. The generator also needs the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
 - The broker and the load generator on another machine than the consumer.
 
 ## Install
@@ -29,7 +29,17 @@ echo "$PEERS"
 
 `mktemp` makes a new directory every time, so nothing in an earlier one is overwritten. Use a new one for every version you measure.
 
-That is enough for the default, which measures `@countly/kafkajs` alone. To compare it with the latest version of the other clients, add them. Leave out one you do not want:
+That is enough for the default, which measures `@countly/kafkajs` alone. The other clients are optional.
+
+**Before you install Confluent:** on 1 January 2027, `npm audit` reported a high-severity finding in `tar` 7.5.24, which `@confluentinc/kafka-javascript` 1.11.1 installs. To avoid it, leave Confluent out of the install. Leaving it out of `--clients` is not enough, because its packages stay installed. If it is already in `PEERS`, make a new directory with the block above first.
+
+To compare with the latest Platformatic, without Confluent:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@latest
+```
+
+To compare with the latest version of both:
 
 ```sh
 npm install --prefix "$PEERS" --save-exact @platformatic/kafka@latest @confluentinc/kafka-javascript@latest
@@ -53,7 +63,13 @@ SOURCE="$(mktemp -d "$HOME/kafkajs-source.XXXXXX")" &&
   git -C "$KAFKAJS" archive a044388b7 | tar -x -C "$SOURCE"
 ```
 
-Then run the block above again from the `PEERS=` line on, and add the other clients:
+Then run the first block of [Install](#install) again from the `PEERS=` line on, which makes a new directory, and add the other clients. Without Confluent and its `tar` finding:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+```
+
+With Confluent:
 
 ```sh
 npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 @confluentinc/kafka-javascript@1.11.1 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
@@ -77,7 +93,7 @@ npm audit --prefix "$PEERS"
 npm ls --prefix "$PEERS" --all
 ```
 
-If you installed `@confluentinc/kafka-javascript`, check that its native library loads. This prints nothing when it does:
+Only if you installed `@confluentinc/kafka-javascript`, check that its native library loads. Skip this without it. It prints nothing when it does:
 
 ```sh
 (cd "$PEERS" && node -e "require('@confluentinc/kafka-javascript')")
@@ -97,7 +113,13 @@ Then, on the consumer machine, in the shell of the install. `kafka` stands for t
 node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --out small.jsonl
 ```
 
-To compare, install the other clients first and name them:
+To compare without Confluent, install Platformatic first and name both:
+
+```sh
+node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,platformatic --out platformatic.jsonl
+```
+
+To compare with both, install both first:
 
 ```sh
 node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,confluent-native,platformatic --out compared.jsonl
