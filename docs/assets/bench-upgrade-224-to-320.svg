@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="600" viewBox="0 0 820 600" role="img" aria-labelledby="bench-upgrade-224-to-320-title bench-upgrade-224-to-320-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<title id="bench-upgrade-224-to-320-title">Upgrading from kafkajs 2.2.4</title>
+<desc id="bench-upgrade-224-to-320-desc">From kafkajs 2.2.4 to Countly 3.0.0: sending 200-byte records, 500 per send, plus 30 percent, 1 KiB records, 500 per send, plus 29 percent, one message at a time minus 10 percent, reading 200-byte messages plus 55 percent, with LZ4 plus 53 percent, reading 1 KiB messages minus 8 percent. From 3.1.1 to 3.2.0 on Node.js 24: sending 10 KiB records, 50 per send, plus 11 percent, 100 KiB records, 8 per send, plus 14 percent, reading 256-byte records plus 21 percent, 1 KiB records plus 16 percent.</desc>
+<rect x="1" y="1" width="818" height="598" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
+<text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Upgrading from kafkajs 2.2.4</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Change in records per second. Two separate tests: do not add or multiply them.</text>
+<text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">kafkajs 2.2.4 to @countly/kafkajs 3.0.0</text>
+<text x="300" y="141" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send 200 B, 500 per send</text>
+<rect x="420.0" y="125" width="132.0" height="22" rx="3" fill="#257de0"/>
+<text x="562.0" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+30%</text>
+<text x="300" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send 1 KiB, 500 per send</text>
+<rect x="420.0" y="157" width="127.6" height="22" rx="3" fill="#257de0"/>
+<text x="557.6" y="173" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+29%</text>
+<text x="300" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send one, wait, send the next</text>
+<rect x="376.0" y="189" width="44.0" height="22" rx="3" fill="#dc3c3d"/>
+<text x="366.0" y="205" font-size="16" font-weight="700" fill="#191919" text-anchor="end">−10%</text>
+<text x="300" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Read 200 B</text>
+<rect x="420.0" y="221" width="242.0" height="22" rx="3" fill="#257de0"/>
+<text x="672.0" y="237" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+55%</text>
+<text x="300" y="269" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Read 200 B, LZ4</text>
+<rect x="420.0" y="253" width="233.2" height="22" rx="3" fill="#257de0"/>
+<text x="663.2" y="269" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+53%</text>
+<text x="300" y="301" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Read 1 KiB</text>
+<rect x="384.8" y="285" width="35.2" height="22" rx="3" fill="#dc3c3d"/>
+<text x="374.8" y="301" font-size="16" font-weight="700" fill="#191919" text-anchor="end">−8%</text>
+<line x1="420" y1="120" x2="420" y2="312" stroke="#8a8a8a" stroke-width="1"/>
+<text x="28" y="352" font-size="17" font-weight="600" fill="#191919" text-anchor="start">@countly/kafkajs 3.1.1 to 3.2.0</text>
+<text x="300" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send 10 KiB, 50 per send</text>
+<rect x="420.0" y="371" width="48.4" height="22" rx="3" fill="#257de0"/>
+<text x="478.4" y="387" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+11%</text>
+<text x="300" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send 100 KiB, 8 per send</text>
+<rect x="420.0" y="403" width="61.6" height="22" rx="3" fill="#257de0"/>
+<text x="491.6" y="419" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+14%</text>
+<text x="300" y="451" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Read 256 B</text>
+<rect x="420.0" y="435" width="92.4" height="22" rx="3" fill="#257de0"/>
+<text x="522.4" y="451" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+21%</text>
+<text x="300" y="483" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Read 1 KiB</text>
+<rect x="420.0" y="467" width="70.4" height="22" rx="3" fill="#257de0"/>
+<text x="500.4" y="483" font-size="16" font-weight="700" fill="#191919" text-anchor="start">+16%</text>
+<line x1="420" y1="366" x2="420" y2="494" stroke="#8a8a8a" stroke-width="1"/>
+<text x="28" y="536" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Top: GitHub-hosted machine, three Kafka 4.4.0 brokers, default settings, median of 5 runs, December 2026.</text>
+<text x="28" y="556" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Bottom: cloud machines, one Kafka 4.4.0 broker, Node.js 24, median of 12 paired runs, January 2027.</text>
+<text x="28" y="576" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">3.2.0 itself has not been measured against 2.2.4.</text>
+</svg>

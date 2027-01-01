@@ -8,7 +8,7 @@
 
 ### Performance
 
-Results against 3.1.1 and tuning advice are in the [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md).
+Results against 3.1.1 and tuning advice are in the [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md). The new [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) compare 3.2.0 with other Node.js clients, and [`scripts/benchmarks/peers/`](https://github.com/Countly/kafkajs/tree/v3.2.0/scripts/benchmarks/peers) lets you run a similar comparison.
 
 - An uncompressed Produce request of version 11 to 13 is written into one buffer of its exact size, so its record batches are no longer copied into the request. With 50 records of 10 KiB per send and version 13, the producer used about 19% less CPU per record.
 - The consumer decodes the records of a batch in place, without a buffer view and a decoder for each record. Decoding used 2% to 19% less CPU per record on Node.js 24 and 26, most with small records.
