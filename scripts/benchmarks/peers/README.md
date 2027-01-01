@@ -59,7 +59,15 @@ Then run the block above again from the `PEERS=` line on, and add the other clie
 npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 @confluentinc/kafka-javascript@1.11.1 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
 ```
 
-This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory with the results, and run `npm ci --prefix` on a copy of that directory.
+This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory. With `PEERS` set to that directory, install them again in a new one, `COPY`:
+
+```sh
+COPY="$(mktemp -d "$HOME/kafka-peers-copy.XXXXXX")" &&
+  cp "$PEERS"/package.json "$PEERS"/package-lock.json "$PEERS"/countly-kafkajs-*.tgz "$COPY" &&
+  npm ci --prefix "$COPY"
+```
+
+Then run the benchmark with `--packages "$COPY"`.
 
 ### Check the install
 
