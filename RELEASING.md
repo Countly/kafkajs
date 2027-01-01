@@ -420,6 +420,8 @@ Before a release candidate, run `npm audit --package-lock-only` and `npm audit -
 
 `bench.yml` is a manual workflow. It runs the rows of `scripts/benchmarks/manifest.json` on Kafka 4.4.0 for the packed fork and, through the public API, for kafkajs 2.2.4. It has no thresholds. Start it with `gh workflow run bench.yml --ref master`, then read `bench-report.md` from the run's artifacts (`bench-report`) or its job summary. A benchmark that fails shows as an error row; the report is uploaded either way.
 
+**Published figures** come only from Node.js 26.x. Check the runtime that each client reported in every trial, and follow the [rules for published figures](scripts/benchmarks/peers/README.md#published-figures). The comparison in `bench.yml` runs on Node.js 24, so use its report for diagnostics and the release decision, not as a source of published figures.
+
 ## Final soak
 
 The acceptance run is 12 hours from the readiness barrier, on C, on the release owner's own machine or a dedicated machine provisioned for the run (for example a dedicated cloud node); either way it must meet the same quiet-host floors. The verdict is the core checker's report (`scripts/evidence/finalSoakCore.js`): seven rows K1 to K7 and one `CORE VERDICT` line. A smoke or a rehearsal is never `ACCEPTED`; `NOT ACCEPTED` with no FAIL row is its expected verdict. [The final soak runbook](docs/FinalSoakRunbook.md) describes the dumps, the checker, what each row proves and how to triage a heap (K5) FAIL.

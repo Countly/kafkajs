@@ -311,7 +311,7 @@ Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 a
 | | Reading and faults | Sending and loading |
 | --- | --- | --- |
 | Date | 1 January 2027 | 1 January 2027 |
-| Countly 3.2.0 | Packed from commit `a044388b7` | Set up with a package built from commit `c3215918c`, which has the same client code. The installed archive was not recorded |
+| Countly 3.2.0 | Packed from commit `a044388b7` | Set up with a package built from commit `c3215918c`, which has the same client code |
 | Other clients | `@countly/kafkajs` 3.1.1, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same versions. 3.1.1 was set up with a package built from commit `eb1dfa462` |
 | Node.js | 26.15.1 with a constant backlog and at a steady rate. 24.24.0 and 26.15.1 for faults. 24.24.0 for the new group protocol, the shorter fetch pause, the late start, the one-hour run and the slow handler | 26.15.1 |
 | Kafka | 4.4.0, one broker, log in memory. Faults: three brokers | 4.4.0, one broker, log in memory |
@@ -326,7 +326,7 @@ Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 a
 - **First record read:** the loading test used a new group to read one topic with one partition and ten records, written beforehand. The time stops at the first delivery. This test did not check every offset, and not all the consumer settings above apply to it.
 - **Order:** a new process for every run, and a different order of clients in each round. The reading and fault tests also used a new topic and group for every run.
 - **Checks:** every consumer run of the reading and fault tests checked the offset of every record. That work is part of the CPU numbers.
-- **Builds:** the packages of 3.2.0 were built before the release. The final release build was not benchmarked.
+- **Builds:** the staging records of the sending, loading and [producer memory](Performance.md#memory) tests name `c3215918c` as the source of 3.2.0. The exact installed archive was not checked separately. All packages of 3.2.0 were built before the release, and the later merged release candidate was not benchmarked.
 
 <a name="excluded"></a>Changes to the plan and excluded runs:
 

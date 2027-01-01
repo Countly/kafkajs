@@ -181,7 +181,12 @@ Only the clients you name are loaded, and `@countly/kafkajs`, which creates the 
 
 ## Published figures
 
-Use only runs on Node.js 26 for figures you publish in this repository. `result.environment.node` is the exact version that ran: take it from there, and do not mix versions in one comparison. The other supported versions of Node.js work the same for your own measurements.
+Use only runs on Node.js 26.x for figures you publish in this repository. `result.environment.node` is the exact version that ran: take it from there, and do not mix versions in one comparison. The other supported versions of Node.js work the same for your own measurements.
+
+- Check the version in the result of every client and every run, not only the version you meant to use. Publish it with the figures.
+- Record the source of every package: the npm version, or the commit it was packed from.
+- Keep runs from different machines, dates or setups apart. Do not pool them or compare their rates.
+- Leave out figures from mixed or unverified versions.
 
 ## Benchmarks of the other clients
 

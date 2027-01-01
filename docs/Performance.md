@@ -106,7 +106,7 @@ V8 keeps new objects in its young generation. Under a high load V8 can grow it, 
 
 ### Producer
 
-A long test on Node.js 26.15.1 compared settings of a 3.2.0 candidate only, not 3.1.1. Its exact build was not recorded. The test used 16 senders, 10 KiB records, one partition, three brokers with replication factor 3 and `min.insync.replicas` 2. Each case ran three times with 600,000 records per run, or 1,800,000 in the last row. Resident memory was read after forced garbage collections, so these are not peaks.
+A long test on Node.js 26.15.1 compared settings of 3.2.0 only, not 3.1.1. It was set up with the same package as the sending and loading tests, built from commit `c3215918c`. See [how the builds were recorded](Benchmarks.md#method). The test used 16 senders, 10 KiB records, one partition, three brokers with replication factor 3 and `min.insync.replicas` 2. Each case ran three times with 600,000 records per run, or 1,800,000 in the last row. Resident memory was read after forced garbage collections, so these are not peaks.
 
 | `maxInFlightPerPartition` | Late in each run, MiB | 30 s after disconnecting, MiB | Records per second within a cycle |
 | --- | --: | --: | --: |
