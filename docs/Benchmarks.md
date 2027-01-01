@@ -306,12 +306,12 @@ Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one m
 | Read 200-byte messages, LZ4 | 319,601/s | 375,189/s | +17% | +14% to +21% |
 | Read 1 KiB messages † | 282,606/s | 270,315/s | −4% | −6% to −3% |
 
-Rates are the median of five runs per client. The range compares the two runs of each round. For sending one message at a time, the median of those paired changes is −15%, against −11% between the medians.
+Rates are the median of five runs per client. The range compares the two runs of each round and is not a confidence interval. For sending one message at a time, the median of those paired changes is −15%, against −11% between the medians.
 
 **† Read the 1 KiB rows with care:**
 
-- **Sending:** the Kafka controller was re-elected once in each of the five 3.2.0 runs and in the extra one below, near the end, and in no 2.2.4 run. Storage may also have limited 3.2.0: it wrote about 216 MB/s of message bytes with two replicas, and the disk sustained 247 MB/s in a check after the test. The cause of the elections is not proven. A faster or slower disk could change the +95%.
-- **Reading:** there were six elections during this test, with both clients, mostly while the messages to read were being written. One seems to fall inside the measured part of a 2.2.4 run.
+- **Sending:** the Kafka controller was re-elected once in each of the five 3.2.0 runs and in the extra one below, near the end, and in no 2.2.4 run. Storage may also have limited 3.2.0: it wrote an estimated 216 MB/s of message bytes with two replicas, and the disk sustained 247 MB/s in a check after the test. Disk use during the test was not measured, and neither the cause of the elections nor their effect on the +95% is known.
+- **Reading:** there were six elections during this test, with both clients, mostly while the messages to read were being written. By estimate, one fell inside the measured part of a 2.2.4 run. Their effect is not known either.
 
 CPU time of the client process, median of the same five runs:
 
@@ -335,27 +335,28 @@ The next values come from **one extra run per client**, outside the medians abov
 | Highest memory, 200 bytes | 165 MB | 205 MB | +24% |
 | Highest memory, 1 KiB † | 225 MB | 197 MB | −13% |
 
-The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. Here 1 MB is 1,000,000 bytes, not 1 MiB. 3.2.0 used more memory with 200-byte messages and less with 1 KiB messages, so neither result holds for every size.
+The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. Memory is the highest resident size of the process among readings every 100 ms and at the start and end of the measured time, so short peaks can be missed. Here 1 MB is 1,000,000 bytes, not 1 MiB. 3.2.0 used more memory with 200-byte messages and less with 1 KiB messages, so neither result holds for every size.
 
 **Different defaults.** The test compares what you get without changing settings, so the differences include these:
 
 | Default | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 |
 | --- | --- | --- |
-| Idempotent producer | Off | On |
+| Idempotent producer | Off, can be turned on | On |
 | `maxInFlightRequests` of the producer, per broker connection | No limit | 5 |
 | Unacknowledged batches per partition, `maxInFlightPerPartition` | No such option | 1 |
 | Partitioner for messages without a key | Round robin | Sticky, adaptive |
-| Checksums checked when reading | No | Yes |
+| Checksums checked when reading | No | Yes, CRC32C from the attributes of each batch onward |
 
-The sending tests waited for each `send()` before the next one, so they do not show how the limits on unacknowledged requests and batches affect overlapping sends.
+Both clients use `acks: -1` by default. The sending tests waited for each `send()` before the next one, also with 500 messages per call, so they do not show how the limits on unacknowledged requests and batches affect overlapping sends. This comparison does not show how much any single default matters.
 
 **How it was measured:**
 
-- **Date and builds:** 1 January 2027. `kafkajs` 2.2.4, and 3.2.0 packed from commit `f75340000` before the release.
+- **Date and builds:** 1 January 2027. `kafkajs` 2.2.4, and 3.2.0 packed before the release, with `f75340000` as the recorded commit. The installed files were not compared byte for byte with the packages.
 - **Machine:** one Google Cloud virtual machine with 4 virtual CPUs (Intel Xeon Platinum 8581C), shared by the client and three Kafka 4.4.0 brokers. Each broker had a heap of 1 GiB and its log on disk. No TLS.
 - **Order:** the clients took turns, and **3.2.0 always ran first in each round**. The first round was slower in several tests, and the first 3.2.0 run that sent one message at a time was the first run on a cold cluster. Without the first round, every difference keeps its direction.
-- **Sending:** 5 seconds of warm-up and 30 seconds measured, `acks: -1`, 3 partitions, replication factor 2.
-- **Reading:** replication factor 1. 10,000,000 messages of 200 bytes were read four times and 4,000,000 of 1 KiB five times, and the first tenth was not measured. Both clients used the same LZ4 package, which is built into 3.2.0 and was registered as a codec in 2.2.4.
+- **Timer warning:** every 2.2.4 run printed a `TimeoutNegativeWarning`, and Node.js used a delay of 1 ms instead of the negative one. No 3.2.0 run did. The effect on the results is not known.
+- **Sending:** 5 seconds of warm-up and at least 30 seconds measured, 3 partitions, replication factor 2. The messages sent one at a time had 200 bytes.
+- **Reading:** replication factor 1. 10,000,000 messages of 200 bytes were read four times and 4,000,000 of 1 KiB five times, and the first tenth of the first pass was not measured. Each client wrote its own messages beforehand, with the same settings and layout. Both clients used the same LZ4 package, which is built into 3.2.0 and was registered as a codec in 2.2.4.
 - **Program:** the `compare-*` rows of the [benchmark report](Testing.md#benchmark-report).
 
 The rates belong to this one shared machine. Use them to compare the two clients here, not to predict the rate of another cluster.

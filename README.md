@@ -154,7 +154,7 @@ These tests used brokers with their log in memory, without TLS or compression. T
 
 ![Bar chart, kafkajs 2.2.4 to @countly/kafkajs 3.2.0 on Node.js 26, change in messages per second: sending 200-byte batches +44%, sending 1 KiB batches +95%, sending one message at a time −11%, reading 200-byte messages +17%, the same with LZ4 +17%, reading 1 KiB messages −4%. Kafka controller elections happened during both 1 KiB tests.](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
 
-Both clients ran with their default settings on Node.js 26.15.1. These differ: for example, only 3.2.0 uses an idempotent producer and checks checksums when reading. Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower.
+Both clients ran with their default settings on Node.js 26.15.1. These differ: for example, only 3.2.0 has the idempotent producer on by default and checks checksums when reading. Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower.
 
 | Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|
@@ -187,7 +187,7 @@ These come from **one extra run per client**, so they are only an indication:
 | Highest memory, 200 bytes | 165 MB | 205 MB | **+24%** |
 | Highest memory, 1 KiB † | 225 MB | 197 MB | **−13%** |
 
-The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. 1 MB is 1,000,000 bytes.
+The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. Memory was read every 100 ms, so short peaks can be missed. 1 MB is 1,000,000 bytes.
 
 - **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next.
 - **Reading:** the consumer checks the checksum of every batch, to find damaged records, and 2.2.4 does not. This work grows with the encoded bytes of a batch and can reduce throughput. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
