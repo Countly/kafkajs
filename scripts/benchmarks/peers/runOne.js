@@ -8,7 +8,7 @@ const os = require('node:os')
 const { setTimeout: sleep } = require('node:timers/promises')
 const { PerformanceObserver, monitorEventLoopDelay } = require('node:perf_hooks')
 const settings = require('./settings')
-const { load, versionOf, startClient } = require('./clients')
+const { loadFrom, startClient } = require('./clients')
 const { connectLoad } = require('./loadClient')
 
 const MIB = 1024 * 1024
@@ -57,7 +57,7 @@ const latencyAt = (histogram, q) => {
 }
 
 const measure = async (config, onFailure) => {
-  const { client, workload, brokers, topic, groupId, partitions } = config
+  const { client, packages, workload, brokers, topic, groupId, partitions } = config
   const nextOffset = new Array(partitions).fill(0)
   const lastHandledAt = new Array(partitions).fill(null)
   const latency = new Uint32Array(MAX_LATENCY_MS + 1)
@@ -151,6 +151,7 @@ const measure = async (config, onFailure) => {
   const consumer = await startClient(
     client,
     {
+      packages,
       brokers,
       topic,
       groupId,
@@ -206,7 +207,7 @@ const measure = async (config, onFailure) => {
   const produced = await generator.ask('STOP')
   generator.close()
 
-  const { Kafka, logLevel } = load('@countly/kafkajs')
+  const { Kafka, logLevel } = loadFrom(packages)('@countly/kafkajs')
   const admin = new Kafka({
     clientId: settings.CLIENT_ID,
     brokers,
@@ -261,7 +262,6 @@ const measure = async (config, onFailure) => {
     events,
     environment: {
       node: process.versions.node,
-      client: versionOf(client),
       cpu: os.cpus()[0].model,
     },
   }

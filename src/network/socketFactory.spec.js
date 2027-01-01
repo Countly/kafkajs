@@ -22,7 +22,7 @@ describe('Network > socketFactory', () => {
 
   it('reuses one secure context until an ssl option changes', () => {
     const factory = socketFactory()
-    const ssl = { rejectUnauthorized: false }
+    const ssl = { rejectUnauthorized: true }
     factory({ host: 'a', port: 9093, ssl })
     factory({ host: 'b', port: 9093, ssl })
     const [first, second] = connect.mock.calls.map(([options]) => options.secureContext)

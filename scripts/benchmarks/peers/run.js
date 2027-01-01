@@ -10,7 +10,8 @@ const { parseArgs } = require('node:util')
 const { setTimeout: sleep } = require('node:timers/promises')
 const workloads = require('./workloads')
 const settings = require('./settings')
-const { CLIENTS, load } = require('./clients')
+const { CLIENTS, loadFrom, versionOf, physicalDirectory, packagesProblem } = require('./clients')
+const { resultLine } = require('./resultLine')
 
 const PARTITIONS = 12
 const SEGMENT_BYTES = 64 * 1024 * 1024
@@ -23,7 +24,8 @@ const { values: args } = parseArgs({
     broker: { type: 'string' },
     generator: { type: 'string' },
     workload: { type: 'string' },
-    clients: { type: 'string', default: 'countly,confluent-native,platformatic' },
+    packages: { type: 'string' },
+    clients: { type: 'string', default: 'countly' },
     rounds: { type: 'string', default: '8' },
     rate: { type: 'string' },
     protocol: { type: 'string', default: 'classic' },
@@ -47,6 +49,11 @@ if (names.some((name) => !CLIENTS[name])) fail(`--clients takes ${Object.keys(CL
 if (!(Number.isInteger(rounds) && rounds > 0)) fail('--rounds must be a positive integer')
 if (workload.paced && !(rate > 0)) fail('--rate (records per second) is required for this workload')
 if (!['classic', 'consumer'].includes(args.protocol)) fail('--protocol is classic or consumer')
+if (!args.packages) fail('--packages is required: the directory the clients are installed in')
+const packages = physicalDirectory(args.packages)
+if (!packages) fail(`--packages is not an existing directory: ${args.packages}`)
+const problem = packagesProblem(packages, names)
+if (problem) fail(problem)
 
 const shape = args.quick ? { ...workload, warmupSeconds: 3, measureSeconds: 10 } : workload
 
@@ -77,7 +84,11 @@ const runOne = (config) =>
   })
 
 const main = async () => {
-  const { Kafka, logLevel } = load('@countly/kafkajs')
+  for (const name of names) {
+    console.log(`${name}: ${CLIENTS[name].package} ${versionOf(packages, name)}`)
+  }
+
+  const { Kafka, logLevel } = loadFrom(packages)('@countly/kafkajs')
   const admin = new Kafka({
     clientId: settings.CLIENT_ID,
     brokers: [args.broker],
@@ -106,6 +117,7 @@ const main = async () => {
       const startedAt = new Date().toISOString()
       const answer = await runOne({
         client,
+        packages,
         workload: shape,
         brokers: [args.broker],
         generator: args.generator,
@@ -115,9 +127,16 @@ const main = async () => {
         rate,
         protocol: args.protocol,
       })
-      const run = { workload: args.workload, client, round, protocol: args.protocol, startedAt }
+      const run = {
+        workload: args.workload,
+        client,
+        version: versionOf(packages, client),
+        round,
+        protocol: args.protocol,
+        startedAt,
+      }
       if (workload.paced) run.rate = rate
-      fs.appendFileSync(args.out, `${JSON.stringify({ ...run, ...answer })}\n`)
+      fs.appendFileSync(args.out, resultLine(run, answer))
 
       const problems = answer.error ? [answer.error] : answer.result.problems
       if (problems.length > 0) process.exitCode = 1

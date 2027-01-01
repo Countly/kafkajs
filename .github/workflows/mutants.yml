@@ -31,6 +31,8 @@ on:
         default: ''
 permissions:
   contents: read
+# These jobs run the code of the requested ref, so their tokens can neither restore nor save a cache.
+cache-mode: none
 jobs:
   prepare:
     runs-on: ubuntu-latest
