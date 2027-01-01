@@ -1,6 +1,6 @@
 # Performance
 
-What changed in 3.2.0, what it gains, and how to tune a producer and a consumer. For a comparison with other Node.js clients, see the [benchmarks](Benchmarks.md). For one with `kafkajs` 2.2.4, see the [README](../README.md#performance).
+What changed in 3.2.0, what it gains, and how to tune a producer and a consumer. For a comparison with other Node.js clients, see the [benchmarks](Benchmarks.md). For one with `kafkajs` 2.2.4, see the [upgrade comparison](Benchmarks.md#upgrade).
 
 - [What 3.2.0 improves](#improvements)
 - [3.2.0 compared with 3.1.1](#results)
