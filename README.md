@@ -114,7 +114,7 @@ Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. 
 
 **New in 3.2.0:** compared with 3.1.1, sending batches of large messages was 11% to 24% faster and reading was 16% to 39% faster, with 11% to 41% less CPU per message. Node.js 26 gained most, because 26.14 and later compute checksums with a built-in function. Reading 1 KiB messages on Node.js 24 used 17% more memory.
 
-If many sends to one partition overlap, the new option [`maxInFlightPerPartition`](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#in-flight) can raise its throughput further: 3.8 times in one test with 16 senders. It is off by default. The [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) has the results, how they were measured, and how to tune a producer and a consumer.
+If many sends to one partition overlap, the new option [`maxInFlightPerPartition`](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#in-flight) can raise its throughput further: to 3.8 times that of 3.1.1 in one test with 16 senders. It is off by default. The [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) has the results, how they were measured, and how to tune a producer and a consumer.
 
 ### Compared with kafkajs 2.2.4
 

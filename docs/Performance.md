@@ -22,7 +22,7 @@ You get the first four by upgrading. Only the last one needs a setting.
 
 ## <a name="results"></a> 3.2.0 compared with 3.1.1
 
-Each figure is the median of 12 paired runs. Less CPU and lower latency are better.
+Each figure in the two tables of this section is the median of 12 paired runs. Less CPU and lower latency are better.
 
 | Workload | Node.js | Records per second | CPU per record | 99th percentile send latency |
 | --- | --- | --: | --: | --: |
@@ -45,8 +45,8 @@ With 16 senders at once, each sending one 10 KiB record to the same partition an
 
 What did not improve:
 
-- **Memory when reading 1 KiB records on Node.js 24.** The highest resident memory rose from 273 to 320 MiB, 17% more. Most of the difference went away with a [smaller young generation](#memory). On Node.js 26 it did not rise.
-- **Loading the package** took about 5 ms less, 37 ms instead of 42 ms on Node.js 24. That is a small part of the time to the first message.
+- **Memory when reading 1 KiB records on Node.js 24.** The highest resident memory rose from 273 to 320 MiB, 17% more. Most of the difference went away with a [smaller young generation](#memory). A remaining increase of about 5% is not explained, and this was not a test for memory leaks in the consumer. On Node.js 26 it did not rise.
+- **Loading the package** took about 5 ms less, 37 ms instead of 42 ms on Node.js 24 (median of 20 rounds). That is a small part of the time to the first message.
 
 How it was measured: Node.js 24.24.0 and 26.15.1, one Kafka 4.4.0 broker with replication factor 1 and its log in memory, client and broker on separate machines, one partition for sending and six for reading with `eachBatch`. Producers were idempotent with `acks: -1`, `linger: 0` and no compression, and checksums were on. A real cluster adds replication, disks, TLS and network distance, which this test did not cover. Measure your own workload.
 
@@ -106,7 +106,7 @@ More partitions also raise the total, because batches of different partitions ar
 
 ## <a name="memory"></a> Memory
 
-V8 keeps new objects in its young generation. Under a high load V8 can grow it, and the process then keeps more resident memory, although the client holds no more data. This memory is mostly given back when the process is idle.
+V8 keeps new objects in its young generation. Under a high load V8 can grow it, and the process then keeps more resident memory, even when the client holds no more data. For a producer with `maxInFlightPerPartition: 5`, a long test confirmed this: the client held no more data, and most of the memory was given back when idle. For the consumer, limiting the young generation removed most of the increase over 3.1.1, but a remaining increase of about 5% is not explained, and what the consumer holds over time was not tested.
 
 | Case, on Node.js 24 | Default | With `--max-semi-space-size=16` |
 | --- | --- | --- |
