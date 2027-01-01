@@ -34,6 +34,6 @@
 <line x1="262" y1="302" x2="262" y2="430" stroke="#8a8a8a" stroke-width="1"/>
 <text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Node.js 26, 12 partitions, 2-minute runs with a constant backlog. Median of 8 runs, 7 for Platformatic at 256 bytes.</text>
 <text x="28" y="492" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Confluent is @confluentinc/kafka-javascript 1.11.1. Same fetch sizes for all. Record sizes are value sizes.</text>
-<text x="28" y="512" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Confluent has its default fetch.queue.backoff.ms of 1,000, and compatible its default of 32 records per batch.</text>
+<text x="28" y="512" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Confluent has its default fetch.queue.backoff.ms of 1,000 ms, and compatible its default of 32 records per batch.</text>
 <text x="28" y="532" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">With 100 KiB records the order changes, and Countly is the slowest: see the full tables.</text>
 </svg>

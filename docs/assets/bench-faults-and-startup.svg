@@ -39,7 +39,7 @@
 <line x1="262" y1="366" x2="262" y2="462" stroke="#8a8a8a" stroke-width="1"/>
 <text x="28" y="504" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Passed: every record handled, no commit past an unhandled one, and every partition recovered within 60 s.</text>
 <text x="28" y="524" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">† One trial ended with 40,668 records not handled. It counts neither as a pass nor as a client failure.</text>
-<text x="28" y="544" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Batches of 32 (the default) and 1,000 are the limits of the Confluent compatible API.</text>
+<text x="28" y="544" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">32 (the default) and 1,000 are the batch caps chosen for the Confluent compatible API.</text>
 <text x="28" y="564" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Recovery on is the Platformatic option recoverFetchErrors: true. Fault trials and loading: Node.js 26.</text>
 <text x="28" y="584" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Loading: median of 20 processes. Starting Node.js itself is not included.</text>
 </svg>
