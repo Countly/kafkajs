@@ -1538,6 +1538,9 @@ describe('main', () => {
       globalThis.fetch.mockImplementation(fakeGitHub({ npmStatus: 200 }))
       const env = dispatchEnv(repo)
       await expectRule(main(env), 8, /@countly\/kafkajs@3\.1\.0 is already on the registry/)
+      expect(globalThis.fetch).toHaveBeenLastCalledWith(
+        'https://registry.npmjs.org/@countly%2fkafkajs/3.1.0'
+      )
       expect(fs.existsSync(env.GITHUB_OUTPUT)).toBe(false)
     })
 
