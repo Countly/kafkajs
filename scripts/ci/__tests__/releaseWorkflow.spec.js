@@ -37,9 +37,9 @@ const stepNamed = (job, name) => steps(job).find((step) => step.name === name)
 const otelPackStep = () => stepNamed('pack-otel', 'Pack, guard and smoke the OTel tarball')
 const otelCheckStep = () => stepNamed('publish-otel', 'Check OTel tarball, npm and registry')
 const otelPublishStep = () => stepNamed('publish-otel', 'Publish OTel')
-/** Evaluates a job's `if` for a pushed ref, as GitHub compares the two strings. */
-const runsFor = (job, ref) =>
-  vm.runInNewContext(jobs[job].if.replace(/==/g, '==='), { github: { ref } })
+/** Evaluates a job's `if` for the outputs of verify, as GitHub compares the two strings. */
+const runsFor = (job, outputs) =>
+  vm.runInNewContext(jobs[job].if.replace(/==/g, '==='), { needs: { verify: { outputs } } })
 const PUBLISH_JOBS = ['publish', 'publish-otel']
 
 const OTEL_NAME = '@countly/opentelemetry-instrumentation-kafkajs'
@@ -286,20 +286,13 @@ describe('release.yml', () => {
     )
     expect(jobs['pack-otel'].if).toBeUndefined()
     expect(publishCommands(jobRunScripts('pack-otel'))).toEqual([])
-    for (const ref of [
-      'refs/tags/v3.0.0-rc.1',
-      'refs/tags/v3.0.0-rc.0',
-      'refs/tags/v3.0.1',
-      'refs/heads/master',
-    ]) {
-      expect({ ref, runs: runsFor('publish-otel', ref) }).toEqual({ ref, runs: false })
-    }
   })
 
-  test('publish-otel runs only for refs/tags/v3.0.0 and needs both publish and pack-otel', () => {
-    expect(jobs['publish-otel'].if).toBe("github.ref == 'refs/tags/v3.0.0'")
-    expect(runsFor('publish-otel', 'refs/tags/v3.0.0')).toBe(true)
-    expect(runsFor('publish-otel', 'refs/tags/v3.0.0-rc.1')).toBe(false)
+  test('publish-otel runs only when verify outputs publish_otel true and needs both publish and pack-otel', () => {
+    expect(jobs['publish-otel'].if).toBe("needs.verify.outputs.publish_otel == 'true'")
+    expect(runsFor('publish-otel', { publish_otel: 'true' })).toBe(true)
+    expect(runsFor('publish-otel', { publish_otel: 'false' })).toBe(false)
+    expect(runsFor('publish-otel', {})).toBe(false)
     expect(needsOf('publish-otel')).toEqual(['pack-otel', 'publish', 'verify'])
     expect(jobs['publish-otel'].environment).toBe('npm-release')
   })
@@ -420,6 +413,7 @@ describe('release.yml', () => {
       'dist-tag': expr(`steps.${verifier.id}.outputs.dist-tag`),
       sha: expr(`steps.${verifier.id}.outputs.sha`),
       'otel-version': expr(`steps.${verifier.id}.outputs.otel-version`),
+      publish_otel: expr(`steps.${verifier.id}.outputs.publish_otel`),
     })
   })
 
