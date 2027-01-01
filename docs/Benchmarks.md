@@ -106,7 +106,7 @@ Each value is the longest gap in any of the runs.
 | 1 KiB, 5 ms wait | 271 | 67 | 1,413 | 1,746 | 734 |
 | 100 KiB | 118 | 51 | 81 | 69 | 75 |
 
-These runs had no faults. A gap is the time between the ends of two handler calls of the same partition. It is not the latency of a record, and other partitions can be handled in the meantime. In the 256 B test, where the handler does no I/O, the Confluent compatible API also blocked the event loop: the longest block in any run was 14.6 seconds with 32 records per batch and 13.0 with 1,000.
+These runs had no faults. A gap is the time between the ends of two handler calls of the same partition. It is not the latency of a record, and other partitions can be handled in the meantime. In the 256 B test, where the handler does no I/O, the longest event loop delay observed in any run of the Confluent compatible API was 14.6 seconds with 32 records per batch and 13.0 with 1,000. The test measured the delay of the whole process, not its cause.
 
 ### Confluent with a shorter `fetch.queue.backoff.ms`
 
@@ -186,7 +186,7 @@ With 10 ms, the native API had a higher rate in all three workloads, with longer
 - **Gaps:** the longest time between two completed calls of one partition was 180 seconds. Between two completed calls of any partitions it was 45 seconds, as in the other runs. So reading never stopped in all partitions for 180 seconds.
 - **A possible explanation:** Countly sends its next Fetch to a broker only [after the handlers of the previous one have finished](Consuming.md#prefetching). If partitions wait at different times, their waits add up. 3.1.1 has the same consumer code. The run did not record which partition waited when, so this is not proven.
 - The consumer reported no error, and no second join of the group was recorded. Closing it took 35 seconds, against about 25 in the other runs. The session timeout was 30 seconds, and whether the broker removed the member during shutdown was not recorded.
-- **Backlog:** at the last sample, 3,834,875 records were still unhandled. The test ended there, so it does not show whether or when the consumer would have caught up.
+- **Backlog:** at the last sample, 3,834,875 records were still unhandled. The measured time ended there, and some more records finished while the consumer was closing. The test does not show whether or when the consumer would have caught up.
 - **Uncommitted:** after shutdown, 19,913 handled records remained uncommitted, and could be replayed if the group resumed from its commits. The test deleted the topic and did not try that. No record was repeated during the run, and no offset was committed past an unhandled record.
 - The broker log of that run was not kept. Three more runs of 3.2.0 were made later on the same machine with a new broker. They handled 10,554,852, 10,557,864 and 10,557,876 records in the 15 minutes and left nothing uncommitted. They are not part of the three scheduled runs and do not explain the first one.
 - Three runs of 3.1.1 did not show it, which is too few to tell whether it is specific to 3.2.0.

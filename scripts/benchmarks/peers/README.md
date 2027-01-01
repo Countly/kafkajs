@@ -185,7 +185,7 @@ Use only runs on Node.js 26.x for figures you publish in this repository. Do not
 
 These rules are for every run you collect from now on:
 
-- Record the full version, such as 26.15.1, in the result of every client and every run, from the process that was measured. This runner does it in `result.environment.node`. Any other test program, also one for faults or loading, must do the same. Check it in every result, and publish it with the figures.
+- Record the full version, such as 26.15.1, in the result of every client and every run, from the process that was measured. This runner does it in `result.environment.node` of a successful run. A failed run has no `result`, so it does not have the version. Any other test program, also one for faults or loading, must do the same. Check it in every result, and publish it with the figures.
 - Record the source of every package: the npm version, or the commit it was packed from.
 - Do not pool unrelated runs from different machines, dates or setups, and do not compare their rates. If a machine is lost, you can go on with a replacement as long as all clients of a round ran on the same machines. Repeat an interrupted round in full. Trials that are not paired, such as faults, can be finished on the replacement. Say so with the figures.
 - Leave out figures from mixed or unverified versions.
