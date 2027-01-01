@@ -991,7 +991,7 @@ const OPERATIONS = {
     throws: 'rejection',
     result: 'promise',
     spans: 3,
-    points: ['consumed', 'process', 'process'],
+    points: ['consumed', 'process'],
     contexts: 1,
     build(h) {
       const original = h.counted(() => h.outcomeResult())

@@ -9,7 +9,15 @@ const { createRequire } = require('node:module')
 // OpenTelemetry too late does.
 const early = require('@countly/kafkajs')
 
-const { SpanStatusCode, diag, DiagLogLevel, propagation } = require('@opentelemetry/api')
+const {
+  ROOT_CONTEXT,
+  SpanStatusCode,
+  context,
+  createContextKey,
+  diag,
+  DiagLogLevel,
+  propagation,
+} = require('@opentelemetry/api')
 const { isWrapped } = require('@opentelemetry/instrumentation')
 const {
   ATTR_ERROR_TYPE,
@@ -30,6 +38,7 @@ const {
   ATTR_MESSAGING_OPERATION_NAME,
   METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES,
   METRIC_MESSAGING_CLIENT_OPERATION_DURATION,
+  METRIC_MESSAGING_CLIENT_SENT_MESSAGES,
   METRIC_MESSAGING_PROCESS_DURATION,
   MESSAGING_SYSTEM_VALUE_KAFKA,
 } = require('../src/semconv')
@@ -510,7 +519,7 @@ describe('fork-only: a handler that returns a plain value, not a promise', () =>
       ['poll topic-name-1', 'process topic-name-1', 'process topic-name-1']
     )
     assertMetricCollection(await metricReader.collect(), {
-      [METRIC_MESSAGING_PROCESS_DURATION]: [{ count: 2, attributes: processAttributes('1234') }],
+      [METRIC_MESSAGING_PROCESS_DURATION]: [{ count: 1, attributes: processAttributes('1234') }],
       [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [
         { value: 2, attributes: processAttributes('1234') },
       ],
@@ -609,7 +618,7 @@ describe('fork-only: a handler that fails', () => {
     )
     assertMetricCollection(await metricReader.collect(), {
       [METRIC_MESSAGING_PROCESS_DURATION]: [
-        { count: 2, attributes: failureAttributes('1234', 'Error') },
+        { count: 1, attributes: failureAttributes('1234', 'Error') },
       ],
       [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [
         { value: 2, attributes: failureAttributes('1234', 'Error') },
@@ -644,6 +653,174 @@ describe('fork-only: a handler that fails', () => {
       })
     })
   }
+})
+
+describe('fork-only: tracesEnabled', () => {
+  const sentAttributes = {
+    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+    [ATTR_MESSAGING_DESTINATION_NAME]: 'topic-name-1',
+    [ATTR_MESSAGING_OPERATION_NAME]: 'send',
+  }
+  const processAttributes = (partition) => ({
+    ...sentAttributes,
+    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: partition,
+    [ATTR_MESSAGING_OPERATION_NAME]: 'process',
+  })
+  const expectedMetrics = {
+    [METRIC_MESSAGING_CLIENT_SENT_MESSAGES]: [{ value: 5, attributes: sentAttributes }],
+    [METRIC_MESSAGING_PROCESS_DURATION]: [
+      { count: 1, attributes: processAttributes('1') },
+      { count: 1, attributes: processAttributes('1234') },
+    ],
+    [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [
+      { value: 1, attributes: processAttributes('1') },
+      { value: 2, attributes: processAttributes('1234') },
+    ],
+  }
+  const allSpans = [
+    ...Array(5).fill('send topic-name-1'),
+    'transaction',
+    'poll topic-name-1',
+    ...Array(3).fill('process topic-name-1'),
+  ].sort()
+  const spanNames = () => getTestSpans().map(({ name }) => name)
+
+  /** Counts the calls that read or write message headers. */
+  class CountingPropagation extends DummyPropagation {
+    calls = 0
+
+    extract(...args) {
+      this.calls += 1
+      return super.extract(...args)
+    }
+
+    inject(...args) {
+      this.calls += 1
+      return super.inject(...args)
+    }
+  }
+
+  let propagator
+  beforeEach(() => {
+    propagator = new CountingPropagation()
+    propagation.disable()
+    propagation.setGlobalPropagator(propagator)
+  })
+  afterEach(() => {
+    instrumentation.setConfig({})
+    propagation.disable()
+  })
+
+  /**
+   * Sends five messages, two of them in a transaction, and consumes one message and a batch of two.
+   * @param {object} config the instrumentation's, to which hooks that count their calls are added
+   * @returns {Promise<{ metricReader: object, sent: object[], hooked: () => number }>} `sent` holds
+   *   the five message objects
+   */
+  const exercise = async (config) => {
+    let hooks = 0
+    const hook = () => {
+      hooks += 1
+    }
+    instrumentation.setConfig({ ...config, producerHook: hook, consumerHook: hook })
+    const metricReader = initMeterProvider(instrumentation)
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const kafka = new Kafka()
+    const producer = kafka.producer()
+    const handlers = { eachMessage: async () => 'message', eachBatch: async () => 'batch' }
+    await kafka.consumer().run(handlers)
+
+    const topic = 'topic-name-1'
+    const sent = Array.from({ length: 5 }, () => ({ value: 'v' }))
+    assert.strictEqual(await producer.send({ topic, messages: sent.slice(0, 2) }), 2)
+    await producer.sendBatch({ topicMessages: [{ topic, messages: [sent[2]] }] })
+    const transaction = await producer.transaction()
+    await transaction.send({ topic, messages: [sent[3]] })
+    await transaction.sendBatch({ topicMessages: [{ topic, messages: [sent[4]] }] })
+    await transaction.commit()
+    assert.strictEqual(await handlers.eachMessage(eachMessagePayload()), 'message')
+    assert.strictEqual(await handlers.eachBatch(eachBatchPayload()), 'batch')
+    return { metricReader, sent, hooked: () => hooks }
+  }
+
+  it('false records every metric without a span, a hook or a header', async () => {
+    const { metricReader, sent, hooked } = await exercise({ tracesEnabled: false })
+
+    assert.deepStrictEqual(spanNames(), [])
+    assert.strictEqual(hooked(), 0)
+    assert.strictEqual(propagator.calls, 0)
+    assert.deepStrictEqual(sent, Array(5).fill({ value: 'v' }))
+    assertMetricCollection(await metricReader.collect(), expectedMetrics)
+  })
+
+  for (const [title, config] of [
+    ['unset', {}],
+    ['undefined', { tracesEnabled: undefined }],
+    ['true', { tracesEnabled: true }],
+  ]) {
+    it(`${title} keeps every span, hook and header, and records the same metrics`, async () => {
+      const { metricReader, sent, hooked } = await exercise(config)
+
+      assert.deepStrictEqual(spanNames().sort(), allSpans)
+      assert.strictEqual(hooked(), 8)
+      assert.strictEqual(propagator.calls, 8)
+      for (const { headers } of sent) assert.ok(headers[DummyPropagation.TRACE_CONTEXT_KEY])
+      assertMetricCollection(await metricReader.collect(), expectedMetrics)
+    })
+  }
+
+  it("false runs the handlers in their caller's context", async () => {
+    instrumentation.setConfig({ tracesEnabled: false })
+    const key = createContextKey('caller')
+    const seen = []
+    const handler = async () => seen.push(context.active().getValue(key))
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const handlers = { eachMessage: handler, eachBatch: handler }
+    await new Kafka().consumer().run(handlers)
+
+    await context.with(ROOT_CONTEXT.setValue(key, 'here'), async () => {
+      await handlers.eachMessage(eachMessagePayload())
+      await handlers.eachBatch(eachBatchPayload())
+    })
+
+    assert.deepStrictEqual(seen, ['here', 'here'])
+  })
+
+  it('false passes on the reason a batch fails with, and records it once', async () => {
+    instrumentation.setConfig({ tracesEnabled: false })
+    const metricReader = initMeterProvider(instrumentation)
+    const error = new TypeError('thrown synchronously')
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const handlers = {
+      eachBatch: () => {
+        throw error
+      },
+    }
+    await new Kafka().consumer().run(handlers)
+
+    await assert.rejects(handlers.eachBatch(eachBatchPayload()), (reason) => reason === error)
+
+    const attributes = { ...processAttributes('1234'), [ATTR_ERROR_TYPE]: 'TypeError' }
+    assert.deepStrictEqual(spanNames(), [])
+    assertMetricCollection(await metricReader.collect(), {
+      [METRIC_MESSAGING_PROCESS_DURATION]: [{ count: 1, attributes }],
+      [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [{ value: 2, attributes }],
+    })
+  })
+
+  it('takes effect on a running consumer when setConfig() changes it', async () => {
+    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const handlers = { eachMessage: async () => {} }
+    await new Kafka().consumer().run(handlers)
+
+    instrumentation.setConfig({ tracesEnabled: false })
+    await handlers.eachMessage(eachMessagePayload())
+    assert.deepStrictEqual(spanNames(), [])
+
+    instrumentation.setConfig({ tracesEnabled: true })
+    await handlers.eachMessage(eachMessagePayload())
+    assert.deepStrictEqual(spanNames(), ['process topic-name-1'])
+  })
 })
 
 /**

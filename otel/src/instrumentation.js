@@ -102,6 +102,20 @@ function prepareDurationHistogram(meter, value, attributes) {
   }
 }
 
+/**
+ * @param {string} topic
+ * @param {number} partition
+ * @returns {import('@opentelemetry/api').Attributes} the attributes of the consumer's metrics
+ */
+function processAttributes(topic, partition) {
+  return {
+    [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+    [ATTR_MESSAGING_OPERATION_NAME]: 'process',
+    [ATTR_MESSAGING_DESTINATION_NAME]: topic,
+    [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(partition),
+  }
+}
+
 /** What a metric instrument that could not be created is replaced by, so recording still works. */
 const INERT_HISTOGRAM = Object.freeze({ record() {} })
 const INERT_COUNTER = Object.freeze({ add() {} })
@@ -246,6 +260,10 @@ function rejectOnThrow(call) {
  * Observing never changes what the application sees. A tracer, meter, span, context manager, hook
  * or diagnostic logger that throws is logged and skipped, the client's own call runs exactly once,
  * and its result or rejection is passed on as it was. Every span an operation started is ended.
+ *
+ * With `tracesEnabled: false` in the configuration only the metrics are recorded: no span, hook,
+ * header read or write, or context. It is read on every call, so `setConfig()` takes effect at
+ * once.
  *
  * Span names, kinds, attributes, metric names and buckets are those of
  * `@opentelemetry/instrumentation-kafkajs` 0.32.0, without `messaging.kafka.cluster.id`, which
@@ -472,7 +490,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    *   the context the message headers carry, active while the handler runs. A handler that throws
    *   synchronously ends the span and records its failure like a rejection, and the wrapper
    *   returns the rejected promise. Every step of the preparation is contained on its own: the
-   *   handler runs once whatever fails, untraced where it must be
+   *   handler runs once whatever fails, untraced where it must be. With traces off only the
+   *   metrics are recorded and the handler runs in its caller's context
    */
   _getConsumerEachMessagePatch() {
     const instrumentation = this
@@ -481,6 +500,13 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
+        if (!instrumentation._tracesEnabled()) {
+          return instrumentation._endSpansOnPromise(
+            NO_SPANS,
+            instrumentation._prepareMessageMetrics(payload),
+            rejectOnThrow(() => original.apply(this, args))
+          )
+        }
         const propagatedContext = contained(
           diag,
           'message preparation',
@@ -503,23 +529,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           undefined
         )
 
-        const pendingMetrics = contained(
-          diag,
-          'message preparation',
-          () => {
-            const attributes = {
-              [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-              [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-              [ATTR_MESSAGING_DESTINATION_NAME]: payload.topic,
-              [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.partition),
-            }
-            return [
-              prepareDurationHistogram(instrumentation._processDuration, Date.now(), attributes),
-              prepareCounter(instrumentation._consumedMessages, 1, attributes),
-            ]
-          },
-          NO_METRICS
-        )
+        const pendingMetrics = instrumentation._prepareMessageMetrics(payload)
 
         const handlerContext = span
           ? contained(
@@ -548,7 +558,9 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    *   producer span its headers carry. A handler that throws synchronously ends every span and
    *   records its failure like a rejection, and the wrapper returns the rejected promise. Every
    *   step of the preparation, and each message's own, is contained: the handler runs once
-   *   whatever fails, and a message whose span cannot be made goes without one
+   *   whatever fails, and a message whose span cannot be made goes without one. With traces off
+   *   the messages are not read, only the metrics are recorded and the handler runs in its
+   *   caller's context
    */
   _getConsumerEachBatchPatch() {
     return (original) => {
@@ -557,6 +569,13 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         if (!instrumentation.isEnabled()) return original.apply(this, args)
         const diag = instrumentation._diag
         const payload = args[0]
+        if (!instrumentation._tracesEnabled()) {
+          return instrumentation._endSpansOnPromise(
+            NO_SPANS,
+            instrumentation._prepareBatchMetrics(payload),
+            rejectOnThrow(() => original.apply(this, args))
+          )
+        }
         // https://github.com/open-telemetry/opentelemetry-specification/blob/master/specification/trace/semantic_conventions/messaging.md#topic-with-multiple-consumers
         const receivingSpan = contained(
           diag,
@@ -589,20 +608,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
             )
           : activeContext
         return withContext(diag, batchContext, () => {
-          const startTime = Date.now()
           const spans = receivingSpan ? [receivingSpan] : []
-          const pendingMetrics = []
-          let processAttributes
-          contained(diag, 'batch preparation', () => {
-            pendingMetrics.push(
-              prepareCounter(instrumentation._consumedMessages, payload.batch.messages.length, {
-                [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-                [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
-                [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
-              })
-            )
-          })
+          const pendingMetrics = instrumentation._prepareBatchMetrics(payload)
           contained(diag, 'batch messages', () => {
             payload.batch.messages.forEach((message) => {
               const propagatedContext = contained(
@@ -636,21 +643,6 @@ class KafkaJsInstrumentation extends InstrumentationBase {
                 undefined
               )
               if (span) spans.push(span)
-              contained(diag, 'batch preparation', () => {
-                processAttributes ??= {
-                  [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
-                  [ATTR_MESSAGING_OPERATION_NAME]: 'process',
-                  [ATTR_MESSAGING_DESTINATION_NAME]: payload.batch.topic,
-                  [ATTR_MESSAGING_DESTINATION_PARTITION_ID]: String(payload.batch.partition),
-                }
-                pendingMetrics.push(
-                  prepareDurationHistogram(
-                    instrumentation._processDuration,
-                    startTime,
-                    processAttributes
-                  )
-                )
-              })
             })
           })
           const batchMessagePromise = rejectOnThrow(() => original.apply(this, args))
@@ -658,6 +650,56 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         })
       }
     }
+  }
+
+  /**
+   * @private
+   * @param {{ topic: string, partition: number }} payload what `eachMessage` was called with
+   * @returns {RecordPendingMetric[]} the message's process duration, from now, and its count, or
+   *   nothing when either cannot be prepared
+   */
+  _prepareMessageMetrics(payload) {
+    return contained(
+      this._diag,
+      'message preparation',
+      () => {
+        const attributes = processAttributes(payload.topic, payload.partition)
+        return [
+          prepareDurationHistogram(this._processDuration, Date.now(), attributes),
+          prepareCounter(this._consumedMessages, 1, attributes),
+        ]
+      },
+      NO_METRICS
+    )
+  }
+
+  /**
+   * @private
+   * @param {{ batch: { topic: string, partition: number, messages: object[] } }} payload what
+   *   `eachBatch` was called with
+   * @returns {RecordPendingMetric[]} the count of the batch's messages and one process duration,
+   *   from now, for the whole batch; one that cannot be prepared is left out
+   */
+  _prepareBatchMetrics(payload) {
+    const startTime = Date.now()
+    const pendingMetrics = []
+    contained(this._diag, 'batch preparation', () => {
+      const { topic, partition, messages } = payload.batch
+      pendingMetrics.push(
+        prepareCounter(this._consumedMessages, messages.length, processAttributes(topic, partition))
+      )
+    })
+    contained(this._diag, 'batch preparation', () => {
+      const { topic, partition } = payload.batch
+      pendingMetrics.push(
+        prepareDurationHistogram(
+          this._processDuration,
+          startTime,
+          processAttributes(topic, partition)
+        )
+      )
+    })
+    return pendingMetrics
   }
 
   /**
@@ -674,7 +716,8 @@ class KafkaJsInstrumentation extends InstrumentationBase {
    *
    * The returned promise settles as the client's own does, with the same transaction object or the
    * same reason; a span that cannot be made leaves the transaction untraced. The client's call
-   * happens once, and a synchronous throw of it comes back as a rejection.
+   * happens once, and a synchronous throw of it comes back as a rejection. With traces off there is
+   * no span, and the transaction's `send` and `sendBatch` are wrapped only to count their messages.
    * @private
    * @returns {(original: Function) => Function}
    */
@@ -683,6 +726,14 @@ class KafkaJsInstrumentation extends InstrumentationBase {
     return (original) => {
       return function transaction(...args) {
         if (!instrumentation.isEnabled()) return original.apply(this, args)
+        if (!instrumentation._tracesEnabled()) {
+          const pending = Promise.resolve(rejectOnThrow(() => original.apply(this, args)))
+          return pending.then((transaction) => {
+            instrumentation._rewrap(transaction, 'send', instrumentation._getSendPatch())
+            instrumentation._rewrap(transaction, 'sendBatch', instrumentation._getSendBatchPatch())
+            return transaction
+          })
+        }
         const transactionSpan = contained(
           instrumentation._diag,
           'transaction preparation',
@@ -943,7 +994,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   /**
    * Starts a `send <topic>` span and prepares the sent-messages metric for every message. When any
    * of them fails, the failure is logged, the spans already started are ended and none are
-   * returned, so the produce goes on untraced.
+   * returned, so the produce goes on untraced. With traces off only the metrics are prepared.
    * @private
    * @param {Array<{ topic: string, messages: object[] }>} topicMessages
    * @returns {{ spans: import('@opentelemetry/api').Span[], pendingMetrics: RecordPendingMetric[] }}
@@ -951,6 +1002,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
   _startProducerSpans(topicMessages) {
     const spans = []
     const pendingMetrics = []
+    const traced = this._tracesEnabled()
     const prepared = contained(
       this._diag,
       'producer span',
@@ -958,7 +1010,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
         topicMessages.forEach(({ topic, messages }) => {
           let topicAttributes
           messages.forEach((message) => {
-            spans.push(this._startProducerSpan(topic, message))
+            if (traced) spans.push(this._startProducerSpan(topic, message))
             const { partition } = message
             const attributes =
               partition !== undefined
@@ -1046,6 +1098,21 @@ class KafkaJsInstrumentation extends InstrumentationBase {
       }
       contained(diag, 'span end', () => span.end())
     })
+  }
+
+  /**
+   * Whether to make spans, run hooks and propagate context. Only `tracesEnabled: false` turns them
+   * off; a configuration getter that throws is logged and leaves them on.
+   * @private
+   * @returns {boolean}
+   */
+  _tracesEnabled() {
+    return contained(
+      this._diag,
+      'traces config',
+      () => this.getConfig().tracesEnabled !== false,
+      true
+    )
   }
 
   /**
