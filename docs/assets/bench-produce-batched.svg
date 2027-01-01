@@ -1,36 +1,36 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="820" height="496" viewBox="0 0 820 496" role="img" aria-labelledby="bench-produce-batched-title bench-produce-batched-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="bench-produce-batched-title">Sending in batches</title>
-<desc id="bench-produce-batched-desc">10 KiB records, 50 per send: Countly 3.2.0 24,328 per second, Platformatic 31,320, Confluent compatible 29,098, Confluent native 30,502. 100 KiB records, 8 per send: 2,548, 3,264, 3,805 and 3,608.</desc>
+<desc id="bench-produce-batched-desc">10 KiB records, 50 per send: Countly 3.2.0 21,834 per second, Platformatic 25,636, Confluent compatible 23,807, Confluent native 24,969. 100 KiB records, 8 per send: 3,301, 3,521, 4,257 and 4,273.</desc>
 <rect x="1" y="1" width="818" height="494" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Sending in batches</text>
 <text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second when each send is awaited. Longer is better.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">10 KiB records, 50 per send</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
-<path d="M262 125h227.5a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-227.5z" fill="#257de0"/>
-<text x="503.5" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">24,328</text>
+<path d="M262 125h249.8a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-249.8z" fill="#257de0"/>
+<text x="525.8" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">21,834</text>
 <text x="250" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
 <path d="M262 157h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
-<text x="570.0" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="start">31,320</text>
+<text x="570.0" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="start">25,636</text>
 <text x="250" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible</text>
-<path d="M262 189h272.9a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-272.9z" fill="#6a4ce2"/>
-<text x="548.9" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">29,098</text>
+<path d="M262 189h272.7a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-272.7z" fill="#6a4ce2"/>
+<text x="548.7" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">23,807</text>
 <text x="250" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
 <path d="M262 221h286.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-286.2z" fill="#00b894"/>
-<text x="562.2" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">30,502</text>
+<text x="562.2" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">24,969</text>
 <line x1="262" y1="120" x2="262" y2="248" stroke="#8a8a8a" stroke-width="1"/>
 <text x="28" y="288" font-size="17" font-weight="600" fill="#191919" text-anchor="start">100 KiB records, 8 per send</text>
 <text x="250" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
-<path d="M262 307h195.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-195.6z" fill="#257de0"/>
-<text x="471.6" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="start">2,548</text>
+<path d="M262 307h226.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-226.2z" fill="#257de0"/>
+<text x="502.2" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="start">3,301</text>
 <text x="250" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
-<path d="M262 339h251.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-251.6z" fill="#f47230"/>
-<text x="527.6" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="start">3,264</text>
+<path d="M262 339h241.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-241.6z" fill="#f47230"/>
+<text x="517.6" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="start">3,521</text>
 <text x="250" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible</text>
-<path d="M262 371h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#6a4ce2"/>
-<text x="570.0" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="start">3,805</text>
+<path d="M262 371h292.9a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-292.9z" fill="#6a4ce2"/>
+<text x="568.9" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="start">4,257</text>
 <text x="250" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
-<path d="M262 403h278.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-278.6z" fill="#00b894"/>
-<text x="554.6" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">3,608</text>
+<path d="M262 403h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#00b894"/>
+<text x="570.0" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">4,273</text>
 <line x1="262" y1="302" x2="262" y2="430" stroke="#8a8a8a" stroke-width="1"/>
-<text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Node.js 24, one partition, idempotent, acks=all, no compression. Median of 12 runs. One broker, log in memory.</text>
+<text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Node.js 26, one partition, idempotent, acks=all, no compression. Median of 12 runs. One broker, log in memory.</text>
 </svg>

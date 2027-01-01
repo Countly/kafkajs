@@ -270,7 +270,7 @@ The [migration guide](docs/MigrationGuide-3-0-0.md#known-issues) has the details
 - **After a burst of errors, the table in which the client classifies them can stay large.** It does not keep the errors themselves in memory. *Workaround:* limit how many sends are unsettled at once, so that fewer can fail together.
 - **An admin client that calls only `describeGroups()` or `fetchOffsets({ groupId })` does not recover after all brokers were replaced with new addresses.** KafkaJS 2.2.4 does the same. *Workaround:* call `disconnect()` and `connect()`.
 - **After a broker stops answering, a consumer can wait for it twice.** The search for the new group coordinator can ask the same silent broker again, which costs one more `requestTimeout` (30 seconds by default). No record is lost. *Workaround:* a lower `requestTimeout` shortens each wait.
-- **A consumer of a very new topic can rejoin its group many times,** until the broker has created every partition. No record is lost or repeated, and KafkaJS 2.2.4 does the same with the classic protocol, the only one it has. *Workaround:* none is needed. Starting the consumer a few seconds after the topic is created avoids it.
+- **A consumer of a very new topic can rejoin its group many times,** until the broker has created every partition. No record is lost or repeated. *Workaround:* none is needed. Starting the consumer a few seconds after the topic is created avoids it.
 - **`consumer.pause()` and `consumer.resume()` ignore a partition given as text,** such as `partitions: ['0']`. There is no error, and nothing is paused or resumed. KafkaJS 2.2.4 does the same. *Workaround:* pass numbers, for example `Number(partition)`.
 
 #### Other known issues

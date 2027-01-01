@@ -2710,8 +2710,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   created a partition yet, the consumer asks again at once, without a pause, until the partition is
   there. With the new consumer protocol these joins stay inside the client: the broker gets
   more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
-  consumer reads as soon as the partition exists. kafkajs 2.2.4, which has only
-  the classic protocol, does the same.
+  consumer reads as soon as the partition exists.
   In 3.0.1 the consumer still retries immediately. Fixed in 3.1.0, which
   waits 150 ms before each new attempt. *What to do:* upgrade to 3.1.0. On 3.0.x, nothing; or start
   the consumer a few seconds after the topic is created.
