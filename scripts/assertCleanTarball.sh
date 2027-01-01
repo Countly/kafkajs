@@ -21,6 +21,12 @@ if echo "$FILES" | grep -E '^package/otel(/|$)'; then
   exit 1
 fi
 
+# Benchmark harnesses, reports and charts stay out of the tarball.
+if echo "$FILES" | grep -iE '^package/((scripts/)?benchmarks(/|$)|(docs/)?benchmarks\.md$|docs/assets(/|$))'; then
+  echo "tarball contains benchmark files" >&2
+  exit 1
+fi
+
 # Ship exactly the public share and client telemetry guides from docs/.
 for guide in ShareConsumer ClientTelemetry; do
   if ! echo "$FILES" | grep -Fxq "package/docs/$guide.md"; then

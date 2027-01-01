@@ -81,6 +81,20 @@ describe('scripts/assertCleanTarball.sh spec-only JSON', () => {
     expect(result.stderr).toContain('tarball contains test files')
   })
 
+  it.each([
+    'scripts/benchmarks/peers/run.js',
+    'benchmarks/run.js',
+    'BENCHMARKS.md',
+    'docs/Benchmarks.md',
+    'docs/assets/benchmarks.svg',
+  ])('fails a tarball containing %s', (file) => {
+    const result = run(pack([...COMPLETE, file]))
+
+    expect(result.status).toBe(1)
+    expect(result.stdout).toContain(`package/${file}`)
+    expect(result.stderr).toContain('tarball contains benchmark files')
+  })
+
   it('passes a complete tarball without them', () => {
     const result = run(pack(COMPLETE))
 
