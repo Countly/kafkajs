@@ -1,40 +1,45 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="820" height="556" viewBox="0 0 820 556" role="img" aria-labelledby="bench-faults-and-startup-title bench-faults-and-startup-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
+<svg xmlns="http://www.w3.org/2000/svg" width="820" height="608" viewBox="0 0 820 608" role="img" aria-labelledby="bench-faults-and-startup-title bench-faults-and-startup-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="bench-faults-and-startup-title">Broker faults and loading time</title>
-<desc id="bench-faults-and-startup-desc">Fault trials passed out of 45, 27 on Node.js 24 and 18 on Node.js 26: Countly 3.2.0 45, Confluent compatible 45 with either batch size, Confluent native 45, Platformatic with recoverFetchErrors 45, Platformatic default 37, where consumption stopped in 8. Time to load the package on Node.js 26: Confluent 19 and 20 ms for its two APIs, which are one package, Countly 3.2.0 35 ms, Platformatic 82 ms.</desc>
-<rect x="1" y="1" width="818" height="554" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
+<desc id="bench-faults-and-startup-desc">Node.js 26. Fault trials passed out of 45: Countly 3.2.0 45, Confluent compatible 45 with batches of 32, and 44 with batches of 1,000, where one trial is unresolved and not counted as a client failure, Confluent native 45, Platformatic with recoverFetchErrors 45, Platformatic default 35, where reading stopped in 10. Time to load the package: Confluent 19 and 20 ms for its two APIs, which are one package, Countly 3.2.0 35 ms, Platformatic 82 ms.</desc>
+<rect x="1" y="1" width="818" height="606" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Broker faults and loading time</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Three brokers, nine kinds of fault, five trials of each. No client lost a record.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Three brokers, nine kinds of fault, five trials of each. No trial skipped a record.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">Fault trials passed, of 45 (longer is better)</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
 <path d="M262 125h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#257de0"/>
 <text x="570.0" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">45 of 45</text>
-<text x="250" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible</text>
+<text x="250" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible, 32</text>
 <path d="M262 157h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#6a4ce2"/>
 <text x="570.0" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="start">45 of 45</text>
-<text x="250" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
-<path d="M262 189h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#00b894"/>
-<text x="570.0" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">45 of 45</text>
-<text x="250" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic, recovery on</text>
-<path d="M262 221h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
+<text x="250" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible, 1,000 †</text>
+<rect x="262" y="189" width="289.4" height="22" fill="#6a4ce2"/>
+<rect x="553.4" y="189" width="6.6" height="22" fill="#8a8a8a"/>
+<text x="570.0" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">44 of 45, 1 unresolved †</text>
+<text x="250" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
+<path d="M262 221h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#00b894"/>
 <text x="570.0" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">45 of 45</text>
-<text x="250" y="269" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic, default</text>
-<rect x="262" y="253" width="245.0" height="22" fill="#f47230"/>
-<rect x="509.0" y="253" width="51.0" height="22" rx="3" fill="#dc3c3d"/>
-<text x="570.0" y="269" font-size="16" font-weight="400" fill="#191919" text-anchor="start">37 of 45 (8 stopped)</text>
-<line x1="262" y1="120" x2="262" y2="280" stroke="#8a8a8a" stroke-width="1"/>
-<text x="28" y="320" font-size="17" font-weight="600" fill="#191919" text-anchor="start">Milliseconds to load the package (shorter is better)</text>
-<text x="250" y="355" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
-<path d="M262 339h123.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-123.2z" fill="#257de0"/>
-<text x="399.2" y="355" font-size="16" font-weight="700" fill="#191919" text-anchor="start">35 ms</text>
-<text x="250" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
-<path d="M262 371h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
-<text x="570.0" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="start">82 ms</text>
-<text x="250" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent, both APIs</text>
-<path d="M262 403h68.7a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-68.7z" fill="#00b894"/>
-<text x="344.7" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">19 and 20 ms, the same package</text>
-<line x1="262" y1="334" x2="262" y2="430" stroke="#8a8a8a" stroke-width="1"/>
-<text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Passed: every record handled, no wrong commit, and reading resumed within 60 s without a restart by hand.</text>
-<text x="28" y="492" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Trials per configuration: 27 on Node.js 24 and 18 on Node.js 26, counted together.</text>
-<text x="28" y="512" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Recovery on is the Platformatic option recoverFetchErrors: true.</text>
-<text x="28" y="532" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Loading: Node.js 26, median of 20 processes. Starting Node.js itself is not included.</text>
+<text x="250" y="269" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic, recovery on</text>
+<path d="M262 253h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
+<text x="570.0" y="269" font-size="16" font-weight="400" fill="#191919" text-anchor="start">45 of 45</text>
+<text x="250" y="301" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic, default</text>
+<rect x="262" y="285" width="231.8" height="22" fill="#f47230"/>
+<rect x="495.8" y="285" width="64.2" height="22" rx="3" fill="#dc3c3d"/>
+<text x="570.0" y="301" font-size="16" font-weight="400" fill="#191919" text-anchor="start">35 of 45 (10 stopped)</text>
+<line x1="262" y1="120" x2="262" y2="312" stroke="#8a8a8a" stroke-width="1"/>
+<text x="28" y="352" font-size="17" font-weight="600" fill="#191919" text-anchor="start">Milliseconds to load the package (shorter is better)</text>
+<text x="250" y="387" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
+<path d="M262 371h123.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-123.2z" fill="#257de0"/>
+<text x="399.2" y="387" font-size="16" font-weight="700" fill="#191919" text-anchor="start">35 ms</text>
+<text x="250" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
+<path d="M262 403h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
+<text x="570.0" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">82 ms</text>
+<text x="250" y="451" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent, both APIs</text>
+<path d="M262 435h68.7a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-68.7z" fill="#00b894"/>
+<text x="344.7" y="451" font-size="16" font-weight="400" fill="#191919" text-anchor="start">19 and 20 ms, the same package</text>
+<line x1="262" y1="366" x2="262" y2="462" stroke="#8a8a8a" stroke-width="1"/>
+<text x="28" y="504" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Passed: every record handled, no wrong commit, and reading resumed within 60 s without a restart by hand.</text>
+<text x="28" y="524" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">† The test seems to have ended this trial too early. It is not counted as a client failure.</text>
+<text x="28" y="544" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Batches of 32 (the default) and 1,000 are the limits of the Confluent compatible API.</text>
+<text x="28" y="564" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Recovery on is the Platformatic option recoverFetchErrors: true. Fault trials and loading: Node.js 26.</text>
+<text x="28" y="584" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Loading: median of 20 processes. Starting Node.js itself is not included.</text>
 </svg>

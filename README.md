@@ -29,9 +29,10 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number. In the 3.2.0 benchmarks:
 
 - **Reading small records:** on Node.js 26, one process handled 893,012 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback. `@platformatic/kafka` had a higher median in every backlog test, 1,139,489 records per second in this one. With JSON parsing, the difference was within the noise of the test.
-- **Compared with `@confluentinc/kafka-javascript`:** on backlogs of 256-byte and 1 KiB records, the rate on Node.js 26 was 3.3 to 8.4 times Confluent's, with the same fetch sizes and its default fetch queue pause of 1,000 ms. In a separate test on Node.js 24, with that pause cut to 10 ms, it was 2.0 to 5.1 times the rate of Confluent's native API.
+- **Compared with `@confluentinc/kafka-javascript`:** on backlogs of 256-byte and 1 KiB records, the rate on Node.js 26 was 3.3 to 8.4 times Confluent's, with the same fetch sizes and its default fetch queue pause of 1,000 ms. In a separate test with that pause cut to 10 ms, it was 1.87 to 4.60 times the rate of Confluent's native API.
 - **Large records and sending:** Confluent had the highest median rate with 100 KiB records, and both other clients had higher median rates in all three sending tests on Node.js 26.
-- **Faults:** it passed 45 of 45 fault trials on three brokers, 27 on Node.js 24 and 18 on Node.js 26, and lost no record. Confluent also passed 45, and Platformatic 37 with its default settings or 45 with `recoverFetchErrors: true`.
+- **Faults:** it passed 45 of 45 fault trials on three brokers, as did Confluent's native API and its compatible API with 32 records per batch. With 1,000 per batch, the compatible API passed 44 and [one trial is unresolved](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#unresolved). Platformatic passed 35 with its default settings and 45 with `recoverFetchErrors: true`.
+- **Slow handler:** in one of three scheduled 15-minute runs, 3.2.0 nearly stopped reading and did not recover before the run ended. It was 3.8 million records behind, and 19,913 handled records were not committed. The cause is not known, and [three later runs](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#slow-handler) did not show it.
 
 The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have every result, and [Performance](#performance) has the main table and charts.
 
@@ -127,7 +128,7 @@ If many sends to one partition overlap, the new option [`maxInFlightPerPartition
 
 ### Compared with other clients
 
-Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. Reading speed, sending speed and loading time are from Node.js 26. Sending and loading were measured separately from reading, on other machines. The fault row counts both versions together: 27 trials on Node.js 24 and 18 on Node.js 26 for each configuration. In the reading tests, every client was set to the same fetch sizes and to check checksums, and Confluent kept its default fetch queue pause of 1,000 ms. Bold marks the highest median in the speed rows, and the best result in the others. In the reading rows, which come from the backlog tests, differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
+Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. All figures are from Node.js 26.15.1. Sending and loading were measured separately from reading and faults, on other machines. In the reading tests, every client was set to the same fetch sizes and to check checksums, and Confluent kept its default fetch queue pause of 1,000 ms. Bold marks the highest median in the speed rows and the shortest loading time. In the reading rows, which come from the backlog tests, differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
 
 | | `@countly/kafkajs` 3.2.0 | Platformatic | Confluent, KafkaJS-compatible | Confluent, native |
 |---|--:|--:|--:|--:|
@@ -135,18 +136,18 @@ Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascrip
 | Read and parse 1 KiB records | 241,000/s | **250,000/s** | 73,000/s | 72,000/s |
 | Read 100 KiB records | 6,300/s | 7,400/s | **10,100/s** | 10,000/s |
 | Send 10 KiB records, 50 per send | 21,834/s | **25,636/s** | 23,807/s | 24,969/s |
-| Fault trials passed, Node.js 24 and 26 | **45 of 45** | 37 of 45, or **45** with `recoverFetchErrors` | **45 of 45** | **45 of 45** |
+| Fault trials passed, of 45 | 45 | 35, or 45 with `recoverFetchErrors` | 45 with 32 records per batch; 44 and 1 unresolved with 1,000 | 45 |
 | Load the package | 35 ms | 82 ms | **19 ms** | **20 ms**, the same package |
 
 ![Records read per second. 256-byte records: Countly 3.2.0 893,000, Platformatic 1,139,000, Confluent compatible 127,000, Confluent native 105,000. 1 KiB records, parsed as JSON: 241,000, 250,000, 73,000 and 72,000](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-consume-small.svg)
 
-![Reading in batches and catching up: Countly and Platformatic clear a 10-second backlog within 10 seconds, Confluent needs 40 seconds or more with its default fetch queue pause](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-sustained-batch.svg)
+![Reading in batches and catching up: Countly and Platformatic clear a 10-second backlog within 10 seconds. With its default fetch queue pause, Confluent compatible needs 30 seconds with 1,000 records per batch, and with 32 needs 110 seconds in one round and more than 180 in the other. Confluent native needs more than 180 seconds](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-sustained-batch.svg)
 
 ![Sending groups of records: Platformatic and Confluent have higher median rates than Countly 3.2.0](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-produce-batched.svg)
 
 ![16 senders to one partition: maxInFlightPerPartition 5 raises Countly 3.2.0 from 1,343 to 5,698 records per second, and Platformatic and Confluent have higher median rates](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-produce-concurrent.svg)
 
-![Broker faults and loading time: Countly passed 45 of 45 fault trials and loads in 35 ms, Platformatic in 82 ms and Confluent in 19 to 20 ms](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-faults-and-startup.svg)
+![Fault trials passed of 45: Countly 45, Confluent compatible 45 with 32 records per batch and 44 with 1 unresolved with 1,000, Confluent native 45, Platformatic 45 with recovery on and 35 by default. Loading time: Countly 35 ms, Platformatic 82 ms, Confluent 19 to 20 ms](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-faults-and-startup.svg)
 
 These tests used brokers with their log in memory, without TLS or compression. The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have all tables, the method and the limits.
 
