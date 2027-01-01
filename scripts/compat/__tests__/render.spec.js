@@ -60,6 +60,7 @@ describe('scripts/compat/render', () => {
   describe('cells', () => {
     it('escapes pipes so a note cannot break the table', () => {
       expect(cell('a | b')).toBe('a \\| b')
+      expect(cell('a \\| b')).toBe('a \\\\\\| b')
     })
 
     it('flattens newlines', () => {
