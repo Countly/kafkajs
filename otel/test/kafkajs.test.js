@@ -1424,7 +1424,7 @@ describe('instrumentation-kafkajs', () => {
         assertMetricCollection(await metricReader.collect(), {
           [METRIC_MESSAGING_PROCESS_DURATION]: [
             {
-              count: 2,
+              count: 1,
               attributes: {
                 [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
                 [ATTR_MESSAGING_DESTINATION_NAME]: 'topic-name-1',

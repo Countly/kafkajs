@@ -15,7 +15,7 @@ This repository publishes two packages to npm.
 | Package | Source | Published |
 |---|---|---|
 | `@countly/kafkajs` | repository root | on every `v*` tag (`next` for a release candidate, `latest` for a final version) |
-| `@countly/opentelemetry-instrumentation-kafkajs` | `otel/` (its own `package.json` and lockfile) | only with the final release, on the `v3.0.0` tag; never inside the main tarball |
+| `@countly/opentelemetry-instrumentation-kafkajs` | `otel/` (its own `package.json` and lockfile) | with a final release whose `otel/package.json` version is final and not on npm yet, under `latest`; never by a release candidate, never inside the main tarball |
 
 Pushing a `v*` tag on a commit of `master` or dispatching `.github/workflows/release.yml` on `master` starts the release workflow. The workflow checks the ref (rejecting `workflow_dispatch` on any branch other than `master`), verifies the CI and gate evidence for that exact commit, packs and checks both tarballs and, after a person approves, publishes them to npm with provenance. Nothing publishes without that approval.
 
@@ -47,7 +47,7 @@ git push origin v3.0.0   OR   workflow_dispatch on master
                          |
                          v
                    +------------+     +-------------------------------+
-                   | pack-otel  | --> |  publish-otel (v3.0.0 only)   |
+                   | pack-otel  | --> |  publish-otel (new OTel only) |
                    | otel .tgz  |     |  needs publish and pack-otel  |
                    | guard,smoke|     |  environment: npm-release     |
                    | rules 9-10 |     |  -> a person approves         |
@@ -56,12 +56,12 @@ git push origin v3.0.0   OR   workflow_dispatch on master
 
 | Job | Does | Stops the release when |
 |---|---|---|
-| `verify` | Runs `scripts/release/verify.js` on the tag (rules below). Outputs the version, dist-tag, commit and OTel version. | Any rule fails. |
+| `verify` | Runs `scripts/release/verify.js` on the tag (rules below). Outputs the version, dist-tag, commit, OTel version and `publish_otel`. | Any rule fails. |
 | `pack` | Checks the checkout is the verified commit, runs `npm ci --ignore-scripts`, `npm pack` once and `scripts/assertCleanTarball.sh`, records the tarball's SRI (`sha512-…`) in the job summary and uploads artifact `release-tarball`. | Wrong commit, or the tarball is not clean. |
 | `pack-otel` | Every tag. Packs `otel/` once, runs `scripts/assertCleanOtelTarball.sh`, smokes it with `scripts/otelPackSmoke.sh` against the downloaded main tarball (never repacked), runs `verify.js --post-pack` (rules 9 and 10), writes the OTel SRI to the job summary and uploads artifact `otel-tarball`. | Any check fails. |
 | `publish` | Waits for approval of `npm-release`. Checks the tarball's name and version and npm 11.5.1 or newer, writes its SRI to the job summary ("Release tarball"), then publishes **that tarball** with `--provenance --ignore-scripts`. | Mismatch, old npm, or the approver rejects it. |
 | `github-release` | Runs after `verify` and `publish` on either trigger. | Invalid notes, a missing or mismatched tag, or GitHub API failure. npm publication stands. |
-| `publish-otel` | Only on `v3.0.0`. Waits for approval of `npm-release`. Checks the `otel-tarball` name, version and npm, writes its SRI ("OTel release tarball"), stops if that version is already on npm, then publishes that archive under `latest` with provenance. | Mismatch, old npm, the version already exists, or the approver rejects it. |
+| `publish-otel` | Only when `verify` outputs `publish_otel=true` (below); skipped otherwise, which is not a failure. Waits for approval of `npm-release`. Checks the `otel-tarball` name, version and npm, writes its SRI ("OTel release tarball"), stops if that version is already on npm, then publishes that archive under `latest` with provenance. | Mismatch, old npm, the version already exists, or the approver rejects it. |
 
 The workflow has no npm token. It publishes through trusted publishing (OIDC). The file name `release.yml` is registered at npm for both packages: do not rename it.
 
@@ -78,12 +78,14 @@ All checks are about the exact commit the tag points at. A run on a branch or a 
 | 5 | Some `weekly.yml` run for that commit is `completed/success`. |
 | 6 | `otel/package.json` names `@countly/opentelemetry-instrumentation-kafkajs` and has a strict semver version. |
 | 7 | Its `@countly/kafkajs` peer range includes the tagged version. |
-| 8 | On `v3.0.0` only: that OTel version is not on npm yet. |
+| 8 | On `workflow_dispatch` only: the main version is not on npm yet. |
 | 9 | (`pack-otel`) Each tarball holds its package's name and the checkout's version. |
 | 10 | (`pack-otel`) The main tarball's SRI equals the one `pack` recorded. |
 | 11 | Some `workflow_dispatch` run of `memory-gates.yml` for that commit is green with the full selection and long-window replicates 1, 2 and 3. Every tag, rc or final, needs its own run. |
 | 12 | The coverage floors were met by the tagged commit itself. The tagged `.github/workflows/gate.yml` does not set `COVERAGE_RATCHET_UNTIL_GREEN`, and the `gate-evidence-coverage-frozen` artifact of the newest `gate.yml` push run on `master` for that commit holds `coverage-ratchet.json` with `commit` equal to the tag's commit, `testsPassed` true and a verdict that is a pass decided by `thresholds`. A pass decided by the temporary ratchet never counts, so a release refuses while the switch is on. The artifact is kept for 90 days. |
 | 13 | No full `gate.yml` dispatch for that commit ended `failure` or `timed_out` (a cancelled run does not count), and the newest one is `completed/success` on its first attempt. A full dispatch has an empty `only` and is named `Exit gate: full`; a dispatch of named checks (`Exit gate: only <ids>`), a push or pull-request run, and a run that went green only after a rerun never count, and a missing run fails. A red full run is a barrier a later green run does not lift: as with the drift run, the failing check is fixed on a new candidate. A full dispatch on a ref with no pull request base (`master`, the integration branch, a tag or a branch without an open pull request) leaves out the decoder rows, which rule 4's drift run judges. |
+
+`verify` also decides whether the run publishes the OTel package. `publish_otel` is `true` when the main and the OTel versions are both final and npm does not hold the `otel/package.json` version yet, and `false` otherwise; this works the same for a tag push and a dispatch. An OTel version therefore goes out once, with the first final release that carries it, and later releases skip it until the version is raised. **A change under `otel/` reaches npm only with a new version in `otel/package.json` and its lockfile.** If npm does not answer the question, `verify` fails.
 
 `verify` reads every page of the run lists (100 runs per page, 10 pages). If page 10 is still full it fails and does not judge a truncated list.
 
@@ -192,11 +194,13 @@ Tag names:
 
 ## The OpenTelemetry package
 
-`F` is the version in `otel/package.json` on the `v3.0.0` commit (currently `0.1.1`). It does not change at release candidates. Every `v*` run packs, guards and smokes the OTel tarball and uploads it as `otel-tarball`, but only `v3.0.0` publishes it.
+`F` is the version in `otel/package.json` on the release commit. It does not change between a release candidate and its final release. Every release run packs, guards and smokes the OTel tarball and uploads it as `otel-tarball`, but only a final release whose F is not on npm yet publishes it.
+
+The steps below set the package up for its first publication, F = `0.1.1` with `v3.0.0`. Later versions need none of them: raise the version, release as usual and approve `publish-otel` after `publish`.
 
 | Step | Who | Action | Expected | On failure |
 |---|---|---|---|---|
-| OT1 | Release owner | **Required:** the package is not on npm yet, and npm accepts a trusted publisher only for a package that exists. Bootstrap `B` = `F-rc.0` (currently `0.1.1-rc.0`), checked procedure below. | The registry integrity matches. | Stop; nothing more is published until the cause is fixed. |
+| OT1 | Release owner | **Required:** the package was not on npm yet, and npm accepts a trusted publisher only for a package that exists. Bootstrap `B` = `F-rc.0` (`0.1.1-rc.0`), checked procedure below. | The registry integrity matches. | Stop; nothing more is published until the cause is fixed. |
 | OT2 | Release owner | Trusted Publisher for `@countly/opentelemetry-instrumentation-kafkajs`, same values as U4 (`npm publish` ticked, `npm dist-tag` off), right before pushing `v3.0.0`. | Saved. | A wrong value shows as a refused `publish-otel`. |
 | OT3 | Release owner | Push `v3.0.0` (release gate box 14). `publish-otel` publishes F with provenance. | `publish-otel` is green. | See "When the release run fails". |
 
@@ -244,7 +248,7 @@ Log out as in "npm account". B has no provenance and does not replace the final 
 
 ## After every CI publish
 
-Run these checks for each name and version published by `release.yml`. This covers the main package on each `v*` tag and the OTel package at F on `v3.0.0`. A manual bootstrap has its own read-back procedure.
+Run these checks for each name and version published by `release.yml`. This covers the main package on each release and the OTel package at F on each release whose `publish-otel` ran. A manual bootstrap has its own read-back procedure.
 
 Take the `sha512-…` value from that run's `publish` job summary ("Release tarball") or `publish-otel` job summary ("OTel release tarball").
 
@@ -371,13 +375,13 @@ A test that needs a missing broker feature on 4.0.2 is skipped only with capture
 
 | Situation | What to do |
 |---|---|
-| `verify` fails | Read the rule number in the log. Rules 4, 5 or 11 usually mean a missing or red run for that SHA: get it green (rerun the push run, dispatch `weekly.yml` or `memory-gates.yml`), then rerun the failed `release.yml` run. A red `decoder-release-drift` verdict is never rerun until green (box 6), and the verifier rejects a rerun drift run. Rule 13 means the commit has no full gate dispatch, or its newest one is not a first-attempt green, or any attempt of any full dispatch on it ended `failure` or `timed_out`, an earlier attempt of a run rerun to green included: never rerun a red full run, because a rerun is attempt 2, the verifier reads the earlier attempts and a later green run does not lift the red one. Fix the failing check in a new commit, merge it, dispatch the full gate again on `master` (`gh workflow run gate.yml --ref master -f only=`) once it is green, then tag that commit. Rule 12 means the commit did not meet the coverage floors on its own, or `gate.yml` still sets `COVERAGE_RATCHET_UNTIL_GREEN` (both need a new commit, so a new tag), or the evidence expired after 90 days (GitHub reruns a run only within 30 days, so this needs a new commit and a new tag). Rules 1 to 3, 6 and 7 need a new commit, so a new tag. Rule 8: see "OTel version already on npm". |
+| `verify` fails | Read the rule number in the log. Rules 4, 5 or 11 usually mean a missing or red run for that SHA: get it green (rerun the push run, dispatch `weekly.yml` or `memory-gates.yml`), then rerun the failed `release.yml` run. A red `decoder-release-drift` verdict is never rerun until green (box 6), and the verifier rejects a rerun drift run. Rule 13 means the commit has no full gate dispatch, or its newest one is not a first-attempt green, or any attempt of any full dispatch on it ended `failure` or `timed_out`, an earlier attempt of a run rerun to green included: never rerun a red full run, because a rerun is attempt 2, the verifier reads the earlier attempts and a later green run does not lift the red one. Fix the failing check in a new commit, merge it, dispatch the full gate again on `master` (`gh workflow run gate.yml --ref master -f only=`) once it is green, then tag that commit. Rule 12 means the commit did not meet the coverage floors on its own, or `gate.yml` still sets `COVERAGE_RATCHET_UNTIL_GREEN` (both need a new commit, so a new tag), or the evidence expired after 90 days (GitHub reruns a run only within 30 days, so this needs a new commit and a new tag). Rules 1 to 3, 6 and 7 need a new commit, so a new tag. Rule 8 means the main version is already on npm: do not publish it again; a new release needs a new version. |
 | `pack` or `pack-otel` fails a check | The tarball is wrong: fix the cause on a new candidate. Never publish a tarball that failed a check. |
 | The run fails for a reason outside the code (a runner or network problem) | Rerun the failed jobs of that run. Telemetry inputs are fetched from two pinned sources with retries and a cache; nothing is downloaded by hand. Re-pushing an unchanged tag triggers nothing. |
 | `publish` or `publish-otel` is rejected at approval | The release owner starts it again with "Re-run failed jobs" on the same run. |
 | npm refuses the publish in `publish` or `publish-otel` (wrong, missing or expired trusted publisher, or `npm publish` not ticked) | Nothing was published by that job. A saved trusted publisher cannot be edited: delete it on npmjs.com and create it again with the values of U4. Then "Re-run failed jobs" on the same run. A new configuration must complete its first publish within 2 days, for both packages. |
 | `publish` succeeded, `publish-otel` failed before F reached npm | Correct the cause, then "Re-run failed jobs" on the same run, which reuses the same `otel-tarball` artifact. |
-| OTel version already on npm (rule 8 or `publish-otel` stops) | Stop rerunning publication. Run "After every CI publish" for both packages and record the run and attempt that published F. An existing version or a failed job proves neither success nor a need to publish again. A missing or mismatched check keeps the release blocked. Do not repack, publish F by hand, fall back to a token or re-push the tag. |
+| `publish-otel` stops because the OTel version is already on npm (it appeared after `verify`, or an earlier attempt published it) | Stop rerunning publication. Run "After every CI publish" for both packages and record the run and attempt that published F. An existing version or a failed job proves neither success nor a need to publish again. A missing or mismatched check keeps the release blocked. Do not repack, publish F by hand, fall back to a token or re-push the tag. |
 | Provenance or integrity check fails | See "After every CI publish". The release is blocked. |
 | A check fails after the release tag was pushed, the fix needs a new commit, and nothing of this release is on npm | Set the tag again on the new commit, as described in "Set the tag again before a publish". |
 

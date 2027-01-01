@@ -32,7 +32,6 @@ const MAIN_NAME = '@countly/kafkajs'
 const OTEL_NAME = '@countly/opentelemetry-instrumentation-kafkajs'
 const OTEL_VERSION = '0.1.1'
 const PEER_RANGE = '>=3.0.0-0 <4'
-const FINAL = { tag: 'v3.0.0', mainVersion: '3.0.0' }
 
 const otelManifest = (overrides = {}) => ({
   name: OTEL_NAME,
@@ -42,12 +41,12 @@ const otelManifest = (overrides = {}) => ({
 })
 const sriOf = (bytes) => `sha512-${crypto.createHash('sha512').update(bytes).digest('base64')}`
 
-/** A registry lookup that answers `published` for every version and records its calls. */
-const fakeLookup = (published = false) => {
+/** A registry lookup that holds no version and records its calls. */
+const fakeLookup = () => {
   const calls = []
   const lookup = async (name, version) => {
     calls.push([name, version])
-    return published
+    return false
   }
   lookup.calls = calls
   return lookup
@@ -885,7 +884,6 @@ describe('createReadCoverageEvidence', () => {
 describe('the OTel package', () => {
   const checkOtel = (overrides = {}) =>
     verifyOtelManifest({
-      tag: TAG,
       mainVersion: VERSION,
       otelPackageJson: otelManifest(),
       lookup: fakeLookup(),
@@ -893,19 +891,10 @@ describe('the OTel package', () => {
     })
 
   test('pre-pack mode checks manifests, versions and the peer range without any tarball', async () => {
-    const rcLookup = fakeLookup()
-    await expect(checkOtel({ lookup: rcLookup })).resolves.toEqual({ otelVersion: OTEL_VERSION })
-    expect(rcLookup.calls).toEqual([])
-
-    const finalLookup = fakeLookup()
-    await expect(checkOtel({ ...FINAL, lookup: finalLookup })).resolves.toEqual({
-      otelVersion: OTEL_VERSION,
-    })
-    expect(finalLookup.calls).toEqual([[OTEL_NAME, OTEL_VERSION]])
-
     for (const version of ['1.0.0', '0.1.1-rc.0', '0.1.1-alpha.9f', '0.1.1-0a', '0.1.1-x-y']) {
       await expect(checkOtel({ otelPackageJson: otelManifest({ version }) })).resolves.toEqual({
         otelVersion: version,
+        publishOtel: false,
       })
     }
     for (const otelPackageJson of [
@@ -956,13 +945,12 @@ describe('the OTel package', () => {
       ['<2 || >=3.0.0', '3.0.0'],
       ['=3.0.0-rc.1', '3.0.0-rc.1'],
     ]) {
-      await expect(checkOtel({ mainVersion, otelPackageJson: withPeer(range) })).resolves.toEqual({
-        otelVersion: OTEL_VERSION,
-      })
+      const checked = checkOtel({ mainVersion, otelPackageJson: withPeer(range) })
+      await expect(checked).resolves.toMatchObject({ otelVersion: OTEL_VERSION })
     }
   })
 
-  test('rejects a v3.0.0 OTel version that is already on the registry, whatever its integrity or provenance', async () => {
+  test('is published by a final release only when the registry does not hold its version, and never by a pre-release', async () => {
     const requested = []
     const registry = (status) =>
       createRegistry({
@@ -971,20 +959,36 @@ describe('the OTel package', () => {
           return Response.json({ dist: { integrity: 'sha512-any' } }, { status })
         },
       })
-    await expect(checkOtel({ ...FINAL, lookup: registry(404) })).resolves.toEqual({
-      otelVersion: OTEL_VERSION,
-    })
-    await expectRule(checkOtel({ ...FINAL, lookup: registry(200) }), 8, /already on the registry/)
-    await expect(checkOtel({ ...FINAL, lookup: registry(500) })).rejects.toThrow(/500/)
+    for (const mainVersion of ['3.2.0', '3.2.1']) {
+      for (const [status, publishOtel] of [
+        [404, true],
+        [200, false],
+      ]) {
+        await expect(checkOtel({ mainVersion, lookup: registry(status) })).resolves.toEqual({
+          otelVersion: OTEL_VERSION,
+          publishOtel,
+        })
+      }
+    }
+    await expect(checkOtel({ mainVersion: '3.2.0', lookup: registry(500) })).rejects.toThrow(/500/)
     expect(requested).toEqual(
-      Array(3).fill(
+      Array(5).fill(
         `https://registry.npmjs.org/@countly%2fopentelemetry-instrumentation-kafkajs/${OTEL_VERSION}`
       )
     )
 
-    const rcLookup = fakeLookup(true)
-    await expect(checkOtel({ lookup: rcLookup })).resolves.toEqual({ otelVersion: OTEL_VERSION })
-    expect(rcLookup.calls).toEqual([])
+    for (const [mainVersion, version] of [
+      [VERSION, OTEL_VERSION],
+      ['3.2.0', '0.2.0-rc.0'],
+    ]) {
+      const lookup = fakeLookup()
+      const otelPackageJson = otelManifest({ version })
+      await expect(checkOtel({ mainVersion, otelPackageJson, lookup })).resolves.toEqual({
+        otelVersion: version,
+        publishOtel: false,
+      })
+      expect(lookup.calls).toEqual([])
+    }
   })
 })
 
@@ -1244,7 +1248,8 @@ describe('main', () => {
    * memory-gates runs (returned unfiltered, as a server might), `jobs` as every run's jobs,
    * `evidence(sha)` as the coverage measurement every gate run holds (null for none) and
    * `fullGate(sha)` as the full gate dispatches beside the gate push run and `attempts(runId, n)`
-   * as the conclusion of attempt n of a rerun run.
+   * as the conclusion of attempt n of a rerun run. The registry answers `npmStatus` for the main
+   * package and `otelStatus` for the OTel package.
    */
   const fakeGitHub = ({
     memory = (sha) => [memoryRun({ head_sha: sha })],
@@ -1254,13 +1259,15 @@ describe('main', () => {
     attempts = () => 'success',
     tags = [],
     npmStatus = 404,
+    otelStatus = 404,
   } = {}) => {
     let tagged
     return async (url) => {
       const parsed = new URL(String(url))
       const respond = (body) => new Response(JSON.stringify(body), { status: 200 })
       if (parsed.origin === 'https://registry.npmjs.org') {
-        return new Response('', { status: npmStatus })
+        const isOtel = parsed.pathname.includes('opentelemetry')
+        return new Response('', { status: isOtel ? otelStatus : npmStatus })
       }
       const tagMatch = /\/git\/ref\/tags\/(.+)$/.exec(parsed.pathname)
       if (tagMatch) {
@@ -1306,7 +1313,7 @@ describe('main', () => {
     const env = environment(repo)
     await main(env)
     expect(fs.readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(
-      `version=${VERSION}\ndist-tag=next\nsha=${repo.sha}\notel-version=${OTEL_VERSION}\n`
+      `version=${VERSION}\ndist-tag=next\nsha=${repo.sha}\notel-version=${OTEL_VERSION}\npublish_otel=false\n`
     )
     expect(fs.readdirSync(repo.dir).filter((file) => file.endsWith('.tgz'))).toEqual([])
     expect(JSON.stringify(writes)).not.toContain(TOKEN)
@@ -1489,12 +1496,17 @@ describe('main', () => {
         version: '3.1.0',
         changelog: '# Changelog\n\n## 3.1.0 — 2027-01-10\n',
       })
-      globalThis.fetch.mockImplementation(fakeGitHub({ tags: ['v3.1.0-rc.1'] }))
-      const env = dispatchEnv(repo)
-      await main(env)
-      expect(fs.readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(
-        `version=3.1.0\ndist-tag=latest\nsha=${repo.sha}\notel-version=${OTEL_VERSION}\n`
-      )
+      for (const [otelStatus, publishOtel] of [
+        [404, 'true'],
+        [200, 'false'],
+      ]) {
+        globalThis.fetch.mockImplementation(fakeGitHub({ tags: ['v3.1.0-rc.1'], otelStatus }))
+        const env = dispatchEnv(repo)
+        await main(env)
+        expect(fs.readFileSync(env.GITHUB_OUTPUT, 'utf8')).toBe(
+          `version=3.1.0\ndist-tag=latest\nsha=${repo.sha}\notel-version=${OTEL_VERSION}\npublish_otel=${publishOtel}\n`
+        )
+      }
     })
 
     test.each(['refs/heads/release/3.1', 'refs/tags/v3.1.0', ''])(

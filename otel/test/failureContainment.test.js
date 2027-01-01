@@ -464,7 +464,7 @@ matrix('batch preparation failure preserves original outcome', [
         h.spans.map(({ kind }) => kind),
         ['process', 'process']
       )
-      assert.deepStrictEqual(h.points, ['consumed', 'process', 'process'])
+      assert.deepStrictEqual(h.points, ['consumed', 'process'])
     },
   },
   {
@@ -482,7 +482,7 @@ matrix('batch preparation failure preserves original outcome', [
     fault: { arm: { 'batch.messages': true } },
     check: (h) => {
       assert.strictEqual(h.spans.length, 0)
-      assert.strictEqual(h.measurements.length, 0)
+      assert.deepStrictEqual(h.points, ['process'])
     },
   },
   {
@@ -503,7 +503,7 @@ matrix('batch preparation failure preserves original outcome', [
     fault: { arm: { 'instrument.consumed': true } },
     check: (h) => {
       assert.strictEqual(h.spans.length, 3)
-      assert.deepStrictEqual(h.points, ['process', 'process'])
+      assert.deepStrictEqual(h.points, ['process'])
     },
   },
   {
@@ -559,16 +559,16 @@ matrix('batch preparation failure preserves original outcome', [
     fault: { arm },
     check: (h) => {
       assert.strictEqual(h.spans.length, 2)
-      assert.deepStrictEqual(h.points, ['consumed', 'process', 'process'])
+      assert.deepStrictEqual(h.points, ['consumed', 'process'])
     },
   })),
   {
-    name: 'the second message duration cannot be prepared',
+    name: 'the batch duration cannot be prepared',
     operation: 'eachBatch',
-    fault: { arm: { 'instrument.process': 2 } },
+    fault: { arm: { 'instrument.process': true } },
     check: (h) => {
       assert.strictEqual(h.spans.length, 3)
-      assert.deepStrictEqual(h.points, ['consumed', 'process'])
+      assert.deepStrictEqual(h.points, ['consumed'])
     },
   },
   {

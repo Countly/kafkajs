@@ -49,6 +49,7 @@ const sdk = new NodeSDK({
       // attributes before a message is sent or processed.
       // captureMessageKey: true records the record key as messaging.kafka.message.key (off by
       // default: keys may hold personal data).
+      // tracesEnabled: false records metrics only (on by default); see "Metrics without traces".
     }),
   ],
 })
@@ -81,6 +82,26 @@ deprecation from Node.js 26) in favour of `module.registerHooks()`. The synchron
 this package's tests check that path, and this package will follow upstream when upstream
 documents it.
 
+### Metrics without traces
+
+Set `tracesEnabled: false` when the application exports metrics but no traces:
+
+```js
+new KafkaJsInstrumentation({ tracesEnabled: false })
+```
+
+The four metrics below are recorded as before, and the work done for traces is skipped:
+
+- no `send`, `poll`, `process` or `transaction` span is created, and `producerHook` and
+  `consumerHook`, which take a span, are not called;
+- no trace context or baggage is written to or read from message headers, so a trace does not
+  continue through this application, and a handler runs in the context its consumer calls it in.
+
+The default is `true`; only `false` turns traces off. The option is read on every call, so
+`setConfig()` changes it for clients that already exist; a transaction whose span is already open
+still ends it. The package does not turn traces off by itself when no tracer provider is
+registered: the API's no-op tracer still passes the incoming trace context on, and hooks still run.
+
 ## Spans, metrics and attributes
 
 | Object | Action | Span kind | Span name | Operation type / name |
@@ -92,8 +113,8 @@ documents it.
 
 | Metric | Recorded for |
 | --- | --- |
-| `messaging.process.duration` | each consumed message (in `eachBatch`, the whole batch's duration) |
-| `messaging.client.consumed.messages` | consumed messages |
+| `messaging.process.duration` | each `eachMessage` call, and once per batch for `eachBatch` |
+| `messaging.client.consumed.messages` | every consumed message, in both |
 | `messaging.client.operation.duration` | every request a producer or consumer completes, from its `REQUEST` event; a request that times out or fails and an admin client record nothing |
 | `messaging.client.sent.messages` | messages a producer attempted to send |
 
@@ -117,6 +138,12 @@ message's `headers` (the caller's message object), and the consumer reads it bac
   parse an arbitrarily large `baggage` or `tracestate` header. Upstream reads any length.
 - **No empty `headers` on a sent message when the propagator injects nothing**, as the no-op
   propagator does. Upstream creates `headers: {}` on such a message.
+- **One `messaging.process.duration` sample per batch in `eachBatch`**, since 0.2.0. Upstream, and
+  this package before 0.2.0, record the whole batch's duration once for every message in it. The
+  histogram's count is now the number of batches, and its sum the time spent in the handler; large
+  batches no longer weigh more in averages and percentiles. Use
+  `messaging.client.consumed.messages` to count messages. `eachMessage` still records one sample
+  per message.
 - **No `messaging.kafka.message.key` unless `captureMessageKey: true`.** Upstream always sets it;
   keys may hold personal data, so this package leaves it out by default. The tombstone attribute
   is unchanged. Set `captureMessageKey: true` to get the upstream behaviour.
