@@ -712,7 +712,8 @@ says so, `groupProtocol: 'consumer'`.
   cost of reading with the defaults, compared with settings matched to kafkajs 2.2.4. The matched
   settings turned the check off, and also changed the session timeout and the in-flight request limit.
 
-  The benchmark of 3.0.0 on Node.js 26 measured reading by message size. Uncompressed batches were read 24% more
+  A benchmark on Node.js 26 of a build made shortly before the 3.0.0 release measured reading by
+  message size. Uncompressed batches were read 24% more
   slowly than in kafkajs 2.2.4 at 1 KB and 48% more slowly at 10 KB. `checkCrcs: false` removes this
   cost, at the price described below. The [known issues](#known-issues) have the numbers.
 
@@ -2690,10 +2691,12 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   was processing when the id changed can still be delivered again. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
-  checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0 on Node.js 26, with `eachBatch` and a
-  handler that did little else, the consumer read this many messages per second:
+  checksum of every batch, and 2.2.4 never did. We measured this on Node.js 26 with builds made
+  shortly before the 3.0.0 release, not with the release itself. In the table, 2.2.4 had one patch, a
+  timer fix in its request queue. With `eachBatch` and a handler that did little else, the consumer
+  read this many messages per second:
 
-  | Message size, uncompressed | kafkajs 2.2.4 | 3.0.0 | Difference |
+  | Message size, uncompressed | kafkajs 2.2.4 | Build before 3.0.0 | Difference |
   |---|---|---|---|
   | 1 KB | 535,930 | 407,497 | 24% fewer |
   | 10 KB | 100,321 | 52,385 | 48% fewer |
@@ -2704,27 +2707,23 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   messages without compression, and when your handler has little work of its own. Batches compressed
   with gzip were read 24% faster than in 2.2.4. *What to do:* nothing, if your consumers keep up.
   Otherwise compress in the producer, or set `checkCrcs: false` on the consumer. Without the check
-  3.0.0 read 1 KB messages 33% faster than 2.2.4 and 10 KB messages about as fast. The price: a
+  these builds read 1 KB messages 33% faster than 2.2.4 and 10 KB messages about as fast. The price: a
   record that was damaged on a disk or on the way can reach your handler without an error or an
   event, as in 2.2.4.
 - **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by
   itself.** When no known broker can be reached, the client empties its broker list and starts again
   from your `brokers` list. A consumer that begins to fetch at that moment finds no broker, reports
-  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts. When we
-  cut 36 consumers off from the brokers for 150 seconds, 2 to 8 of them crashed, and 11 to 17 with
-  kafkajs 2.2.4. No record is lost. The new run starts from the last committed offsets, so records
+  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts. kafkajs
+  2.2.4 can crash in the same way. No record is lost. The new run starts from the last committed offsets, so records
   after them can be delivered again. The old member cannot leave the group while no broker answers,
   so the group can also wait until its `sessionTimeout` has passed. Fixed in 3.0.1. *What to do:* nothing, unless
   your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
   again.
 - **A consumer sends very many fetch requests while a handler is still busy with a partition whose
   leader has moved.** The client learns the new leader and fetches the partition from it. It drops
-  the answer because the handler still works on that partition, and asks again at once. In one test
-  we measured about 430 to 730 fetch requests per second in 3.0.0 and kafkajs 2.2.4, and about 10
-  per second once the handler returned. Rates depend on the workload and broker latency. On loopback
-  we also saw about 1,000 requests per second per consumer in both 3.0.0 and 3.0.1, even with a
-  broker down. These measurements are examples, not limits. The repeated fetches cost bandwidth,
-  CPU time and broker work. They do not lose records.
+  the answer because the handler still works on that partition, and asks again at once, until the
+  handler returns. kafkajs 2.2.4 does the same. The repeated fetches cost bandwidth, CPU time and
+  broker work. They do not lose records.
   Each dropped answer logs `Filtering out batch due to partition already being processed by another
   fetcher` at level `INFO`. Fixed in 3.1.0, which does not fetch the partition again until the
   handler returns. *What to do:* upgrade to 3.1.0. On 3.0.x, keep handlers short. Around long work,

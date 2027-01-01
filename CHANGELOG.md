@@ -208,7 +208,7 @@ This and the next two sections compare 3.0.0 with KafkaJS 2.2.4, unless they say
 - Before a consumer rejoins its group in a rebalance, it waits until its running handlers have returned. Cooperative rebalancing does not need this wait.
 - Automatic commits send the leader epoch, which the truncation check needs after a restart.
 - The warning about the default partitioner is gone, and `KAFKAJS_NO_PARTITIONER_WARNING` has no effect.
-- Several messages in one `send()` are about 30% faster in our benchmark, but one awaited message per `send()` is about 14% slower. See [the cost of one `send()` call](docs/Producing.md#send-cost).
+- Several messages in one `send()` are faster than in KafkaJS 2.2.4, but one awaited message per `send()` is slower. See [the cost of one `send()` call](docs/Producing.md#send-cost).
 - The license is `(MIT AND Apache-2.0)`, because parts are ported from Apache Kafka.
 
 ### Fixed
@@ -285,7 +285,7 @@ The [migration guide](docs/MigrationGuide-3-0-0.md#known-issues) has the details
 - **`fetchTopicOffsets()` calls that run in parallel can fail with a `TypeError`** when one reads a topic for the first time, as in KafkaJS 2.2.4. *Workaround:* read each topic once, awaited, before you read in parallel.
 - **After the client started again from your `brokers` list, a late answer can still send a request to the old cluster** if that cluster is reachable. *Workaround:* shut the old cluster down first, or restart the clients after you replaced it.
 - **Admin calls that ask every broker in turn, such as `fetchTopicMetadata()`, can wait for a broker that stopped answering.** *Workaround:* set a lower [`apiTimeout`](docs/Admin.md#call-deadlines) for them, and repeat the call.
-- **Uncompressed batches are read more slowly than in KafkaJS 2.2.4:** in our benchmark 24% fewer messages per second at 1 KB and 48% fewer at 10 KB, because the consumer now checks every batch for damage. *Workaround:* `checkCrcs: false` turns the check off, but a damaged record can then reach your handler without an error, as in KafkaJS 2.2.4.
+- **Uncompressed batches are read more slowly than in KafkaJS 2.2.4,** most with large messages, because the consumer now checks every batch for damage. *Workaround:* `checkCrcs: false` turns the check off, but a damaged record can then reach your handler without an error, as in KafkaJS 2.2.4.
 - **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by itself.** It happens while the client starts again from your `brokers` list. No record is lost, but records after the last commit can be delivered again. KafkaJS 2.2.4 crashes more often. *Workaround:* none is needed, unless your `restartOnFailure` returns `false`: then start the consumer again.
 - **A consumer sends hundreds of fetch requests per second while a handler is still busy with a partition whose leader has moved.** It ends when the handler returns. No record is lost, and KafkaJS 2.2.4 does the same. *Workaround:* keep handlers short, or [pause the partition](docs/Consuming.md#pause-resume) during long work.
 - **A custom login (`authenticationProvider`) that throws an error can leave its connection open.** The next login attempt uses it again, so such connections do not add up. *Workaround:* call `disconnect()` on the client when its login has failed.
