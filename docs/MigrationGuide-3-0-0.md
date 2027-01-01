@@ -236,9 +236,7 @@ notice and what, if anything, to do.
   needs more, raise `batchSize` (and `bufferMemory`), pass arrays of messages per `send()`,
   spread the records over more partitions or, from 3.2.0, set `maxInFlightPerPartition`: see "Running
   at high throughput" in the producing guide.
-  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes slightly longer
-  than with `idempotent: false`, which removes that cost and gives
-  up the protection against duplicates and reordering on retry.
+  `idempotent: false` gives up the protection against duplicates and reordering on retry.
 
 - **An idempotent producer's sequence state is bounded.** When the producer holds partitions
   with nothing queued or in flight and no batch numbered for more than 300 s, it bumps its epoch
@@ -708,9 +706,8 @@ says so, `groupProtocol: 'consumer'`.
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
   checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count.
 
-  The check reads every byte of the batch, so reading uncompressed batches takes more CPU time, most
-  with large messages. `checkCrcs: false` removes this cost, at the price described in the
-  [known issues](#known-issues).
+  The check reads every encoded byte of the batch and can reduce throughput. `checkCrcs: false`
+  turns it off, at the price described in the [known issues](#known-issues).
 
   A checksum mismatch halts the affected partition (see the item on halted partitions).
   Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
@@ -1380,8 +1377,8 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
   consumer subscribes to names or to a regex, never both. A JavaScript `RegExp` inside `topics`
   is matched client-side under both protocols and re-evaluated at existing metadata refresh opportunities. Its clones ignore g/y, and internal topics require an explicit literal name.
 - **`maxPrefetchBatches` is accepted but inert.** `0` (the default) and `1` behave identically:
-  the fetch loop is exactly what it was. The one-deep prefetch the option was to control did not
-  raise throughput enough to justify it, and was withdrawn; the option is
+  the fetch loop is exactly what it was. The one-deep prefetch the option was to control was
+  withdrawn. The option is
   reserved so a later release can turn the prefetch on without a
   configuration change. A value of `2` or more is rejected at construction rather than clamped.
   See [Prefetching](Consuming.md#prefetching).
@@ -2586,10 +2583,11 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   batches. Fixed in 3.0.1. *What to do:* let your handler
   accept a repeated record, as at-least-once delivery needs anyway. It becomes rarer when topics
   with one replica get more replicas, or a consumer of their own, in a group of its own.
-- **A producer that keeps sending to a topic that does not exist asks the brokers for metadata very
-  often.** This happens when automatic topic creation is off. It asks much more often than kafkajs
-  2.2.4. Sends of the same producer to other topics can also time out, as in 2.2.4. Fixed in
-  3.0.1, which backs off to about one request a second. *What to do:* upgrade to 3.0.1. On
+- **A producer that keeps sending to a topic that does not exist keeps asking the brokers for its
+  metadata.** This happens when automatic topic creation is off: the sends are retried, and the
+  retries load the topic again. Sends of the same producer to other topics can also time out, as in
+  2.2.4. Fixed in 3.0.1, where these retries share their requests, with a pause between them that
+  grows to one second. *What to do:* upgrade to 3.0.1. On
   3.0.0, create the topic before you send to it, and stop sending to it when a send rejects with a
   `KafkaJSDeliveryTimeout` whose `cause` has the type `UNKNOWN_TOPIC_OR_PARTITION`.
 - **With only `retry.retries` set, a send can give up before Kafka has chosen a new leader.** Its
@@ -2606,14 +2604,12 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   `retry.retries`. *What to do:* upgrade to 3.0.1. On 3.0.0, send the records again when a send
   rejects with one of these two errors during an outage; if an earlier attempt of the send reached a
   broker, this can write them twice.
-- **A producer asks the brokers for metadata often while partitions have no leader.** This happens
+- **A producer keeps asking the brokers for metadata while partitions have no leader.** This happens
   while it keeps sending to such partitions, for example of topics with one replica on a broker that
-  is down. After the first delivery
-  deadline (120 seconds by default) the number grows with your sends and with the number of such
-  partitions, up to one request for each send. It is higher with `idempotent: false`, and higher
-  than in kafkajs 2.2.4. No
+  is down: the sends are retried, and the retries look for the leader again. No
   record is lost, sends to other partitions go on, and the requests end when the partitions have a
-  leader again. Fixed in 3.0.1. *What to do:* upgrade to 3.0.1. On 3.0.0, give these topics more
+  leader again. Fixed in 3.0.1, where these retries share their requests, with a pause between them
+  that grows to one second. *What to do:* upgrade to 3.0.1. On 3.0.0, give these topics more
   than one replica, or stop sending to a partition whose sends reject with
   `KafkaJSDeliveryTimeout`.
 - **`producer.disconnect()` can leave one connection open.** This can happen when a send has failed
@@ -2627,15 +2623,12 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   `Timed out joining the group`, restarts itself and joins. kafkajs 2.2.4 waits instead. Fixed in
   3.0.1. *What to do:* nothing, unless your `restartOnFailure` returns `false`: then start the
   consumer again.
-- **After many errors at once, the client keeps some memory until the process ends.** It records
-  every error it creates in a table that grows with the number of errors in memory at the same
-  time, for example when many sends fail during an outage. The errors are freed, but the table does
-  not shrink. It stays at 512 KiB after 11,000 errors at once, 1 MiB after 22,000, 4 MiB after
-  100,000 and 32 MiB after a million. More errors make it larger only when more of them are in
-  memory at once than ever before. kafkajs 2.2.4 has no such table. 3.0.1 still has it. Fixed in
-  3.1.0, which keeps this information on each error. *What to do:* upgrade to 3.1.0. On 3.0.x,
-  nothing in most cases. To keep the table small, wait for earlier sends before you start more, so
-  that fewer can fail at once.
+- **After a burst of errors, the table in which the client classifies them can stay large.** The
+  client records every error it creates in this table, for example when many sends fail during an
+  outage. The table does not keep the errors themselves in memory, but its own storage can stay
+  large after they are freed. kafkajs 2.2.4 has no such table. 3.0.1 still has it. Fixed in 3.1.0,
+  which keeps this information on each error. *What to do:* upgrade to 3.1.0. On 3.0.x, limit how
+  many sends are unsettled at once, so that fewer can fail together.
 - **A change of the system clock affects running clients.** After the clock is set back, a consumer
   sends no heartbeats until the clock has caught up. This matters only if the pause lasts until the
   member's session expires: the group then removes it, and records are delivered again. With the
@@ -2676,13 +2669,12 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   when its id returns. An empty partition's reset position stays uncommitted. A record the handler
   was processing when the id changed can still be delivered again. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
-- **The checksum test makes reading uncompressed batches slower.** The consumer now checks the
-  checksum of every batch, and kafkajs 2.2.4 never did. The check reads every byte of the batch as it
-  was sent, so it costs most for large messages without compression, and when your handler has little
-  work of its own. *What to do:* nothing, if your consumers keep up. Otherwise compress in the
-  producer, or set `checkCrcs: false` on the consumer, which removes this cost. The price: a
-  record that was damaged on a disk or on the way can reach your handler without an error or an
-  event, as in 2.2.4.
+- **Checking checksums adds work to reading.** The consumer now checks the checksum of every batch,
+  and kafkajs 2.2.4 never did. The check reads every encoded byte of the batch, so the work grows
+  with the size of the batch as it was sent, and it can reduce throughput. *What to do:* nothing, if
+  your consumers keep up. Otherwise compress in the producer, so that there are fewer bytes to check.
+  `checkCrcs: false` on the consumer turns the check off. The price: a record that was damaged on a
+  disk or on the way can reach your handler without an error or an event, as in 2.2.4.
 - **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by
   itself.** When no known broker can be reached, the client empties its broker list and starts again
   from your `brokers` list. A consumer that begins to fetch at that moment finds no broker, reports
@@ -2732,21 +2724,18 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   connections do not add up. It closes when you disconnect the client or when the broker closes it.
   Fixed in 3.1.0, which closes the connection when the login fails. *What to do:* upgrade to 3.1.0.
   On 3.0.x, call `disconnect()` on the client when its login has failed and you do not try again.
-- **Sending one message at a time uses more client CPU.** Awaiting each single-message `send()`
-  takes longer than in kafkajs 2.2.4, also with matched settings, and uses more client CPU time.
+- **Awaiting one message at a time pays the overhead of a call for every message.** Awaiting each
+  `send()` before the next also keeps sends from overlapping, so their records cannot share a batch.
 
-  The producer copies records, preserves per-partition order, enforces a delivery deadline,
-  fences retries and handles the newer Produce response. The synchronous part of `send()`
-  includes copying and sizing the records. The producer also
-  added them to the batch before returning. As in kafkajs 2.2.4, the bytes of a `Buffer` may be
-  shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
+  For each call the producer copies and sizes the records, preserves per-partition order, enforces a
+  delivery deadline, fences retries and handles the newer Produce response. The synchronous part of
+  `send()` includes copying and sizing the records. As in kafkajs 2.2.4, the bytes of a `Buffer` may
+  be shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
   uses it has settled.
 
-  To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
-  keep several sends in flight when your application can do so.
-
-  Sending this way can also use more resident memory, as V8 grows its young generation. We checked
-  this only in short runs, which cannot rule out slower growth in a long-lived process.
+  *What to do:* pass several messages to `send()` or `sendBatch()`, or keep a limited number of sends
+  in flight when your application can do so. See
+  [the cost of one `send()` call](Producing.md#send-cost).
 - **An admin client keeps the topics it reads as long-lived targets.** As in kafkajs 2.2.4, every
   topic named in `fetchTopicOffsets`, `fetchTopicOffsetsByTimestamp`, `fetchOffsets` with `topics`,
   `fetchOffsetsForGroups` (a topic without a partition list), `resetOffsets`, `setOffsets`,

@@ -20,12 +20,12 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 - On Node.js 26, one process handled 893,012 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback at 1 MiB per partition.
 - On backlogs of 256-byte and 1 KiB records, the rate on Node.js 26 was 3.3 to 8.4 times that of Confluent with the same fetch sizes and Confluent's default fetch queue pause. In a separate test on Node.js 24, with that pause cut to 10 ms, it was 2.0 to 5.1 times the rate of the native API, and 2.5 to 9.7 times that of the compatible API.
 - It passed 45 of 45 fault trials on three brokers, 27 on Node.js 24 and 18 on Node.js 26, the same as Confluent. Platformatic passed 37 with its default settings and 45 with `recoverFetchErrors: true`.
-- Platformatic had the highest rate in every small-record backlog test, and Confluent with 100 KiB records.
+- Platformatic had the highest median rate in every small-record backlog test, and Confluent with 100 KiB records. For JSON parsing, the difference between Platformatic and Countly is within the noise of the test.
 
 | Question | Answer |
 | --- | --- |
-| Reading 256-byte and 1 KiB records from a backlog | 3.3 to 8.4 times as many records per second as Confluent with its default `fetch.queue.backoff.ms` of 1,000. **Platformatic was faster**: Countly reached 65% to 96% of its rate |
-| Reading 100 KiB records | **Countly was the slowest**: 62% to 63% of Confluent and 86% of Platformatic, with more CPU per record than both |
+| Reading 256-byte and 1 KiB records from a backlog | 3.3 to 8.4 times as many records per second as Confluent with its default `fetch.queue.backoff.ms` of 1,000. **Platformatic had the highest medians**: Countly reached 74% of its rate at 256 bytes, 65% with a 5 ms wait and 96% with JSON parsing, which is within the noise |
+| Reading 100 KiB records | **Countly had the lowest median of the three packages**: 62% to 63% of Confluent and 86% of Platformatic, with more CPU per record than both |
 | Catching up after falling behind | On Node.js 24, Countly and Platformatic needed at most 10 seconds for a 10-second backlog. Confluent needed 40 seconds or more with its default `fetch.queue.backoff.ms` of 1,000. With 10, its native API and its compatible API with 1,000 records per batch needed at most 10 seconds; 32 per batch was not tried |
 | Faults | Countly passed all 45 trials. So did Confluent, and Platformatic with `recoverFetchErrors: true`. With its default settings, Platformatic passed 37 |
 | Sending | **Both other clients were faster**, in every test |
@@ -65,7 +65,7 @@ Median of 8 runs, except Platformatic with 256 B: 7 runs, because [one was left 
 
 ### Countly 3.2.0 divided by the other client
 
-Median of the ratios of the paired rounds, so a value can differ a little from dividing two medians. There are 8 pairs, except 7 for Platformatic with 256 B. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: treat differences of less than about 5% as noise.
+Median of the ratios of the paired rounds, so a value can differ a little from dividing two medians. There are 8 pairs, except 7 for Platformatic with 256 B. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: treat differences of less than about 5% as noise. These are medians, and single rounds varied more: from 0.91 to 1.20. The Platformatic rate for JSON parsing, 0.96 with single rounds from 0.91 to 1.02, is within the noise.
 
 | Workload | Measure | 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --- | --: | --: | --: | --: | --: |
@@ -82,6 +82,8 @@ On Node.js 24, the same 1 KiB parse test with Kafka's new consumer group protoco
 
 ### Highest memory of the process, MiB
 
+Each value is the median, over the runs, of the highest resident memory of a run.
+
 | Workload | Countly 3.2.0 | Countly 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --: | --: | --: | --: | --: | --: |
 | 256 B | 408 | 413 | 276 | 3,226 | 3,039 | 158 |
@@ -89,9 +91,11 @@ On Node.js 24, the same 1 KiB parse test with Kafka's new consumer group protoco
 | 1 KiB, 5 ms wait | 265 | 285 | 282 | 677 | 895 | 271 |
 | 100 KiB | 200 | 197 | 194 | 209 | 210 | 196 |
 
-The high memory of the Confluent compatible API belongs to a backlog of small records. At a steady rate it used about as much as the others. The Confluent native API used less memory than Countly, or about the same.
+The high memory of the Confluent compatible API belongs to a backlog of small records. At a steady 57,600 records per second its memory was close to that of Countly. The Confluent native API used less memory than Countly, or about the same.
 
 ### Longest gap between two handler calls of one partition, ms
+
+Each value is the median, over the runs, of the longest gap in a run.
 
 | Workload | Countly 3.2.0 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --: | --: | --: | --: | --: |
@@ -100,7 +104,7 @@ The high memory of the Confluent compatible API belongs to a backlog of small re
 | 1 KiB, 5 ms wait | 271 | 67 | 1,413 | 1,746 | 734 |
 | 100 KiB | 118 | 51 | 81 | 69 | 75 |
 
-These runs had no faults. In the 256 B test, where the handler does no I/O, the Confluent compatible API also blocked the event loop for 13 to 15 seconds.
+These runs had no faults. In the 256 B test, where the handler does no I/O, the Confluent compatible API also blocked the event loop: the longest block of a run had a median of 13 to 15 seconds.
 
 ### Confluent with a shorter fetch pause
 
@@ -138,7 +142,7 @@ The lag was sampled every 10 seconds, so "at most 10 s" is as exact as this test
 
 ### Steady rate for 10 minutes
 
-1 KiB records, 2 rounds on Node.js 26.15.1. Every client held 36,000 and 57,600 records per second with no skipped or repeated record and no gap over 1 second. At 57,600 per second:
+1 KiB records, 2 rounds on Node.js 26.15.1. Every client held 36,000 and 57,600 records per second with no skipped or repeated record and no gap over 1 second. At 57,600 per second, as medians of the two runs:
 
 | Measure | Countly 3.2.0 | Countly 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --: | --: | --: | --: | --: | --: |

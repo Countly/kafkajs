@@ -57,7 +57,7 @@ A producer is idempotent unless it is created with `idempotent: false`: it alloc
 
 `producer.isIdempotent()` reports `false` once idempotence is off. The retry budget is the same with or without idempotence. The principal an idempotent producer connects as needs the `IDEMPOTENT_WRITE` ACL on the cluster, or `WRITE` on any topic (Kafka 2.8 and later); without either, `connect()` fails with an error naming both remedies, and a later `send()` tries again.
 
-Idempotence costs a little when each send is awaited before the next is made, at the default `linger` of 0: such a send takes slightly longer than the same producer with `idempotent: false`. `idempotent: false` removes that cost and gives up the protection against duplicates and reordering when a request is retried.
+`idempotent: false` gives up the protection against duplicates and reordering when a request is retried.
 
 ### <a name="delivery-timeout"></a> Delivery timeout
 
@@ -149,9 +149,9 @@ When a partition receives more than it can send, its records wait in the produce
 
 ### <a name="send-cost"></a> The cost of one `send()` call
 
-Each `send()` or `sendBatch()` call has a fixed cost (promises, a delivery deadline, the buffer charge of 1536 bytes, the partition and metadata steps) that is large compared with the cost of one more record in the same call. So a send of one record costs much more CPU per record than a send of many records. For high rates, pass an array of messages per call, or use `sendBatch()` for several topics.
+Each `send()` or `sendBatch()` call has its own overhead (promises, a delivery deadline, the buffer charge of 1536 bytes, the partition and metadata steps), which all records of the call share. For high rates, pass an array of messages per call, or use `sendBatch()` for several topics.
 
-A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0 it would wait for `linger` every time, because a lone send's batch goes out only when its `linger` runs out: at 5 ms such a loop makes fewer than 200 sends per second, however fast the brokers are. To send faster, collect records and send them as one array, or make sends without awaiting each one and await them together.
+A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0 it would wait for `linger` every time, because a lone send's batch goes out only when its `linger` runs out: at 5 ms such a loop makes fewer than 200 sends per second, however fast the brokers are. To send faster, collect records and send them as one array, or make a limited number of sends without awaiting each one and await them together.
 
 ## Producing messages
 
@@ -422,12 +422,10 @@ behavior, pass
 with your `batchSize` as `stickyBytes` (16384 is the default `batchSize`). Keyed records and records with an explicit `partition`
 are placed the same either way. `partitioner.availability.timeout.ms` is not implemented.
 
-On a healthy cluster, expect no clear difference between the two. When one broker answers slowly, the
-producer without weighting keeps queueing keyless records for it, and `send()` rejects once the
-buffer is full. Weighting relieves the buffer and shortens the longest waits, and it deliberately
-spreads keyless records unevenly: the partitions of the slow broker receive fewer of them. It
-reduces pressure on the buffer, but a full buffer still refuses sends. How much it helps depends on
-your workload.
+The weighting looks at the number of waiting batches, not at how fast a broker answers. A partition
+with a deeper queue is picked less often for records without a key, so these records can be spread
+unevenly over the partitions. Weighting does not change the limits of the buffer: a send that finds no
+room waits or rejects, as [Memory](#memory) describes.
 
 ### <a name="rack-aware-partitioning"></a> Rack-aware partitioning
 

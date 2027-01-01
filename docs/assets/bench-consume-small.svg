@@ -3,7 +3,7 @@
 <desc id="bench-consume-small-desc">256-byte records: Countly 3.2.0 893,000 per second, Platformatic 1,139,000, Confluent compatible 127,000, Confluent native 105,000. 1 KiB records: 241,000, 250,000, 73,000 and 72,000.</desc>
 <rect x="1" y="1" width="818" height="554" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Reading small records</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second with a constant backlog. Longer is better.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second with a constant backlog. Longer is better. Compare bars only within one workload.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">256-byte records, each one read</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
 <path d="M262 125h229.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-229.6z" fill="#257de0"/>

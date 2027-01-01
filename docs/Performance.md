@@ -52,7 +52,7 @@ Work through these in order. The first matters most.
 
 ### <a name="batching"></a> 1. Send more records per call
 
-Every `send()` has a fixed cost, so one call with an array of messages is much cheaper than one call for each message:
+Every `send()` call has its own overhead, and an array of messages shares it:
 
 ```javascript
 await producer.send({ topic: 'events', messages: manyMessages })

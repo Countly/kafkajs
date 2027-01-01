@@ -439,7 +439,7 @@ The kept Fetch wait is `maxWaitTimeInMs: 5000`, and the kept response target is 
 
 ### <a name="large-assignment-memory"></a> Memory with large assignments
 
-`maxBytes` remains 10485760 (10 MiB). It is a response target, not a heap ceiling. An oversized first batch, decompression and concurrent Fetch requests to brokers can exceed it. A larger target can also leave more heap in use after a run. Size the heap for concurrent responses, decompressed batches and application-held records, and measure the application's actual workload before raising the response target.
+`maxBytes` remains 10485760 (10 MiB). It is a response target, not a heap ceiling. An oversized first batch, decompression and concurrent Fetch requests to brokers can exceed it. Size the heap for concurrent responses, decompressed batches and application-held records, and measure the application's actual workload before raising the response target.
 
 ## <a name="static-membership"></a> Static membership
 
@@ -721,7 +721,7 @@ Going straight to deploy 2 splits the group: members still running the old code 
 
 One rebalance chain of a classic cooperative consumer may complete 20 rounds. When members keep taking partitions from each other and a 21st round is required, the run ends with `KafkaJSRebalanceNotConvergedError`, which is retriable: the default `restartOnFailure` restarts the consumer, which rejoins and resumes from the committed offsets, so records processed since the last commit can be delivered again. A custom `restartOnFailure` receives the error itself. An eager classic consumer has no round limit. Its rounds are paced only by their JoinGroup and SyncGroup round trips, and the WARN `Rebalance is still running` is logged when another round is about to start after a multiple of 20 completed rounds.
 
-Classic assignment runs on the group leader. For very large assignments, `groupProtocol: 'consumer'` moves assignment to the broker. The retained large sticky-assignment workload and its measured limits are reported with the performance evidence; an unmeasured optimization is not a sizing guarantee.
+Classic assignment runs on the group leader. For very large assignments, `groupProtocol: 'consumer'` moves assignment to the broker. There is no published sizing for large assignments, so measure with your own number of members, topics and partitions.
 
 ## <a name="group-protocols"></a> Consumer group protocols
 
@@ -834,7 +834,7 @@ See also Kafka's [Consumer Rebalance Protocol](https://kafka.apache.org/44/opera
 const consumer = kafka.consumer({ groupId: 'my-group', maxPrefetchBatches: 1 })
 ```
 
-The one-deep prefetch the option was to control did not raise throughput enough to justify it, and was withdrawn. The option is kept, and reserved, so a later release can turn the prefetch on without asking you to change your configuration.
+The one-deep prefetch the option was to control was withdrawn. The option is kept, and reserved, so a later release can turn the prefetch on without asking you to change your configuration.
 
 Any value other than `0` or `1` is rejected when you create the consumer, with `maxPrefetchBatches must be 0 or 1; deeper prefetch is not supported yet`.
 
