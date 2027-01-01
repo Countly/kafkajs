@@ -28,8 +28,8 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 | Reading 100 KiB records | **Countly had the lowest median of the three packages**: 62% to 63% of Confluent and 86% of Platformatic, with more CPU per record than both |
 | Catching up after falling behind | On Node.js 24, Countly and Platformatic needed at most 10 seconds for a 10-second backlog. Confluent needed 40 seconds or more with its default `fetch.queue.backoff.ms` of 1,000. With 10, its native API and its compatible API with 1,000 records per batch needed at most 10 seconds; 32 per batch was not tried |
 | Faults | Countly passed all 45 trials. So did Confluent, and Platformatic with `recoverFetchErrors: true`. With its default settings, Platformatic passed 37 |
-| Sending | **Both other clients were faster**, in all three tests, and used less CPU per record |
-| Compared with 3.1.1 | 13% to 25% faster with a constant backlog, and 22% and 30% faster when sending batches of 10 KiB and 100 KiB records. With 16 senders to one partition, the default was not clearly faster. On Node.js 24, reading 1 KiB records from a preloaded backlog used [more memory](Performance.md#results) |
+| Sending | **Both other clients had higher median rates** in all three tests, and used less CPU per record |
+| Compared with 3.1.1 | 13% to 25% faster with a constant backlog, and 22% and 30% faster when sending 50 records of 10 KiB and 8 records of 100 KiB per call. With 16 senders to one partition, the default was not clearly faster. Reading 1 KiB records from a preloaded backlog used [more memory](Performance.md#memory) on Node.js 24, and on Node.js 26 only with a smaller young generation |
 
 No client lost a record in any fault trial.
 
@@ -104,7 +104,7 @@ Each value is the median, over the runs, of the longest gap in a run.
 | 1 KiB, 5 ms wait | 271 | 67 | 1,413 | 1,746 | 734 |
 | 100 KiB | 118 | 51 | 81 | 69 | 75 |
 
-These runs had no faults. In the 256 B test, where the handler does no I/O, the Confluent compatible API also blocked the event loop: the longest block of a run had a median of 13 to 15 seconds.
+These runs had no faults. A gap is the time between two calls, not the latency of a record. In the 256 B test, where the handler does no I/O, the Confluent compatible API also blocked the event loop: the longest block of a run had a median of 13 to 15 seconds.
 
 ### Confluent with a shorter fetch pause
 
@@ -208,15 +208,15 @@ What a passed trial can still cost, as medians:
 
 ## <a name="sending"></a> Sending
 
-These numbers come from a separate benchmark on other machines, so do not compare them with the reading tables. Node.js 26.15.1, one producer, one partition, idempotent, `acks: -1`, `linger: 0`, no compression, checksums on. Median of 12 paired rounds. "Limit 5" is Countly 3.2.0 with [`maxInFlightPerPartition: 5`](Performance.md#in-flight), which is off by default.
+These numbers come from a separate benchmark on other machines, so do not compare them with the reading tables. Node.js 26.15.1, one producer, one partition, idempotent, `acks: -1` and no compression. Median of 12 paired rounds. "Limit 5" is Countly 3.2.0 with [`maxInFlightPerPartition: 5`](Performance.md#in-flight), which is off by default. "Per send" is the group of records the test hands over and waits for. Each library decides how to put them into batches and requests, and latency is the time until the whole group is acknowledged.
 
-![Bar chart of batched sending on Node.js 26. 10 KiB records: Countly 3.2.0 sends 21,834 per second, Platformatic 25,636, Confluent compatible 23,807 and Confluent native 24,969. 100 KiB records: 3,301, 3,521, 4,257 and 4,273.](./assets/bench-produce-batched.svg)
+![Bar chart of sending groups of records on Node.js 26. 10 KiB records, 50 per send: Countly 3.2.0 sends 21,834 per second, Platformatic 25,636, Confluent compatible 23,807 and Confluent native 24,969. 100 KiB records, 8 per send: 3,301, 3,521, 4,257 and 4,273.](./assets/bench-produce-batched.svg)
 
 ![Bar chart of 16 senders to one partition on Node.js 26. Countly 3.2.0 sends 5,698 records per second with up to 5 batches in flight and 1,343 by default, Platformatic 8,704, Confluent compatible 14,520 and Confluent native 15,535.](./assets/bench-produce-concurrent.svg)
 
 ### 10 KiB records, 50 per send
 
-| Client | Records per second | CPU per record, µs | 99th percentile latency, ms | Highest memory, MiB |
+| Client | Records per second | CPU per record, µs | 99th percentile per send, ms | Highest memory, MiB |
 | --- | --: | --: | --: | --: |
 | Countly 3.2.0, default | 21,834 | 42.6 | 4.48 | 182 |
 | Countly 3.2.0, limit 5 | 21,062 | 44.3 | 4.87 | 188 |
@@ -227,7 +227,7 @@ These numbers come from a separate benchmark on other machines, so do not compar
 
 ### 100 KiB records, 8 per send
 
-| Client | Records per second | CPU per record, µs | 99th percentile latency, ms | Highest memory, MiB |
+| Client | Records per second | CPU per record, µs | 99th percentile per send, ms | Highest memory, MiB |
 | --- | --: | --: | --: | --: |
 | Countly 3.2.0, default | 3,301 | 362 | 4.10 | 178 |
 | Countly 3.2.0, limit 5 | 3,303 | 374 | 4.16 | 173 |
@@ -238,7 +238,7 @@ These numbers come from a separate benchmark on other machines, so do not compar
 
 ### 16 senders to one partition, one 10 KiB record per send
 
-| Client | Records per second | CPU per record, µs | 99th percentile latency, ms | Highest memory, MiB |
+| Client | Records per second | CPU per record, µs | 99th percentile per send, ms | Highest memory, MiB |
 | --- | --: | --: | --: | --: |
 | Countly 3.2.0, default | 1,343 | 405 | 16.9 | 195 |
 | Countly 3.2.0, limit 5 | 5,698 | 200 | 7.27 | 208 |
@@ -256,28 +256,28 @@ Median of the ratios of the 12 paired rounds, so a value can differ a little fro
 | 10 KiB, 50 per send, default | Rate | 1.22 | 0.85 | 0.92 | 0.88 |
 | 100 KiB, 8 per send, default | Rate | 1.30 | 0.93 | 0.78 | 0.77 |
 | 16 senders, default | Rate | 1.08, not clear | 0.15 | 0.09 | 0.09 |
-| 16 senders, limit 5 | Rate | 4.32 | 0.65 | 0.39 | 0.38 |
+| 16 senders, limit 5 | Rate | 4.32 | 0.64 | 0.39 | 0.38 |
 | 10 KiB, 50 per send, default | CPU per record | 0.66 | 1.32 | 1.29 | 1.38 |
 | 100 KiB, 8 per send, default | CPU per record | 0.63 | 1.70 | 3.63 | 3.69 |
 | 16 senders, default | CPU per record | 0.83 | 5.56 | 4.73 | 4.91 |
 | 16 senders, limit 5 | CPU per record | 0.39 | 2.61 | 2.29 | 2.45 |
-| 10 KiB, 50 per send, default | 99th percentile latency | 0.83 | 1.18 | 1.37 | 1.34 |
-| 100 KiB, 8 per send, default | 99th percentile latency | 0.74 | 0.97 | 1.61 | 1.58 |
-| 16 senders, default | 99th percentile latency | 0.93 | 5.03 | 7.17 | 6.98 |
-| 16 senders, limit 5 | 99th percentile latency | 0.42 | 2.09 | 3.01 | 3.11 |
+| 10 KiB, 50 per send, default | 99th percentile per send | 0.83 | 1.18 | 1.37 | 1.34 |
+| 100 KiB, 8 per send, default | 99th percentile per send | 0.74 | 0.97 | 1.61 | 1.58 |
+| 16 senders, default | 99th percentile per send | 0.92 | 5.03 | 7.17 | 6.98 |
+| 16 senders, limit 5 | 99th percentile per send | 0.42 | 2.09 | 3.01 | 3.10 |
 
 - **Platformatic and both Confluent APIs had a higher median rate and used less CPU per record in all three tests.** The distance is largest with 16 senders.
-- **The default with 16 senders is not clearly faster than 3.1.1.** It was faster in 9 of 12 rounds, and the 95% interval of the median ratio, 0.99 to 1.15, includes no change.
-- **Limit 5 helped only with 16 senders:** 4.36 times the rate of the default. In the two batched tests, where one sender waits for each send, it was 0.97 and 1.00 times the default.
-- In a separate check that was not timed, Countly with limit 5 had up to 5 batches in flight with 16 senders. It had only 1 in the batched tests, as the default and 3.1.1 had in every test.
-- **Noise:** 3.1.1 against itself gave median rates of 0.99, 0.96 and 1.01, in the order of the tables. With 16 senders its CPU per record was noisy, with a 95% interval from 0.83 to 1.22, so treat the 0.83 of the default there with care.
-- At 100 KiB, the latency of Countly and Platformatic did not clearly differ.
+- **The default with 16 senders is not clearly faster than 3.1.1.** It was faster in 9 of 12 rounds, and the [interval](#method) of the median ratio, 0.99 to 1.15, includes no change.
+- **Limit 5 helped only with 16 senders:** 4.36 times the rate of the default. In the other two tests, where one sender waits for each group, it was 0.97 and 1.00 times the default.
+- In a separate 2-second check of Countly alone, limit 5 reached 5 requests in flight with 16 senders. In every other case only 1 was seen. The check has a resolution of 1 ms, so it can miss a short overlap.
+- **Noise:** 3.1.1 against itself gave median rates of 0.99, 0.96 and 1.01, in the order of the tables. With 16 senders its CPU per record had an interval from 0.83 to 1.22, so the 0.83 and 0.92 of the default there do not show a gain.
+- At 100 KiB, the time per send of Countly and Platformatic did not clearly differ.
 
 ## <a name="startup"></a> Loading and first message
 
-Milliseconds on Node.js 26.15.1, median of 20 new processes. The times to the first message include loading the package.
+Milliseconds on Node.js 26.15.1, median of 20 rounds, with a new process for each value. The first two columns time only the loading of the package. The last two start when the test script starts, and include loading and connecting. Starting Node.js itself is not included.
 
-| Client | `require()` | `import` | First acknowledged send | First record read |
+| Client | Package load | `import` | First acknowledged send | First record read |
 | --- | --: | --: | --: | --: |
 | Countly 3.2.0 | 35 | 36 | 143 | 189 |
 | Countly 3.1.1 | 40 | 40 | 148 | 197 |
@@ -285,7 +285,7 @@ Milliseconds on Node.js 26.15.1, median of 20 new processes. The times to the fi
 | Confluent compatible | 19 | 20 | 182 | 291 |
 | Confluent native | 20 | 20 | 80 | 198 |
 
-Both Confluent APIs load fastest. Countly loads faster than Platformatic, but Platformatic is faster to the first send and the first record. The Confluent native API has the fastest first send. As the median of the paired ratios, 3.2.0 took 0.89 times as long as 3.1.1 to load, and 0.96 times as long to the first send and to the first record.
+"Package load" is `require()`, except for Platformatic, which was loaded with `import()` in both columns. Both Confluent APIs are in the same package, so the difference between 19 and 20 ms means nothing. They load fastest. Countly loads faster than Platformatic, but Platformatic is faster to the first send and the first record. The Confluent native API has the fastest first send. As the median of the paired ratios, 3.2.0 took 0.89 times as long as 3.1.1 to load, and 0.96 times as long to the first send and to the first record.
 
 ## <a name="upgrade"></a> Upgrading from kafkajs 2.2.4
 
@@ -309,16 +309,17 @@ Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 a
 | | Reading and faults | Sending and loading |
 | --- | --- | --- |
 | Date | 1 January 2027 | 1 January 2027 |
-| Countly 3.2.0 | Packed from commit `a044388b7` | Packed from commit `f75340000`, which has the same client code |
-| Other clients | `@countly/kafkajs` 3.1.1, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same |
+| Countly 3.2.0 | Packed from commit `a044388b7` | Packed from commit `c3215918c`, which has the same client code |
+| Other clients | `@countly/kafkajs` 3.1.1, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same versions. 3.1.1 was packed from commit `eb1dfa462` |
 | Node.js | 26.15.1 with a constant backlog and at a steady rate. 24.24.0 and 26.15.1 for faults. 24.24.0 for the new group protocol, the shorter fetch pause, the late start, the one-hour run and the slow handler | 26.15.1 |
 | Kafka | 4.4.0, one broker, log in memory. Faults: three brokers | 4.4.0, one broker, log in memory |
 | Machines | Google Cloud virtual machines, Intel Xeon Platinum 8581C: 4 virtual CPUs for the client, 8 for the broker | The same processor, 4 virtual CPUs each |
 | Rounds planned | 8 paired rounds with a backlog, 2 at a steady rate, 5 trials per fault | 12 paired rounds, 20 for loading |
 
-- **Same settings for every consumer:** 1 MiB per partition and 10 MiB per fetch, a wait of at most 100 ms, checksums checked, read committed, a session timeout of 30 seconds, a heartbeat every 3 seconds, the classic group protocol and 12 partitions. Platformatic and Confluent do not check checksums by default. The settings in force for Confluent were read back from the library.
+- **Settings requested for every consumer:** 1 MiB per partition and 10 MiB per fetch, a wait of at most 100 ms, checksums checked, read committed, a session timeout of 30 seconds, a heartbeat every 3 seconds, the classic group protocol and 12 partitions. Platformatic and Confluent do not check checksums by default. The settings in force for Confluent were read back from the library.
 - **Defaults for the rest,** such as how much each library fetches ahead, and Confluent's `fetch.queue.backoff.ms` of 1,000 unless a table says 10.
-- **Sending:** the largest request was set to 10 MiB for Countly and Confluent. Everything else not named in that section was left at the default of each library.
+- **Sending:** 8 seconds of warm-up and 30 seconds measured. The sizes are those of the values, and each record also had a key of 8 bytes. `linger` was set to 0 and the largest request to 10 MiB for Countly and Confluent. Platformatic got only `acks` and idempotence, and the rest was left at the default of each library. The settings in force were not read back. The Confluent native API takes one record at a time, and the test waits for the delivery reports of the whole group.
+- **Intervals for sending:** the third lowest and the third highest of the 12 paired ratios, which is about a 95% interval of the median.
 - **Load for reading:** the Kafka Java producer, never a client under test.
 - **Order:** a new process, topic and group for every run, and a different order of clients in each round.
 - **Checks:** every consumer run checked the offset of every record. That work is part of the CPU numbers.
