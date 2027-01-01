@@ -321,3 +321,5 @@ Measure your own workload before you choose a client or change a default.
 ## <a name="run"></a> Run it yourself
 
 [`scripts/benchmarks/peers/`](../scripts/benchmarks/peers/README.md) has a benchmark of reading with these clients, settings and workloads. It is a standalone rewrite, **not the program that produced the numbers on this page**, and no result here comes from it. It does not cover sending, loading or faults.
+
+The other clients are not installed with this repository. The README there has the commands for their latest versions and for the [versions measured here](#method).

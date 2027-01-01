@@ -13,16 +13,44 @@ The code here was written for this repository, under its [license](../../../LICE
 
 ## Install
 
-The two other clients have their own manifest and lockfile here, so the package at the root of the repository does not depend on them. `@countly/kafkajs` is installed from a packed tarball, so the run measures the files that ship:
+The repository does not declare the other clients, and nothing here installs them. Install what you want to compare yourself, into a new directory outside the repository. `@countly/kafkajs` is installed from a packed tarball, so the run measures the files that ship. From the root of the repository:
 
 ```sh
-npm pack --pack-destination /tmp
-cd scripts/benchmarks/peers
-npm ci
-npm install --no-save /tmp/countly-kafkajs-3.2.0.tgz countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+PEERS="$HOME/kafka-peer-packages"
+mkdir "$PEERS"
+echo '{ "private": true, "allowScripts": { "@confluentinc/kafka-javascript": true } }' > "$PEERS/package.json"
+npm pack --pack-destination "$PEERS"
+npm install --prefix "$PEERS" "$PEERS"/countly-kafkajs-*.tgz
 ```
 
-`countly-kafkajs-previous` is needed only for the `countly-previous` client.
+That is enough for the default, which measures `@countly/kafkajs` alone. To compare it with the latest version of the other clients, add them. Leave out one you do not want:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@latest @confluentinc/kafka-javascript@latest
+```
+
+- `--prefix` keeps the install, its `package.json` and its `package-lock.json` in that directory.
+- npm 12 [blocks install scripts](https://docs.npmjs.com/cli/v12/commands/npm-approve-scripts) unless `allowScripts` lists the package. The script of `@confluentinc/kafka-javascript` downloads or builds its native library, and the client does not load without it.
+- The `countly-previous` client needs `countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1`.
+
+### Pinned versions
+
+The [published benchmarks](../../../docs/Benchmarks.md#method) used these versions. Check out the `v3.2.0` tag, prepare another new directory in the same way, and add:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 @confluentinc/kafka-javascript@1.11.1 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+```
+
+This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory with the results, and run `npm ci --prefix "$PEERS"` on a copy.
+
+### Check the install
+
+Dependabot does not see this directory, and the latest version of a client can still bring in a dependency with a known vulnerability. Check before you run it, and delete the directory when you are done:
+
+```sh
+npm audit --prefix "$PEERS"
+npm ls --prefix "$PEERS" --all
+```
 
 ## Run
 
@@ -32,14 +60,17 @@ Start the load generator next to the broker. Its port has no authentication, so 
 java -cp "$KAFKA_HOME/libs/*" LoadGenerator.java localhost:9092 7000
 ```
 
-Then, on the consumer machine:
+Then, on the consumer machine, name the clients to compare:
 
 ```sh
-node run.js --broker kafka:9092 --generator kafka:7000 --workload small-records --out small.jsonl
+node run.js --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,confluent-native,platformatic --out small.jsonl
 ```
+
+Only the clients you name are loaded, and `@countly/kafkajs`, which creates the topics and reads the committed offsets. If one is not installed, `run.js` prints the command that installs it and exits with status 2 before any run.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--packages` | | The directory the clients are installed in |
 | `--workload` | | One of the workloads below |
 | `--clients` | `countly,confluent-native,platformatic` | Comma-separated list, see below |
 | `--rounds` | `8` | Runs per client |
@@ -77,6 +108,7 @@ node run.js --broker kafka:9092 --generator kafka:7000 --workload small-records 
 
 ## Reading the results
 
+- Every line of the output has the installed `version` of its client, also when the run failed. Quote it with the figures.
 - Compare clients within a round, then take the median of those ratios. Report `worstTenSecondsPerSecond` beside `recordsPerSecond`.
 - The `paced` workloads give every client the same rate. They compare CPU, memory, latency and lag, not throughput.
 - `latencyMs` is the time from the producer's timestamp to the start of the handler, so the two machines need synchronized clocks.
