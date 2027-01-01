@@ -3,7 +3,7 @@
 <desc id="bench-upgrade-224-to-320-desc">Change in messages per second from kafkajs 2.2.4 to Countly 3.2.0 on Node.js 26: sending 200-byte messages, 500 per send, plus 44 percent, 1 KiB messages, 500 per send, plus 95 percent, one message at a time minus 11 percent, reading 200-byte messages plus 17 percent, with LZ4 plus 17 percent, reading 1 KiB messages minus 4 percent. Kafka controller elections happened during both 1 KiB tests, and the disk may have limited sending 1 KiB messages with 3.2.0.</desc>
 <rect x="1" y="1" width="818" height="422" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Upgrading from kafkajs 2.2.4</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Change in messages per second, default settings, Node.js 26.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Change in messages per second, default settings, Node.js 26. Sizes are value sizes.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">kafkajs 2.2.4 to @countly/kafkajs 3.2.0</text>
 <text x="300" y="141" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Send 200 B, 500 per send</text>
 <rect x="420.0" y="125" width="140.8" height="22" rx="3" fill="#257de0"/>

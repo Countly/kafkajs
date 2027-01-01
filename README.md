@@ -28,11 +28,11 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 
 `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number. In the 3.2.0 benchmarks:
 
-- **Reading small records:** on Node.js 26, one process handled 893,012 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback. `@platformatic/kafka` had a higher median in every backlog test, 1,139,489 records per second in this one. With JSON parsing, the difference was within the noise of the test.
-- **Compared with `@confluentinc/kafka-javascript`:** on backlogs of 256-byte and 1 KiB records, the rate on Node.js 26 was 3.3 to 8.4 times Confluent's, with the same fetch sizes and its default fetch queue pause of 1,000 ms. In a separate test with that pause cut to 10 ms, it was 1.87 to 4.60 times the rate of Confluent's native API.
+- **Reading small records:** on Node.js 26, one process handled 893,012 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback. `@platformatic/kafka` had a higher median than Countly in every backlog test, 1,139,489 records per second in this one. With JSON parsing, the difference was within the noise of the test.
+- **Compared with `@confluentinc/kafka-javascript`:** on backlogs of 256-byte and 1 KiB records, the rate of 3.2.0 on Node.js 26 was 3.3 to 8.4 times that of Confluent's two APIs, with the same fetch sizes and Confluent's default `fetch.queue.backoff.ms` of 1,000. In a separate test with that option at 10, it was 1.87 to 4.60 times the rate of Confluent's native API.
 - **Large records and sending:** Confluent had the highest median rate with 100 KiB records, and both other clients had higher median rates in all three sending tests on Node.js 26.
 - **Faults:** it passed 45 of 45 fault trials on three brokers, as did Confluent's native API and its compatible API with 32 records per batch. With 1,000 per batch, the compatible API passed 44 and [one trial is not scored](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#unresolved). Platformatic passed 35 with its default settings and 45 with `recoverFetchErrors: true`.
-- **Slow handler:** in one of three scheduled 15-minute runs, 3.2.0 nearly stopped reading and did not recover before the run ended. It handled 6,965,089 records, against about 10.55 to 10.56 million in every other run, and was 3.8 million behind at the last reading. Separately, 19,913 records it had handled were not committed, so they would be delivered again. The cause is not known, and [three later runs](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#slow-handler) did not show it.
+- **Slow handler:** in one of three scheduled 15-minute runs, 3.2.0 read in bursts about 45 seconds apart after about 8 minutes and did not catch up before the run ended. It handled 6,965,089 records, against about 10.55 to 10.56 million in every other run. At the last sample, 3,834,875 records were still unhandled. After shutdown, 19,913 handled records remained uncommitted, and could be replayed if the group resumed from its commits. The cause is not proven, and [three later runs](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#slow-handler) did not show it.
 
 The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have every result, and [Performance](#performance) has the main table and charts.
 
@@ -128,7 +128,7 @@ If many sends to one partition overlap, the new option [`maxInFlightPerPartition
 
 ### Compared with other clients
 
-Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. All figures are from Node.js 26.15.1. Sending and loading were measured separately from reading and faults, on other machines. In the reading tests, every client was set to the same fetch sizes and to check checksums, and Confluent kept its default fetch queue pause of 1,000 ms. Bold marks the highest median in the speed rows and the shortest loading time. In the reading rows, which come from the backlog tests, differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
+Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. All figures are from Node.js 26.15.1. Sending and loading were measured separately from reading and faults, on other machines. In the reading tests, every client was set to the same fetch sizes and to check checksums, and in this table Confluent has its default `fetch.queue.backoff.ms` of 1,000. Sizes are those of the record values. Bold marks the highest median in the speed rows and the shortest loading time. In the reading rows, which come from the backlog tests, differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
 
 | | `@countly/kafkajs` 3.2.0 | Platformatic | Confluent, KafkaJS-compatible | Confluent, native |
 |---|--:|--:|--:|--:|
@@ -139,9 +139,9 @@ Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascrip
 | Fault trials passed, of 45 | 45 | 35, or 45 with `recoverFetchErrors` | 45 with 32 records per batch; 44 and 1 not scored with 1,000 | 45 |
 | Load the package | 35 ms | 82 ms | **19 ms** | **20 ms**, the same package |
 
-![Records read per second. 256-byte records: Countly 3.2.0 893,000, Platformatic 1,139,000, Confluent compatible 127,000, Confluent native 105,000. 1 KiB records, parsed as JSON: 241,000, 250,000, 73,000 and 72,000](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-consume-small.svg)
+![Records read per second. 256-byte records: Countly 3.2.0 893,000, Platformatic 1,139,000, Confluent compatible with 32 records per batch 127,000, Confluent native 105,000. 1 KiB records, parsed as JSON: 241,000, 250,000, 73,000 and 72,000](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-consume-small.svg)
 
-![Reading in batches and catching up: after starting with a 10-second backlog, Countly and Platformatic are less than 1,000 records behind at the first reading, at 10 seconds. With its default fetch queue pause, Confluent compatible is at 30 seconds with 1,000 records per batch, and with 32 at 110 seconds in one round and not within 180 in the other. Confluent native is not within 180 seconds](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-sustained-batch.svg)
+![Two tests. Reading 1 KiB records with a 5 ms wait per batch, in records per second: Countly 3.2.0 334,000, Platformatic 510,000, Confluent compatible 89,000 with 1,000 records per batch and 41,000 with 32, Confluent native 70,000. Catching up after starting with a 10-second backlog, as the first reading below 1,000 records behind, with a clock that starts 1 second after the first handled record: Countly and Platformatic at 10 seconds, the first reading, Confluent compatible at 30 seconds with 1,000 records per batch, and with 32 at 110 seconds in round 1. Dashed outlines mark runs that were still behind when they ended at 180 seconds: Confluent compatible with 32 in round 2, and Confluent native in both rounds](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-sustained-batch.svg)
 
 ![Sending groups of records: Platformatic and Confluent have higher median rates than Countly 3.2.0](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-produce-batched.svg)
 
@@ -153,9 +153,9 @@ These tests used brokers with their log in memory, without TLS or compression. T
 
 ### Compared with kafkajs 2.2.4
 
-![Bar chart, kafkajs 2.2.4 to @countly/kafkajs 3.2.0 on Node.js 26, change in messages per second: sending 200-byte batches +44%, sending 1 KiB batches +95%, sending one message at a time −11%, reading 200-byte messages +17%, the same with LZ4 +17%, reading 1 KiB messages −4%. Kafka controller elections happened during both 1 KiB tests.](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
+![Bar chart, kafkajs 2.2.4 to @countly/kafkajs 3.2.0 on Node.js 26, change in messages per second: sending 500 messages of 200 bytes per call +44%, sending 500 messages of 1 KiB per call +95%, sending one message at a time −11%, reading 200-byte messages +17%, the same with LZ4 +17%, reading 1 KiB messages −4%. Kafka controller elections happened during both 1 KiB tests.](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
 
-Both clients ran with their default settings on Node.js 26.15.1. These differ: for example, only 3.2.0 has the idempotent producer on by default and checks checksums when reading. Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower.
+Both clients ran with their default settings on Node.js 26.15.1. These differ: for example, only 3.2.0 has the idempotent producer on by default and checks checksums when reading. Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower. Sizes are those of the message values.
 
 | Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|
@@ -173,13 +173,13 @@ CPU time, also the median of five runs:
 | CPU time | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|
 | Per send, one message at a time | 296 µs | 496 µs | **+68%** |
-| Per message, sending 200-byte batches | 6.89 µs | 4.81 µs | **−30%** |
-| Per message, sending 1 KiB batches † | 20.57 µs | 8.26 µs | **−60%** |
+| Per message, sending 500 of 200 bytes per call | 6.89 µs | 4.81 µs | **−30%** |
+| Per message, sending 500 of 1 KiB per call † | 20.57 µs | 8.26 µs | **−60%** |
 | Per message, reading 200 bytes | 3.61 µs | 2.94 µs | **−19%** |
 | Per message, reading 200 bytes, LZ4 | 4.24 µs | 3.78 µs | **−11%** |
 | Per message, reading 1 KiB † | 3.70 µs | 3.87 µs | **+5%** |
 
-These come from **one extra run per client**, so they are only an indication:
+These come from **one extra run per client and message size**, so they are only an indication:
 
 | Producer sending batches of 500 | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|

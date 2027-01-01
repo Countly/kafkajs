@@ -3,7 +3,7 @@
 <desc id="bench-produce-concurrent-desc">Countly 3.2.0 with maxInFlightPerPartition 5: 5,698 per second, 3.2.0 default 1,343, Platformatic 8,704, Confluent compatible 14,520, Confluent native 15,535.</desc>
 <rect x="1" y="1" width="818" height="364" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">16 senders, one partition</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second, one 10 KiB record per send. Longer is better.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second, one 10 KiB record per send. Longer is better. Sizes are value sizes.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">Overlapping sends to the same partition</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">Countly 3.2.0, 5 in flight</text>
 <path d="M262 125h105.3a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-105.3z" fill="#257de0"/>

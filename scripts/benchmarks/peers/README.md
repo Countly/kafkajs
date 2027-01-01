@@ -181,12 +181,16 @@ Only the clients you name are loaded, and `@countly/kafkajs`, which creates the 
 
 ## Published figures
 
-Use only runs on Node.js 26.x for figures you publish in this repository. `result.environment.node` is the exact version that ran: take it from there, and do not mix versions in one comparison. The other supported versions of Node.js work the same for your own measurements.
+Use only runs on Node.js 26.x for figures you publish in this repository. Do not mix versions in one comparison. The other supported versions of Node.js work the same for your own measurements.
 
-- Check the version in the result of every client and every run, not only the version you meant to use. Publish it with the figures.
+These rules are for every run you collect from now on:
+
+- Record the full version, such as 26.15.1, in the result of every client and every run, from the process that was measured. This runner does it in `result.environment.node`. Any other test program, also one for faults or loading, must do the same. Check it in every result, and publish it with the figures.
 - Record the source of every package: the npm version, or the commit it was packed from.
-- Keep runs from different machines, dates or setups apart. Do not pool them or compare their rates.
+- Do not pool unrelated runs from different machines, dates or setups, and do not compare their rates. If a machine is lost, you can go on with a replacement as long as all clients of a round ran on the same machines. Repeat an interrupted round in full. Trials that are not paired, such as faults, can be finished on the replacement. Say so with the figures.
 - Leave out figures from mixed or unverified versions.
+
+The figures of 3.2.0 were collected before the rule about recording the version was written. Their loading runs and fault trials do not have the full version in each result. The [method](../../../docs/Benchmarks.md#method) says what was checked instead.
 
 ## Benchmarks of the other clients
 

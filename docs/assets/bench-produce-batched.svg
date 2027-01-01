@@ -3,7 +3,7 @@
 <desc id="bench-produce-batched-desc">10 KiB records, 50 per send: Countly 3.2.0 21,834 per second, Platformatic 25,636, Confluent compatible 23,807, Confluent native 24,969. 100 KiB records, 8 per send: 3,301, 3,521, 4,257 and 4,273.</desc>
 <rect x="1" y="1" width="818" height="494" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Sending groups of records</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second, one sender. Longer is better. Compare bars only within one workload.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second, one sender, value sizes. Longer is better. Compare bars only within one workload.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">10 KiB records, 50 per send</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
 <path d="M262 125h249.8a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-249.8z" fill="#257de0"/>

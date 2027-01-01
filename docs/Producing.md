@@ -151,7 +151,7 @@ When a partition receives more than it can send, its records wait in the produce
 
 Each `send()` or `sendBatch()` call has its own overhead (promises, a delivery deadline, the buffer charge of 1536 bytes, the partition and metadata steps), which all records of the call share. For high rates, pass an array of messages per call, or use `sendBatch()` for several topics.
 
-A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0 it would wait for `linger` every time, because a lone send's batch goes out only when its `linger` runs out: at 5 ms such a loop makes fewer than 200 sends per second, however fast the brokers are. To send faster, collect records and send them as one array, or make a limited number of sends without awaiting each one and await them together.
+A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0, a small send that leaves its batch partly full can wait up to `linger` before it goes out, which slows such a loop. A batch that reaches `batchSize` does not wait for its `linger`. To send faster, collect records and send them as one array, or make a limited number of sends without awaiting each one and await them together.
 
 ## Producing messages
 
