@@ -6,42 +6,138 @@ The code here was written for this repository, under its [license](../../../LICE
 
 ## What you need
 
-- Linux, and Node.js 22.22 or later, or 24.6 or later.
+- Linux, and Node.js 22.22 or later, or 24.6 or later. npm 12 itself needs Node.js 22.22.2, 24.15 or 26, or later. Use Node.js 26 for [figures you publish](#published-figures).
 - A Kafka 4.0+ broker. The benchmark creates and deletes its own topics, with replication factor 1. Use a test broker, with its log in memory if the disk is slow.
-- Java 17 or later with the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
+- For the load generator, a JDK 17 or later that has the `jdk.compiler` module, because `java` compiles the source file when it starts. It was tested with Temurin JDK 21. The Java in the `apache/kafka:4.4.0` image has no compiler and does not work. The generator also needs the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
 - The broker and the load generator on another machine than the consumer.
 
 ## Install
 
-The two other clients have their own manifest and lockfile here, so the package at the root of the repository does not depend on them. `@countly/kafkajs` is installed from a packed tarball, so the run measures the files that ship:
+The repository does not declare the other clients, and nothing here installs them. Install what you want to compare yourself, into a new directory outside the repository. `@countly/kafkajs` is installed from a packed tarball, so the run measures the files that ship.
+
+On the consumer machine, start anywhere in a checkout of this repository. `KAFKAJS` is that checkout, whose runner is used, and `SOURCE` is the source tree to measure, here the same one. Keep the shell open, because the commands below use these variables too:
 
 ```sh
-npm pack --pack-destination /tmp
-cd scripts/benchmarks/peers
-npm ci
-npm install --no-save /tmp/countly-kafkajs-3.2.0.tgz countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+KAFKAJS="$(git rev-parse --show-toplevel)"
+SOURCE="$KAFKAJS"
+PEERS="$(mktemp -d "$HOME/kafka-peers.XXXXXX")" &&
+  echo '{ "private": true, "allowScripts": { "@confluentinc/kafka-javascript": true } }' > "$PEERS/package.json" &&
+  npm pack "$SOURCE" --pack-destination "$PEERS" &&
+  npm install --prefix "$PEERS" "$PEERS"/countly-kafkajs-*.tgz
+echo "$PEERS"
 ```
 
-`countly-kafkajs-previous` is needed only for the `countly-previous` client.
+`mktemp` makes a new directory every time, so nothing in an earlier one is overwritten. Use a new one for every version you measure.
+
+That is enough for the default, which measures `@countly/kafkajs` alone. The other clients are optional.
+
+**Before you install Confluent:** on 1 January 2027, `npm audit` reported a high-severity finding in `tar` 7.5.24, which `@confluentinc/kafka-javascript` 1.11.1 installs. To avoid it, leave Confluent out of the install. Leaving it out of `--clients` is not enough, because its packages stay installed. If it is already in `PEERS`, make a new directory with the block above first.
+
+To compare with the latest Platformatic, without Confluent:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@latest
+```
+
+To compare with the latest version of both:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@latest @confluentinc/kafka-javascript@latest
+```
+
+- `--prefix` keeps the install, its `package.json` and its `package-lock.json` in that directory.
+- npm 12 [blocks install scripts](https://docs.npmjs.com/cli/v12/commands/npm-approve-scripts) unless `allowScripts` lists the package. The script of `@confluentinc/kafka-javascript` downloads or builds its native library, and the client does not load without it.
+
+The `countly-previous` client is an earlier release under another name:
+
+```sh
+npm install --prefix "$PEERS" --save-exact countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+```
+
+### Pinned versions
+
+The reading results of the [published benchmarks](../../../docs/Benchmarks.md#method) used the versions below, with `@countly/kafkajs` packed from commit `a044388b7`. That commit does not have this runner, so keep `KAFKAJS` on your checkout and export the commit to a directory of its own:
+
+```sh
+SOURCE="$(mktemp -d "$HOME/kafkajs-source.XXXXXX")" &&
+  git -C "$KAFKAJS" archive a044388b7 | tar -x -C "$SOURCE"
+```
+
+Then run the first block of [Install](#install) again from the `PEERS=` line on, which makes a new directory, and add the other clients. Without Confluent and its `tar` finding:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+```
+
+With Confluent:
+
+```sh
+npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 @confluentinc/kafka-javascript@1.11.1 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
+```
+
+This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory. With `PEERS` set to that directory, and `KAFKAJS` to your checkout as above, install them again in a new one, `COPY`. The last line makes `PEERS` the copy, so the checks and examples below use it:
+
+```sh
+COPY="$(mktemp -d "$HOME/kafka-peers-copy.XXXXXX")" &&
+  cp "$PEERS"/package.json "$PEERS"/package-lock.json "$PEERS"/countly-kafkajs-*.tgz "$COPY" &&
+  npm ci --prefix "$COPY" &&
+  PEERS="$COPY"
+```
+
+### Check the install
+
+Dependabot does not see this directory, and the latest version of a client can still bring in a dependency with a known vulnerability. Check before you run it, and delete the directory when you are done:
+
+```sh
+npm audit --prefix "$PEERS"
+npm ls --prefix "$PEERS" --all
+```
+
+Only if you installed `@confluentinc/kafka-javascript`, check that its native library loads. Skip this without it. It prints nothing when it does:
+
+```sh
+(cd "$PEERS" && node -e "require('@confluentinc/kafka-javascript')")
+```
 
 ## Run
 
-Start the load generator next to the broker. Its port has no authentication, so keep it on a private network:
+On the broker machine, start the load generator from anywhere in a checkout of this repository. `KAFKA_HOME` is the directory of the Kafka release. The port has no authentication, so keep it on a private network:
 
 ```sh
-java -cp "$KAFKA_HOME/libs/*" LoadGenerator.java localhost:9092 7000
+java -cp "$KAFKA_HOME/libs/*" "$(git rev-parse --show-toplevel)/scripts/benchmarks/peers/LoadGenerator.java" localhost:9092 7000
 ```
 
-Then, on the consumer machine:
+Then, on the consumer machine, in the shell of the install. `kafka` stands for the host name of the broker machine. Without `--clients`, `@countly/kafkajs` runs alone:
 
 ```sh
-node run.js --broker kafka:9092 --generator kafka:7000 --workload small-records --out small.jsonl
+node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --out small.jsonl
 ```
+
+To compare without Confluent, install Platformatic first and name both:
+
+```sh
+node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,platformatic --out platformatic.jsonl
+```
+
+To compare with both, install both first:
+
+```sh
+node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,confluent-native,platformatic --out compared.jsonl
+```
+
+To compare with the earlier release, install it as in [Install](#install) and name `countly-previous`:
+
+```sh
+node "$KAFKAJS/scripts/benchmarks/peers/run.js" --packages "$PEERS" --broker kafka:9092 --generator kafka:7000 --workload small-records --clients countly,countly-control,countly-previous --out previous.jsonl
+```
+
+Only the clients you name are loaded, and `@countly/kafkajs`, which creates the topics and reads the committed offsets. If one is not installed, `run.js` prints the command that installs it and exits with status 2 before any run.
 
 | Option | Default | Meaning |
 | --- | --- | --- |
+| `--packages` | | The directory the clients are installed in. It must be outside the repository |
 | `--workload` | | One of the workloads below |
-| `--clients` | `countly,confluent-native,platformatic` | Comma-separated list, see below |
+| `--clients` | `countly` | Comma-separated list, see below |
 | `--rounds` | `8` | Runs per client |
 | `--rate` | | Records per second in total, for the `paced` workloads |
 | `--protocol` | `classic` | Group protocol, `classic` or `consumer` |
@@ -77,10 +173,15 @@ node run.js --broker kafka:9092 --generator kafka:7000 --workload small-records 
 
 ## Reading the results
 
+- Every line of the output has the installed `version` of its client, also when the run failed. Quote it with the figures. A successful run has the same value in `result.environment.client`. Lines written before `version` was added have only that one, and failed runs among them have neither.
 - Compare clients within a round, then take the median of those ratios. Report `worstTenSecondsPerSecond` beside `recordsPerSecond`.
 - The `paced` workloads give every client the same rate. They compare CPU, memory, latency and lag, not throughput.
 - `latencyMs` is the time from the producer's timestamp to the start of the handler, so the two machines need synchronized clocks.
 - One broker without replication, TLS or disk latency is not a production cluster. Measure your own workload.
+
+## Published figures
+
+Use only runs on Node.js 26 for figures you publish in this repository. `result.environment.node` is the exact version that ran: take it from there, and do not mix versions in one comparison. The other supported versions of Node.js work the same for your own measurements.
 
 ## Benchmarks of the other clients
 

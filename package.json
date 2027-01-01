@@ -213,17 +213,17 @@
       "minimatch": "^11.0.12"
     },
     "test-exclude": {
-      "glob": "^14.0.9",
+      "glob": "^15.0.21",
       "minimatch": "^11.0.12"
     },
     "@jest/reporters": {
-      "glob": "^14.0.9"
+      "glob": "^15.0.21"
     },
     "jest-config": {
-      "glob": "^14.0.9"
+      "glob": "^15.0.21"
     },
     "jest-runtime": {
-      "glob": "^14.0.9"
+      "glob": "^15.0.21"
     }
   },
   "optionalDependencies": {
