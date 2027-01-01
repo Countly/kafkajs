@@ -8,7 +8,7 @@ The code here was written for this repository, under its [license](../../../LICE
 
 - Linux, and Node.js 22.22 or later, or 24.6 or later. npm 12 itself needs Node.js 22.22.2, 24.15 or 26, or later. Use Node.js 26 for [figures you publish](#published-figures).
 - A Kafka 4.0+ broker. The benchmark creates and deletes its own topics, with replication factor 1. Use a test broker, with its log in memory if the disk is slow.
-- Java 17 or later with the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
+- For the load generator, a JDK 17 or later that has the `jdk.compiler` module, because `java` compiles the source file when it starts. A Java runtime without a compiler, such as the one in the `apache/kafka` image, does not work. It also needs the Kafka client libraries, which are in the `libs` directory of every [Kafka release](https://kafka.apache.org/downloads).
 - The broker and the load generator on another machine than the consumer.
 
 ## Install
@@ -59,15 +59,14 @@ Then run the block above again from the `PEERS=` line on, and add the other clie
 npm install --prefix "$PEERS" --save-exact @platformatic/kafka@2.24.0 @confluentinc/kafka-javascript@1.11.1 countly-kafkajs-previous@npm:@countly/kafkajs@3.1.1
 ```
 
-This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory. With `PEERS` set to that directory, install them again in a new one, `COPY`:
+This pins the clients, not their dependencies, which npm resolves on the day of the install. To repeat one of your own runs with the same tree, keep the `package.json`, `package-lock.json` and tarball of its directory. With `PEERS` set to that directory, and `KAFKAJS` to your checkout as above, install them again in a new one, `COPY`. The last line makes `PEERS` the copy, so the checks and examples below use it:
 
 ```sh
 COPY="$(mktemp -d "$HOME/kafka-peers-copy.XXXXXX")" &&
   cp "$PEERS"/package.json "$PEERS"/package-lock.json "$PEERS"/countly-kafkajs-*.tgz "$COPY" &&
-  npm ci --prefix "$COPY"
+  npm ci --prefix "$COPY" &&
+  PEERS="$COPY"
 ```
-
-Then run the benchmark with `--packages "$COPY"`.
 
 ### Check the install
 
