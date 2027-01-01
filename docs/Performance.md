@@ -22,7 +22,7 @@ You get the first four by upgrading. Only the last one needs a setting.
 
 ## <a name="results"></a> 3.2.0 compared with 3.1.1
 
-All figures in this section are from Node.js 26.15.1, unless a line names another version. The comparisons are medians of the ratios of 12 paired rounds. Sending and reading were measured in separate runs, and reading used a preloaded backlog. Less CPU and less time per send are better.
+All figures in this section are from Node.js 26.15.1. The comparisons are medians of the ratios of 12 paired rounds. Sending and reading were measured in separate runs, and reading used a preloaded backlog. Less CPU and less time per send are better.
 
 | Workload | Records per second | CPU per record | 99th percentile time per send |
 | --- | --: | --: | --: |
@@ -41,10 +41,10 @@ With 16 senders at once, each sending one 10 KiB record to the same partition an
 
 What did not improve:
 
-- **Memory when reading 1 KiB records on Node.js 24.** The highest resident memory was higher than with 3.1.1. Most of the difference went away with a [smaller young generation](#memory). The rest is not explained, and this was not a test for memory leaks in the consumer. On Node.js 26 it was not higher with the default settings, but it was with a smaller young generation.
+- **Memory when reading 1 KiB records with a smaller young generation.** With `--max-semi-space-size=16`, 3.2.0 used about 4% more than 3.1.1. With the default settings it used less. See [Memory](#memory). This was not a test for memory leaks in the consumer.
 - **Loading the package** took 35 ms instead of 40 ms (median of 20 rounds). That is a small part of the time to the first message.
 
-How it was measured: packages built from source, one Kafka 4.4.0 broker with replication factor 1 and its log in memory, client and broker on separate machines, one partition for sending and six for reading with `eachBatch`. Producers were idempotent with `acks: -1`, `linger: 0` and no compression, and checksums were on. A real cluster adds replication, disks, TLS and network distance, which this test did not cover. Measure your own workload.
+How it was measured: packages built from source before the release, one Kafka 4.4.0 broker with replication factor 1 and its log in memory, client and broker on separate machines, one partition for sending and six for reading with `eachBatch`. Producers were idempotent with `acks: -1`, `linger: 0` and no compression, and checksums were on. A real cluster adds replication, disks, TLS and network distance, which this test did not cover. Measure your own workload.
 
 ## <a name="producer"></a> Tuning the producer
 
@@ -102,20 +102,21 @@ More partitions also raise the total, because batches of different partitions ar
 
 ## <a name="memory"></a> Memory
 
-V8 keeps new objects in its young generation. Under a high load V8 can grow it, and the process can then keep more resident memory, even when the client holds no more data.
+V8 keeps new objects in its young generation. Under a high load V8 can grow it, and the process can then keep more resident memory, even when the client holds no more data. How much depends on the Node.js version, the load and the size of the young generation, so measure it with the version and settings you run.
 
 ### Producer
 
-A long test on Node.js 26.15.1 compared settings of 3.2.0 only, not 3.1.1: 16 senders, 10 KiB records, one partition, three brokers with replication factor 3 and `min.insync.replicas` 2. Each case ran three times with 600,000 records per run, or 1,800,000 in the last row. Resident memory was read after forced garbage collections, so these are not peaks.
+A long test on Node.js 26.15.1 compared settings of a 3.2.0 candidate only, not 3.1.1. Its exact build was not recorded. The test used 16 senders, 10 KiB records, one partition, three brokers with replication factor 3 and `min.insync.replicas` 2. Each case ran three times with 600,000 records per run, or 1,800,000 in the last row. Resident memory was read after forced garbage collections, so these are not peaks.
 
-| `maxInFlightPerPartition` | Late in each run, MiB | 30 s after disconnecting, MiB | Records per second |
+| `maxInFlightPerPartition` | Late in each run, MiB | 30 s after disconnecting, MiB | Records per second within a cycle |
 | --- | --: | --: | --: |
 | 1, the default | 144, 151, 148 | 93.5 to 101.0 | 822 to 1,033 |
 | 5 | 161, 152, 162 | 99.5 to 109.5 | 1,409 to 1,924 |
 | 5, with `--max-semi-space-size=16` | 139, 138, 125 | 93.0 to 106.2 | 1,691 to 1,876 |
 | 5, three times as many records | 162, 164, 163 | 108.8 to 110.5 | 1,514 to 1,754 |
 
-- "Late in each run" is the median of the last three readings of that run. There was one reading after every 20,000 records, and some single readings were far lower than the rest.
+- Each run sent its records in cycles of 20,000, with forced garbage collections, a check and a memory reading after each cycle. "Late in each run" is the median of the last three readings of that run. Some single readings were far lower than the rest.
+- The rate of a run is the median rate of its cycles, without the time between them. The column shows the lowest and highest of the three runs. It is not the rate of a whole run.
 - The median of the three runs was 148 MiB with a limit of 1 and 161 MiB with 5, about 13 MiB more.
 - These brokers and machines differ from those of the [results above](#results), so do not compare the rates.
 
@@ -132,7 +133,7 @@ A separate test on Node.js 26.15.1 read 1 KiB records from a preloaded backlog, 
 - In each round the default ran before the limit, and the order of the versions alternated.
 - All measurements were saved before the test program ended with an error, a closed connection, while it cleaned up.
 
-On Node.js 24, 3.2.0 used more memory than 3.1.1 in this kind of test, and the limit removed most of the difference. What the consumer holds over time was not tested.
+What the consumer holds over time was not tested.
 
 ### Limit the young generation
 
@@ -142,7 +143,7 @@ If memory matters more to you than peak speed:
 node --max-semi-space-size=16 app.js
 ```
 
-The value is in MiB. In the producer test above, the three runs with this limit had rates within the range of the three without it. Three runs cannot show that the limit costs nothing: a smaller young generation can mean more frequent garbage collection, so try it with your own load. The default depends on the memory limit of the process, so in a small container it can already be lower. See the [Node.js documentation](https://nodejs.org/docs/latest-v26.x/api/cli.html#--max-semi-space-sizesize-in-mib).
+The value is in MiB. In the producer test above, the three runs with this limit had cycle rates within the range of the three without it. Three runs cannot show that the limit costs nothing: a smaller young generation can mean more frequent garbage collection, so try it with your own load. The default depends on the memory limit of the process, so in a small container it can already be lower. See the [Node.js documentation](https://nodejs.org/docs/latest-v26.x/api/cli.html#--max-semi-space-sizesize-in-mib).
 
 ### Waiting sends
 

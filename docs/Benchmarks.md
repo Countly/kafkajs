@@ -29,7 +29,7 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 | Catching up after falling behind | On Node.js 24, Countly and Platformatic needed at most 10 seconds for a 10-second backlog. Confluent needed 40 seconds or more with its default `fetch.queue.backoff.ms` of 1,000. With 10, its native API and its compatible API with 1,000 records per batch needed at most 10 seconds; 32 per batch was not tried |
 | Faults | Countly passed all 45 trials. So did Confluent, and Platformatic with `recoverFetchErrors: true`. With its default settings, Platformatic passed 37 |
 | Sending | **Both other clients had higher median rates** in all three tests, and used less CPU per record |
-| Compared with 3.1.1 | 13% to 25% faster with a constant backlog, and 22% and 30% faster when sending 50 records of 10 KiB and 8 records of 100 KiB per call. With 16 senders to one partition, the default was not clearly faster. Reading 1 KiB records from a preloaded backlog used [more memory](Performance.md#memory) on Node.js 24, and on Node.js 26 only with a smaller young generation |
+| Compared with 3.1.1 | 13% to 25% faster with a constant backlog, and 22% and 30% faster when sending 50 records of 10 KiB and 8 records of 100 KiB per call. With 16 senders to one partition, the default was not clearly faster. On Node.js 26, reading 1 KiB records from a preloaded backlog used [less memory](Performance.md#memory) with the default settings and more with a smaller young generation |
 
 No client lost a record in any fault trial.
 
@@ -270,7 +270,9 @@ Median of the ratios of the 12 paired rounds, so a value can differ a little fro
 - **The default with 16 senders is not clearly faster than 3.1.1.** It was faster in 9 of 12 rounds, and the [interval](#method) of the median ratio, 0.99 to 1.15, includes no change.
 - **Limit 5 helped only with 16 senders:** 4.36 times the rate of the default. In the other two tests, where one sender waits for each group, it was 0.97 and 1.00 times the default.
 - In a separate 2-second check of Countly alone, limit 5 reached 5 requests in flight with 16 senders. In every other case only 1 was seen. The check has a resolution of 1 ms, so it can miss a short overlap.
-- **Noise:** 3.1.1 against itself gave median rates of 0.99, 0.96 and 1.01, in the order of the tables. With 16 senders its CPU per record had an interval from 0.83 to 1.22, so the 0.83 and 0.92 of the default there do not show a gain.
+- **Noise in the rate:** 3.1.1 against itself gave median ratios of 0.99 with 10 KiB records, 50 per send, 1.01 with 100 KiB records, 8 per send, and 0.96 with 16 senders.
+- **CPU of the default with 16 senders:** the ratio to 3.1.1 was 0.83, with an interval from 0.79 to 0.92. 3.1.1 against itself had an interval from 0.83 to 1.22, so this is too noisy to call a gain.
+- **Time per send of the default with 16 senders:** the 99th percentile was lower than that of 3.1.1 in 10 of 12 rounds, with a ratio of 0.92 and an interval from 0.89 to 0.99. 3.1.1 against itself gave 1.01, with an interval from 0.95 to 1.07. The two intervals overlap, so take this as an observation of this test only.
 - At 100 KiB, the time per send of Countly and Platformatic did not clearly differ.
 
 ## <a name="startup"></a> Loading and first message
@@ -309,20 +311,22 @@ Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 a
 | | Reading and faults | Sending and loading |
 | --- | --- | --- |
 | Date | 1 January 2027 | 1 January 2027 |
-| Countly 3.2.0 | Packed from commit `a044388b7` | Packed from commit `c3215918c`, which has the same client code |
-| Other clients | `@countly/kafkajs` 3.1.1, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same versions. 3.1.1 was packed from commit `eb1dfa462` |
+| Countly 3.2.0 | Packed from commit `a044388b7` | Set up with a package built from commit `c3215918c`, which has the same client code. The installed archive was not recorded |
+| Other clients | `@countly/kafkajs` 3.1.1, `@platformatic/kafka` 2.24.0, `@confluentinc/kafka-javascript` 1.11.1 (librdkafka 2.16.0) | The same versions. 3.1.1 was set up with a package built from commit `eb1dfa462` |
 | Node.js | 26.15.1 with a constant backlog and at a steady rate. 24.24.0 and 26.15.1 for faults. 24.24.0 for the new group protocol, the shorter fetch pause, the late start, the one-hour run and the slow handler | 26.15.1 |
 | Kafka | 4.4.0, one broker, log in memory. Faults: three brokers | 4.4.0, one broker, log in memory |
 | Machines | Google Cloud virtual machines, Intel Xeon Platinum 8581C: 4 virtual CPUs for the client, 8 for the broker | The same processor, 4 virtual CPUs each |
 | Rounds planned | 8 paired rounds with a backlog, 2 at a steady rate, 5 trials per fault | 12 paired rounds, 20 for loading |
 
-- **Settings requested for every consumer:** 1 MiB per partition and 10 MiB per fetch, a wait of at most 100 ms, checksums checked, read committed, a session timeout of 30 seconds, a heartbeat every 3 seconds, the classic group protocol and 12 partitions. Platformatic and Confluent do not check checksums by default. The settings in force for Confluent were read back from the library.
-- **Defaults for the rest,** such as how much each library fetches ahead, and Confluent's `fetch.queue.backoff.ms` of 1,000 unless a table says 10.
+- **Settings requested for every consumer in the reading and fault tests:** 1 MiB per partition and 10 MiB per fetch, a wait of at most 100 ms, checksums checked, read committed, a session timeout of 30 seconds, a heartbeat every 3 seconds, the classic group protocol and 12 partitions. Platformatic and Confluent do not check checksums by default. The settings in force for Confluent were read back from the library.
+- **Defaults for the rest of those tests,** such as how much each library fetches ahead, and Confluent's `fetch.queue.backoff.ms` of 1,000 unless a table says 10.
 - **Sending:** 8 seconds of warm-up and 30 seconds measured. The sizes are those of the values, and each record also had a key of 8 bytes. `linger` was set to 0 and the largest request to 10 MiB for Countly and Confluent. Platformatic got only `acks` and idempotence, and the rest was left at the default of each library. The settings in force were not read back. The Confluent native API takes one record at a time, and the test waits for the delivery reports of the whole group.
 - **Intervals for sending:** the third lowest and the third highest of the 12 paired ratios, which is about a 95% interval of the median.
-- **Load for reading:** the Kafka Java producer, never a client under test.
-- **Order:** a new process, topic and group for every run, and a different order of clients in each round.
-- **Checks:** every consumer run checked the offset of every record. That work is part of the CPU numbers.
+- **Load for reading and faults:** the Kafka Java producer, never a client under test.
+- **First record read:** the loading test used a new group to read one topic with one partition and ten records, written beforehand. The time stops at the first delivery. This test did not check every offset, and not all the consumer settings above apply to it.
+- **Order:** a new process for every run, and a different order of clients in each round. The reading and fault tests also used a new topic and group for every run.
+- **Checks:** every consumer run of the reading and fault tests checked the offset of every record. That work is part of the CPU numbers.
+- **Builds:** the packages of 3.2.0 were built before the release. The final release build was not benchmarked.
 
 <a name="excluded"></a>Changes to the plan and excluded runs:
 

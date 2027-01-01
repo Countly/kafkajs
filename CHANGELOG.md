@@ -14,7 +14,7 @@ Results against 3.1.1 and tuning advice are in the [performance guide](https://g
 - The consumer decodes the records of a batch in place, without a buffer view and a decoder for each record. In an isolated test of this change against 3.1.1, of decoding only, with the JavaScript checksum on Node.js 26.15.1, it used 8% to 19% less CPU per record. This is not the gain of a whole consumer, which the performance guide has.
 - On Node.js 26.14 and later, the CRC32C checksum of record batches uses the built-in `zlib.crc32c`. Earlier versions keep the JavaScript implementation.
 - The client telemetry and SASL modules load on first use, so a client that uses neither does not load them at startup.
-- Reading 1 KiB records on Node.js 24 used more resident memory than 3.1.1 in one benchmark. Limiting the size of V8's young generation removed most of the difference; the rest is not explained. On Node.js 26 it used less than 3.1.1 with the default settings, and about 4% more with that limit. See [Memory](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#memory) in the performance guide.
+- Reading 1 KiB records on Node.js 26.15.1 used less resident memory than 3.1.1 with the default settings, and about 4% more with `--max-semi-space-size=16`. Memory use depends on the Node.js version and the size of V8's young generation. See [Memory](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#memory) in the performance guide.
 
 ## 3.1.1 — 2026-12-30
 
