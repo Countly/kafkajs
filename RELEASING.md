@@ -420,7 +420,7 @@ Before a release candidate, run `npm audit --package-lock-only` and `npm audit -
 
 `bench.yml` is a manual workflow. It runs the rows of `scripts/benchmarks/manifest.json` on Kafka 4.4.0 for the packed fork and, through the public API, for kafkajs 2.2.4. It has no thresholds. Start it with `gh workflow run bench.yml --ref master`, then read `bench-report.md` from the run's artifacts (`bench-report`) or its job summary. A benchmark that fails shows as an error row; the report is uploaded either way.
 
-**Published figures** come only from Node.js 26.x. For every run collected from now on, each client process must record its full Node.js version in its own result. Check it in every trial, and follow the [rules for published figures](scripts/benchmarks/peers/README.md#published-figures). The comparison in `bench.yml` runs on Node.js 24, so use its report for diagnostics and the release decision, not as a source of published figures.
+**Published figures** come only from Node.js 26.x. For every run collected from now on, each client process must record its full Node.js version in its own result. Check it in every trial, and follow "Published figures" in `scripts/benchmarks/peers/README.md` in the checkout being released. The npm package does not contain that file, so the [3.2.0 rules](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/scripts/benchmarks/peers/README.md#published-figures) are linked for its readers. The comparison in `bench.yml` runs on Node.js 24, so use its report for diagnostics and the release decision, not as a source of published figures.
 
 ## Final soak
 
