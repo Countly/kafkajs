@@ -152,31 +152,47 @@ These tests used brokers with their log in memory, without TLS or compression. T
 
 ### Compared with kafkajs 2.2.4
 
-![Upgrading from kafkajs 2.2.4: the change from 2.2.4 to 3.0.0 and, in a separate test, from 3.1.1 to 3.2.0](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
+![Bar chart, kafkajs 2.2.4 to @countly/kafkajs 3.2.0 on Node.js 26, change in messages per second: sending 200-byte batches +44%, sending 1 KiB batches +95%, sending one message at a time −11%, reading 200-byte messages +17%, the same with LZ4 +17%, reading 1 KiB messages −4%. Kafka controller elections happened during both 1 KiB tests.](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
 
-The chart shows two separate tests, and 3.2.0 itself has not been measured against 2.2.4. The tables below are for **3.0.0**, with both clients at their default settings. Batches and small messages are faster. Sending one message at a time and reading larger uncompressed messages are slower, and the producer needs more memory.
+Both clients ran with their default settings on Node.js 26.15.1. These differ: for example, only 3.2.0 uses an idempotent producer and checks checksums when reading. Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower.
 
-| Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.0.0 | Difference |
+| Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|
-| Send 200-byte messages, 500 per send | 206,942/s | 268,710/s | **+30%** |
-| Send 1 KiB messages, 500 per send | 90,714/s | 116,715/s | **+29%** |
-| Send one message, wait, send the next | 2,233/s | 1,999/s | **−10%** |
-| Read 200-byte messages | 475,444/s | 739,003/s | **+55%** |
-| Read 200-byte messages, LZ4 | 466,809/s | 714,775/s | **+53%** |
-| Read 1 KiB messages | 392,747/s | 360,110/s | **−8%** |
+| Send 200-byte messages, 500 per send | 118,997/s | 170,862/s | **+44%** |
+| Send 1 KiB messages, 500 per send † | 53,929/s | 105,291/s | **+95%** |
+| Send one message, wait, send the next | 848/s | 752/s | **−11%** |
+| Read 200-byte messages | 346,177/s | 406,077/s | **+17%** |
+| Read 200-byte messages, LZ4 | 319,601/s | 375,189/s | **+17%** |
+| Read 1 KiB messages † | 282,606/s | 270,315/s | **−4%** |
 
-What costs more:
+**† Read the 1 KiB rows with care.** While sending 1 KiB messages, the Kafka controller was re-elected once in every 3.2.0 run and in no 2.2.4 run, and the speed of the disk may have limited 3.2.0. Elections also happened during the 1 KiB reading test, with both clients. The cause is not proven, so do not expect +95% on other hardware.
 
-| Cost | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.0.0 | Difference |
+CPU time, also the median of five runs:
+
+| CPU time | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 |---|--:|--:|--:|
-| CPU time per send, one message at a time | 119 µs | 197 µs | **+66%** |
-| Time until `send()` returns its promise, 500 messages | about 0.01 ms | 0.31 to 0.40 ms | 25 to 37 times |
-| Highest memory of a producer sending batches | 232 to 245 MB | 280 to 312 MB | **+18% to +34%** |
+| Per send, one message at a time | 296 µs | 496 µs | **+68%** |
+| Per message, sending 200-byte batches | 6.89 µs | 4.81 µs | **−30%** |
+| Per message, sending 1 KiB batches † | 20.57 µs | 8.26 µs | **−60%** |
+| Per message, reading 200 bytes | 3.61 µs | 2.94 µs | **−19%** |
+| Per message, reading 200 bytes, LZ4 | 4.24 µs | 3.78 µs | **−11%** |
+| Per message, reading 1 KiB † | 3.70 µs | 3.87 µs | **+5%** |
 
-- **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next. In batches, a message costs about 30% less CPU time than in 2.2.4.
-- **Reading:** the consumer now checks the checksum of every batch, to find damaged records. This work grows with the encoded bytes of a batch and can reduce throughput. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
+These come from **one extra run per client**, so they are only an indication:
 
-Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted machine with Node.js 24.24.0 and three Kafka 4.4.0 brokers. Speed and CPU time per send are the median of five runs per client; the last two costs come from one run per workload. The full report is attached to the [3.0.0 release](https://github.com/Countly/kafkajs/releases/tag/v3.0.0). [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
+| Producer sending batches of 500 | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
+|---|--:|--:|--:|
+| Median time until `send()` returns its promise, 200 bytes | 0.016 ms | 0.50 ms | about 31 times |
+| Median time until `send()` returns its promise, 1 KiB † | 0.022 ms | 0.64 ms | about 30 times |
+| Highest memory, 200 bytes | 165 MB | 205 MB | **+24%** |
+| Highest memory, 1 KiB † | 225 MB | 197 MB | **−13%** |
+
+The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. 1 MB is 1,000,000 bytes.
+
+- **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next.
+- **Reading:** the consumer checks the checksum of every batch, to find damaged records, and 2.2.4 does not. This work grows with the encoded bytes of a batch and can reduce throughput. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
+
+Measured on 1 January 2027 with three Kafka 4.4.0 brokers. The client and the brokers shared one machine with 4 virtual CPUs, and 3.2.0 always ran first in each round. Rates are the median of five runs per client, and the difference compares the two medians. The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md#upgrade) have the range of the rounds, the different defaults and the limits. [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
 
 ## Known limits
 

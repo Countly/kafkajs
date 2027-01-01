@@ -42,7 +42,7 @@ The names in the tables:
 | Confluent compatible, 32 and 1,000 | `eachBatch` of the KafkaJS-compatible API of `@confluentinc/kafka-javascript`, with its default limit of 32 records per batch and with 1,000 |
 | Confluent native | `consume(1000)` of the same package's native API |
 
-The constant-backlog tables, the steady rate, sending and loading are from Node.js 26.15.1. Every other section names its Node.js version, so compare numbers only within one table.
+The constant-backlog tables, the steady rate, sending, loading and the comparison with `kafkajs` 2.2.4 are from Node.js 26.15.1. Every other section names its Node.js version, so compare numbers only within one table.
 
 ## <a name="backlog"></a> Reading with a constant backlog
 
@@ -291,22 +291,78 @@ Milliseconds on Node.js 26.15.1, median of 20 rounds, with a new process for eac
 
 ## <a name="upgrade"></a> Upgrading from kafkajs 2.2.4
 
-**3.2.0 has not been measured against 2.2.4.** The chart shows two separate tests, on different machines and with different workloads: 2.2.4 against 3.0.0, and 3.1.1 against 3.2.0. Do not add or multiply their results.
+2.2.4 against 3.2.0 on Node.js 26.15.1, both with their default settings. This test is separate from every other test on this page, with another cluster and other workloads. Do not combine its numbers with theirs.
 
-![Bar chart. From kafkajs 2.2.4 to Countly 3.0.0: sending batches gains 29 to 30 percent, sending one message at a time loses 10 percent, reading 200-byte messages gains 53 to 55 percent and reading 1 KiB messages loses 8 percent. From 3.1.1 to 3.2.0: sending batches gains 11 to 14 percent and reading gains 16 to 21 percent.](./assets/bench-upgrade-224-to-320.svg)
+Sending batches and reading 200-byte messages are faster in 3.2.0. Sending one message at a time and reading 1 KiB messages are slower.
 
-| Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.0.0 | Difference |
+![Bar chart, Node.js 26. Change in messages per second from kafkajs 2.2.4 to Countly 3.2.0: sending 200-byte batches gains 44 percent, sending 1 KiB batches gains 95 percent, sending one message at a time loses 11 percent, reading 200-byte messages gains 17 percent, the same with LZ4 gains 17 percent, and reading 1 KiB messages loses 4 percent. Kafka controller elections happened during both 1 KiB tests.](./assets/bench-upgrade-224-to-320.svg)
+
+| Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference between the medians | Range of the 5 paired rounds |
+| --- | --: | --: | --: | --: |
+| Send 200-byte messages, 500 per send | 118,997/s | 170,862/s | +44% | +35% to +47% |
+| Send 1 KiB messages, 500 per send † | 53,929/s | 105,291/s | +95% | +88% to +101% |
+| Send one message, wait, send the next | 848/s | 752/s | −11% | −35% to −5% |
+| Read 200-byte messages | 346,177/s | 406,077/s | +17% | +12% to +19% |
+| Read 200-byte messages, LZ4 | 319,601/s | 375,189/s | +17% | +14% to +21% |
+| Read 1 KiB messages † | 282,606/s | 270,315/s | −4% | −6% to −3% |
+
+Rates are the median of five runs per client. The range compares the two runs of each round. For sending one message at a time, the median of those paired changes is −15%, against −11% between the medians.
+
+**† Read the 1 KiB rows with care:**
+
+- **Sending:** the Kafka controller was re-elected once in each of the five 3.2.0 runs and in the extra one below, near the end, and in no 2.2.4 run. Storage may also have limited 3.2.0: it wrote about 216 MB/s of message bytes with two replicas, and the disk sustained 247 MB/s in a check after the test. The cause of the elections is not proven. A faster or slower disk could change the +95%.
+- **Reading:** there were six elections during this test, with both clients, mostly while the messages to read were being written. One seems to fall inside the measured part of a 2.2.4 run.
+
+CPU time of the client process, median of the same five runs:
+
+| CPU time | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
 | --- | --: | --: | --: |
-| Send 200-byte messages, 500 per send | 206,942/s | 268,710/s | +30% |
-| Send 1 KiB messages, 500 per send | 90,714/s | 116,715/s | +29% |
-| Send one message, wait, send the next | 2,233/s | 1,999/s | −10% |
-| Read 200-byte messages | 475,444/s | 739,003/s | +55% |
-| Read 200-byte messages, LZ4 | 466,809/s | 714,775/s | +53% |
-| Read 1 KiB messages | 392,747/s | 360,110/s | −8% |
+| Per send, one message at a time | 296 µs | 496 µs | +68% |
+| Per message, sending 200-byte batches | 6.89 µs | 4.81 µs | −30% |
+| Per message, sending 1 KiB batches † | 20.57 µs | 8.26 µs | −60% |
+| Per message, reading 200 bytes | 3.61 µs | 2.94 µs | −19% |
+| Per message, reading 200 bytes, LZ4 | 4.24 µs | 3.78 µs | −11% |
+| Per message, reading 1 KiB † | 3.70 µs | 3.87 µs | +5% |
 
-Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 and three Kafka 4.4.0 brokers, default settings, median of 5 runs. 3.0.0 checks the checksum of every batch and 2.2.4 does not. The [README](../README.md#performance) lists what costs more CPU and memory than in 2.2.4. The part of the chart for 3.1.1 and 3.2.0 is from Node.js 24; the [performance guide](Performance.md#results) has the same tests on Node.js 26. Both read a preloaded backlog in 6 partitions, which is why their rates differ from the [constant backlog](#backlog) above.
+When sending one message at a time, the median time until Kafka acknowledged a send was 1.07 ms with 2.2.4 and 1.22 ms with 3.2.0 (+14%, median of five runs).
+
+The next values come from **one extra run per client**, outside the medians above, so they are only an indication:
+
+| Producer sending batches of 500 | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 | Difference |
+| --- | --: | --: | --: |
+| Median time until `send()` returns its promise, 200 bytes | 0.016 ms | 0.50 ms | about 31 times |
+| Median time until `send()` returns its promise, 1 KiB † | 0.022 ms | 0.64 ms | about 30 times |
+| Highest memory, 200 bytes | 165 MB | 205 MB | +24% |
+| Highest memory, 1 KiB † | 225 MB | 197 MB | −13% |
+
+The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. Here 1 MB is 1,000,000 bytes, not 1 MiB. 3.2.0 used more memory with 200-byte messages and less with 1 KiB messages, so neither result holds for every size.
+
+**Different defaults.** The test compares what you get without changing settings, so the differences include these:
+
+| Default | `kafkajs` 2.2.4 | `@countly/kafkajs` 3.2.0 |
+| --- | --- | --- |
+| Idempotent producer | Off | On |
+| `maxInFlightRequests` of the producer, per broker connection | No limit | 5 |
+| Unacknowledged batches per partition, `maxInFlightPerPartition` | No such option | 1 |
+| Partitioner for messages without a key | Round robin | Sticky, adaptive |
+| Checksums checked when reading | No | Yes |
+
+The sending tests waited for each `send()` before the next one, so they do not show how the limits on unacknowledged requests and batches affect overlapping sends.
+
+**How it was measured:**
+
+- **Date and builds:** 1 January 2027. `kafkajs` 2.2.4, and 3.2.0 packed from commit `f75340000` before the release.
+- **Machine:** one Google Cloud virtual machine with 4 virtual CPUs (Intel Xeon Platinum 8581C), shared by the client and three Kafka 4.4.0 brokers. Each broker had a heap of 1 GiB and its log on disk. No TLS.
+- **Order:** the clients took turns, and **3.2.0 always ran first in each round**. The first round was slower in several tests, and the first 3.2.0 run that sent one message at a time was the first run on a cold cluster. Without the first round, every difference keeps its direction.
+- **Sending:** 5 seconds of warm-up and 30 seconds measured, `acks: -1`, 3 partitions, replication factor 2.
+- **Reading:** replication factor 1. 10,000,000 messages of 200 bytes were read four times and 4,000,000 of 1 KiB five times, and the first tenth was not measured. Both clients used the same LZ4 package, which is built into 3.2.0 and was registered as a codec in 2.2.4.
+- **Program:** the `compare-*` rows of the [benchmark report](Testing.md#benchmark-report).
+
+The rates belong to this one shared machine. Use them to compare the two clients here, not to predict the rate of another cluster.
 
 ## <a name="method"></a> How it was measured
+
+The comparison with `kafkajs` 2.2.4 has its own method, [described with its results](#upgrade).
 
 | | Reading and faults | Sending and loading |
 | --- | --- | --- |
@@ -336,11 +392,11 @@ Measured on 22 December 2026 on one GitHub-hosted machine with Node.js 24.24.0 a
 
 ## <a name="limits"></a> Limits
 
-- **One broker with its log in memory is not a production cluster.** Disks, replication and network distance can change both the numbers and the order.
+- **One broker with its log in memory is not a production cluster**, and neither is the one shared machine of the comparison with `kafkajs` 2.2.4. Disks, replication and network distance can change both the numbers and the order.
 - The three brokers of the fault tests ran on one machine, so no fault cut the network between brokers.
 - The one-hour and slow-handler tests ran on Node.js 24 only, and the one-hour test once per client.
 - The Confluent native test handles all records of one `consume(1000)` before the next call. Overlapping calls might be faster, and were not tried.
-- Not covered: TLS, SASL, compression, transactions, share consumers, and producers during faults in comparison with the other clients.
+- Not covered: TLS, SASL, compression (except reading LZ4 in the comparison with `kafkajs` 2.2.4), transactions, share consumers, and producers during faults in comparison with the other clients.
 
 Measure your own workload before you choose a client or change a default.
 
