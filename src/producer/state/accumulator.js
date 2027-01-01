@@ -1393,7 +1393,7 @@ class PendingSend {
  * never split, so a send larger than `batchSize` goes out on its own. The batches one send fills
  * go out together, and so do batches that are due when one of their timers fires, or in the same
  * tick when `linger` is 0, so partitions sent together can share a request. While `holds()` is
- * true - one batch in flight per partition, on an idempotent producer - a due batch whose
+ * true - on an idempotent producer, whatever its `maxInFlightPerPartition` - a due batch whose
  * partition still has a batch handed on and not settled stays open for more records, up to
  * `batchSize`, and goes out when that batch settles: as the Java client's accumulator keeps its
  * last batch open while the sender skips a partition with a batch in flight. A held batch goes out

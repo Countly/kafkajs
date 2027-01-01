@@ -28,6 +28,21 @@ describe('Client', () => {
     expect(loaded.toString()).toBe('')
   })
 
+  it('keeps telemetry and SASL unloaded in a plaintext client without telemetry', () => {
+    const { execFileSync } = require('node:child_process')
+    const loaded = execFileSync(process.execPath, [
+      '-e',
+      `const { Kafka } = require('.')
+       const kafka = new Kafka({ brokers: ['localhost:9092'], logLevel: 0 })
+       kafka.producer()
+       kafka.consumer({ groupId: 'group' })
+       for (const path of ['./src/telemetry/client', './src/telemetry/metrics', './src/broker/saslAuthenticator', './src/broker/saslAuthenticator/plain']) {
+         if (require.cache[require.resolve(path)]) console.log(path)
+       }`,
+    ])
+    expect(loaded.toString()).toBe('')
+  })
+
   it('preserves zero client retries when consumer retry is omitted', () => {
     new Client({ brokers: [], retry: { retries: 0 } }).consumer({})
     expect(createConsumer.mock.calls[0][0].retry.retries).toBe(0)
@@ -239,6 +254,7 @@ describe('Client', () => {
       ...options,
       cluster: Cluster.mock.instances[0],
       telemetry: expect.any(TelemetryFactory),
+      maxInFlightPerPartition: 1,
       linger: 0,
       batchSize: 16384,
       deliveryTimeout: 120000,

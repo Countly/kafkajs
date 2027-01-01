@@ -188,7 +188,8 @@ const produceCeiling = ({ transactionalId, transactionVersion, topicIds }) => {
  * name and partitions, each partition's index and first sequence, and its records taken over as
  * owned entries (`captureEntries`), the ones without a timestamp at `now`. A partition the
  * producer already took over carries its entries under `OWNED_RECORDS`, and they are used as they
- * are. Nothing the caller passed is read again.
+ * are and taken from it, so the caller's object does not hold them until the answer. Nothing the
+ * caller passed is read again.
  * @param {{ topic: string, partitions: { partition: number, firstSequence?: number,
  *   messages: object[] }[] }[]} topicData
  * @param {number} now
@@ -211,11 +212,13 @@ const captureTopicData = (topicData, now) => {
         messages,
         [OWNED_RECORDS]: owned,
       } = sent[p]
+      const taken = RecordEntries.is(owned)
+      if (taken) sent[p][OWNED_RECORDS] = null
       partitions.push({
         partition,
         firstSequence,
         compressionCodec,
-        messages: RecordEntries.is(owned) ? owned : captureEntries(messages, { now }),
+        messages: taken ? owned : captureEntries(messages, { now }),
       })
     }
     topics.push({ topic, partitions })
@@ -1261,14 +1264,16 @@ module.exports = class Broker {
     if (onWrite) protocolRequest.onWrite = onWrite
     if (onQueued) protocolRequest.onQueued = onQueued
     // The request lives until its answer arrives; its records are not needed after the encoding.
-    const { encode } = protocolRequest.request
-    protocolRequest.request.encode = async () => {
+    const releasing = (encode) => async (header) => {
       try {
-        return await encode()
+        return await encode(header)
       } finally {
         releaseRecords(captured)
       }
     }
+    const { request } = protocolRequest
+    request.encode = releasing(request.encode)
+    if (request.encodeFramed) request.encodeFramed = releasing(request.encodeFramed)
 
     if (!perPartitionResults) {
       return await this[PRIVATE.SEND_REQUEST](protocolRequest, guard)

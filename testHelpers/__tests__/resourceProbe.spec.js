@@ -616,7 +616,13 @@ describe('memory fixture module loading', () => {
     }
     expect(load.mock.calls.every(([file]) => !file.endsWith('.spec.js'))).toBe(true)
 
-    for (const entry of ['index.js', 'consumer/share/index.js']) {
+    for (const entry of [
+      'index.js',
+      'consumer/share/index.js',
+      'telemetry/factory.js',
+      'network/connection.js',
+      'broker/saslAuthenticator/index.js',
+    ]) {
       const file = path.join(__dirname, '../../src', entry)
       const source = fs.readFileSync(file, 'utf8')
       const names = [...source.matchAll(/^ +.*\brequire\('(\.[^']+)'\)/gm)].map(([, name]) => name)

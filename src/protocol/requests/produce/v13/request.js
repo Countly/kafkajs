@@ -4,7 +4,14 @@ const { Produce: apiKey } = require('../../apiKeys')
 const { Types } = require('../../../message/compression')
 const buildRecordBatch = require('../buildRecordBatch')
 const buildBatches = require('../buildBatches')
+const { writeBody, encodeUncompressed } = require('../flexibleBody')
 const { KafkaJSInvariantViolation } = require('../../../../errors')
+
+/** A topic is keyed by its id. */
+const TOPIC_KEY = {
+  size: () => 16,
+  write: (encoder, topicId) => encoder.writeUuid(topicId),
+}
 
 /**
  * ProduceRequest (Version: 13) - flexible, request header v2, topic ids (KIP-516)
@@ -58,25 +65,21 @@ module.exports = ({
     // Everything is written straight into this one encoder, sized for it, so each record batch is
     // copied once.
     const encoder = new Encoder(sizeBound)
-      .writeUVarIntString(transactionalId)
-      .writeInt16(acks)
-      .writeInt32(timeout)
-      .writeUVarInt(topics.length + 1)
-
-    for (const { key, batches } of topics) {
-      encoder.writeUuid(key).writeUVarInt(batches.length + 1)
-      for (const { partition, recordBatch } of batches) {
-        encoder
-          .writeInt32(partition)
-          .writeUVarInt(recordBatch.size() + 1)
-          .writeEncoder(recordBatch)
-          .writeTaggedFields()
-      }
-      encoder.writeTaggedFields()
-    }
-
-    return encoder.writeTaggedFields()
+    writeBody(encoder, { transactionalId, acks, timeout, topics }, TOPIC_KEY, ({ recordBatch }) => {
+      encoder.writeUVarInt(recordBatch.size() + 1).writeEncoder(recordBatch)
+    })
+    return encoder
   },
+  // Only an uncompressed request: the sizes of its batches are known before any is written.
+  encodeFramed:
+    compression === Types.None
+      ? (header) =>
+          encodeUncompressed(
+            header,
+            { acks, timeout, transactionalId, producerId, producerEpoch, topicData },
+            { ...TOPIC_KEY, of: (topic) => requireTopicId(topicIds, topic) }
+          )
+      : undefined,
 })
 
 /**

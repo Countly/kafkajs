@@ -1,5 +1,6 @@
 const Encoder = require('../../protocol/encoder')
 const apiKeys = require('../../protocol/requests/apiKeys')
+const { captureEntries, OWNED_RECORDS } = require('../../protocol/recordBatch/entries')
 const { KafkaJSProtocolError } = require('../../errors')
 const { createGroupApiBroker } = require('./fixtures/groupApiHarness')
 const produceV11 = require('../../../testHelpers/wire/produceV11')
@@ -397,4 +398,96 @@ describe('Broker > produce > records taken over during the call', () => {
       },
     ])
   })
+
+  test('entries the producer took over are taken from its topic data, which then holds none of them', async () => {
+    const harness = createGroupApiBroker({
+      versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 11 } },
+      respond: () =>
+        responseFor([{ partition: 0, errorCode: 0, baseOffset: 0, logStartOffset: 0 }]),
+    })
+    harnesses.push(harness)
+    const messages = [{ value: 'kept' }]
+    const partition = { partition: 0, firstSequence: 0, messages }
+    partition[OWNED_RECORDS] = captureEntries(messages, { now: 1700000000000 })
+
+    const produced = harness.broker.produce({
+      acks: -1,
+      timeout: 30000,
+      topicData: [{ topic: 'test-topic', partitions: [partition] }],
+      perPartitionResults: true,
+    })
+
+    expect(partition[OWNED_RECORDS]).toBeNull()
+    await expect(produced).resolves.toEqual([expect.objectContaining({ error: null })])
+    expect(harness.requests[0].body.includes(Buffer.from('kept'))).toBe(true)
+  })
+
+  test('an uncompressed v13 request drops its records once written, before its answer', async () => {
+    const harness = createGroupApiBroker({
+      versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 13 } },
+      respond: () => null,
+    })
+    harnesses.push(harness)
+    const built = []
+    const lookup = harness.broker.lookupRequestWithMax.bind(harness.broker)
+    jest.spyOn(harness.broker, 'lookupRequestWithMax').mockImplementation((...args) => {
+      const build = lookup(...args)
+      return (options) => {
+        built.push(options)
+        return build(options)
+      }
+    })
+
+    const produced = harness.broker.produce({
+      acks: -1,
+      timeout: 30000,
+      topicData,
+      topicIds: new Map([['test-topic', TOPIC_ID]]),
+      perPartitionResults: true,
+    })
+    while (harness.requests.length === 0) await new Promise(setImmediate)
+
+    expect(harness.requests[0].apiVersion).toBe(13)
+    expect(built[0].topicData[0].partitions.map(({ messages }) => messages)).toEqual([null, null])
+    await harness.release(MIXED_BY_ID)
+    await expect(produced).resolves.toHaveLength(2)
+  })
+
+  test.each([
+    [11, 1],
+    [12, 2],
+  ])(
+    'an uncompressed transactional v%i request drops its records once written, before its answer',
+    async (version, transactionVersion) => {
+      const harness = createGroupApiBroker({
+        versions: { [apiKeys.Produce]: { minVersion: 3, maxVersion: 13 } },
+        respond: () => null,
+      })
+      harnesses.push(harness)
+      const built = []
+      const lookup = harness.broker.lookupRequestWithMax.bind(harness.broker)
+      jest.spyOn(harness.broker, 'lookupRequestWithMax').mockImplementation((...args) => {
+        const build = lookup(...args)
+        return (options) => {
+          built.push(options)
+          return build(options)
+        }
+      })
+
+      const produced = harness.broker.produce({
+        acks: -1,
+        timeout: 30000,
+        topicData,
+        transactionalId: 'tx',
+        transactionVersion,
+        perPartitionResults: true,
+      })
+      while (harness.requests.length === 0) await new Promise(setImmediate)
+
+      expect(harness.requests[0].apiVersion).toBe(version)
+      expect(built[0].topicData[0].partitions.map(({ messages }) => messages)).toEqual([null, null])
+      await harness.release(MIXED)
+      await expect(produced).resolves.toHaveLength(2)
+    }
+  )
 })

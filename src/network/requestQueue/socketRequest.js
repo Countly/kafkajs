@@ -159,8 +159,10 @@ module.exports = class SocketRequest {
     })
 
     const written = this.sendRequest()
-    // The send closure holds the encoded frame: let it go once the socket has the bytes.
+    // The send closure holds the encoded frame, and the guard's scope may: let both go once the
+    // socket has the bytes.
     this.sendRequest = null
+    this.guard = null
     this.sentAt = Date.now()
     this.writtenAt = performance.now()
     this.pendingDuration = Math.floor(this.writtenAt - this.queuedAt)

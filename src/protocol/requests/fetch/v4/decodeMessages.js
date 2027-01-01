@@ -4,6 +4,8 @@ const RecordBatchDecoder = require('../../../recordBatch/v0/decoder')
 const { KafkaJSCorruptRecordError } = require('../../../../errors')
 const { ExpansionBudgetExhausted } = require('../../../message/compression/expansionBudget')
 
+const { CUT_TAIL } = RecordBatchDecoder
+
 // The magic byte is at the same offset for all current message formats, but the 4 bytes
 // between the size and the magic is dependent on the version.
 const MAGIC_OFFSET = 16
@@ -134,19 +136,20 @@ const decodeRecordsBlock = async (messagesBuffer, options, into = {}) => {
     const start = messagesDecoder.offset
     try {
       const recordBatch = await RecordBatchDecoder(messagesDecoder, options)
+
+      // The tail of the record batches can be an incomplete record because of how maxBytes
+      // works, which is not an error.
+      // See https://cwiki.apache.org/confluence/display/KAFKA/A+Guide+To+The+Kafka+Protocol#AGuideToTheKafkaProtocol-FetchAPI
+      if (recordBatch === CUT_TAIL) {
+        break
+      }
+
       last = recordBatch
       // push(...records) throws a RangeError above about 125 000 records
       for (const message of recordBatch.records) {
         messages.push(message)
       }
     } catch (e) {
-      // The tail of the record batches can be an incomplete record because of how maxBytes
-      // works, which is not an error.
-      // See https://cwiki.apache.org/confluence/display/KAFKA/A+Guide+To+The+Kafka+Protocol#AGuideToTheKafkaProtocol-FetchAPI
-      if (e.name === 'KafkaJSPartialMessageError') {
-        break
-      }
-
       if (e instanceof ExpansionBudgetExhausted) {
         setNextBatch(into, last)
         into.deferred = true

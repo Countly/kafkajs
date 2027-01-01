@@ -70,9 +70,10 @@ describe('Producer > finished sends while other sends are always in flight', () 
   })
 
   test.each([
-    ['written and answered', false],
-    ['failed before the write', true],
-  ])('are let go: %s', async (_name, fails) => {
+    ['written and answered', false, 1],
+    ['failed before the write', true, 1],
+    ['written and answered, 5 batches of a partition in flight', false, 5],
+  ])('are let go: %s', async (_name, fails, depth) => {
     const waiting = []
     const cluster = createFakeCluster({
       partitions: 2,
@@ -96,7 +97,13 @@ describe('Producer > finished sends while other sends are always in flight', () 
     })
     const logger = newLogger()
     const retry = { retries: 0 }
-    const eosManager = createEosManager({ logger, cluster, transactional: false, retry })
+    const eosManager = createEosManager({
+      logger,
+      cluster,
+      transactional: false,
+      retry,
+      maxInFlightPerPartition: depth,
+    })
     const { sendPartitioned } = createSendMessages({
       logger,
       cluster,
@@ -114,22 +121,65 @@ describe('Producer > finished sends while other sends are always in flight', () 
       return settle()
     }
 
-    // A partition has one batch in flight at a time, and partition 0 gets one batch more, so each
-    // later request carries batches of two sends
+    // Partition 0 gets one batch more, so each request after the first carries batches of two sends
     await send(0, 1)
     await send(0)
     for (let index = 0; index < SENDS; index += 1) await send(0, 1)
-    for (let answers = 0; answers <= SENDS; answers += 1) {
-      expect(waiting).toHaveLength(1)
+    for (let answers = 0; answers < SENDS + 2 - depth; answers += 1) {
+      // A partition sends one batch alone until its first acknowledgement
+      expect(waiting).toHaveLength(answers === 0 ? 1 : depth)
       waiting.shift()()
       await settle()
     }
     cluster.broker.produce.mockClear()
 
-    // One batch of the last send is still in flight
-    expect(waiting).toHaveLength(1)
+    // Only the last `depth` requests are still in flight
+    expect(waiting).toHaveLength(depth)
     expect(deliveries).toHaveLength(3 + 2 * SENDS)
-    expect(await reachable(gc, deliveries, 4)).toBeLessThanOrEqual(4)
+    const held = 2 * depth + 2
+    expect(await reachable(gc, deliveries, held)).toBeLessThanOrEqual(held)
+  })
+
+  test('are all let go by each disconnect, sent with 5 batches of a partition in flight', async () => {
+    const waiting = []
+    const cluster = createFakeCluster({
+      produce: async ({ guard, topicData: [{ topic }] }) => {
+        const refusal = guard(100)
+        if (refusal) throw refusal
+        await new Promise((resolve) => waiting.push(resolve))
+        return {
+          topics: [
+            { topicName: topic, partitions: [{ partition: 0, errorCode: 0, baseOffset: '0' }] },
+          ],
+        }
+      },
+    })
+    const producer = createProducer({
+      cluster,
+      logger: newLogger(),
+      maxInFlightPerPartition: 5,
+      batchSize: 1,
+    })
+
+    for (let cycle = 1; cycle <= 2; cycle += 1) {
+      await producer.connect()
+      const sends = Array.from({ length: SENDS }, () =>
+        producer.send({ topic: TOPIC, messages: [{ value: 'a' }] })
+      )
+      let deepest = 0
+      for (let turn = 0; turn < 3 * SENDS; turn += 1) {
+        await settle()
+        deepest = Math.max(deepest, waiting.length)
+        waiting.shift()?.()
+      }
+      await Promise.all(sends)
+      await producer.disconnect()
+      cluster.broker.produce.mockClear()
+
+      expect(deepest).toBe(5)
+      expect(deliveries).toHaveLength(cycle * SENDS)
+      expect(await reachable(gc, deliveries)).toBe(0)
+    }
   })
 
   test('are let go when another batch of their request failed while their compressor never settles', async () => {

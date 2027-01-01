@@ -215,6 +215,77 @@ describe('Producer > options: the idempotent default and the settings that confl
     )
   })
 
+  describe('maxInFlightPerPartition', () => {
+    test.each([
+      ['by default', {}, 1],
+      ['with maxInFlightRequests: 5 alone', { maxInFlightRequests: 5 }, 1],
+      ['with idempotent: true alone', { idempotent: true }, 1],
+      ['with maxInFlightPerPartition: 3', { maxInFlightPerPartition: 3 }, 3],
+    ])(
+      '%s, an acknowledged partition has that many batches in flight',
+      async (_, options, depth) => {
+        const producer = createKafka().producer({ ...options, batchSize: 1 })
+        await producer.connect()
+        await producer.send({ topic: TOPIC, messages: MESSAGES })
+        const { produce } = lastCluster().broker
+        const answer = produce.getMockImplementation()
+        let release
+        const released = new Promise((resolve) => {
+          release = resolve
+        })
+        produce.mockClear()
+        produce.mockImplementation(async (request) => {
+          await released
+          return answer(request)
+        })
+
+        const sends = Array.from({ length: 6 }, () =>
+          producer.send({ topic: TOPIC, messages: MESSAGES })
+        )
+        for (let turn = 0; turn < 5; turn += 1) {
+          await new Promise((resolve) => setImmediate(resolve))
+        }
+
+        expect(produce).toHaveBeenCalledTimes(depth)
+        release()
+        await Promise.all(sends)
+        expect(
+          produce.mock.calls.map(([{ topicData }]) => topicData[0].partitions[0].firstSequence)
+        ).toEqual([1, 2, 3, 4, 5, 6])
+      }
+    )
+
+    test.each([
+      ['a transactionalId', { transactionalId: 'test-transactional-id' }, /transactionalId, got 2/],
+      ['idempotent: false', { idempotent: false }, /with idempotent: false, got 2/],
+      ['maxInFlightRequests: 1', { maxInFlightRequests: 1 }, /above maxInFlightRequests \(1\)/],
+      ['maxInFlightRequests: null', { maxInFlightRequests: null }, /maxInFlightRequests must be 5/],
+      ['retry.retries: 0', { retry: { retries: 0 } }, /must allow retries/],
+    ])('above 1 with %s throws at kafka.producer(), with no downgrade', (_, options, message) => {
+      const create = () => createKafka().producer({ maxInFlightPerPartition: 2, ...options })
+
+      expect(create).toThrow(KafkaJSInvalidConfigurationError)
+      expect(create).toThrow(message)
+      expect(downgrades()).toEqual([])
+    })
+
+    test.each([0, 6, 1.5, '2', null])('%s is refused, naming the option', (value) => {
+      const create = () => createKafka().producer({ maxInFlightPerPartition: value })
+
+      expect(create).toThrow(KafkaJSInvalidConfigurationError)
+      expect(create).toThrow(/maxInFlightPerPartition must be an integer from 1 to 5/)
+    })
+
+    test.each([
+      ['a transactional producer', { transactionalId: 'test-transactional-id' }, true],
+      ['a non-idempotent producer', { idempotent: false }, false],
+    ])('1 is accepted for %s and changes nothing', (_, options, idempotent) => {
+      const producer = createKafka().producer({ maxInFlightPerPartition: 1, ...options })
+
+      expect(producer.isIdempotent()).toBe(idempotent)
+    })
+  })
+
   describe('retry.retries of 0', () => {
     test('without idempotent the producer is built, warns once and allocates no producer id', async () => {
       const producer = createKafka().producer({

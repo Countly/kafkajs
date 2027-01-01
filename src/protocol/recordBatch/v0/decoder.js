@@ -1,4 +1,3 @@
-const Decoder = require('../../decoder')
 const {
   KafkaJSCorruptRecordError,
   KafkaJSInvalidLongError,
@@ -13,6 +12,7 @@ const {
 const { DEFAULT_MAX_DECOMPRESSED_BATCH_BYTES } = require('../../../constants')
 const { ExpansionBudgetExhausted } = require('../../message/compression/expansionBudget')
 const RecordDecoder = require('../record/v0/decoder')
+const RecordReader = require('../recordReader')
 const TimestampTypes = require('../../timestampTypes')
 const crc32C = require('../crc32C')
 
@@ -42,6 +42,9 @@ const HEADER_CEILING_BYTES = 256
 
 const CONTROL_KEY_BYTES = 4
 const END_TRANSACTION_MARKER_TYPES = [0, 1]
+
+/** What the decoder resolves to for a batch that is not all here: the tail `maxBytes` cut. */
+const CUT_TAIL = Symbol('cut tail')
 
 /**
  * v0
@@ -111,18 +114,16 @@ const firstOffsetAt = (buffer, offset) => buffer.readBigInt64BE(offset).toString
  * judged as soon as the length field is readable, the magic as soon as it is, a batch that is not
  * all here is a partial tail, and a magic 2 batch must at least hold its own header.
  * @param {Decoder} fetchDecoder
- * @throws {KafkaJSPartialMessageError} when fewer bytes remain than the batch declares: the tail of
- *         the block was cut where `maxBytes` ended
+ * @returns {boolean} whether fewer bytes remain than the batch declares: the tail of the block was
+ *         cut where `maxBytes` ended. That is an ordinary end of an answer, so no error is built
  * @throws {KafkaJSCorruptRecordError} for a length below the minimum or a magic outside 0..2, which
  *         `reason` names; both are judged before the CRC, so neither can be mistaken for a mismatch
  */
-const assertEnvelope = ({ buffer, offset }) => {
+const isCutTail = ({ buffer, offset }) => {
   const remaining = buffer.length - offset
 
   if (remaining < LOG_OVERHEAD) {
-    throw new KafkaJSPartialMessageError(
-      `Tried to decode a partial record batch: ${remaining} byte(s) remain, a batch starts with ${LOG_OVERHEAD}`
-    )
+    return true
   }
 
   const length = buffer.readInt32BE(offset + LENGTH_OFFSET)
@@ -136,9 +137,7 @@ const assertEnvelope = ({ buffer, offset }) => {
   }
 
   if (remaining < HEADER_SIZE_UP_TO_MAGIC) {
-    throw new KafkaJSPartialMessageError(
-      `Tried to decode a partial record batch: ${remaining} byte(s) remain, the magic byte is at ${HEADER_SIZE_UP_TO_MAGIC}`
-    )
+    return true
   }
 
   const magic = buffer.readInt8(offset + MAGIC_OFFSET)
@@ -152,9 +151,7 @@ const assertEnvelope = ({ buffer, offset }) => {
   }
 
   if (remaining < LOG_OVERHEAD + length) {
-    throw new KafkaJSPartialMessageError(
-      `Tried to decode a partial record batch: remainingBytes(${remaining - LOG_OVERHEAD}) < recordBatchLength(${length})`
-    )
+    return true
   }
 
   if (magic === 2 && length < V2_MIN_LENGTH) {
@@ -164,6 +161,8 @@ const assertEnvelope = ({ buffer, offset }) => {
       firstOffsetAt(buffer, offset)
     )
   }
+
+  return false
 }
 
 /**
@@ -213,10 +212,10 @@ const assertControlRecord = ({ key, value }, firstOffset) => {
  *        the answer's expansion budget; a compressed body is decompressed within it, and every
  *        batch's records and headers are charged to it, `RECORD_CEILING_BYTES` and
  *        `HEADER_CEILING_BYTES` each
- * @returns {Promise<object>} the decoded record batch, including its records
+ * @returns {Promise<object|symbol>} the decoded record batch, including its records, or `CUT_TAIL`
+ *         on a truncated batch, with nothing read
  * @throws {ExpansionBudgetExhausted} unchanged, when the body, the records or the headers do not fit
  *         what `expansion` has left
- * @throws {KafkaJSPartialMessageError} on a truncated batch
  * @throws {KafkaJSCorruptRecordError} when the batch is all here and impossible or over a bound:
  *         its length or magic and its CRC (judged first, so a forged length cannot pass for a
  *         mismatch), its record count (judged after the CRC, so it also guards `checkCrcs: false`),
@@ -234,7 +233,9 @@ module.exports = async (
     expansion,
   } = {}
 ) => {
-  assertEnvelope(fetchDecoder)
+  if (isCutTail(fetchDecoder)) {
+    return CUT_TAIL
+  }
 
   const firstOffset = fetchDecoder.readInt64().toString()
   const length = fetchDecoder.readInt32()
@@ -340,6 +341,7 @@ module.exports = async (
 
 module.exports.RECORD_CEILING_BYTES = RECORD_CEILING_BYTES
 module.exports.HEADER_CEILING_BYTES = HEADER_CEILING_BYTES
+module.exports.CUT_TAIL = CUT_TAIL
 
 /**
  * Decodes the records section of a batch, decompressing it first when the batch is compressed.
@@ -397,8 +399,8 @@ const decodeRecords = async (
   }
 
   const recordBytes = count * RECORD_CEILING_BYTES
-  const decoder = codec
-    ? new Decoder(
+  const reader = codec
+    ? new RecordReader(
         expansion
           ? await expansion.decompress(
               codec,
@@ -407,10 +409,11 @@ const decodeRecords = async (
               limit,
               recordBytes
             )
-          : await decompressBounded(codec, attributes, recordsDecoder.readAll(), limit)
+          : await decompressBounded(codec, attributes, recordsDecoder.readAll(), limit),
+        0
       )
-    : recordsDecoder
-  const room = decoder.buffer.length - decoder.offset
+    : new RecordReader(recordsDecoder.buffer, recordsDecoder.offset)
+  const room = reader.buffer.length - reader.offset
 
   if (count > room / MIN_RECORD_BYTES) {
     throw corrupt(
@@ -431,7 +434,7 @@ const decodeRecords = async (
   try {
     for (let i = 0; i < count; i++) {
       records[i] = decodeRecord(
-        decoder,
+        reader,
         recordContext,
         firstOffsetNumber,
         firstTimestampNumber,
@@ -462,7 +465,7 @@ const decodeRecords = async (
 
 /**
  * Decodes one length-prefixed record.
- * @param {Decoder} decoder positioned at the record's length varint
+ * @param {RecordReader} reader positioned at the record's length varint
  * @param {object} recordContext the batch-level values shared by every record in the batch
  * @param {number} firstOffsetNumber `Number(firstOffset)`, computed once per batch
  * @param {number} firstTimestampNumber `Number(firstTimestamp)`, computed once per batch
@@ -473,23 +476,23 @@ const decodeRecords = async (
  *         count above what `headerBudget` has left
  */
 const decodeRecord = (
-  decoder,
+  reader,
   recordContext,
   firstOffsetNumber,
   firstTimestampNumber,
   headerBudget
 ) => {
-  const recordBuffer = decoder.readVarIntBytes()
-
-  if (recordBuffer === null) {
+  if (!reader.enterRecord()) {
     throw corrupt('Record length is -1', 'length', recordContext.firstOffset)
   }
 
-  return RecordDecoder(
-    new Decoder(recordBuffer),
+  const record = RecordDecoder(
+    reader,
     recordContext,
     firstOffsetNumber,
     firstTimestampNumber,
     headerBudget
   )
+  reader.leaveRecord()
+  return record
 }

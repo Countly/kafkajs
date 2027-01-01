@@ -162,8 +162,8 @@ const settle = () => new Promise((resolve) => setImmediate(resolve))
 
 /**
  * Builds every manager of the enclosing block with room for several batches of one partition in
- * flight: states that cannot occur at the production limit of one batch per partition, kept for a
- * future per-partition pipelining.
+ * flight: states that cannot occur at the default limit of one batch per partition, only with a
+ * higher `maxInFlightPerPartition`.
  */
 const withSeveralBatchesInFlight = () => {
   beforeEach(() => {
@@ -547,6 +547,71 @@ describe('Producer > state > ProducerStateManager', () => {
       expect(manager.producerEpoch).toEqual(1)
       expect(manager.sequencer.entry(TOPIC, 0)).toBeNull()
       expect(manager.sequencer.entry(TOPIC, 1)).toMatchObject({ stale: true, inFlight: [other] })
+    })
+
+    test('idempotent-only, with a later batch in flight: the epoch is bumped only once that batch is out of sequence', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+
+      expect(manager.fail(a, failure(INVALID_RECORD))).toEqual('FAIL_BATCH_AND_REBASE')
+
+      expect(manager.producerEpoch).toEqual(0)
+      expect(b.firstSequence).toEqual(5)
+      expect(manager.fail(b, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('BUMP_EPOCH')
+      expect(manager.producerEpoch).toEqual(1)
+      expect(b.firstSequence).toEqual(0)
+    })
+
+    test('idempotent-only, with a later batch in flight the broker already has: the epoch is kept', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+      manager.fail(a, failure(INVALID_RECORD))
+
+      expect(manager.fail(b, failure(DUPLICATE_SEQUENCE_NUMBER))).toEqual('COMPLETE_AS_DUPLICATE')
+      manager.complete(b, { duplicate: true })
+      const [next] = send(manager, createBatch())
+
+      expect(next).toMatchObject({ firstSequence: 10, producerEpoch: 0 })
+    })
+
+    test('idempotent-only, two of three batches fail: the one between them is out of sequence once, then it and the next batch go out under the new epoch', async () => {
+      const manager = await idempotentManager()
+      const [a] = send(manager, createBatch())
+      const [b] = send(manager, createBatch())
+      const [c] = send(manager, createBatch())
+      manager.fail(a, failure(INVALID_RECORD))
+      manager.fail(b, failure(REQUEST_TIMED_OUT))
+      manager.sequencer.requeue(b, 0)
+      manager.fail(c, failure(INVALID_RECORD))
+      expect(manager.drain(NODE, LEADERS)).toEqual([b])
+
+      expect(manager.fail(b, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('BUMP_EPOCH')
+      manager.sequencer.requeue(b, 0)
+      expect(manager.drain(NODE, LEADERS)).toEqual([b])
+      expect(b).toMatchObject({ firstSequence: 0, producerEpoch: 1 })
+      manager.complete(b, { baseOffset: '0' })
+      const [next] = send(manager, createBatch())
+
+      expect(next).toMatchObject({ firstSequence: 5, producerEpoch: 1 })
+    })
+
+    test('idempotent-only, a batch whose answer was lost is never renumbered once a later one is acknowledged', async () => {
+      const manager = await idempotentManager()
+      const [lost] = send(manager, createBatch())
+      const [acked] = send(manager, createBatch())
+      const [failed] = send(manager, createBatch())
+      manager.fail(lost, failure(REQUEST_TIMED_OUT))
+      manager.sequencer.requeue(lost, 0)
+      manager.complete(acked, { baseOffset: '5' })
+      manager.fail(failed, failure(INVALID_RECORD))
+      manager.drain(NODE, LEADERS)
+
+      expect(manager.fail(lost, failure(OUT_OF_ORDER_SEQUENCE_NUMBER))).toEqual('RETRY_IN_ORDER')
+
+      expect(lost.firstSequence).toEqual(0)
+      expect(manager.producerEpoch).toEqual(0)
     })
 
     test('with its attempts spent it reassigns nothing', async () => {

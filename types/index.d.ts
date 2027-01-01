@@ -258,7 +258,7 @@ export interface ProducerConfig extends ClientTelemetryConfig {
    * true from 3.0.0; `false` runs without idempotence (ignored with a `transactionalId`). A
    * setting idempotence does not allow (`acks` other than -1 on a send, `maxInFlightRequests`
    * above 5 or null, `retry.retries` of 0) turns it off with a warning, or throws when
-   * `idempotent: true` or a `transactionalId` asked for it.
+   * `idempotent: true`, a `transactionalId` or a `maxInFlightPerPartition` above 1 asked for it.
    */
   idempotent?: boolean
   transactionalId?: string
@@ -269,6 +269,14 @@ export interface ProducerConfig extends ClientTelemetryConfig {
    * producer allows.
    */
   maxInFlightRequests?: number | null
+  /**
+   * Batches of one partition an idempotent producer may have unacknowledged at once: 1 to 5;
+   * defaults to 1. Above 1 raises the throughput of a busy partition over a long round trip, for
+   * more memory, and asks for idempotence as `idempotent: true` does. It then needs
+   * `maxInFlightRequests` between this value and 5 (not null), and throws with
+   * `idempotent: false` or a `transactionalId`.
+   */
+  maxInFlightPerPartition?: 1 | 2 | 3 | 4 | 5
   /**
    * ms a partition's batch waits for records of further sends before it goes out. An integer
    * from 0 to 2147483647; defaults to 0, which sends at once. Sends made in the same turn of the

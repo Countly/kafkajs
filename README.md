@@ -92,7 +92,7 @@ TypeScript types are included. The [examples](./examples) folder has longer prog
 
 ## Features
 
-- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline and a memory limit. Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
+- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline, a memory limit and optional [pipelining within a partition](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Producing.md#partition-throughput). Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
 - **[Consumer](./docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
 - **[Share consumer](./docs/ShareConsumer.md):** Kafka 4.2+ share groups, where several consumers read the same partition and acknowledge, release or reject each record.
 - **[Admin client](./docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.
@@ -112,7 +112,13 @@ Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. 
 
 ## Performance
 
-Compared with `kafkajs` 2.2.4, both with their default settings. Batches and small messages are faster. Sending one message at a time and reading larger uncompressed messages are slower, and the producer needs more memory.
+**New in 3.2.0:** compared with 3.1.1, sending batches of large messages was 11% to 24% faster and reading was 16% to 39% faster, with 11% to 41% less CPU per message. Node.js 26 gained most, because 26.14 and later compute checksums with a built-in function. Reading 1 KiB messages on Node.js 24 used 17% more memory.
+
+If many sends to one partition overlap, the new option [`maxInFlightPerPartition`](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#in-flight) can raise its throughput further: to 3.8 times that of 3.1.1 in one test with 16 senders. It is off by default. The [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) has the results, how they were measured, and how to tune a producer and a consumer.
+
+### Compared with kafkajs 2.2.4
+
+Measured with 3.0.0, both clients with their default settings. Batches and small messages are faster. Sending one message at a time and reading larger uncompressed messages are slower, and the producer needs more memory.
 
 | Workload | `kafkajs` 2.2.4 | `@countly/kafkajs` 3 | Difference |
 |---|--:|--:|--:|
@@ -147,7 +153,7 @@ Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted ma
 | Topic | Pages |
 |---|---|
 | Start | [Getting started](./docs/GettingStarted.md) · [Introduction to Kafka](./docs/KafkaIntro.md) · [FAQ](./docs/FAQ.md) |
-| Use | [Configuration](./docs/Configuration.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
+| Use | [Configuration](./docs/Configuration.md) · [Performance](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
 | Operate | [Retries](./docs/RetryDetailed.md) · [Events](./docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](./docs/CustomLogger.md) |
 | Log in | [OAuth](./docs/OAuth.md) · [Custom authentication](./docs/CustomAuthenticationMechanism.md) |
 | Upgrade | [Migration guide](./docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](./docs/PreReleases.md) |

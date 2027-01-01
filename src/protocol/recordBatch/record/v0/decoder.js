@@ -41,21 +41,21 @@ const setHeader = (headers, key, value) => {
 }
 
 /**
- * The record timestamp as a decimal string: a double sum when the base, the delta and the sum are
- * all safe integers, else exact 64-bit arithmetic. Both render through `Long`, like offsets.
+ * The record timestamp as a decimal string: a double sum when the delta is a number and the base
+ * and the sum are safe integers, else exact 64-bit arithmetic. Both render through `BigInt`, like
+ * offsets.
  * @param {string} firstTimestamp the batch first timestamp
  * @param {number} [firstTimestampNumber] `Number(firstTimestamp)`, or undefined
- * @param {Long} timestampDelta the record delta
+ * @param {number|bigint} timestampDelta the record delta, a safe integer when a number
  * @returns {string}
  */
 const addTimestamp = (firstTimestamp, firstTimestampNumber, timestampDelta) => {
-  const delta = timestampDelta.toNumber()
-  const sum = firstTimestampNumber + delta
-  return Number.isSafeInteger(firstTimestampNumber) &&
-    Number.isSafeInteger(delta) &&
-    Number.isSafeInteger(sum)
-    ? Long.fromNumber(sum).toString()
-    : Long.fromValue(firstTimestamp).add(timestampDelta).toString()
+  if (typeof timestampDelta === 'number' && Number.isSafeInteger(firstTimestampNumber)) {
+    const sum = firstTimestampNumber + timestampDelta
+    if (Number.isSafeInteger(sum)) return String(BigInt(sum))
+  }
+
+  return Long.fromValue(firstTimestamp).add(timestampDelta).toString()
 }
 
 /**
@@ -82,7 +82,7 @@ const messageKeyIsInherited = (empty) =>
 
 /**
  * Decodes one record of a v0 record batch.
- * @param {Decoder} decoder positioned at the start of one record's body
+ * @param {Decoder} decoder positioned at the start of one record's body, and bounded to it
  * @param {object} [batchContext] the batch-level values shared by every record in the batch; this
  *   object is attached to each decoded message as `batchContext`, so its shape is public
  * @param {number} [firstOffsetNumber] `Number(batchContext.firstOffset)`, computed once per batch.
@@ -90,10 +90,10 @@ const messageKeyIsInherited = (empty) =>
  *   concatenate rather than add - which is why the numeric base is passed separately and the fast
  *   path is guarded on both the base and the sum being safe integers. Above that, or when the base
  *   is absent, the exact 64-bit arithmetic is used unchanged. Either way the resulting string comes
- *   from `Long`, never from `Number#toString`.
+ *   from a `BigInt`, never from `Number#toString`.
  * @param {number} [firstTimestampNumber] `Number(batchContext.firstTimestamp)`, computed once per
  *   batch, the timestamp counterpart of `firstOffsetNumber` with the same guards. The delta is a
- *   varlong, so it is guarded too: an unsafe delta can still give a safe but inexact sum.
+ *   varlong, so a long one is read as a bigint and takes the exact path.
  * @param {{ remaining: number, limit: number }} [headerBudget] the headers the batch may still
  *   decode and its header ceiling, shared by every record of the batch and debited by this one.
  *   The batch decoder always passes it; the unbounded default serves calls on a lone record.
@@ -123,7 +123,7 @@ module.exports = (
   } = batchContext
   const attributes = decoder.readInt8()
 
-  const timestampDelta = decoder.readVarLong()
+  const timestampDelta = decoder.readVarLongValue()
   const timestamp =
     timestampType === TimestampTypes.LOG_APPEND_TIME && maxTimestamp
       ? maxTimestamp
@@ -131,13 +131,13 @@ module.exports = (
 
   const offsetDelta = decoder.readVarInt()
   const offsetSum = firstOffsetNumber + offsetDelta
-  // The sum is rendered through `Long`, not `Number#toString`. Both produce the same string, but
+  // The sum is rendered through `BigInt`, not `Number#toString`. Both give the same string, but
   // `Number#toString` interns its result in V8's number-to-string cache, and a consumer decodes one
   // distinct offset per record - which measurably slows the consumer's later pass over the decoded
   // messages, without costing decode itself. See `scripts/benchmarks/consumeThroughput.js`.
   const offset =
     Number.isSafeInteger(firstOffsetNumber) && Number.isSafeInteger(offsetSum)
-      ? Long.fromNumber(offsetSum).toString()
+      ? String(BigInt(offsetSum))
       : Long.fromValue(firstOffset).add(offsetDelta).toString()
 
   const key = decoder.readVarIntBytes()
@@ -147,10 +147,9 @@ module.exports = (
   // semantics are unchanged: the first occurrence stores the value, the second turns it into a
   // two-element array, later ones push onto it.
   const headers = {}
-  for (const { key: headerKey, value: headerValue } of decoder.readVarIntArrayBytesBounded(
-    HeaderDecoder,
-    headerBudget
-  )) {
+  const entries = decoder.readVarIntArrayBytesBounded(HeaderDecoder, headerBudget)
+  for (let i = 0; i < entries.length; i++) {
+    const { key: headerKey, value: headerValue } = entries[i]
     const existing = Object.hasOwn(headers, headerKey) ? headers[headerKey] : undefined
 
     if (existing === undefined) {
