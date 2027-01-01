@@ -10,7 +10,8 @@ const { parseArgs } = require('node:util')
 const { setTimeout: sleep } = require('node:timers/promises')
 const workloads = require('./workloads')
 const settings = require('./settings')
-const { CLIENTS, loadFrom, versionOf, packagesProblem } = require('./clients')
+const { CLIENTS, loadFrom, versionOf, physicalDirectory, packagesProblem } = require('./clients')
+const { resultLine } = require('./resultLine')
 
 const PARTITIONS = 12
 const SEGMENT_BYTES = 64 * 1024 * 1024
@@ -49,7 +50,8 @@ if (!(Number.isInteger(rounds) && rounds > 0)) fail('--rounds must be a positive
 if (workload.paced && !(rate > 0)) fail('--rate (records per second) is required for this workload')
 if (!['classic', 'consumer'].includes(args.protocol)) fail('--protocol is classic or consumer')
 if (!args.packages) fail('--packages is required: the directory the clients are installed in')
-const packages = path.resolve(args.packages)
+const packages = physicalDirectory(args.packages)
+if (!packages) fail(`--packages is not an existing directory: ${args.packages}`)
 const problem = packagesProblem(packages, names)
 if (problem) fail(problem)
 
@@ -134,7 +136,7 @@ const main = async () => {
         startedAt,
       }
       if (workload.paced) run.rate = rate
-      fs.appendFileSync(args.out, `${JSON.stringify({ ...run, ...answer })}\n`)
+      fs.appendFileSync(args.out, resultLine(run, answer))
 
       const problems = answer.error ? [answer.error] : answer.result.problems
       if (problems.length > 0) process.exitCode = 1

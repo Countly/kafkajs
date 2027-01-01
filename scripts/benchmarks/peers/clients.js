@@ -2,7 +2,7 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { createRequire } = require('node:module')
 
-const ROOT = path.resolve(__dirname, '../../..')
+const ROOT = fs.realpathSync(path.join(__dirname, '../../..'))
 const COUNTLY = '@countly/kafkajs'
 
 /**
@@ -48,9 +48,22 @@ const versionOf = (packages, name) =>
   JSON.parse(fs.readFileSync(manifestOf(packages, CLIENTS[name].package), 'utf8')).version
 
 /**
+ * @param {string} directory
+ * @returns {string|null} its absolute path without symbolic links, or null when it is no directory
+ */
+const physicalDirectory = (directory) => {
+  try {
+    const physical = fs.realpathSync(directory)
+    return fs.statSync(physical).isDirectory() ? physical : null
+  } catch {
+    return null
+  }
+}
+
+/**
  * Checks the directory the clients are installed in. It must be outside the repository, where an
  * install would change the tracked manifests, and hold every package the run uses.
- * @param {string} packages absolute path of the directory
+ * @param {string} packages the directory, from `physicalDirectory`
  * @param {string[]} names keys of `CLIENTS`
  * @returns {string|null} what is wrong and the commands that fix it, or null
  */
@@ -72,7 +85,12 @@ const packagesProblem = (packages, names) => {
   return [
     `Not installed in ${packages}: ${missing.join(', ')}`,
     'Prepare the directory as scripts/benchmarks/peers/README.md describes, then run:',
-    ...(missing.includes(COUNTLY) ? [`  npm pack '${ROOT}' --pack-destination '${packages}'`] : []),
+    ...(missing.includes(COUNTLY)
+      ? [
+          '(this packs the checkout of the runner; pack another source tree to measure that one)',
+          `  npm pack '${ROOT}' --pack-destination '${packages}'`,
+        ]
+      : []),
     `  npm install --prefix '${packages}' --save-exact ${install}`,
   ].join('\n')
 }
@@ -99,4 +117,11 @@ const startClient = (name, options, handle) => {
   return start({ ...options, load, package: client.package, batchSize: client.batchSize }, handle)
 }
 
-module.exports = { CLIENTS, loadFrom, versionOf, packagesProblem, startClient }
+module.exports = {
+  CLIENTS,
+  loadFrom,
+  versionOf,
+  physicalDirectory,
+  packagesProblem,
+  startClient,
+}
