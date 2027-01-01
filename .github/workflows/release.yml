@@ -2,7 +2,7 @@
 # evidence for its exact commit and the OTel manifest, pack builds the main tarball, publish waits for
 # approval of the npm-release environment and publishes that tarball. pack-otel packs, guards and smokes
 # the OTel tarball against the exact main tarball on every release run; publish-otel publishes it only when
-# verify finds that a final release carries an OTel version npm does not have yet.
+# verify finds that a final release carries a final OTel version npm does not have yet.
 # npm registers this file name as the trusted publisher: do not rename it.
 name: Release
 on:
@@ -191,9 +191,9 @@ jobs:
           FILE: ${{ steps.tarball.outputs.file }}
           DIST_TAG: ${{ needs.verify.outputs.dist-tag }}
         run: npm publish "./$FILE" --access public --tag "$DIST_TAG" --provenance --ignore-scripts --registry https://registry.npmjs.org
-  # Skipped when verify found the OTel version on npm, or on a pre-release. A version that appears after
-  # verify stops the job; the release owner completes the integrity and verified-provenance readback in
-  # RELEASING.md. No automatic recovery skip is used.
+  # Skipped when verify found the OTel version on npm, or on a pre-release of either package. A version
+  # that appears after verify stops the job; the release owner completes the integrity and
+  # verified-provenance readback in RELEASING.md. No automatic recovery skip is used.
   publish-otel:
     needs: [verify, publish, pack-otel]
     if: needs.verify.outputs.publish_otel == 'true'

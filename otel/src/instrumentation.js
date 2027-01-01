@@ -609,7 +609,6 @@ class KafkaJsInstrumentation extends InstrumentationBase {
           : activeContext
         return withContext(diag, batchContext, () => {
           const spans = receivingSpan ? [receivingSpan] : []
-          const pendingMetrics = instrumentation._prepareBatchMetrics(payload)
           contained(diag, 'batch messages', () => {
             payload.batch.messages.forEach((message) => {
               const propagatedContext = contained(
@@ -645,6 +644,7 @@ class KafkaJsInstrumentation extends InstrumentationBase {
               if (span) spans.push(span)
             })
           })
+          const pendingMetrics = instrumentation._prepareBatchMetrics(payload)
           const batchMessagePromise = rejectOnThrow(() => original.apply(this, args))
           return instrumentation._endSpansOnPromise(spans, pendingMetrics, batchMessagePromise)
         })

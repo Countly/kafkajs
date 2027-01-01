@@ -481,9 +481,9 @@ const satisfies = (version, range) => {
 /**
  * Pre-pack checks of the OTel package's manifest: its name and version (6) and its `@countly/kafkajs`
  * peer range, which includes the main version (7). Also decides whether this release publishes the
- * OTel package: a final release does when the registry does not hold that OTel version yet. An OTel
- * version that is already published is left alone. A pre-release never publishes it, as the OTel
- * package always goes to `latest`, and does not read the registry.
+ * OTel package: it does when both versions are final and the registry does not hold that OTel version
+ * yet. An OTel version that is already published is left alone. The OTel package always goes to
+ * `latest`, so a pre-release of either package never publishes it and does not read the registry.
  * @param {object} input
  * @param {string} input.mainVersion the verified main package version
  * @param {{ name?: string, version?: string, peerDependencies?: Record<string, string> }} input.otelPackageJson
@@ -502,7 +502,8 @@ const verifyOtelManifest = async ({ mainVersion, otelPackageJson, lookup }) => {
   if (typeof range !== 'string' || !satisfies(mainVersion, range)) {
     fail(7, `the ${MAIN_NAME} peer range ${JSON.stringify(range)} does not include ${mainVersion}`)
   }
-  const publishOtel = distTagOf(mainVersion) === 'latest' && !(await lookup(OTEL_NAME, version))
+  const isFinal = [mainVersion, version].every((v) => distTagOf(v) === 'latest')
+  const publishOtel = isFinal && !(await lookup(OTEL_NAME, version))
   return { otelVersion: version, publishOtel }
 }
 

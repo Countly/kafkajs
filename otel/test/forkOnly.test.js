@@ -667,6 +667,17 @@ describe('fork-only: tracesEnabled', () => {
     [ATTR_MESSAGING_OPERATION_NAME]: 'process',
   })
   const expectedMetrics = {
+    [METRIC_MESSAGING_CLIENT_OPERATION_DURATION]: [
+      {
+        count: 1,
+        attributes: {
+          [ATTR_MESSAGING_SYSTEM]: MESSAGING_SYSTEM_VALUE_KAFKA,
+          [ATTR_MESSAGING_OPERATION_NAME]: 'Produce',
+          [ATTR_SERVER_ADDRESS]: 'localhost',
+          [ATTR_SERVER_PORT]: 9092,
+        },
+      },
+    ],
     [METRIC_MESSAGING_CLIENT_SENT_MESSAGES]: [{ value: 5, attributes: sentAttributes }],
     [METRIC_MESSAGING_PROCESS_DURATION]: [
       { count: 1, attributes: processAttributes('1') },
@@ -712,7 +723,8 @@ describe('fork-only: tracesEnabled', () => {
   })
 
   /**
-   * Sends five messages, two of them in a transaction, and consumes one message and a batch of two.
+   * Sends five messages, two of them in a transaction, consumes one message and a batch of two, and
+   * completes one client request.
    * @param {object} config the instrumentation's, to which hooks that count their calls are added
    * @returns {Promise<{ metricReader: object, sent: object[], hooked: () => number }>} `sent` holds
    *   the five message objects
@@ -724,7 +736,7 @@ describe('fork-only: tracesEnabled', () => {
     }
     instrumentation.setConfig({ ...config, producerHook: hook, consumerHook: hook })
     const metricReader = initMeterProvider(instrumentation)
-    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const { Kafka, listeners } = install('@countly/kafkajs', '3.0.0-alpha.7')
     const kafka = new Kafka()
     const producer = kafka.producer()
     const handlers = { eachMessage: async () => 'message', eachBatch: async () => 'batch' }
@@ -740,6 +752,7 @@ describe('fork-only: tracesEnabled', () => {
     await transaction.commit()
     assert.strictEqual(await handlers.eachMessage(eachMessagePayload()), 'message')
     assert.strictEqual(await handlers.eachBatch(eachBatchPayload()), 'batch')
+    listeners[0]({ payload: { broker: 'localhost:9092', duration: 250, apiName: 'Produce' } })
     return { metricReader, sent, hooked: () => hooks }
   }
 
@@ -786,25 +799,75 @@ describe('fork-only: tracesEnabled', () => {
     assert.deepStrictEqual(seen, ['here', 'here'])
   })
 
-  it('false passes on the reason a batch fails with, and records it once', async () => {
+  for (const tracesEnabled of [true, false]) {
+    it(`${tracesEnabled} measures a batch's handler, not the work done before it`, async (t) => {
+      let now = 1000
+      t.mock.method(Date, 'now', () => now)
+      const consumerHook = () => {
+        now += 1000
+      }
+      instrumentation.setConfig({ tracesEnabled, consumerHook })
+      const metricReader = initMeterProvider(instrumentation)
+      const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+      const handlers = {
+        eachBatch: async () => {
+          now += 250
+        },
+      }
+      await new Kafka().consumer().run(handlers)
+
+      await handlers.eachBatch(eachBatchPayload())
+
+      const { resourceMetrics } = await metricReader.collect()
+      const { dataPoints } = resourceMetrics.scopeMetrics[0].metrics.find(
+        ({ descriptor }) => descriptor.name === METRIC_MESSAGING_PROCESS_DURATION
+      )
+      assert.deepStrictEqual(
+        dataPoints.map(({ value }) => value.sum),
+        [0.25]
+      )
+    })
+  }
+
+  it('false passes on the reason an operation fails with, and records it once', async () => {
     instrumentation.setConfig({ tracesEnabled: false })
     const metricReader = initMeterProvider(instrumentation)
-    const error = new TypeError('thrown synchronously')
-    const { Kafka } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    const error = new TypeError('failed')
+    const { Kafka, calls } = install('@countly/kafkajs', '3.0.0-alpha.7')
+    calls.send = calls.sendBatch = () => Promise.reject(error)
     const handlers = {
+      eachMessage: () => Promise.reject(error),
       eachBatch: () => {
         throw error
       },
     }
-    await new Kafka().consumer().run(handlers)
+    const kafka = new Kafka()
+    const producer = kafka.producer()
+    await kafka.consumer().run(handlers)
 
-    await assert.rejects(handlers.eachBatch(eachBatchPayload()), (reason) => reason === error)
+    const topic = 'topic-name-1'
+    const messages = [{ value: 'v' }]
+    for (const call of [
+      () => producer.send({ topic, messages }),
+      () => producer.sendBatch({ topicMessages: [{ topic, messages }] }),
+      () => handlers.eachMessage(eachMessagePayload()),
+      () => handlers.eachBatch(eachBatchPayload()),
+    ]) {
+      await assert.rejects(call(), (reason) => reason === error)
+    }
 
-    const attributes = { ...processAttributes('1234'), [ATTR_ERROR_TYPE]: 'TypeError' }
+    const failed = (attributes) => ({ ...attributes, [ATTR_ERROR_TYPE]: 'TypeError' })
     assert.deepStrictEqual(spanNames(), [])
     assertMetricCollection(await metricReader.collect(), {
-      [METRIC_MESSAGING_PROCESS_DURATION]: [{ count: 1, attributes }],
-      [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [{ value: 2, attributes }],
+      [METRIC_MESSAGING_CLIENT_SENT_MESSAGES]: [{ value: 2, attributes: failed(sentAttributes) }],
+      [METRIC_MESSAGING_PROCESS_DURATION]: [
+        { count: 1, attributes: failed(processAttributes('1')) },
+        { count: 1, attributes: failed(processAttributes('1234')) },
+      ],
+      [METRIC_MESSAGING_CLIENT_CONSUMED_MESSAGES]: [
+        { value: 1, attributes: failed(processAttributes('1')) },
+        { value: 2, attributes: failed(processAttributes('1234')) },
+      ],
     })
   })
 

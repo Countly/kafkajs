@@ -977,12 +977,18 @@ describe('the OTel package', () => {
       )
     )
 
-    const rcLookup = fakeLookup()
-    await expect(checkOtel({ lookup: rcLookup })).resolves.toEqual({
-      otelVersion: OTEL_VERSION,
-      publishOtel: false,
-    })
-    expect(rcLookup.calls).toEqual([])
+    for (const [mainVersion, version] of [
+      [VERSION, OTEL_VERSION],
+      ['3.2.0', '0.2.0-rc.0'],
+    ]) {
+      const lookup = fakeLookup()
+      const otelPackageJson = otelManifest({ version })
+      await expect(checkOtel({ mainVersion, otelPackageJson, lookup })).resolves.toEqual({
+        otelVersion: version,
+        publishOtel: false,
+      })
+      expect(lookup.calls).toEqual([])
+    }
   })
 })
 
