@@ -26,13 +26,14 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
-**Built for large batches.** `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number.
+`eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number. In the 3.2.0 benchmarks:
 
-- **Fast on a backlog:** on Node.js 24, one process handled **964,271 records of 256 bytes per second**, with a median of **3,824 records per callback**.
-- **3.2 to 9.0 times as fast as `@confluentinc/kafka-javascript`** on backlogs of 256-byte and 1 KiB records, with the same fetch sizes and its default fetch queue pause of 1,000 ms. With that pause cut to 10 ms, it was still 2.0 to 5.1 times as fast as Confluent's native API.
-- **Recovers without a restart by hand:** it passed **45 of 45** fault trials on three brokers and lost no record. Confluent also passed 45, and `@platformatic/kafka` 37 with its default settings or 45 with `recoverFetchErrors: true`.
+- **Reading small records:** on Node.js 24, one process handled 964,271 records of 256 bytes per second from a constant backlog, with a median of 3,824 records per callback. `@platformatic/kafka` read every backlog faster, at 1,443,000 records per second in the same test.
+- **Compared with `@confluentinc/kafka-javascript`:** on backlogs of 256-byte and 1 KiB records, the rate was 3.2 to 9.0 times Confluent's, with the same fetch sizes and its default fetch queue pause of 1,000 ms. With that pause cut to 10 ms, it was 2.0 to 5.1 times the rate of Confluent's native API.
+- **Large records and sending:** Confluent read 100 KiB records fastest, and both other clients sent faster.
+- **Faults:** it passed 45 of 45 fault trials on three brokers and lost no record. Confluent also passed 45, and Platformatic 37 with its default settings or 45 with `recoverFetchErrors: true`.
 
-It is not the fastest at everything: Platformatic read every backlog faster (1,443,000 records of 256 bytes per second), Confluent read 100 KiB records fastest, and both sent faster. The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have every result.
+The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have every result, and [Performance](#performance) has the main table and charts.
 
 **Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
 
