@@ -1,9 +1,9 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="820" height="608" viewBox="0 0 820 608" role="img" aria-labelledby="bench-faults-and-startup-title bench-faults-and-startup-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="bench-faults-and-startup-title">Broker faults and loading time</title>
-<desc id="bench-faults-and-startup-desc">Node.js 26. Fault trials passed out of 45: Countly 3.2.0 45, Confluent compatible 45 with batches of 32, and 44 with batches of 1,000, where one trial is unresolved and not counted as a client failure, Confluent native 45, Platformatic with recoverFetchErrors 45, Platformatic default 35, where reading stopped in 10. Time to load the package: Confluent 19 and 20 ms for its two APIs, which are one package, Countly 3.2.0 35 ms, Platformatic 82 ms.</desc>
+<desc id="bench-faults-and-startup-desc">Node.js 26. Fault trials passed out of 45: Countly 3.2.0 45, Confluent compatible 45 with batches of 32, and 44 with batches of 1,000, where one trial is not scored, neither as a pass nor as a client failure, Confluent native 45, Platformatic with recoverFetchErrors 45, Platformatic default 35, where reading stopped in 10. Time to load the package: Confluent 19 and 20 ms for its two APIs, which are one package, Countly 3.2.0 35 ms, Platformatic 82 ms.</desc>
 <rect x="1" y="1" width="818" height="606" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Broker faults and loading time</text>
-<text x="28" y="70" font-size="15" fill="#5c5c5c">Three brokers, nine kinds of fault, five trials of each. No trial skipped a record.</text>
+<text x="28" y="70" font-size="15" fill="#5c5c5c">Three brokers, nine faults, five trials of each. No offset was committed past an unhandled record.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">Fault trials passed, of 45 (longer is better)</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
 <path d="M262 125h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#257de0"/>
@@ -14,7 +14,7 @@
 <text x="250" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible, 1,000 †</text>
 <rect x="262" y="189" width="289.4" height="22" fill="#6a4ce2"/>
 <rect x="553.4" y="189" width="6.6" height="22" fill="#8a8a8a"/>
-<text x="570.0" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">44 of 45, 1 unresolved †</text>
+<text x="570.0" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">44 of 45, 1 not scored †</text>
 <text x="250" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
 <path d="M262 221h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#00b894"/>
 <text x="570.0" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">45 of 45</text>
@@ -37,8 +37,8 @@
 <path d="M262 435h68.7a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-68.7z" fill="#00b894"/>
 <text x="344.7" y="451" font-size="16" font-weight="400" fill="#191919" text-anchor="start">19 and 20 ms, the same package</text>
 <line x1="262" y1="366" x2="262" y2="462" stroke="#8a8a8a" stroke-width="1"/>
-<text x="28" y="504" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Passed: every record handled, no wrong commit, and reading resumed within 60 s without a restart by hand.</text>
-<text x="28" y="524" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">† The test seems to have ended this trial too early. It is not counted as a client failure.</text>
+<text x="28" y="504" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Passed: every record handled, no commit past an unhandled one, and every partition recovered within 60 s.</text>
+<text x="28" y="524" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">† One trial ended with 40,668 records not handled. It counts neither as a pass nor as a client failure.</text>
 <text x="28" y="544" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Batches of 32 (the default) and 1,000 are the limits of the Confluent compatible API.</text>
 <text x="28" y="564" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Recovery on is the Platformatic option recoverFetchErrors: true. Fault trials and loading: Node.js 26.</text>
 <text x="28" y="584" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Loading: median of 20 processes. Starting Node.js itself is not included.</text>
