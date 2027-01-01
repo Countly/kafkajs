@@ -71,8 +71,6 @@ const PUSH_WORKFLOWS = ['ci.yml', 'gate.yml', 'decoder-drift.yml']
 const FIRST_ATTEMPT_WORKFLOWS = ['decoder-drift.yml']
 const MAIN_NAME = '@countly/kafkajs'
 const OTEL_NAME = '@countly/opentelemetry-instrumentation-kafkajs'
-/** The only tag whose release run publishes the OTel package. */
-const OTEL_PUBLISH_TAG = 'v3.0.0'
 const REGISTRY = 'https://registry.npmjs.org'
 const NUMBER = '0|[1-9]\\d*'
 const IDENTIFIER = `(?:${NUMBER}|\\d*[a-zA-Z-][0-9a-zA-Z-]*)`
@@ -481,20 +479,20 @@ const satisfies = (version, range) => {
 }
 
 /**
- * Pre-pack checks of the OTel package's manifest: its name and version (6), its `@countly/kafkajs` peer
- * range includes the main version (7), and on the final tag the registry does not hold that version yet
- * (8). The registry is read only on the final tag, the one release that publishes the OTel package. Any
- * existing copy stops the release, whatever its integrity or provenance: there is no automatic recovery,
- * and the release owner reads the registry copy back by hand.
+ * Pre-pack checks of the OTel package's manifest: its name and version (6) and its `@countly/kafkajs`
+ * peer range, which includes the main version (7). Also decides whether this release publishes the
+ * OTel package: it does when both versions are final and the registry does not hold that OTel version
+ * yet. An OTel version that is already published is left alone. The OTel package always goes to
+ * `latest`, so a pre-release of either package never publishes it and does not read the registry.
  * @param {object} input
- * @param {string} input.tag
  * @param {string} input.mainVersion the verified main package version
  * @param {{ name?: string, version?: string, peerDependencies?: Record<string, string> }} input.otelPackageJson
  * @param {Lookup} input.lookup
- * @returns {Promise<{ otelVersion: string }>}
- * @throws {ReleaseVerificationError} naming the first rule that does not hold
+ * @returns {Promise<{ otelVersion: string, publishOtel: boolean }>}
+ * @throws {ReleaseVerificationError} naming the first rule that does not hold, or when the registry
+ *   does not say whether it holds the version
  */
-const verifyOtelManifest = async ({ tag, mainVersion, otelPackageJson, lookup }) => {
+const verifyOtelManifest = async ({ mainVersion, otelPackageJson, lookup }) => {
   const { name, version, peerDependencies = {} } = otelPackageJson
   if (name !== OTEL_NAME) fail(6, `otel/package.json names ${name}, not ${OTEL_NAME}`)
   if (!parseVersion(version)) {
@@ -504,13 +502,9 @@ const verifyOtelManifest = async ({ tag, mainVersion, otelPackageJson, lookup })
   if (typeof range !== 'string' || !satisfies(mainVersion, range)) {
     fail(7, `the ${MAIN_NAME} peer range ${JSON.stringify(range)} does not include ${mainVersion}`)
   }
-  if (tag === OTEL_PUBLISH_TAG && (await lookup(OTEL_NAME, version))) {
-    fail(
-      8,
-      `${OTEL_NAME}@${version} is already on the registry; automatic recovery is disabled, so complete the integrity and verified-provenance readback in RELEASING.md and do not publish it again`
-    )
-  }
-  return { otelVersion: version }
+  const isFinal = [mainVersion, version].every((v) => distTagOf(v) === 'latest')
+  const publishOtel = isFinal && !(await lookup(OTEL_NAME, version))
+  return { otelVersion: version, publishOtel }
 }
 
 /**
@@ -842,9 +836,10 @@ const postPack = (need, workspace, files) => {
 /**
  * Command line. With no argument, verifies the tag that triggered the workflow in the checked-out
  * repository, its memory-gates, coverage and full gate evidence and the OTel manifest, then appends `version=`, `dist-tag=`,
- * `sha=` (the commit that was judged) and `otel-version=` to `$GITHUB_OUTPUT`; nothing is written when
- * verification fails. With `--post-pack <main tgz> <otel tgz>`, runs the post-pack checks instead
- * (needs GITHUB_REF_NAME and MAIN_SRI).
+ * `sha=` (the commit that was judged), `otel-version=` and `publish_otel=` (`true` or `false`) to
+ * `$GITHUB_OUTPUT`; nothing is written when verification fails. With
+ * `--post-pack <main tgz> <otel tgz>`, runs the post-pack checks instead (needs GITHUB_REF_NAME and
+ * MAIN_SRI).
  * @param {Record<string, string|undefined>} [env] needs GITHUB_REF_NAME, GITHUB_SHA, GITHUB_REPOSITORY,
  *   GITHUB_TOKEN and GITHUB_OUTPUT; GITHUB_WORKSPACE defaults to the current directory
  * @param {string[]} [args] command-line arguments
@@ -919,18 +914,17 @@ const main = async (env = process.env, args = process.argv.slice(2)) => {
     readEvidence: createReadCoverageEvidence({ repository, token }),
   })
   await verifyFullGate({ sha, listRuns, readAttempt: createReadAttempt({ repository, token }) })
-  const { otelVersion } = await verifyOtelManifest({
-    tag,
+  const { otelVersion, publishOtel } = await verifyOtelManifest({
     mainVersion: version,
     otelPackageJson: readJson('otel/package.json'),
     lookup,
   })
   fs.appendFileSync(
     output,
-    `version=${version}\ndist-tag=${distTag}\nsha=${sha}\notel-version=${otelVersion}\n`
+    `version=${version}\ndist-tag=${distTag}\nsha=${sha}\notel-version=${otelVersion}\npublish_otel=${publishOtel}\n`
   )
   console.log(
-    `verified ${tag} at ${sha}: version ${version}, dist-tag ${distTag}, OTel ${otelVersion}`
+    `verified ${tag} at ${sha}: version ${version}, dist-tag ${distTag}, OTel ${otelVersion} (publish: ${publishOtel})`
   )
 }
 

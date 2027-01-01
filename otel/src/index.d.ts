@@ -52,6 +52,13 @@ export interface KafkaJsInstrumentationConfig extends InstrumentationConfig {
 
   /** record `messaging.kafka.message.key` on spans; default `false`, as keys may hold personal data */
   captureMessageKey?: boolean | undefined
+
+  /**
+   * create spans, run `producerHook` and `consumerHook`, and read and write trace context in
+   * message headers; default `true`. Set `false` when traces are not exported: only metrics are
+   * recorded
+   */
+  tracesEnabled?: boolean | undefined
 }
 
 /** OpenTelemetry instrumentation for `@countly/kafkajs` 3.x. */
