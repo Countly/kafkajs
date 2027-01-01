@@ -807,7 +807,7 @@ describe('Benchmarks > report', () => {
         unit: 'ms',
         runs: 1,
         status: 'error',
-        reason: 'run 2 of 3: exit 1: a | b\nc',
+        reason: 'run 2 of 3: exit 1: a | b\nc \\| d',
       },
     ]
 
@@ -836,7 +836,9 @@ describe('Benchmarks > report', () => {
       expect(markdown).toContain('- runs: 3')
       expect(markdown).toContain('- kafka: 4.4.0')
       expect(markdown).toContain('| broken | fork | v | error | - | - | ms | 1 | - |')
-      expect(markdown).toContain('- broken / fork / v: error: run 2 of 3: exit 1: a \\| b c')
+      expect(markdown).toContain(
+        '- broken / fork / v: error: run 2 of 3: exit 1: a \\| b c \\\\\\| d'
+      )
     })
   })
 

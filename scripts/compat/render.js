@@ -8,10 +8,10 @@
 
 const { formatVersions } = require('./gaps')
 
-/** Table cells must never break the table: escape pipes, flatten newlines. */
+/** Table cells must never break the table: escape backslashes and pipes, flatten newlines. */
 const cell = (value) => {
   const text = value === null || value === undefined ? '' : String(value)
-  return text.replace(/\|/g, '\\|').replace(/\r?\n/g, ' ')
+  return text.replace(/[\\|]/g, '\\$&').replace(/\r?\n/g, ' ')
 }
 
 const row = (cells) => `| ${cells.map(cell).join(' | ')} |`

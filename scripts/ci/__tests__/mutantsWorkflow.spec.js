@@ -110,7 +110,11 @@ describe('mutants workflow', () => {
   test('the workflow grants only contents: read', () => {
     const config = workflow()
     expect(config.permissions).toEqual({ contents: 'read' })
-    for (const job of Object.values(config.jobs)) expect(job.permissions).toBeUndefined()
+    expect(config['cache-mode']).toBe('none')
+    for (const job of Object.values(config.jobs)) {
+      expect(job.permissions).toBeUndefined()
+      expect(job['cache-mode']).toBeUndefined() // a job value would override the workflow's
+    }
   })
 
   test('every action is pinned by a full commit SHA', () => {

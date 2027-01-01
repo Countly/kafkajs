@@ -483,9 +483,10 @@ const setupRow = (entry, reason, setup, rawDir) => {
 
 /**
  * @param {string|number} text
- * @returns {string} `text` on one line with its pipes escaped, safe in a table cell or list item
+ * @returns {string} `text` on one line with its backslashes and pipes escaped, safe in a table cell
+ *   or list item
  */
-const cell = (text) => String(text).replace(/\s+/g, ' ').replace(/\|/g, '\\|')
+const cell = (text) => String(text).replace(/\s+/g, ' ').replace(/[\\|]/g, '\\$&')
 
 /**
  * @param {number} n

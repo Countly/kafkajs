@@ -548,7 +548,7 @@ const verifyPackedTarballs = ({ main, otel, recordedMainSri }) => {
 const createRegistry =
   ({ fetch: request = globalThis.fetch } = {}) =>
   async (name, version) => {
-    const url = `${REGISTRY}/${name.replace('/', '%2f')}/${version}`
+    const url = `${REGISTRY}/${name.replace(/\//g, '%2f')}/${version}`
     const response = await request(url)
     if (response.status === 404) return false
     if (!response.ok) fail(undefined, `the registry answered ${response.status} for ${url}`)
