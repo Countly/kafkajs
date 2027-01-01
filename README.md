@@ -26,7 +26,7 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
-**Built for large batches.** `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number. Earlier offsets, aborted transactions and control records are left out.
+**Built for large batches.** `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number.
 
 - **Fast on a backlog:** on Node.js 24, one process handled **964,271 records of 256 bytes per second**, with a median of **3,824 records per callback**.
 - **3.2 to 9.0 times as fast as `@confluentinc/kafka-javascript`** on backlogs of 256-byte and 1 KiB records, with the same fetch sizes and its default fetch queue pause of 1,000 ms. With that pause cut to 10 ms, it was still 2.0 to 5.1 times as fast as Confluent's native API.

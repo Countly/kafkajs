@@ -15,7 +15,7 @@ How `@countly/kafkajs` 3.2.0 compares with 3.1.1, `@platformatic/kafka` 2.24.0, 
 
 ## <a name="summary"></a> Summary
 
-**Built for large batches.** `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number. Earlier offsets, aborted transactions and control records are left out.
+**Built for large batches.** `eachBatch` hands you the eligible records of one partition fetch together, without a separate limit on their number.
 
 - On Node.js 24, one process handled **964,271 records of 256 bytes per second** from a constant backlog, with a median of **3,824 records per callback** at 1 MiB per partition.
 - On backlogs of 256-byte and 1 KiB records it was **3.2 to 9.0 times** as fast as Confluent with the same fetch sizes and Confluent's default fetch queue pause. With that pause cut to 10 ms, it was **2.0 to 5.1 times** as fast as the native API, and 2.5 to 9.7 times as fast as the compatible API.
