@@ -173,7 +173,7 @@ Only the clients you name are loaded, and `@countly/kafkajs`, which creates the 
 
 ## Reading the results
 
-- Every line of the output has the installed `version` of its client, also when the run failed. Quote it with the figures. A successful run has the same value in `result.environment.client`. Lines written before `version` was added have only that one, and failed runs among them have neither.
+- Every line of the output has the installed `version` of its client, also when the run failed. Quote it with the figures. A line with a `result` has the same value in `result.environment.client`, and the Node.js version in `result.environment.node`. That includes a run with reported problems, which makes `run.js` exit with status 1. A line with a top-level `error` has no `result`, so it has no Node.js version. Lines written before `version` was added have the client version only in `result`, so those with an `error` do not have it.
 - Compare clients within a round, then take the median of those ratios. Report `worstTenSecondsPerSecond` beside `recordsPerSecond`.
 - The `paced` workloads give every client the same rate. They compare CPU, memory, latency and lag, not throughput.
 - `latencyMs` is the time from the producer's timestamp to the start of the handler, so the two machines need synchronized clocks.
@@ -185,7 +185,7 @@ Use only runs on Node.js 26.x for figures you publish in this repository. Do not
 
 These rules are for every run you collect from now on:
 
-- Record the full version, such as 26.15.1, in the result of every client and every run, from the process that was measured. This runner does it in `result.environment.node` of a successful run. A failed run has no `result`, so it does not have the version. Any other test program, also one for faults or loading, must do the same. Check it in every result, and publish it with the figures.
+- Record the full Node.js version, such as 26.15.1, in the result of every client and every run, from the process that was measured. This runner does it in `result.environment.node` of every line with a `result`. Any other test program, also one for faults or loading, must do the same. Check it in every result, and publish it with the figures.
 - Record the source of every package: the npm version, or the commit it was packed from.
 - Do not pool unrelated runs from different machines, dates or setups, and do not compare their rates. If a machine is lost, you can go on with a replacement as long as all clients of a round ran on the same machines. Repeat an interrupted round in full. Trials that are not paired, such as faults, can be finished on the replacement. Say so with the figures.
 - Leave out figures from mixed or unverified versions.
