@@ -706,8 +706,9 @@ says so, `groupProtocol: 'consumer'`.
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
   checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count.
 
-  The check reads every encoded byte of the batch and can reduce throughput. `checkCrcs: false`
-  turns it off, at the price described in the [known issues](#known-issues).
+  The check covers the encoded bytes of the batch from its attributes field onward and can reduce
+  throughput. `checkCrcs: false` turns it off, at the price described in the
+  [known issues](#known-issues).
 
   A checksum mismatch halts the affected partition (see the item on halted partitions).
   Other partitions keep delivering. Passing `checkCrcs: false` to the consumer or to
@@ -2565,7 +2566,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   is on it. A partition of another topic whose leader moved to a living broker is then not read
   until the partition without a leader has one again. With the classic protocol, the healthy
   partitions stop too after a while, and the consumer crashes and restarts until then.
-  With `groupProtocol: 'consumer'` they are still read. kafkajs 2.2.4 stops too. No record is
+  With `groupProtocol: 'consumer'` they are still read. No record is
   lost: every record is delivered once the broker is back. A broker that was away only briefly can
   take longer to be read again. Fixed in 3.0.1.
   During a long fetch, the consumer keeps looking for missing leaders even if it has to reload
@@ -2670,16 +2671,18 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   was processing when the id changed can still be delivered again. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Checking checksums adds work to reading.** The consumer now checks the checksum of every batch,
-  and kafkajs 2.2.4 never did. The check reads every encoded byte of the batch, so the work grows
-  with the size of the batch as it was sent, and it can reduce throughput. *What to do:* nothing, if
-  your consumers keep up. Otherwise compress in the producer, so that there are fewer bytes to check.
+  and kafkajs 2.2.4 never did. The check covers the encoded bytes of a record batch from its
+  attributes field onward, so the work grows with them, and it can reduce throughput. *What to do:*
+  nothing, if your consumers keep up. Otherwise compress in the producer, which can reduce the bytes
+  to check if your data compresses well.
   `checkCrcs: false` on the consumer turns the check off. The price: a record that was damaged on a
   disk or on the way can reach your handler without an error or an event, as in 2.2.4.
 - **A consumer can stop with `No broker available` when all brokers are gone, and then restarts by
   itself.** When no known broker can be reached, the client empties its broker list and starts again
   from your `brokers` list. A consumer that begins to fetch at that moment finds no broker, reports
-  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts. kafkajs
-  2.2.4 can crash in the same way. No record is lost. The new run starts from the last committed offsets, so records
+  a `CRASH` event with `KafkaJSNoBrokerAvailableError` and `restart: true`, and restarts.
+  kafkajs 2.2.4 can also report this error if fetching starts with an empty broker list.
+  No record is lost. The new run starts from the last committed offsets, so records
   after them can be delivered again. The old member cannot leave the group while no broker answers,
   so the group can also wait until its `sessionTimeout` has passed. Fixed in 3.0.1. *What to do:* nothing, unless
   your `restartOnFailure` returns `false`: then return `true` for this error, or start the consumer
@@ -2698,7 +2701,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   If that broker was the group's coordinator, a request to it first has to time out. The client then
   asks a broker for the new coordinator, in random order, and can pick the same silent broker, whose
   other connection still looks healthy. That costs a second `requestTimeout` (30 seconds by
-  default), and the group stops for that time too. No record is lost. kafkajs 2.2.4 stops as well.
+  default), and the group stops for that time too. No record is lost.
   In 3.0.1 the client tries the silent broker last for 30 seconds after the timeout
   or until it answers, whichever comes first. *What to do:*
   upgrade to 3.0.1. In 3.0.0 a lower `requestTimeout` shortens each wait. Keep it above the slowest
@@ -2707,7 +2710,8 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   created a partition yet, the consumer asks again at once, without a pause, until the partition is
   there. With the new consumer protocol these joins stay inside the client: the broker gets
   more `ListOffsets` requests, but the group is not disturbed. No record is lost or repeated, and the
-  consumer reads as soon as the partition exists. kafkajs 2.2.4 does the same.
+  consumer reads as soon as the partition exists. kafkajs 2.2.4, which has only
+  the classic protocol, does the same.
   In 3.0.1 the consumer still retries immediately. Fixed in 3.1.0, which
   waits 150 ms before each new attempt. *What to do:* upgrade to 3.1.0. On 3.0.x, nothing; or start
   the consumer a few seconds after the topic is created.

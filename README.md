@@ -127,7 +127,7 @@ If many sends to one partition overlap, the new option [`maxInFlightPerPartition
 
 ### Compared with other clients
 
-Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. Reading speed is from Node.js 26, and sending speed and loading time are from Node.js 24. The fault row counts both versions together: 27 trials on Node.js 24 and 18 on Node.js 26 for each configuration. In the reading tests, every client used the same fetch sizes and checked checksums, and Confluent kept its default fetch queue pause of 1,000 ms. Bold marks the highest median in the speed rows, and the best result in the others. Differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
+Measured against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1. Reading speed is from Node.js 26, and sending speed and loading time are from Node.js 24. The fault row counts both versions together: 27 trials on Node.js 24 and 18 on Node.js 26 for each configuration. In the reading tests, every client used the same fetch sizes and checked checksums, and Confluent kept its default fetch queue pause of 1,000 ms. Bold marks the highest median in the speed rows, and the best result in the others. In the reading rows, which come from the backlog tests, differences of less than about 5% are noise. That covers Countly and Platformatic with 1 KiB records, and the two Confluent APIs with 100 KiB records.
 
 | | `@countly/kafkajs` 3.2.0 | Platformatic | Confluent, KafkaJS-compatible | Confluent, native |
 |---|--:|--:|--:|--:|

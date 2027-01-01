@@ -65,7 +65,7 @@ Median of 8 runs, except Platformatic with 256 B: 7 runs, because [one was left 
 
 ### Countly 3.2.0 divided by the other client
 
-Median of the ratios of the paired rounds, so a value can differ a little from dividing two medians. There are 8 pairs, except 7 for Platformatic with 256 B. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: treat differences of less than about 5% as noise. These are medians, and single rounds varied more: from 0.91 to 1.20. The Platformatic rate for JSON parsing, 0.96 with single rounds from 0.91 to 1.02, is within the noise.
+Median of the ratios of the paired rounds, so a value can differ a little from dividing two medians. There are 8 pairs, except 7 for Platformatic with 256 B. A rate above 1 and a CPU value below 1 are better for Countly. Countly 3.2.0 against itself gave 0.99 to 1.02 for the rate: in these backlog tests, treat differences of less than about 5% as noise. These are medians, and single rounds varied more: from 0.91 to 1.20. For JSON parsing, the rate of Countly divided by that of Platformatic had a median of 0.96, with single rounds from 0.91 to 1.02, which is within the noise.
 
 | Workload | Measure | 3.1.1 | Platformatic | Confluent compatible, 32 | Confluent compatible, 1,000 | Confluent native |
 | --- | --- | --: | --: | --: | --: | --: |
