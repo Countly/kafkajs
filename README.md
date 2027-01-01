@@ -26,6 +26,14 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
+**Fast, and steady under faults:**
+
+- **Sustained high-rate reading:** with a constant backlog of 256-byte and 1 KiB records, `eachBatch` handled **3.2 to 9 times** as many records per second as `@confluentinc/kafka-javascript` with its default fetch settings.
+- **Recovery without a restart by hand:** it passed **all 45 fault trials** on three brokers, from a killed partition leader to a full outage, and lost no record.
+- **Safer defaults, simple install:** idempotent sends, checked checksums and commits that follow your handler, with no required dependencies, no install script and no C++ toolchain.
+
+It is not the fastest at everything: `@platformatic/kafka` read faster, Confluent read 100 KiB records faster, and both sent faster. The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have every result.
+
 **Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
 
 ## Requirements
@@ -116,7 +124,34 @@ Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. 
 
 If many sends to one partition overlap, the new option [`maxInFlightPerPartition`](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#in-flight) can raise its throughput further: to 3.8 times that of 3.1.1 in one test with 16 senders. It is off by default. The [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) has the results, how they were measured, and how to tune a producer and a consumer.
 
+### Compared with other clients
+
+Measured on Node.js 24 against `@platformatic/kafka` 2.24.0 and `@confluentinc/kafka-javascript` 1.11.1, with the same fetch sizes and with checksums checked in every client. The best result of each row is bold.
+
+| | `@countly/kafkajs` 3.2.0 | Platformatic | Confluent, KafkaJS-compatible | Confluent, native |
+|---|--:|--:|--:|--:|
+| Read 256-byte records | 964,000/s | **1,443,000/s** | 130,000/s | 108,000/s |
+| Read and parse 1 KiB records | 257,000/s | **311,000/s** | 76,000/s | 72,000/s |
+| Read 100 KiB records | 4,900/s | 6,500/s | **8,500/s** | 6,500/s |
+| Send 10 KiB records, 50 per send | 24,328/s | **31,320/s** | 29,098/s | 30,502/s |
+| Fault trials passed | **45 of 45** | 37 of 45, or **45** with `recoverFetchErrors` | **45 of 45** | **45 of 45** |
+| Load the package | 37 ms | 96 ms | **20 ms** | **20 ms** |
+
+![Reading small records: Countly 3.2.0 is 3.2 to 9 times as fast as Confluent, and Platformatic is the fastest](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-consume-small.svg)
+
+![Reading in batches and catching up: Countly and Platformatic clear a 10-second backlog within 10 seconds, Confluent needs 40 seconds or more with its default settings](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-sustained-batch.svg)
+
+![Sending in batches: Countly 3.2.0 is faster than 3.1.1, and Platformatic and Confluent are faster than both](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-produce-batched.svg)
+
+![16 senders to one partition: maxInFlightPerPartition 5 gives 3.8 times the rate of 3.1.1, and Platformatic and Confluent are faster](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-produce-concurrent.svg)
+
+![Broker faults and loading time: Countly passed 45 of 45 fault trials and loads in 37 ms](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-faults-and-startup.svg)
+
+These tests used brokers with their log in memory, without TLS or compression. The [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) have all tables, the method and the limits.
+
 ### Compared with kafkajs 2.2.4
+
+![Upgrading from kafkajs 2.2.4: the change from 2.2.4 to 3.0.0 and, in a separate test, from 3.1.1 to 3.2.0](https://raw.githubusercontent.com/Countly/kafkajs/v3.2.0/docs/assets/bench-upgrade-224-to-320.svg)
 
 Measured with 3.0.0, both clients with their default settings. Batches and small messages are faster. Sending one message at a time and reading larger uncompressed messages are slower, and the producer needs more memory.
 
@@ -153,7 +188,7 @@ Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted ma
 | Topic | Pages |
 |---|---|
 | Start | [Getting started](./docs/GettingStarted.md) · [Introduction to Kafka](./docs/KafkaIntro.md) · [FAQ](./docs/FAQ.md) |
-| Use | [Configuration](./docs/Configuration.md) · [Performance](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
+| Use | [Configuration](./docs/Configuration.md) · [Performance](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md) · [Benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
 | Operate | [Retries](./docs/RetryDetailed.md) · [Events](./docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](./docs/CustomLogger.md) |
 | Log in | [OAuth](./docs/OAuth.md) · [Custom authentication](./docs/CustomAuthenticationMechanism.md) |
 | Upgrade | [Migration guide](./docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](./docs/PreReleases.md) |
