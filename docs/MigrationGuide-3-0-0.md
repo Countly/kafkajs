@@ -236,8 +236,8 @@ notice and what, if anything, to do.
   needs more, raise `batchSize` (and `bufferMemory`), pass arrays of messages per `send()`,
   spread the records over more partitions or, from 3.2.0, set `maxInFlightPerPartition`: see "Running
   at high throughput" in the producing guide.
-  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes about 2 % longer
-  (about 30 µs on a 1.5 ms send) than with `idempotent: false`, which removes that cost and gives
+  At the default `linger` of 0, an awaited single `send()` of an idempotent producer takes slightly longer
+  than with `idempotent: false`, which removes that cost and gives
   up the protection against duplicates and reordering on retry.
 
 - **An idempotent producer's sequence state is bounded.** When the producer holds partitions
@@ -706,19 +706,13 @@ says so, `groupProtocol: 'consumer'`.
 
 - **CRC32C verification is on by default (`checkCrcs`)**. The consumer now checks every fetched
   record batch's CRC32C checksum before delivering it, instead of reading and discarding the
-  checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count: an
-  isolated decode-loop benchmark measured roughly +0.6µs on a 481B/10-record batch, +19µs on a
-  ~21KB/100-record batch, and +225µs on a ~250KB/500-record batch (median of 3 runs).
+  checksum as kafkajs 2.2.4 did. The cost is proportional to batch size, not record count.
 
-  In the end-to-end benchmark of 3.0.0-rc.1 on Node 24 and Kafka 4.4.0, the consumer used 4.41 µs
-  of CPU per 1 KB message with the defaults and 3.29 µs with settings matched to kafkajs 2.2.4.
-  The defaults delivered about 26% fewer messages per second than the matched settings, and about
-  10% fewer than kafkajs 2.2.4. The CPU profile identified
-  CRC32C as the largest extra cost. The matched settings disabled CRC checks and also
-  changed the session timeout and the in-flight request limit. With those settings, the
-  consumer delivered about 20% more messages per second than kafkajs 2.2.4.
+  In the end-to-end benchmark of 3.0.0-rc.1, the CPU profile identified CRC32C as the largest extra
+  cost of reading with the defaults, compared with settings matched to kafkajs 2.2.4. The matched
+  settings turned the check off, and also changed the session timeout and the in-flight request limit.
 
-  The benchmark of 3.0.0 measured reading by message size. Uncompressed batches were read 24% more
+  The benchmark of 3.0.0 on Node.js 26 measured reading by message size. Uncompressed batches were read 24% more
   slowly than in kafkajs 2.2.4 at 1 KB and 48% more slowly at 10 KB. `checkCrcs: false` removes this
   cost, at the price described below. The [known issues](#known-issues) have the numbers.
 
@@ -1390,9 +1384,9 @@ With consumer group protocol, after a fatal heartbeat the consumer waits for in-
   consumer subscribes to names or to a regex, never both. A JavaScript `RegExp` inside `topics`
   is matched client-side under both protocols and re-evaluated at existing metadata refresh opportunities. Its clones ignore g/y, and internal topics require an explicit literal name.
 - **`maxPrefetchBatches` is accepted but inert.** `0` (the default) and `1` behave identically:
-  the fetch loop is exactly what it was. The one-deep prefetch the option was to control measured
-  +2.45 % throughput against the ≥ +10 % the design required of it, and was withdrawn on that
-  number; the option is reserved so a later release can turn the prefetch on without a
+  the fetch loop is exactly what it was. The one-deep prefetch the option was to control did not
+  raise throughput enough to justify it, and was withdrawn; the option is
+  reserved so a later release can turn the prefetch on without a
   configuration change. A value of `2` or more is rejected at construction rather than clamped.
   See [Prefetching](Consuming.md#prefetching).
 - **A seek or commit made while the consumer is still resolving its initial offsets now wins.** It is no longer overwritten by the older answer. Nothing to change in code; the documented guarantees of `docs/Consuming.md` now hold. If you relied on the older answer overwriting your seek or commit, do the seek or commit again.
@@ -2696,7 +2690,7 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   was processing when the id changed can still be delivered again. *What to do:* stop the group's
   consumers before you delete the topic, and start them again once every broker shows the new one.
 - **Uncompressed batches are read more slowly than in kafkajs 2.2.4.** The consumer now checks the
-  checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0, with `eachBatch` and a
+  checksum of every batch, and 2.2.4 never did. In our benchmark of 3.0.0 on Node.js 26, with `eachBatch` and a
   handler that did little else, the consumer read this many messages per second:
 
   | Message size, uncompressed | kafkajs 2.2.4 | 3.0.0 | Difference |
@@ -2768,20 +2762,17 @@ These issues are known in 3.0.0. Where a fix has a planned version, the entry na
   connections do not add up. It closes when you disconnect the client or when the broker closes it.
   Fixed in 3.1.0, which closes the connection when the login fails. *What to do:* upgrade to 3.1.0.
   On 3.0.x, call `disconnect()` on the client when its login has failed and you do not try again.
-- **Sending one message at a time uses more client CPU.** On Node 24 and Kafka 4.4.0,
-  awaiting each single-message `send()` took about 78 µs longer at the median (14%) than
-  in kafkajs 2.2.4 with matched settings. A separate CPU profile measured about 122 µs
-  more client CPU time per send. Profiling slowed both clients.
+- **Sending one message at a time uses more client CPU.** Awaiting each single-message `send()`
+  takes longer than in kafkajs 2.2.4, also with matched settings, and uses more client CPU time.
 
   The producer copies records, preserves per-partition order, enforces a delivery deadline,
-  fences retries and handles the newer Produce response. For a batch of 500 records, the
-  synchronous part of `send()` took about 0.46 ms at the median in the profiled run.
-  Copying and sizing the records accounted for about 0.35 ms per call. The producer also
+  fences retries and handles the newer Produce response. In the synchronous part of `send()`,
+  most of the time goes to copying and sizing the records. The producer also
   added them to the batch before returning. As in kafkajs 2.2.4, the bytes of a `Buffer` may be
   shared, not copied. Change or reuse a `Buffer` only after every `send()` or `sendBatch()` that
   uses it has settled.
 
-  In the separate batched benchmark, throughput was about 30% higher than in kafkajs 2.2.4.
+  In the separate batched benchmark, throughput was higher than in kafkajs 2.2.4.
   To reduce the cost per message, pass several messages to `send()` or `sendBatch()`, or
   keep several sends in flight when your application can do so.
 

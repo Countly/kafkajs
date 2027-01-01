@@ -10,11 +10,11 @@
 
 Results against 3.1.1 and tuning advice are in the [performance guide](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md). The new [benchmarks](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Benchmarks.md) compare 3.2.0 with other Node.js clients, and [`scripts/benchmarks/peers/`](https://github.com/Countly/kafkajs/tree/v3.2.0/scripts/benchmarks/peers) lets you run a similar comparison.
 
-- An uncompressed Produce request of version 11 to 13 is written into one buffer of its exact size, so its record batches are no longer copied into the request. With 50 records of 10 KiB per send and version 13, the producer used about 19% less CPU per record.
-- The consumer decodes the records of a batch in place, without a buffer view and a decoder for each record. Decoding used 2% to 19% less CPU per record on Node.js 24 and 26, most with small records.
+- An uncompressed Produce request of version 11 to 13 is written into one buffer of its exact size, so its record batches are no longer copied into the request. With 50 records of 10 KiB per send and version 13, the producer used about 19% less CPU per record on Node.js 26.
+- The consumer decodes the records of a batch in place, without a buffer view and a decoder for each record. Decoding used 8% to 19% less CPU per record on Node.js 26, most with small records.
 - On Node.js 26.14 and later, the CRC32C checksum of record batches uses the built-in `zlib.crc32c`. Earlier versions keep the JavaScript implementation.
 - The client telemetry and SASL modules load on first use, so a client that uses neither does not load them at startup.
-- Reading 1 KiB records on Node.js 24 used 17% more resident memory than 3.1.1 in one benchmark. Limiting the size of V8's young generation removed most of the difference; a remaining increase of about 5% is not explained. See [Memory](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#memory) in the performance guide.
+- Reading 1 KiB records on Node.js 24 used more resident memory than 3.1.1 in one benchmark. Limiting the size of V8's young generation removed most of the difference; the rest is not explained. See [Memory](https://github.com/Countly/kafkajs/blob/v3.2.0/docs/Performance.md#memory) in the performance guide.
 
 ## 3.1.1 — 2026-12-30
 

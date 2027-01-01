@@ -1,38 +1,38 @@
 <svg xmlns="http://www.w3.org/2000/svg" width="820" height="556" viewBox="0 0 820 556" role="img" aria-labelledby="bench-consume-small-title bench-consume-small-desc" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', Helvetica, Arial, sans-serif">
 <title id="bench-consume-small-title">Reading small records</title>
-<desc id="bench-consume-small-desc">256-byte records: Countly 3.2.0 964,000 per second, Platformatic 1,443,000, Confluent compatible 130,000, Confluent native 108,000. 1 KiB records: 257,000, 311,000, 76,000 and 72,000.</desc>
+<desc id="bench-consume-small-desc">256-byte records: Countly 3.2.0 893,000 per second, Platformatic 1,139,000, Confluent compatible 127,000, Confluent native 105,000. 1 KiB records: 241,000, 250,000, 73,000 and 72,000.</desc>
 <rect x="1" y="1" width="818" height="554" rx="12" fill="#ffffff" stroke="#d9d9d9"/>
 <text x="28" y="44" font-size="24" font-weight="700" fill="#191919">Reading small records</text>
 <text x="28" y="70" font-size="15" fill="#5c5c5c">Records per second with a constant backlog. Longer is better.</text>
 <text x="28" y="106" font-size="17" font-weight="600" fill="#191919" text-anchor="start">256-byte records, each one read</text>
 <text x="250" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
-<path d="M262 125h195.1a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-195.1z" fill="#257de0"/>
-<text x="471.1" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">964,000</text>
+<path d="M262 125h229.6a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-229.6z" fill="#257de0"/>
+<text x="505.6" y="141" font-size="16" font-weight="700" fill="#191919" text-anchor="start">893,000</text>
 <text x="250" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
 <path d="M262 157h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
-<text x="570.0" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="start">1,443,000</text>
+<text x="570.0" y="173" font-size="16" font-weight="400" fill="#191919" text-anchor="start">1,139,000</text>
 <text x="250" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible</text>
-<path d="M262 189h22.8a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-22.8z" fill="#6a4ce2"/>
-<text x="298.8" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">130,000</text>
+<path d="M262 189h29.2a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-29.2z" fill="#6a4ce2"/>
+<text x="305.2" y="205" font-size="16" font-weight="400" fill="#191919" text-anchor="start">127,000</text>
 <text x="250" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
-<path d="M262 221h18.3a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-18.3z" fill="#00b894"/>
-<text x="294.3" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">108,000</text>
+<path d="M262 221h23.5a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-23.5z" fill="#00b894"/>
+<text x="299.5" y="237" font-size="16" font-weight="400" fill="#191919" text-anchor="start">105,000</text>
 <line x1="262" y1="120" x2="262" y2="248" stroke="#8a8a8a" stroke-width="1"/>
 <text x="28" y="288" font-size="17" font-weight="600" fill="#191919" text-anchor="start">1 KiB records, each one parsed as JSON</text>
 <text x="250" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="end">@countly/kafkajs 3.2.0</text>
-<path d="M262 307h242.3a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-242.3z" fill="#257de0"/>
-<text x="518.3" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="start">257,000</text>
+<path d="M262 307h283.3a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-283.3z" fill="#257de0"/>
+<text x="559.3" y="323" font-size="16" font-weight="700" fill="#191919" text-anchor="start">241,000</text>
 <text x="250" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Platformatic 2.24.0</text>
 <path d="M262 339h294.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-294.0z" fill="#f47230"/>
-<text x="570.0" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="start">311,000</text>
+<text x="570.0" y="355" font-size="16" font-weight="400" fill="#191919" text-anchor="start">250,000</text>
 <text x="250" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent compatible</text>
-<path d="M262 371h68.8a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-68.8z" fill="#6a4ce2"/>
-<text x="344.8" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="start">76,000</text>
+<path d="M262 371h83.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-83.0z" fill="#6a4ce2"/>
+<text x="359.0" y="387" font-size="16" font-weight="400" fill="#191919" text-anchor="start">73,000</text>
 <text x="250" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="end">Confluent native</text>
-<path d="M262 403h65.0a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-65.0z" fill="#00b894"/>
-<text x="341.0" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">72,000</text>
+<path d="M262 403h81.8a4.0 4.0 0 0 1 4.0 4.0v14.0a4.0 4.0 0 0 1 -4.0 4.0h-81.8z" fill="#00b894"/>
+<text x="357.8" y="419" font-size="16" font-weight="400" fill="#191919" text-anchor="start">72,000</text>
 <line x1="262" y1="302" x2="262" y2="430" stroke="#8a8a8a" stroke-width="1"/>
-<text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Node.js 24, 12 partitions, 2-minute runs that always had a backlog. Median of 8 runs.</text>
+<text x="28" y="472" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Node.js 26, 12 partitions, 2-minute runs with a constant backlog. Median of 8 runs, 7 for Platformatic at 256 bytes.</text>
 <text x="28" y="492" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Confluent is @confluentinc/kafka-javascript 1.11.1. All clients use the same fetch sizes.</text>
 <text x="28" y="512" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">Confluent has its default fetch.queue.backoff.ms of 1,000, and compatible its default of 32 records per batch.</text>
 <text x="28" y="532" font-size="13.5" font-weight="400" fill="#5c5c5c" text-anchor="start">With 100 KiB records the order changes, and Countly is the slowest: see the full tables.</text>

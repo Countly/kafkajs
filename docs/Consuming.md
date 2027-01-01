@@ -435,11 +435,11 @@ As in kafkajs 2.2.4, once a consumer's cached metadata is older than `metadataMa
 
 The classic session default is 45 seconds. A member that stops heartbeating can therefore be detected up to 15 seconds later than with the previous 30-second default, and a static member can restart within the longer session window. Set `sessionTimeout: 30000` to keep the previous value. `sessionTimeout` and `heartbeatInterval` reject non-integers, zero, negative values, NaN, Infinity and strings; the session also rejects values above 2147483647. `maxPollInterval` and its deprecated rebalanceTimeout alias retain their existing semantics. Under `groupProtocol: 'consumer'`, session and heartbeat settings remain broker-controlled, and explicitly supplying either classic option is rejected.
 
-The kept Fetch wait is `maxWaitTimeInMs: 5000`, and the kept response target is `maxBytes: 10485760`. These values are configuration defaults, not memory measurements. See [memory with large assignments](#large-assignment-memory) for what was measured.
+The kept Fetch wait is `maxWaitTimeInMs: 5000`, and the kept response target is `maxBytes: 10485760`. These values are configuration defaults, not memory measurements. See [memory with large assignments](#large-assignment-memory).
 
 ### <a name="large-assignment-memory"></a> Memory with large assignments
 
-`maxBytes` remains 10485760 (10 MiB). It is a response target, not a heap ceiling. An oversized first batch, decompression and concurrent Fetch requests to brokers can exceed it. In a benchmark of 3.0.0-rc.1 (1000 partitions, 200,000 uncompressed messages of 200 bytes, three brokers), peak resident memory was about 445 MB with a target of 10 MiB and 467 MB with 50 MiB. The heap still held after the run was about 72 MB and 145 MB. The whole topic was only about 40 MB, so this does not show the peak for a larger backlog. Size the heap for concurrent responses, decompressed batches and application-held records, and measure the application's actual workload before raising the response target.
+`maxBytes` remains 10485760 (10 MiB). It is a response target, not a heap ceiling. An oversized first batch, decompression and concurrent Fetch requests to brokers can exceed it. A larger target can also leave more heap in use after a run. Size the heap for concurrent responses, decompressed batches and application-held records, and measure the application's actual workload before raising the response target.
 
 ## <a name="static-membership"></a> Static membership
 
@@ -834,7 +834,7 @@ See also Kafka's [Consumer Rebalance Protocol](https://kafka.apache.org/44/opera
 const consumer = kafka.consumer({ groupId: 'my-group', maxPrefetchBatches: 1 })
 ```
 
-The one-deep prefetch the option was to control measured +2.45 % throughput against the ≥ +10 % the design required of it, and was withdrawn on that number. The option is kept, and reserved, so a later release can turn the prefetch on without asking you to change your configuration.
+The one-deep prefetch the option was to control did not raise throughput enough to justify it, and was withdrawn. The option is kept, and reserved, so a later release can turn the prefetch on without asking you to change your configuration.
 
 Any value other than `0` or `1` is rejected when you create the consumer, with `maxPrefetchBatches must be 0 or 1; deeper prefetch is not supported yet`.
 
