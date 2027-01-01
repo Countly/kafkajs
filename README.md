@@ -174,7 +174,7 @@ What costs more:
 | Highest memory of a producer sending batches | 232 to 245 MB | 280 to 312 MB | **+18% to +34%** |
 
 - **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next. In batches, a message costs about 30% less CPU time than in 2.2.4.
-- **Reading:** the consumer now checks the checksum of every batch, to find damaged records. The larger the uncompressed messages, the more this costs: in a second benchmark, of a build made shortly before the 3.0.0 release on Node.js 26, reading was 24% slower at 1 KB and 48% slower at 10 KB. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) have the numbers and what you can do.
+- **Reading:** the consumer now checks the checksum of every batch, to find damaged records. The larger the uncompressed messages, the more this costs. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
 
 Source of the tables: one benchmark of 22 December 2026, on one GitHub-hosted machine with Node.js 24.24.0 and three Kafka 4.4.0 brokers. Speed and CPU time per send are the median of five runs per client; the last two costs come from one run per workload. The full report is attached to the [3.0.0 release](https://github.com/Countly/kafkajs/releases/tag/v3.0.0). [How it is measured](./docs/Testing.md#benchmark-report). Your numbers will differ, so measure your own workload.
 

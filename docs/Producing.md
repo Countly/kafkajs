@@ -496,7 +496,7 @@ The consumers know how to decompress GZIP, so no further work is necessary.
 
 Snappy is built in for both producing and consuming. It writes Kafka's xerial framing with independent 32 KiB blocks and reads both xerial streams and raw blocks. No native Snappy dependency is required.
 
-Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread, yielding to the event loop after 256 KiB of work or 4,096 blocks and tokens. Reference throughput is about 100 MiB/s to decode and 40 MiB/s to encode; measure your payload and host.
+Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread, yielding to the event loop after 256 KiB of work or 4,096 blocks and tokens. Measure its speed with your payload and host.
 
 ### <a name="compression-lz4"></a> LZ4
 
