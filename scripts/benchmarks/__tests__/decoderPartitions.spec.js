@@ -78,6 +78,20 @@ const evidence = () =>
     }
   })
 
+/**
+ * @param {object} startup ns per decode of the startup rounds of each side; the first round takes twice that
+ * @returns {object[]} evidence whose array rows record their startup
+ */
+const startupEvidence = (startup) =>
+  evidence().map((input) => {
+    for (const { invocations } of input.arms.filter(({ name }) => name.startsWith('array-')))
+      for (const invocation of invocations) {
+        const ns = startup[invocation.side]
+        invocation.warmupRoundNsPerOp = [2 * ns, ...Array(9).fill(ns)]
+      }
+    return { ...input, arrayWarmupRounds: 10 }
+  })
+
 /** @param {object} row paired row @param {string} side A/C/B @param {number[]} samples @returns {void} */
 const setSamples = (row, side, samples) => {
   const fields = { A: 'oldNsPerOp', C: 'baselineControlNsPerOp', B: 'newNsPerOp' }
@@ -110,6 +124,7 @@ const collectorFor = (partition, now = () => 0, advance = () => {}) => {
         [arm.metric]: 100,
         roundNsPerOp: Array(arm.metric === 'nsPerFrame' ? 7 : 5).fill(100),
         ...(arm.metric === 'nsPerFrame' && { warmupRoundNsPerOp: [100, 100, 100] }),
+        ...(arm.name.startsWith('array-') && { warmupRoundNsPerOp: Array(10).fill(100) }),
       }
       return { status: 0, stdout: JSON.stringify(sample), stderr: '' }
     },
@@ -572,6 +587,60 @@ describe('Decoder measurement partitions', () => {
     }
   })
 
+  it('a slower array startup passes and is in the log and the job summary, and a steady loss of 6 % still fails', async () => {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'decoder-startup-'))
+    try {
+      const argv = startupEvidence({ A: 400000, C: 404000, B: 480000 }).flatMap((input) => {
+        const file = path.join(dir, `${input.partition}.json`)
+        fs.writeFileSync(file, JSON.stringify(input))
+        return ['--input', file]
+      })
+      const summary = path.join(dir, 'summary.md')
+      const lines = []
+      const env = { GITHUB_STEP_SUMMARY: summary }
+      expect(await main(argv, (line) => lines.push(line), env)).toBe(0)
+      const first = '800.0 to 960.0 us +20.00% (baseline copy +1.00%)'
+      const all = '440.0 to 528.0 us +20.00% (baseline copy +1.00%)'
+      const printed = `startup (not judged): first round ${first}, all rounds ${all}`
+      expect(lines.join('\n').split(printed)).toHaveLength(6)
+      const text = fs.readFileSync(summary, 'utf8')
+      expect(text).toContain('### Array row startup (not judged)')
+      expect(text.split(` | ${first} | ${all} |`)).toHaveLength(6)
+    } finally {
+      fs.rmSync(dir, { recursive: true, force: true })
+    }
+    for (const { name } of ARMS.filter(({ name }) => name.startsWith('array-'))) {
+      const steady = startupEvidence({ A: 400000, C: 400000, B: 400000 })
+      setSamples(
+        steady[2].arms.find((row) => row.name === name),
+        'B',
+        Array(30).fill(106)
+      )
+      expect(combine(steady)).toMatchObject({ pass: false, problems: [] })
+    }
+  })
+
+  it('a lost or short array startup fails, and a record from before it stays readable', () => {
+    for (const lose of [
+      (invocation) => delete invocation.warmupRoundNsPerOp,
+      (invocation) => invocation.warmupRoundNsPerOp.pop(),
+    ]) {
+      for (const lost of ['A', 'C', 'B']) {
+        const [, , input] = startupEvidence({ A: 100, C: 100, B: 100 })
+        const row = input.arms.find(({ name }) => name === 'array-decode:readUVarIntArray')
+        lose(row.invocations.find(({ side }) => side === lost))
+        expect(compare(input).pass).toBe(false)
+        expect(compare(input).problems).toEqual([expect.stringContaining('invalid invocation')])
+      }
+    }
+    const [, , unannounced] = startupEvidence({ A: 100, C: 100, B: 100 })
+    delete unannounced.arrayWarmupRounds
+    expect(compare(unannounced).pass).toBe(false)
+    const older = combine(evidence())
+    expect(older.pass).toBe(true)
+    expect(formatReport(older).split('first round not recorded')).toHaveLength(6)
+  })
+
   it('combines only complete disjoint partitions from the same trees and keeps all fifteen rows', () => {
     const valid = combine(evidence())
     expect(valid.pass).toBe(true)
@@ -699,9 +768,10 @@ describe('Decoder measurement partitions', () => {
     const collected = await second.collector.collect()
     expect(second.calls[0].timeoutMs).toBe(25 * 60 * 1000)
     expect(collected.timedOut).toBe(false)
-    const inputs = evidence()
+    const inputs = startupEvidence({ A: 100, C: 100, B: 100 })
     inputs[0] = { ...inputs[0], ...timedOut }
     expect(combine(inputs).pass).toBe(false)
+    expect(combine(inputs).problems).toContain('collection timed out')
   })
 
   it('requires a run partition and combines offline files without collecting again', async () => {

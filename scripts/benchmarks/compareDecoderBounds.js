@@ -17,8 +17,15 @@
  *
  * Live and offline modes use the same validation and verdict. Each row needs 30 positive finite
  * observations on A, C and B, paired by its invocation block/side and the recorded schedule.
- * Frame invocations also need three positive finite warm-up rounds. Unavailable codecs need all
- * 90 invocations to report absence in both trees, without errors.
+ * Frame invocations also need three positive finite warm-up rounds, array invocations ten. Unavailable
+ * codecs need all 90 invocations to report absence in both trees, without errors.
+ *
+ * The array rows judge steady decoding only: a candidate that is slower just while it starts up, within
+ * the ten warm-up rounds (the first 600 timed decodes of a process), no longer fails them. Those rounds
+ * are recorded for every side and shown, for information only, next to the row and in the job summary,
+ * with the difference between the two baseline copies as the noise. Records from before the warm-up
+ * rounds have no `arrayWarmupRounds`; they stay readable and say that startup is not recorded.
+ *
  * Bonferroni median intervals use all 15 registered rows, including unavailable optional codecs.
  * A/A interval and median calibration and all three spreads determine validity. PASS requires
  * both the paired upper candidate bound and the unpaired median ratio at most 1.05. A valid lower
@@ -36,11 +43,11 @@
  * of different roles, are not acceptance eligible. Every record names the role and both commits,
  * and every report and job summary starts with them.
  *
- * The summary holds { role, baselineSha, candidateSha, node, registeredRows, seed, schedule, arms,
- * unavailable, unavailableInvocations, timedOut, repeats, result }. The result records informationOnlyRows
- * with their reasons, noiseAcceptedRows naming strict rows accepted under either noise rule, and
- * noiseAcceptedReasons giving each such row its verdict and reason. --combine appends that table
- * to $GITHUB_STEP_SUMMARY when it is set.
+ * The summary holds { role, baselineSha, candidateSha, node, arrayWarmupRounds, registeredRows, seed,
+ * schedule, arms, unavailable, unavailableInvocations, timedOut, repeats, result }. The result records
+ * informationOnlyRows with their reasons, the startup of each array row, noiseAcceptedRows naming
+ * strict rows accepted under either noise rule, and noiseAcceptedReasons giving each such row its
+ * verdict and reason. --combine appends that table to $GITHUB_STEP_SUMMARY when it is set.
  * Arms retain oldNsPerOp, newNsPerOp,
  * baselineControlNsPerOp and invocations with explicit block and A/C/B side. The old unpaired
  * delta is printed as information only. Each round has its own 25-minute deadline and is never
@@ -77,7 +84,9 @@ const BLOCKS = 30
 /** Rounds of a partition whose first round is not clean, that one included. */
 const ROUNDS = 3
 /** What every partition of a comparison, and every round of a partition, must agree on. */
-const IDENTITY = ['role', 'baselineSha', 'candidateSha', 'node']
+const IDENTITY = ['role', 'baselineSha', 'candidateSha', 'node', 'arrayWarmupRounds']
+/** Startup rounds each array invocation reports (see arrayDecode.js). */
+const ARRAY_WARMUP_ROUNDS = 10
 const COLLECTION_DEADLINE_MS = 25 * 60 * 1000
 const MAX_RATIO = 1.05
 const MIN_CONTROL_RATIO = 0.95
@@ -194,6 +203,8 @@ const validSample = (value) => typeof value === 'number' && Number.isFinite(valu
 /** @param {*} values @param {number} count @returns {boolean} complete positive finite samples */
 const validSamples = (values, count = BLOCKS) =>
   Array.isArray(values) && values.length === count && Array.from(values).every(validSample)
+/** @param {string} name registered row @returns {boolean} a row whose startup is recorded apart */
+const isArrayRow = (name) => name.startsWith('array-decode:')
 /** @param {*} seed @returns {boolean} a reproducible unsigned 32-bit seed */
 const validSeed = (seed) => Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff
 
@@ -245,9 +256,10 @@ const medianInterval = (samples, m) => {
  * @param {object} row measured row
  * @param {string[][]} schedule pre-recorded order of each block
  * @param {boolean} [requireWork] require revised work accounting in each invocation
+ * @param {number} [arrayWarmupRounds] startup rounds of each array invocation; none in an older record
  * @returns {string[]} errors in identity, samples, pairing or internal rounds
  */
-const rowProblems = (row, schedule, requireWork = false) => {
+const rowProblems = (row, schedule, requireWork = false, arrayWarmupRounds = 0) => {
   const problems = []
   const arm = ARMS.find(({ name }) => name === row?.name)
   if (!arm) return [`unknown arm ${String(row?.name)}`]
@@ -258,6 +270,8 @@ const rowProblems = (row, schedule, requireWork = false) => {
   if (!Array.isArray(row.invocations) || row.invocations.length !== BLOCKS * 3) {
     return [...problems, `${row.name}: needs 90 paired invocations`]
   }
+  const arrayWarmups = isArrayRow(arm.name) ? arrayWarmupRounds : 0
+  const warmups = arm.metric === 'nsPerFrame' ? 3 : arrayWarmups
   Array.from(row.invocations).forEach((invocation, index) => {
     const block = Math.floor(index / 3)
     const side = schedule?.[block]?.[index % 3]
@@ -273,7 +287,7 @@ const rowProblems = (row, schedule, requireWork = false) => {
       !validSample(invocation[arm.metric]) ||
       invocation[arm.metric] !== row[SIDES[side]]?.[block] ||
       !validSamples(invocation.roundNsPerOp, rounds) ||
-      (arm.metric === 'nsPerFrame' && !validSamples(invocation.warmupRoundNsPerOp, 3)) ||
+      !validSamples(invocation.warmupRoundNsPerOp ?? [], warmups) ||
       median(invocation.roundNsPerOp) !== invocation[arm.metric]
     )
       problems.push(`${row.name}: invalid invocation ${index} in block ${block}`)
@@ -296,6 +310,8 @@ const validateInput = (input) => {
     problems.push('baselineSha and candidateSha are the same commit')
   if (typeof input.node !== 'string' || !input.node)
     problems.push('node must name the shared Node version')
+  if (![undefined, ARRAY_WARMUP_ROUNDS].includes(input.arrayWarmupRounds))
+    problems.push(`arrayWarmupRounds must be ${ARRAY_WARMUP_ROUNDS}, or absent in an older record`)
   if (JSON.stringify(input.registeredRows) !== JSON.stringify(REGISTERED_ROWS))
     problems.push('registeredRows must include every registered row in order')
   if (
@@ -320,7 +336,7 @@ const validateInput = (input) => {
     if (!row || seen.has(row.name)) problems.push('arm name is missing or duplicated')
     seen.add(row?.name)
     if (partitioned && !names.includes(row?.name)) problems.push('row is outside its partition')
-    problems.push(...rowProblems(row, input.schedule, partitioned))
+    problems.push(...rowProblems(row, input.schedule, partitioned, input.arrayWarmupRounds))
   }
   const declared = declaredUnavailable(input.unavailable, seen, problems)
   if (partitioned && declared.size)
@@ -412,8 +428,35 @@ const medianWithin = (a, b) => {
 }
 
 /**
+ * Compares the startup of an array row between baseline A and candidate B, and between A and its copy
+ * C. No verdict reads it.
  * @param {object} row structurally paired observations
- * @returns {object} validity calibration, paired intervals and the strict verdict
+ * @returns {{ first: object, all: object }|undefined} unpaired medians of the first startup round and
+ *   of the mean of all of them, in nanoseconds per decode; undefined when the row records no startup
+ */
+const startupOf = ({ name, invocations }) => {
+  if (!isArrayRow(name) || !invocations[0].warmupRoundNsPerOp) return undefined
+  const medians = (read) => {
+    const [oldMedian, newMedian, controlMedian] = ['A', 'B', 'C'].map((side) =>
+      median(invocations.filter((i) => i.side === side).map((i) => read(i.warmupRoundNsPerOp)))
+    )
+    return {
+      oldMedian,
+      newMedian,
+      controlMedian,
+      slowdownPercent: (newMedian / oldMedian - 1) * 100,
+      controlPercent: (controlMedian / oldMedian - 1) * 100,
+    }
+  }
+  return {
+    first: medians(([first]) => first),
+    all: medians((rounds) => rounds.reduce((total, ns) => total + ns, 0) / rounds.length),
+  }
+}
+
+/**
+ * @param {object} row structurally paired observations
+ * @returns {object} validity calibration, paired intervals, the strict verdict and an array row's startup
  */
 const judgeRow = (row) => {
   const A = row.oldNsPerOp
@@ -454,6 +497,7 @@ const judgeRow = (row) => {
     spreads,
     verdict,
     problems,
+    startup: startupOf(row),
   }
 }
 
@@ -539,7 +583,12 @@ const noiseAcceptance = (arms, problems) => {
 const compareRound = (input) => {
   const problems = validateInput(input)
   const arms = (Array.isArray(input?.arms) ? input.arms : []).map((row) => {
-    const issues = rowProblems(row, input.schedule, input.partition !== undefined)
+    const issues = rowProblems(
+      row,
+      input.schedule,
+      input.partition !== undefined,
+      input.arrayWarmupRounds
+    )
     return issues.length ? { name: row?.name, verdict: 'invalid', problems: issues } : judgeRow(row)
   })
   const unavailable = Array.isArray(input?.unavailable) ? input.unavailable : []
@@ -664,6 +713,19 @@ const formatRound = ({ clean, verdict, slowdownPercent }) =>
     : ` ${slowdownPercent >= 0 ? '+' : ''}${slowdownPercent.toFixed(2)}%`) +
   (clean ? '' : ' (not clean)')
 
+/** @param {number} percent @returns {string} the percentage with its sign */
+const signed = (percent) => `${percent >= 0 ? '+' : ''}${percent.toFixed(2)}%`
+
+/**
+ * @param {object} [part] the first startup round or all of them, as `startupOf` compares them
+ * @returns {string} baseline to candidate, and the baseline copy against the baseline
+ */
+const formatStartup = (part) =>
+  part
+    ? `${(part.oldMedian / 1000).toFixed(1)} to ${(part.newMedian / 1000).toFixed(1)} us ` +
+      `${signed(part.slowdownPercent)} (baseline copy ${signed(part.controlPercent)})`
+    : 'not recorded'
+
 /** @param {ReturnType<typeof compare>} result @returns {string} per-row bounds and diagnostic delta */
 const formatReport = ({
   pass,
@@ -688,7 +750,11 @@ const formatReport = ({
         (arm.ratioInterval
           ? `R [${arm.ratioInterval.lower.toFixed(4)}, ${arm.ratioInterval.upper.toFixed(4)}]  ` +
             `Q [${arm.controlInterval.lower.toFixed(4)}, ${arm.controlInterval.upper.toFixed(4)}]  ` +
-            `unpaired ${arm.slowdownPercent >= 0 ? '+' : ''}${arm.slowdownPercent.toFixed(2)}% (information only)`
+            `unpaired ${arm.slowdownPercent >= 0 ? '+' : ''}${arm.slowdownPercent.toFixed(2)}% (information only)` +
+            (isArrayRow(arm.name)
+              ? `  startup (not judged): first round ${formatStartup(arm.startup?.first)}, ` +
+                `all rounds ${formatStartup(arm.startup?.all)}`
+              : '')
           : '') +
         (arm.problems.length ? `  ${arm.problems.join('; ')}` : '')
     ),
@@ -738,6 +804,7 @@ class MeasurementCollector {
     const registration = {
       ...(this.partition !== undefined && { partition: this.partition }),
       workMultipliers: { ...WORK_MULTIPLIERS },
+      arrayWarmupRounds: ARRAY_WARMUP_ROUNDS,
       seed: this.seed,
       registeredRows: [...REGISTERED_ROWS],
       schedule: this.schedule,
@@ -1012,13 +1079,14 @@ const formatIdentity = (input) => {
 
 /**
  * Appends the comparison's role and commits, the rows accepted as runner noise with verdict and
- * reason, and every round of the partitions measured three times, to the GitHub job summary.
+ * reason, every round of the partitions measured three times, and the startup of the array rows, to
+ * the GitHub job summary.
  * @param {string} file summary path from GITHUB_STEP_SUMMARY
  * @param {ReturnType<typeof combine>} result combined verdict
  * @param {object} identity a partition record naming the role and commits
  * @returns {void}
  */
-const appendStepSummary = (file, { noiseAcceptedReasons, repeated }, identity) => {
+const appendStepSummary = (file, { arms, noiseAcceptedReasons, repeated }, identity) => {
   const rows = Object.entries(noiseAcceptedReasons).map(
     ([name, { verdict, reason }]) => `| ${name} | ${verdict} | ${reason} |`
   )
@@ -1037,7 +1105,21 @@ const appendStepSummary = (file, { noiseAcceptedReasons, repeated }, identity) =
     : ['None: every first round was clean.']
   const lines = [formatIdentity(identity), '', '### Decoder rows accepted as runner noise', '']
   const repeats = ['', '### Decoder partitions measured in three rounds', '', ...rounds]
-  fs.appendFileSync(file, `${[...lines, ...table, ...repeats].join('\n')}\n`)
+  const arrayRows = arms.filter(({ name }) => isArrayRow(String(name)))
+  const startup = [
+    '',
+    '### Array row startup (not judged)',
+    '',
+    "Baseline to candidate, in the first measured round with the row's outcome.",
+    '',
+    '| Row | First startup round | All ten |',
+    '| --- | --- | --- |',
+    ...arrayRows.map(
+      (arm) =>
+        `| ${arm.name} | ${formatStartup(arm.startup?.first)} | ${formatStartup(arm.startup?.all)} |`
+    ),
+  ]
+  fs.appendFileSync(file, `${[...lines, ...table, ...repeats, ...startup].join('\n')}\n`)
 }
 
 /** @param {string} file @param {string} text @returns {void} writes evidence with parent directories */

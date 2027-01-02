@@ -402,6 +402,7 @@ describe('Decoder performance comparison', () => {
     expect(JSON.parse(saved.get(path.join('raw', 'schedule.json')))).toEqual({
       seed: 42,
       workMultipliers: WORK_MULTIPLIERS,
+      arrayWarmupRounds: 10,
       registeredRows: ARMS.map(({ name }) => name),
       schedule,
     })
@@ -812,6 +813,7 @@ const collectorFor = ({ missing = [], now = () => 0, advance = () => {} } = {}) 
                 cwd === 'NEW' ? 101 : 100
               ),
               ...(arm.metric === 'nsPerFrame' && { warmupRoundNsPerOp: [120, 110, 100] }),
+              ...(arm.name.startsWith('array-') && { warmupRoundNsPerOp: Array(10).fill(120) }),
             }
       return { status: 0, stdout: `${JSON.stringify(measurement)}\n`, stderr: '' }
     },
