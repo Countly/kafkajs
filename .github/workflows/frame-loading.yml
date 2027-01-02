@@ -1,0 +1,30 @@
+# Diagnosis on a temporary branch, never merged and never release evidence: whether the coalesced
+# frame row is slower than in 3.1.1 because of the client or because of what its process loads.
+# Runs once, on the push that creates the branch. A later push or a rerun measures nothing.
+name: Frame loading diagnosis
+on:
+  push:
+    branches: [diag/frame-loading]
+permissions:
+  contents: read
+jobs:
+  frame-loading:
+    if: github.event.created && github.run_attempt == '1'
+    runs-on: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name != github.repository && 'ubuntu-latest' || vars.GATE_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 75
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 26.15.1
+      - run: npm ci --ignore-scripts
+      - run: node scripts/benchmarks/frameLoading.js
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: frame-loading
+          retention-days: 90
+          include-hidden-files: true
+          path: .tmp/frame-loading.json
