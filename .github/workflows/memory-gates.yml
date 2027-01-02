@@ -19,6 +19,12 @@ permissions:
 concurrency:
   group: memory-gates-${{ github.ref }}-${{ inputs.only || 'all' }}-${{ inputs.replicates || '3' }}
   cancel-in-progress: true
+# The exact Node patch of each major, for every job of this workflow that sets up Node. Update them here by hand.
+# A bare major takes whatever patch the runner image has, and one run can get two images.
+env:
+  NODE_22: '22.24.0'
+  NODE_24: '24.24.0'
+  NODE_26: '26.15.1'
 jobs:
   select:
     if: github.event_name == 'workflow_dispatch' || (github.event_name == 'pull_request' && github.head_ref == 'p9m/memory-gates' && github.base_ref == 'master')
@@ -28,6 +34,8 @@ jobs:
     outputs:
       jobs: ${{ steps.select.outputs.jobs }}
       full: ${{ steps.select.outputs.full }}
+      # A called workflow cannot see `env`, so telemetry-verdicts passes these on.
+      node-versions: '{"22":"${{ env.NODE_22 }}","24":"${{ env.NODE_24 }}","26":"${{ env.NODE_26 }}"}'
     steps:
       - id: select
         timeout-minutes: 1
@@ -84,7 +92,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: 24, cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Run broker-free acceptance and retained sensitivity controls
@@ -132,7 +140,7 @@ jobs:
         with: { fetch-depth: 2 }
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: 24, cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - run: npm ci
         timeout-minutes: 4
       - name: Freeze contract and start owned cold base cluster
@@ -193,7 +201,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: 24, cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Authenticate completed producer and exact artifact bytes
@@ -294,7 +302,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Stamp the run and prepare the artifact directory
@@ -345,7 +353,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Observe pending compression in four serial public resource children
@@ -383,7 +391,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Prepare warm-up witness evidence
@@ -421,7 +429,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Run the admin and live-flags journal controls serially on the idle runner
@@ -452,7 +460,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '24', cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - name: Prepare diagnostic evidence and install dependencies
         timeout-minutes: 5
         run: |
@@ -520,7 +528,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
@@ -627,7 +635,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
@@ -723,7 +731,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
@@ -819,7 +827,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: '${{ matrix.node }}', cache: npm }
+        with: { node-version: "${{ env[format('NODE_{0}', matrix.node)] }}", cache: npm }
       - uses: actions/setup-java@v6
         timeout-minutes: 2
         with: { distribution: temurin, java-version: '21' }
@@ -904,7 +912,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: 24, cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Download every long-window artifact of this run separately
@@ -927,6 +935,7 @@ jobs:
     with:
       full: true
       memory-verdicts: true
+      node-versions: ${{ needs.select.outputs.node-versions }}
   telemetry-verdict-controls:
     needs: [select]
     if: contains(fromJSON(needs.select.outputs.jobs), 'telemetry-verdict-controls')
@@ -937,7 +946,7 @@ jobs:
         timeout-minutes: 1
       - uses: actions/setup-node@v7
         timeout-minutes: 1
-        with: { node-version: 24, cache: npm }
+        with: { node-version: '${{ env.NODE_24 }}', cache: npm }
       - run: npm ci
         timeout-minutes: 5
       - name: Require broker-free ownership, resource, health and share-envelope controls
