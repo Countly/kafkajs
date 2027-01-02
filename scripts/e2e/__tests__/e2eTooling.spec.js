@@ -1471,7 +1471,11 @@ describe('broker telemetry fixture', () => {
       if (!['share-soak', 'share-soak-verify'].includes(name)) expect(job.needs).toEqual(['select'])
       if (job.uses) {
         expect(job.uses).toBe('./.github/workflows/telemetry.yml')
-        expect(job.with).toEqual({ full: true, 'memory-verdicts': true })
+        expect(job.with).toEqual({
+          full: true,
+          'memory-verdicts': true,
+          'node-versions': '$' + '{{ needs.select.outputs.node-versions }}',
+        })
         expect(job['continue-on-error']).toBeUndefined()
         continue
       }
@@ -1617,7 +1621,7 @@ describe('broker telemetry fixture', () => {
       'if-no-files-found': 'error',
     })
     const diagnostic = workflow.jobs['retained-diagnostic']
-    expect(diagnostic.steps[1].with['node-version']).toBe('24')
+    expect(diagnostic.steps[1].with['node-version']).toBe('$' + '{{ env.NODE_24 }}')
     expect(diagnostic.env.TELEMETRY_RESOURCES_QUIET).toBe('1')
     const controls = diagnostic.steps.find((step) => step.name?.includes('control groups'))
     expect(controls.env.TELEMETRY_RESOURCES_QUIET).toBe('0')
@@ -1681,6 +1685,7 @@ describe('broker telemetry fixture', () => {
     expect(workflow.jobs.select.outputs).toEqual({
       jobs: '$' + '{{ steps.select.outputs.jobs }}',
       full: '$' + '{{ steps.select.outputs.full }}',
+      'node-versions': expect.any(String),
     })
     const source = step.run.match(/node <<'NODE'\n([\s\S]*?)\nNODE/)[1]
     const vm = require('vm')
@@ -1852,7 +1857,9 @@ describe('broker telemetry fixture', () => {
       },
     })
     expect(census.env.KAFKA_VERSION).toBe('$' + '{{ matrix.kafka }}')
-    expect(census.steps[1].with['node-version']).toBe('$' + '{{ matrix.node }}')
+    expect(census.steps[1].with['node-version']).toBe(
+      '$' + "{{ env[format('NODE_{0}', matrix.node)] }}"
+    )
     for (const identity of ['github.run_id', 'github.run_attempt', 'strategy.job-index'])
       expect(census.env.COMPOSE_PROJECT_NAME).toContain(identity)
     expect(census.env.TELEMETRY_RESOURCES_ARTIFACT_DIR).toBeUndefined()

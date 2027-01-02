@@ -537,7 +537,16 @@ describe('Producer > sendMessages', () => {
     })
     cluster.removeBroker = jest.fn()
 
-    await send({ topicMessages: [{ topic, messages }] })
+    // On the real clock, a slow machine makes the metadata old enough to be refreshed again.
+    jest.useFakeTimers({ doNotFake: ['nextTick', 'setImmediate'] })
+    try {
+      await Promise.all([
+        send({ topicMessages: [{ topic, messages }] }),
+        jest.advanceTimersByTimeAsync(2),
+      ])
+    } finally {
+      jest.useRealTimers()
+    }
 
     expect(cluster.refreshMetadata).toHaveBeenCalledTimes(1)
   })
