@@ -34,8 +34,8 @@ const V2_MIN_LENGTH = 49
 // A record is at least its length, attributes, timestamp delta, offset delta, key length, value
 // length and header count, one byte each.
 const MIN_RECORD_BYTES = 7
-// The bytes of `maxDecompressedBatchBytes` that pay for one record object: the heap a decoded
-// record costs (208 to 321 bytes, measured) rounded up to a power of two.
+// The bytes of `maxDecompressedBatchBytes` that pay for one record object: an allowance for
+// the heap of a decoded record, not a measured cost or a maximum.
 const RECORD_CEILING_BYTES = 512
 // The bytes of `maxDecompressedBatchBytes` that pay for one decoded header, by the same rule.
 const HEADER_CEILING_BYTES = 256
