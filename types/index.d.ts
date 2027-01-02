@@ -473,7 +473,8 @@ export interface ConsumerConfig extends ClientTelemetryConfig {
    * The most a record batch may decompress to, in bytes, for every codec. Default 1073741824
    * (1 GiB); an integer from 1 to 2147483647. A batch past it halts its partition
    * (`consumer.partition_halted`) until `consumer.seek` moves past it. Not a limit on the
-   * process's memory: each concurrent fetch may hold up to this much. The same value also sets a
+   * process's memory: each concurrent fetch may decompress to about twice this much (its answer's
+   * budget and one full-size turn), and decoded records add to it. The same value also sets a
    * derived ceiling of `max(1, floor(value / 512))` records per batch, checked before any record
    * is allocated; a batch can pass the byte limit and still exceed the record ceiling (it then
    * halts the partition the same way), and raising this option raises both. For sizing,
