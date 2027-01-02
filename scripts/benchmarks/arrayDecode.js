@@ -20,9 +20,12 @@
  * the tree it sits in. The comparison copies it into the baseline tree, so both trees run the same
  * bytes.
  *
+ * It judges steady decoding. The first timed rounds are startup: their times are printed, but they do
+ * not set the result, so a slowdown that ends within them does not change `nsPerOp`.
+ *
  * Usage: node scripts/benchmarks/arrayDecode.js --arm <name> [--iterations 300]
- * Prints one JSON line: { available, arm, iterations, nsPerOp, roundNsPerOp, opsPerSecond, elements }, where
- * `elements` is how many elements of the widest array one decode returns.
+ * Prints one JSON line: { available, arm, iterations, nsPerOp, warmupRoundNsPerOp, roundNsPerOp,
+ * opsPerSecond, elements }, where `elements` is how many elements of the widest array one decode returns.
  */
 const Encoder = require('../../src/protocol/encoder')
 const { decode: decodeProduceV7 } = require('../../src/protocol/requests/produce/v7/response')
@@ -39,6 +42,13 @@ const TOPIC = 'bench-topic'
 const OPTIONS = { checkCrcs: false, maxDecompressedBatchBytes: 4194304 }
 const DEFAULT_ITERATIONS = 300
 const WARMUP = 50
+/**
+ * Startup rounds before the judged ones, 600 decodes at 300 iterations. The number comes from
+ * `readUVarIntArray` timed in groups of 600 decodes on one Intel machine, where the groups after
+ * the first were level in 3.1.1 and the 3.2.0 candidate. How hosted runners behave after decode 351
+ * is not yet measured.
+ */
+const WARMUP_ROUNDS = 10
 const ROUNDS = 5
 
 const USAGE =
@@ -266,15 +276,16 @@ const prepare = async (name) => {
 }
 
 /**
- * Decodes the response `iterations` times (after an untimed warmup), split into equal rounds, and
- * reports the median round so a single scheduling hiccup does not set the result. Repetitions
- * increase operation count within each round while preserving nanoseconds per decode.
+ * Decodes the response `iterations` times, split into equal rounds, and reports the median round so a
+ * single scheduling hiccup does not set the result. An untimed warmup and `WARMUP_ROUNDS` timed
+ * startup rounds of the same size come first; the startup rounds are returned but never judged.
+ * Repetitions increase operation count within each round while preserving nanoseconds per decode.
  * @param {Buffer} raw
  * @param {ArrayArm} arm
- * @param {number} iterations timed iterations to run
+ * @param {number} iterations judged iterations to run
  * @param {number} [workMultiplier] repetitions per operation, including warmup
  * @throws {Error} when the multiplier is not a positive integer
- * @returns {Promise<{ nsPerOp: number, roundNsPerOp: number[], opsPerSecond: number }>}
+ * @returns {Promise<{ nsPerOp: number, warmupRoundNsPerOp: number[], roundNsPerOp: number[], opsPerSecond: number }>}
  */
 const run = async (raw, { decode }, iterations, workMultiplier = 1) => {
   if (!Number.isSafeInteger(workMultiplier) || workMultiplier < 1) throw new Error(USAGE)
@@ -283,33 +294,33 @@ const run = async (raw, { decode }, iterations, workMultiplier = 1) => {
   }
 
   const perRound = Math.floor(iterations / ROUNDS) * workMultiplier
-  const roundNsPerOp = []
-  for (let round = 0; round < ROUNDS; round++) {
+  const timedNsPerOp = []
+  for (let round = 0; round < WARMUP_ROUNDS + ROUNDS; round++) {
     const started = process.hrtime.bigint()
     for (let i = 0; i < perRound; i++) {
       await decode(raw, OPTIONS)
     }
-    roundNsPerOp.push(Number(process.hrtime.bigint() - started) / perRound)
+    timedNsPerOp.push(Number(process.hrtime.bigint() - started) / perRound)
   }
 
+  const warmupRoundNsPerOp = timedNsPerOp.slice(0, WARMUP_ROUNDS)
+  const roundNsPerOp = timedNsPerOp.slice(WARMUP_ROUNDS)
   const nsPerOp = median(roundNsPerOp)
-  return { nsPerOp, roundNsPerOp, opsPerSecond: 1e9 / nsPerOp }
+  return { nsPerOp, warmupRoundNsPerOp, roundNsPerOp, opsPerSecond: 1e9 / nsPerOp }
 }
 
 if (require.main === module) {
   ;(async () => {
     const { arm: name, iterations, workMultiplier = 1 } = parseArgs(process.argv.slice(2))
     const { raw, arm } = await prepare(name)
-    const { nsPerOp, roundNsPerOp, opsPerSecond } = await run(raw, arm, iterations, workMultiplier)
+    const measured = await run(raw, arm, iterations, workMultiplier)
     console.log(
       JSON.stringify({
         available: 1,
         arm: name,
         iterations,
         workMultiplier,
-        nsPerOp,
-        roundNsPerOp,
-        opsPerSecond,
+        ...measured,
         elements: arm.elements,
       })
     )

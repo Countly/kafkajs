@@ -19,11 +19,17 @@ describe('Decoder round work', () => {
         expect(batch.nsPerOp).toBe(1600 / multiplier)
         expect(batch.roundNsPerOp).toEqual(Array(5).fill(1600 / multiplier))
         expect(batch.opsPerSecond).toBe(1e9 / batch.nsPerOp)
+        let reads = 0
+        clock.mockImplementation(() => {
+          tick += reads++ < 20 ? 8000n : 1600n
+          return tick
+        })
         const decodeArray = jest.fn()
         const array = await runArray(Buffer.alloc(0), { decode: decodeArray }, 5, multiplier)
-        expect(decodeArray).toHaveBeenCalledTimes(50 * multiplier + 5 * multiplier)
+        expect(decodeArray).toHaveBeenCalledTimes((50 + 10 + 5) * multiplier)
         expect(array.nsPerOp).toBe(1600 / multiplier)
         expect(array.roundNsPerOp).toEqual(Array(5).fill(1600 / multiplier))
+        expect(array.warmupRoundNsPerOp).toEqual(Array(10).fill(8000 / multiplier))
       }
     } finally {
       clock.mockRestore()
