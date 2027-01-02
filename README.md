@@ -7,7 +7,7 @@ An [Apache Kafka](https://kafka.apache.org/) client for Node.js, written in Java
 [![Node.js versions](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.engines.node&label=node&color=5fa04e)](#requirements)
 [![License](https://img.shields.io/badge/dynamic/json?url=https%3A%2F%2Fraw.githubusercontent.com%2FCountly%2Fkafkajs%2Fmaster%2Fpackage.json&query=%24.license&label=license&color=blue)](#license-and-credits)
 
-[![Apache Kafka 4.0–4.4](https://img.shields.io/badge/Kafka-4.0%E2%80%934.4-231f20)](./docs/KafkaCompatibility.md)
+[![Apache Kafka 4.0–4.4](https://img.shields.io/badge/Kafka-4.0%E2%80%934.4-231f20)](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/KafkaCompatibility.md)
 [![TypeScript declarations included](https://img.shields.io/npm/types/%40countly%2Fkafkajs)](./types/index.d.ts)
 [![CI](https://github.com/Countly/kafkajs/actions/workflows/ci.yml/badge.svg?branch=master&event=push)](https://github.com/Countly/kafkajs/actions/workflows/ci.yml?query=branch%3Amaster+event%3Apush)
 [![Exit gate](https://github.com/Countly/kafkajs/actions/workflows/gate.yml/badge.svg?branch=master&event=push)](https://github.com/Countly/kafkajs/actions/workflows/gate.yml?query=branch%3Amaster+event%3Apush)
@@ -23,7 +23,7 @@ The last stable release of `kafkajs`, 2.2.4, is from February 2023. This package
 | Time limit for a send | None, only a number of retries | 120 seconds by default |
 | Compression | GZIP; the others need a codec package | GZIP, Snappy, LZ4 and ZSTD |
 | Partition assigners | Round robin | Round robin, range, sticky, cooperative sticky |
-| Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](./docs/Consuming.md#group-protocols) |
+| Consumer group protocol | Classic | Classic, or Kafka 4's [new protocol](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Consuming.md#group-protocols) |
 | Checksum of fetched records | Not checked | Checked |
 
 **Use it** if you run Kafka 4 and want to keep the KafkaJS API. **Do not use it** if your brokers are older than Kafka 4.0 or your Node.js is older than 22.
@@ -60,7 +60,7 @@ The package has no required dependencies. Three features need something extra:
 
 - **LZ4** uses the optional native package `lz4-napi`, which npm installs by default.
 - **ZSTD** needs Node.js 22.15 or later (23.8 or later on 23.x).
-- **Kerberos** needs exactly `kerberos@7.0.0`. If your project has another version of `kerberos`, as many projects with the MongoDB driver do, `npm install` stops with `ERESOLVE`, even if you do not use Kerberos. [What to do then](./docs/Configuration.md#gssapi-kerberos).
+- **Kerberos** needs exactly `kerberos@7.0.0`. If your project has another version of `kerberos`, as many projects with the MongoDB driver do, `npm install` stops with `ERESOLVE`, even if you do not use Kerberos. [What to do then](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Configuration.md#gssapi-kerberos).
 
 ## Getting started
 
@@ -109,16 +109,16 @@ run().catch((error) => {
 })
 ```
 
-TypeScript types are included. The [examples](./examples) folder has longer programs with TLS and a login.
+TypeScript types are included. The [examples](https://github.com/Countly/kafkajs/tree/66ba59464f727f4b8c46bf8680426c159d17a4a5/examples) folder has longer programs with TLS and a login.
 
 ## Features
 
-- **[Producer](./docs/Producing.md):** batching, idempotence, [transactions](./docs/Transactions.md), a delivery deadline, a memory limit and optional [pipelining within a partition](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Producing.md#partition-throughput). Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
-- **[Consumer](./docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
+- **[Producer](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Producing.md):** batching, idempotence, [transactions](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Transactions.md), a delivery deadline, a memory limit and optional [pipelining within a partition](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Producing.md#partition-throughput). Compression is set on each send: there is no producer-level default. An omitted codec sends uncompressed.
+- **[Consumer](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Consuming.md):** `eachMessage` and `eachBatch`, pause, resume, seek, static membership and reading from the nearest replica.
 - **[Share consumer](./docs/ShareConsumer.md):** Kafka 4.2+ share groups, where several consumers read the same partition and acknowledge, release or reject each record.
-- **[Admin client](./docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.
-- **[Security](./docs/Configuration.md#sasl):** TLS, and SASL with PLAIN, SCRAM, OAUTHBEARER ([helpers](./docs/OAuth.md)), AWS IAM and Kerberos.
-- **Observability:** [events](./docs/InstrumentationEvents.md), [metrics sent to the broker](./docs/ClientTelemetry.md) and [OpenTelemetry instrumentation](./otel) in a package of its own.
+- **[Admin client](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Admin.md):** topics, configuration, offsets, groups, ACLs, quotas and more.
+- **[Security](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Configuration.md#sasl):** TLS, and SASL with PLAIN, SCRAM, OAUTHBEARER ([helpers](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/OAuth.md)), AWS IAM and Kerberos.
+- **Observability:** [events](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/InstrumentationEvents.md), [metrics sent to the broker](./docs/ClientTelemetry.md) and [OpenTelemetry instrumentation](https://github.com/Countly/kafkajs/tree/66ba59464f727f4b8c46bf8680426c159d17a4a5/otel) in a package of its own.
 
 ## Moving from kafkajs
 
@@ -129,7 +129,7 @@ This package is the preserved API plus documented semantic differences. To move:
 3. If you set `retry.retries`, check it: a send now waits at most 5 seconds between retries, so the same number ends sooner.
 4. Replace your consumers one at a time. Both versions can work in the same group if they use the same partition assigner, as they do by default. Until the last 2.2.4 consumer is gone, set `rebalanceTimeout: 60000` on the new ones, or the value you already set in 2.2.4. Without it, one slow handler can stop the whole group for up to 5 minutes.
 
-Read the [migration guide](./docs/MigrationGuide-3-0-0.md) before you roll out. It lists every changed default, and how to [roll out and roll back](./docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
+Read the [migration guide](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/MigrationGuide-3-0-0.md) before you roll out. It lists every changed default, and how to [roll out and roll back](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/MigrationGuide-3-0-0.md#rolling-out-and-rolling-back).
 
 ## Performance
 
@@ -207,7 +207,7 @@ These come from **one extra run per client and message size**, so they are only 
 The time until `send()` returns its promise is not the time until Kafka acknowledges the messages. Memory was read every 100 ms, so short peaks can be missed. 1 MB is 1,000,000 bytes.
 
 - **Sending:** pass several messages to one `send()`, or do not wait for each send before you start the next.
-- **Reading:** the consumer checks the checksum of every batch, to find damaged records, and 2.2.4 does not. This work grows with the encoded bytes of a batch and can reduce throughput. The [known issues](./docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
+- **Reading:** the consumer checks the checksum of every batch, to find damaged records, and 2.2.4 does not. This work grows with the encoded bytes of a batch and can reduce throughput. The [known issues](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/MigrationGuide-3-0-0.md#known-issues) explain what you can do.
 
 Measured on 1 January 2027 with three Kafka 4.4.0 brokers. The client and the brokers shared one machine with 4 virtual CPUs, and 3.2.0 always ran first in each round. Rates are the median of five runs per client, and the difference compares the two medians. The benchmarks explain [how this Node.js 26.15.1 comparison ran](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Benchmarks.md#upgrade), with its full results, the range of the rounds, the different defaults and the limits. The testing guide describes the [comparison program](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Testing.md#benchmark-report), not this run. Your numbers will differ, so measure your own workload.
 
@@ -215,18 +215,18 @@ Measured on 1 January 2027 with three Kafka 4.4.0 brokers. The client and the br
 
 - [Share groups (Kafka 4.2+)](docs/ShareConsumer.md) require share groups enabled on the broker. See the guide for compact acknowledgement outcomes, offset-reset recipes and explicit API boundaries.
 - A consumer has at most one fetch request in flight per broker, and does not prefetch.
-- [3.0.1](./CHANGELOG.md#301--2026-12-27) fixes several cases where a consumer could skip records after an unclean leader election or a topic recreation. See the remaining [limits of position checks](./docs/Consuming.md#log-truncation-exceptions) and [precautions for topic recreation](./docs/Consuming.md#topic-recreation). The [known issues in 3.0.0](./docs/MigrationGuide-3-0-0.md#known-issues) list fixes and workarounds.
+- [3.0.1](./CHANGELOG.md#301--2026-12-27) fixes several cases where a consumer could skip records after an unclean leader election or a topic recreation. See the remaining [limits of position checks](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Consuming.md#log-truncation-exceptions) and [precautions for topic recreation](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Consuming.md#topic-recreation). The [known issues in 3.0.0](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/MigrationGuide-3-0-0.md#known-issues) list fixes and workarounds.
 
 ## Documentation
 
 | Topic | Pages |
 |---|---|
-| Start | [Getting started](./docs/GettingStarted.md) · [Introduction to Kafka](./docs/KafkaIntro.md) · [FAQ](./docs/FAQ.md) |
-| Use | [Configuration](./docs/Configuration.md) · [Performance](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Performance.md) · [Benchmarks](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Benchmarks.md) · [Producing](./docs/Producing.md) · [Consuming](./docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](./docs/Transactions.md) · [Admin](./docs/Admin.md) |
-| Operate | [Retries](./docs/RetryDetailed.md) · [Events](./docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](./docs/CustomLogger.md) |
-| Log in | [OAuth](./docs/OAuth.md) · [Custom authentication](./docs/CustomAuthenticationMechanism.md) |
-| Upgrade | [Migration guide](./docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](./docs/PreReleases.md) |
-| Protocol | [Supported Kafka requests and versions](./docs/KafkaCompatibility.md) |
+| Start | [Getting started](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/GettingStarted.md) · [Introduction to Kafka](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/KafkaIntro.md) · [FAQ](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/FAQ.md) |
+| Use | [Configuration](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Configuration.md) · [Performance](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Performance.md) · [Benchmarks](https://github.com/Countly/kafkajs/blob/1d0180542417b9e8bebe96a7ed5a5a6d2e2c04b1/docs/Benchmarks.md) · [Producing](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Producing.md) · [Consuming](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Consuming.md) · [Share consumer](./docs/ShareConsumer.md) · [Transactions](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Transactions.md) · [Admin](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/Admin.md) |
+| Operate | [Retries](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/RetryDetailed.md) · [Events](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/InstrumentationEvents.md) · [Client telemetry](./docs/ClientTelemetry.md) · [Custom logger](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/CustomLogger.md) |
+| Log in | [OAuth](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/OAuth.md) · [Custom authentication](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/CustomAuthenticationMechanism.md) |
+| Upgrade | [Migration guide](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/MigrationGuide-3-0-0.md) · [Changelog](./CHANGELOG.md) · [Pre-releases](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/PreReleases.md) |
+| Protocol | [Supported Kafka requests and versions](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/KafkaCompatibility.md) |
 
 ## Versions and support
 
@@ -237,7 +237,7 @@ Security fixes are made on the current 3.x release line only. The [changelog](./
 
 ## Contributing
 
-Pull requests are welcome. Start with the [contributing guide](./CONTRIBUTING.md) and the [development setup](./docs/DevelopmentEnvironment.md). Everyone who takes part follows the [code of conduct](./.github/CODE_OF_CONDUCT.md).
+Pull requests are welcome. Start with the [contributing guide](./CONTRIBUTING.md) and the [development setup](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/docs/DevelopmentEnvironment.md). Everyone who takes part follows the [code of conduct](https://github.com/Countly/kafkajs/blob/66ba59464f727f4b8c46bf8680426c159d17a4a5/.github/CODE_OF_CONDUCT.md).
 
 ## License and credits
 

@@ -476,7 +476,7 @@ describe('documented consumer and retry behavior', () => {
   })
   it('links the preserved API and its documented semantic differences', () => {
     expect(readme).toContain('preserved API plus documented semantic differences')
-    expect(readme).toContain('./docs/MigrationGuide-3-0-0.md')
+    expect(readme).toContain('/docs/MigrationGuide-3-0-0.md')
     expect(readme).not.toContain('same runtime semantics')
     expect(readme).toContain('there is no producer-level default')
     expect(readme).toContain('An omitted codec sends uncompressed')
