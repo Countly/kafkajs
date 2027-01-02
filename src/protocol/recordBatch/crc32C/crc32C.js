@@ -2,9 +2,7 @@
  * CRC32C (Castagnoli) checksum: Node's own `zlib.crc32c` where it exists (26.14 and later), else
  * computed here with the "slicing-by-8" technique: eight bytes are folded per loop iteration
  * against eight precomputed lookup tables, instead of one byte against one table. Same polynomial
- * and bit-reflection as the classic byte-at-a-time table implementation this replaces (measured
- * ~2.3x faster at the 64 KB batch size that dominates real fetch traffic; see the CHANGELOG for the
- * benchmark).
+ * and bit-reflection as the classic byte-at-a-time table implementation this replaces.
  * @see https://github.com/ashi009/node-fast-crc32c/blob/master/impls/js_crc32c.js (reference byte-at-a-time table)
  */
 
