@@ -1,6 +1,6 @@
 # Contributing to @countly/kafkajs
 
-Thank you for helping. Bugs, ideas and changes go through [issues](https://github.com/Countly/kafkajs/issues) and [pull requests](https://github.com/Countly/kafkajs/pulls). Everyone who takes part follows the [code of conduct](./.github/CODE_OF_CONDUCT.md).
+Thank you for helping. Bugs, ideas and changes go through [issues](https://github.com/Countly/kafkajs/issues) and [pull requests](https://github.com/Countly/kafkajs/pulls). Everyone who takes part follows the [code of conduct](https://github.com/Countly/kafkajs/blob/master/.github/CODE_OF_CONDUCT.md).
 
 Do not report a security problem in an issue. Follow the [security policy](./SECURITY.md).
 
@@ -21,7 +21,7 @@ Do not report a security problem in an issue. Follow the [security policy](./SEC
 
 ## Development
 
-You need Node.js 22 or later, and Docker for the tests that use a broker. [Development environment](./docs/DevelopmentEnvironment.md) describes the setup, and [Testing](./docs/Testing.md) describes the test suites.
+You need Node.js 22 or later, and Docker for the tests that use a broker. [Development environment](https://github.com/Countly/kafkajs/blob/master/docs/DevelopmentEnvironment.md) describes the setup, and [Testing](https://github.com/Countly/kafkajs/blob/master/docs/Testing.md) describes the test suites.
 
 ```sh
 npm ci

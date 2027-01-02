@@ -57,7 +57,7 @@ A producer is idempotent unless it is created with `idempotent: false`: it alloc
 
 `producer.isIdempotent()` reports `false` once idempotence is off. The retry budget is the same with or without idempotence. The principal an idempotent producer connects as needs the `IDEMPOTENT_WRITE` ACL on the cluster, or `WRITE` on any topic (Kafka 2.8 and later); without either, `connect()` fails with an error naming both remedies, and a later `send()` tries again.
 
-Idempotence costs a little when each send is awaited before the next is made, at the default `linger` of 0: such a send takes about 2 % longer, about 30 µs on a 1.5 ms round trip, than the same producer with `idempotent: false` (measured on three brokers). `idempotent: false` removes that cost and gives up the protection against duplicates and reordering when a request is retried.
+`idempotent: false` gives up the protection against duplicates and reordering when a request is retried.
 
 ### <a name="delivery-timeout"></a> Delivery timeout
 
@@ -142,16 +142,16 @@ What raises it:
 - **`linger`** (default 0) does not raise the limit of a partition that already has a batch in flight, because that partition's next batch, unless it is full and `maxInFlightPerPartition` leaves room for it, waits for the answer anyway. A value above 0 fills batches on partitions that are not busy, so the producer makes fewer, larger requests, at the price of up to `linger` ms more latency per send.
 - **Compression** (per send, none by default, see [Compression](#compression)) does not put more records into a batch, because `batchSize` counts bytes before compression. It makes each request smaller, which helps when network bandwidth rather than the round trip is the limit, at the price of CPU on the producer and the consumers.
 - **More partitions.** Batches of different partitions are sent at the same time, up to 5 requests per broker connection (`maxInFlightRequests`). More partitions add throughput. With the default `maxInFlightPerPartition` of 1, more concurrent sends to one partition do not, because they join the same queue of batches.
-- **`maxInFlightPerPartition`** (default 1, at most 5) lets an idempotent producer that is not transactional have that many batches of one partition unacknowledged, still written once and in order. The partition's first batch, and its first after a new producer epoch, is acknowledged alone before others follow, and while a batch is sent again nothing new goes out behind it. The process uses more memory under load: in one test on Node.js 24, with 10 KiB records to one partition, a limit of 5 used about 70 to 80 MiB more resident memory than a limit of 1, and gave most of it back when idle. Measure it with your own workload before you raise the limit. Every such batch takes one of the connection's `maxInFlightRequests`, so a few busy partitions can fill them.
+- **`maxInFlightPerPartition`** (default 1, at most 5) lets an idempotent producer that is not transactional have that many batches of one partition unacknowledged, still written once and in order. The partition's first batch, and its first after a new producer epoch, is acknowledged alone before others follow, and while a batch is sent again nothing new goes out behind it. The process can use more memory under load than with a limit of 1: about 13 MiB more in [one long test](Performance.md#memory). Measure it with your own workload before you raise the limit. Every such batch takes one of the connection's `maxInFlightRequests`, so a few busy partitions can fill them.
 - **`idempotent: false`** removes the limit: batches of one partition may then be in flight together. It also removes the guarantee: a retried batch can then be written twice, or after a later batch of its partition.
 
 When a partition receives more than it can send, its records wait in the producer and the buffer fills. What the producer holds stays bounded by a charge derived from `bufferMemory`, as [Memory](#memory) describes; it does not grow with the backlog. A send that does not fit waits up to `maxBlockMs` (default 60000 ms) and then rejects with the retriable `KafkaJSBufferExhaustedError`, `reason: 'timeout'`; a send that would take the sends already waiting past `bufferMemory` rejects at once with `KafkaJSBufferExhaustedError`, `reason: 'queue-full'`. Nothing of a refused send is queued, so the application can back off and send it again.
 
 ### <a name="send-cost"></a> The cost of one `send()` call
 
-Each `send()` or `sendBatch()` call has a fixed cost (promises, a delivery deadline, the buffer charge of 1536 bytes, the partition and metadata steps) that is large compared with the cost of one more record in the same call. In a measurement without encoding, compression or a network, a send of one record cost about six times the CPU per record of a send of 100 records. For high rates, pass an array of messages per call, or use `sendBatch()` for several topics.
+Each `send()` or `sendBatch()` call has its own overhead (promises, a delivery deadline, the buffer charge of 1536 bytes, the partition and metadata steps), which all records of the call share. For high rates, pass an array of messages per call, or use `sendBatch()` for several topics.
 
-A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0 it would wait for `linger` every time, because a lone send's batch goes out only when its `linger` runs out: at 5 ms such a loop makes fewer than 200 sends per second, however fast the brokers are. To send faster, collect records and send them as one array, or make sends without awaiting each one and await them together.
+A caller that awaits each single `send()` before making the next takes one round trip per send at the default `linger` of 0. With a `linger` above 0, a small send that leaves its batch partly full can wait up to `linger` before it goes out, which slows such a loop. A batch that reaches `batchSize` does not wait for its `linger`. To send faster, collect records and send them as one array, or make a limited number of sends without awaiting each one and await them together.
 
 ## Producing messages
 
@@ -422,14 +422,10 @@ behavior, pass
 with your `batchSize` as `stickyBytes` (16384 is the default `batchSize`). Keyed records and records with an explicit `partition`
 are placed the same either way. `partitioner.availability.timeout.ms` is not implemented.
 
-In one measured workload (Kafka 4.4.0, Node 24), a healthy cluster showed no measurable difference
-between the two. With one broker answering 300 ms slow and 120 000 keyless records offered,
-the producer without weighting delivered 67 % and `send()` rejected 33 % once the 32 MiB buffer
-filled; with weighting every record was delivered, with a p99 latency of 5.2 s instead of 45.6 s.
-Under a slow broker the weighting deliberately spreads keyless records unevenly: in that workload
-the busiest partition received about 9.7 times as many records as the least busy. These numbers
-describe that workload, not a guarantee: weighting reduces pressure on the buffer, and a full
-buffer still refuses sends.
+The weighting looks at the number of waiting batches, not at how fast a broker answers. A partition
+with a deeper queue is picked less often for records without a key, so these records can be spread
+unevenly over the partitions. Weighting does not change the limits of the buffer: a send that finds no
+room waits or rejects, as [Memory](#memory) describes.
 
 ### <a name="rack-aware-partitioning"></a> Rack-aware partitioning
 
@@ -498,7 +494,7 @@ The consumers know how to decompress GZIP, so no further work is necessary.
 
 Snappy is built in for both producing and consuming. It writes Kafka's xerial framing with independent 32 KiB blocks and reads both xerial streams and raw blocks. No native Snappy dependency is required.
 
-Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread, yielding to the event loop after 256 KiB of work or 4,096 blocks and tokens. Reference throughput is about 100 MiB/s to decode and 40 MiB/s to encode; measure your payload and host.
+Remove the `kafkajs-snappy` registration to use the built-in codec, or keep it: yours wins. The built-in codec runs on the main thread, yielding to the event loop after 256 KiB of work or 4,096 blocks and tokens. Measure its speed with your payload and host.
 
 ### <a name="compression-lz4"></a> LZ4
 
